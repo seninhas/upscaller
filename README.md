@@ -87,14 +87,10 @@ app (see `upscaler.example.toml`). The window app works without one.
 
 `cargo test` runs without a GPU or FFmpeg.
 
-## Not done yet
+## Next steps
 
-- **NVIDIA RTX Video Super Resolution.** It's the obvious next method for this card: NVIDIA's
-  AI upscaler running on the Tensor cores, much faster than Real-ESRGAN. It needs NVIDIA's SDK.
-- **HDR10 metadata.** HDR video keeps 10-bit and its colour tags, but the mastering
-  brightness metadata may not be carried over.
-- **AI progress per file.** The AI method assumes a constant frame rate; variable-frame-rate
-  video comes out at its average rate.
-- **A queue of several files in the window app.** The command line's `watch` already does this.
-- **Tuning.** The quality presets and the AI disk-space estimate are reasoned, not measured.
-  They should be tuned on the 5070 Ti.
+The plan, in order, is in [ROADMAP.md](ROADMAP.md), with a GitHub issue for each item. First
+comes a test run on the RTX 5070 Ti: CI has no NVIDIA card, so the GPU paths are built but
+have not run yet. After that come a before/after preview, Real-ESRGAN in chunks,
+NVIDIA RTX Video Super Resolution, size and time estimates, remembered choices and a queue,
+downloadable releases, HDR10 metadata, and quality presets tuned by measurement.
