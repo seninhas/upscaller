@@ -647,9 +647,19 @@ fn working_screen(ui: &mut egui::Ui, w: &mut WorkState) -> Option<Action> {
     None
 }
 
+/// Explorer's `/select,` must be unquoted with only the path in quotes. `Command::arg` would quote
+/// the whole argument when the path has spaces, and Explorer then opens Documents instead.
+/// Windows paths can't contain `"`, so wrapping the path is enough.
+fn explorer_select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.display())
+}
+
 fn reveal(path: &Path) {
     #[cfg(windows)]
-    let result = tools::command("explorer".as_ref()).arg(format!("/select,{}", path.display())).spawn();
+    let result = {
+        use std::os::windows::process::CommandExt;
+        tools::command("explorer".as_ref()).raw_arg(explorer_select_arg(path)).spawn()
+    };
     #[cfg(not(windows))]
     let result = tools::command("xdg-open".as_ref()).arg(path.parent().unwrap_or(Path::new("."))).spawn();
     if let Err(e) = result {
@@ -719,4 +729,15 @@ fn failed_screen(ui: &mut egui::Ui, message: &str, has_options: bool) -> Option<
         });
     });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_select_quotes_only_the_path() {
+        let p = Path::new(r"C:\My Videos\clip (upscaled 3840x2160).mkv");
+        assert_eq!(explorer_select_arg(p), r#"/select,"C:\My Videos\clip (upscaled 3840x2160).mkv""#);
+    }
 }

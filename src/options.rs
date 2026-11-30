@@ -414,6 +414,13 @@ impl Plan {
                 // shortcut: one CQ scale for all three codecs; not tuned per codec by measurement.
                 a.extend(s(&["-preset", preset, "-tune", "hq", "-rc", "vbr", "-cq", cq, "-b:v", "0"]));
                 a.extend(s(extra));
+                if self.choices.codec == Codec::Hevc {
+                    // Without a maxrate, hevc_nvenc holds the bitrate to the Main-tier limit of the
+                    // level it picks (5.1 for 4K, about 31 Mbit/s in practice), so High and Maximum
+                    // came out no bigger than Balanced. With one it writes High tier, which allows
+                    // 160 Mbit/s at level 5.1, and CQ alone sets the rate. Measured on an RTX 5070 Ti.
+                    a.extend(s(&["-tier", "high", "-maxrate", "160M", "-bufsize", "160M"]));
+                }
             }
             Engine::Cpu => {
                 let (preset, crf) = match (self.choices.codec, q) {
@@ -739,6 +746,19 @@ mod tests {
         assert!(a.contains("-c:a copy -c:a:0 aac -b:a:0 640k"), "{a}");
         assert!(!a.contains("0:s?"), "{a}");
         assert!(a.contains("-tag:v hvc1"), "{a}");
+    }
+
+    #[test]
+    fn nvenc_hevc_is_not_held_to_the_main_tier_bitrate() {
+        let o = Offer::new(&media(1920, 1080), &rtx(), false).unwrap();
+        let args = |codec| {
+            let mut c = o.recommended;
+            c.codec = codec;
+            o.plan(&c, PathBuf::from("o.mkv"), "").unwrap().encoder_args().join(" ")
+        };
+        assert!(args(Codec::Hevc).contains("-tier high -maxrate 160M -bufsize 160M"), "{}", args(Codec::Hevc));
+        assert!(!args(Codec::Av1).contains("-maxrate"));
+        assert!(!args(Codec::H264).contains("-maxrate"));
     }
 
     #[test]
