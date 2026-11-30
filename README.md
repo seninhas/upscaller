@@ -12,7 +12,8 @@ The app is built for this PC: an RTX 5070 Ti with 16 GB, a Ryzen 7 9800X3D and 3
 
 - **The fast method stays on the card from start to finish.** NVDEC decodes the video, CUDA
   resizes it (Lanczos), and NVENC encodes it. The CPU only handles file reading and the audio,
-  so a 1080p→4K job should run well above real time.
+  so a 1080p→4K job with the default settings runs at about 1.6× real time (see
+  [Measured speed and size](#measured-speed-and-size)).
 - **AV1 is the default format.** The 5070 Ti encodes AV1 in hardware, and AV1 gives the
   smallest files. HEVC and H.264 are offered for older TVs and devices.
 - **AV1 and HEVC are written in 10-bit.** On this card that costs nothing, and it avoids
@@ -26,6 +27,45 @@ The app is built for this PC: an RTX 5070 Ti with 16 GB, a Ryzen 7 9800X3D and 3
   video and offers only those that work. The header shows the card, its memory and the
   driver version. If NVENC fails (old driver, or an FFmpeg build without NVENC), the app
   says so and falls back to the CPU.
+
+## Measured speed and size
+
+Measured on this PC (RTX 5070 Ti, driver 621.14) with FFmpeg 9.1 (gyan.dev full build). The
+test clip is 12 s of 60 fps game footage, scaled from a 1440p capture to 1080p. Each speed
+is from a single run, as the app reported it at the end of the job. Sizes depend heavily on
+the content: busy game footage like this is near the top of the range, and calm film scenes
+come out smaller.
+
+**1080p → 4K, Fast method** (real time = 60 fps):
+
+| Format | Quality | Speed | × real time | Bitrate | Per hour of video |
+|---|---|---|---|---|---|
+| AV1 10-bit | Balanced | 137 fps | 2.3× | 39 Mbit/s | 17 GB |
+| AV1 10-bit | **High** (default) | 95 fps | 1.6× | 73 Mbit/s | 33 GB |
+| AV1 10-bit | Maximum | 66 fps | 1.1× | 94 Mbit/s | 42 GB |
+| HEVC 10-bit | Balanced | 119 fps | 2.0× | 42 Mbit/s | 19 GB |
+| HEVC 10-bit | High | 48 fps | 0.8× | 61 Mbit/s | 27 GB |
+| HEVC 10-bit | Maximum | 38 fps | 0.6× | 88 Mbit/s | 39 GB |
+| H.264 | Balanced | 78 fps | 1.3× | 53 Mbit/s | 24 GB |
+| H.264 | High | 86 fps | 1.4× | 74 Mbit/s | 33 GB |
+| H.264 | Maximum | 55 fps | 0.9× | 105 Mbit/s | 47 GB |
+
+The quality presets use the same CQ for all three formats, so the same preset doesn't give
+the same quality in each. Tuning them is [roadmap item 8](ROADMAP.md).
+
+**Other sources, 1080p → 4K, AV1 High:**
+
+| Source | Path | Speed |
+|---|---|---|
+| ProRes 422 HQ, 25 fps | CPU decodes, card scales and encodes | 71 fps |
+| H.264 4:2:2, 60 fps | CPU decodes, card scales and encodes | 93 fps |
+| H.264 1080i, 30 fps | all on the card, deinterlaced by `bwdif_cuda` | 87 fps |
+| HEVC HDR10 10-bit, 60 fps | all on the card; colour tags and HDR10 metadata kept | 93 fps |
+
+**720p → 4K, AI method** (Real-ESRGAN `realesr-animevideov3` at 3×, then AV1 High): a 15 s,
+60 fps clip took 78 s, about 5 hours per hour of video. Real-ESRGAN ran at 14 fps and the
+encode at 86 fps. The output was 22 Mbit/s (10 GB per hour). The card is about 60% busy
+during the Real-ESRGAN step, because the CPU's PNG reading and writing can't keep up.
 
 ## Setup
 
@@ -91,8 +131,9 @@ app (see `upscaler.example.toml`). The window app works without one.
 
 ## Next steps
 
-The plan, in order, is in [ROADMAP.md](ROADMAP.md), with a GitHub issue for each item. First
-comes a test run on the RTX 5070 Ti: CI has no NVIDIA card, so the GPU paths are built but
-have not run yet. After that come a before/after preview, Real-ESRGAN in chunks,
+The plan, in order, is in [ROADMAP.md](ROADMAP.md), with a GitHub issue for each item. The
+first item, a test run on the RTX 5070 Ti, is done: the GPU paths work, and the results are
+under [Measured speed and size](#measured-speed-and-size). CI has no NVIDIA card, so it still
+only builds the app and tests the logic. Next come a before/after preview, Real-ESRGAN in chunks,
 NVIDIA RTX Video Super Resolution, size and time estimates, remembered choices and a queue,
 downloadable releases, HDR10 metadata, and quality presets tuned by measurement.
