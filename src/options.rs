@@ -584,9 +584,10 @@ impl Plan {
         a
     }
 
-    /// AI step 2: `realesrgan-ncnn-vulkan` arguments. `-j 4:2:4` gives PNG reading and
-    /// writing four threads each (the 9800X3D has 16); the default 1:2:2 leaves the card
-    /// waiting on the CPU.
+    /// AI step 2: `realesrgan-ncnn-vulkan` arguments. PNG reading and writing on the CPU is
+    /// what holds this step back, so `-j 8:2:8` gives each eight threads (the 9800X3D has 16).
+    /// Measured on the RTX 5070 Ti, 720p→4K (3x): 1:2:2 (the default) 4.4 fps, 4:2:4 8.5 fps,
+    /// 8:2:8 14.1 fps; 16:4:16 was no faster.
     pub fn esrgan_args(&self, from: &Path, to: &Path, model: &str) -> Vec<String> {
         vec![
             "-i".into(),
@@ -600,7 +601,7 @@ impl Plan {
             "-f".into(),
             "png".into(),
             "-j".into(),
-            "4:2:4".into(),
+            "8:2:8".into(),
         ]
     }
 
@@ -766,6 +767,8 @@ mod tests {
         let o = Offer::new(&media(640, 480), &rtx(), true).unwrap();
         let plan = o.plan(&o.recommended, PathBuf::from("o.mkv"), "realesr-animevideov3").unwrap();
         assert_eq!(plan.esrgan_factor, 3);
+        let r = plan.esrgan_args(Path::new("f"), Path::new("u"), "realesr-animevideov3").join(" ");
+        assert_eq!(r, "-i f -o u -n realesr-animevideov3 -s 3 -f png -j 8:2:8");
         let x = plan.extract_args(Path::new("f")).join(" ");
         assert!(x.contains("scale=in_color_matrix=bt709:out_range=full,format=rgb24"), "{x}");
         let e = plan.encode_args(Path::new("u"), Path::new("o.mkv")).join(" ");
