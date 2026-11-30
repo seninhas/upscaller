@@ -518,17 +518,14 @@ fn options_screen(ui: &mut egui::Ui, state: &mut OptionsState, config: &Config) 
     changed |= choice(ui, &mut state.choices.method, Method::Ai, Method::Ai.label().into(), &ai_blurb, state.offer.ai.is_ok(), rec.method == Method::Ai);
 
     section(ui, "Format");
-    let usable = state.offer.resolution(state.choices.resolution).map(|r| state.offer.codecs_for(r)).unwrap_or_default();
+    let res = state.offer.resolution(state.choices.resolution).cloned();
     for c in [Codec::Av1, Codec::Hevc, Codec::H264] {
-        let blurb = if !state.offer.codecs.contains(&c) {
-            "Not available on this PC."
-        } else if !usable.contains(&c) {
-            "Too large for this format; pick 4K or smaller."
-        } else {
-            c.blurb()
+        let why_not = match &res {
+            Some(r) => state.offer.why_not(c, r),
+            None => Some("Pick a size first."),
         };
         let bits = if c.ten_bit() { " · 10-bit" } else { "" };
-        changed |= choice(ui, &mut state.choices.codec, c, format!("{}{bits}", c.label()), blurb, usable.contains(&c), c == rec.codec);
+        changed |= choice(ui, &mut state.choices.codec, c, format!("{}{bits}", c.label()), why_not.unwrap_or(c.blurb()), why_not.is_none(), c == rec.codec);
     }
 
     section(ui, "Quality");

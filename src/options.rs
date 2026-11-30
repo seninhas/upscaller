@@ -262,7 +262,10 @@ impl Offer {
             .find(|r| r.short <= 2160 && f64::from(r.short) / f64::from(short) <= max_factor)
             .unwrap_or(&resolutions[0])
             .short;
-        let codec = codecs.first().copied().unwrap_or(Codec::Hevc);
+        let sdr = media.dynamic() == Dynamic::Sdr;
+        let Some(codec) = codecs.iter().copied().find(|c| sdr || c.ten_bit()) else {
+            bail!("this is HDR video, and the only working encoder here is 8-bit, which would lose the HDR");
+        };
 
         let mut notes = Vec::new();
         match engine {
@@ -273,8 +276,8 @@ impl Offer {
             )),
             Engine::Cpu => notes.push("NVIDIA's encoder is not available, so everything runs on the CPU. This is much slower.".to_string()),
         }
-        if let Some(note) = hdr_note(media.dynamic(), engine, &codecs) {
-            notes.push(note);
+        if let Some(note) = hdr_note(media.dynamic(), engine) {
+            notes.push(note.to_string());
         }
         if media.video.interlaced {
             notes.push("The video is interlaced. Deinterlacing is switched on.".into());
@@ -301,7 +304,20 @@ impl Offer {
 
     /// Codecs usable at this output size.
     pub fn codecs_for(&self, res: &Resolution) -> Vec<Codec> {
-        self.codecs.iter().copied().filter(|c| res.long_side() <= c.max_side()).collect()
+        self.codecs.iter().copied().filter(|&c| self.why_not(c, res).is_none()).collect()
+    }
+
+    /// Why `codec` can't be used at `res` for this file, or `None` if it can.
+    pub fn why_not(&self, codec: Codec, res: &Resolution) -> Option<&'static str> {
+        if !self.codecs.contains(&codec) {
+            Some("Not available on this PC.")
+        } else if self.media.dynamic() != Dynamic::Sdr && !codec.ten_bit() {
+            Some("Not for HDR video: this format is 8-bit and would show banding.")
+        } else if res.long_side() > codec.max_side() {
+            Some("Too large for this format; pick 4K or smaller.")
+        } else {
+            None
+        }
     }
 
     /// Warnings about what MP4 would drop or convert in this file.
@@ -329,8 +345,8 @@ impl Offer {
 
     pub fn plan(&self, choices: &Choices, output: PathBuf, realesrgan_model: &str) -> Result<Plan> {
         let res = self.resolution(choices.resolution).cloned().ok_or_else(|| anyhow::anyhow!("that size is not on offer"))?;
-        if !self.codecs_for(&res).contains(&choices.codec) {
-            bail!("{} cannot encode {} × {}", choices.codec.label(), res.width, res.height);
+        if let Some(why) = self.why_not(choices.codec, &res) {
+            bail!("{} can't be used for {} × {}: {why}", choices.codec.label(), res.width, res.height);
         }
         if choices.method == Method::Ai
             && let Err(why) = &self.ai
@@ -363,23 +379,19 @@ pub const UPSCALED_MARK: &str = " (upscaled ";
 
 /// What happens to HDR, for the notes on the options screen. Checked on the RTX 5070 Ti with
 /// FFmpeg 9.1: NVENC AV1, HEVC and H.264, in MKV and MP4, all keep the colour tags and the
-/// HDR10 mastering-display and content-light-level metadata. H.264 is written 8-bit. The CPU
-/// encoders have not been checked.
-fn hdr_note(dynamic: Dynamic, engine: Engine, codecs: &[Codec]) -> Option<String> {
-    let mut note = match (dynamic, engine) {
-        (Dynamic::Sdr, _) => return None,
-        (Dynamic::Hdr10, Engine::Nvidia) => "HDR10 video: the output keeps its colour tags and HDR10 brightness metadata.".to_string(),
-        (Dynamic::Hdr10, Engine::Cpu) => {
-            "HDR10 video: the output keeps its colour tags. HDR10 brightness metadata may not be carried over by the CPU encoders.".to_string()
+/// HDR10 mastering-display and content-light-level metadata. H.264 is written 8-bit, so it
+/// isn't offered for HDR (`Offer::why_not`). The CPU encoders have not been checked.
+fn hdr_note(dynamic: Dynamic, engine: Engine) -> Option<&'static str> {
+    match (dynamic, engine) {
+        (Dynamic::Sdr, _) => None,
+        (Dynamic::Hdr10, Engine::Nvidia) => {
+            Some("HDR10 video: the output stays 10-bit and keeps its colour tags and HDR10 brightness metadata. H.264 is 8-bit, so it isn't offered.")
         }
-        (Dynamic::Hlg, _) => "HLG video: the output keeps its colour tags.".to_string(),
-    };
-    if codecs.contains(&Codec::H264) {
-        note.push_str(" AV1 and HEVC stay 10-bit; H.264 is 8-bit and may show banding.");
-    } else {
-        note.push_str(" The output stays 10-bit.");
+        (Dynamic::Hdr10, Engine::Cpu) => Some(
+            "HDR10 video: the output stays 10-bit and keeps its colour tags. HDR10 brightness metadata may not be carried over by the CPU encoders. H.264 is 8-bit, so it isn't offered.",
+        ),
+        (Dynamic::Hlg, _) => Some("HLG video: the output stays 10-bit and keeps its colour tags. H.264 is 8-bit, so it isn't offered."),
     }
-    Some(note)
 }
 
 /// Smallest factor Real-ESRGAN offers that reaches the target; the GPU scales the rest.
@@ -718,16 +730,36 @@ mod tests {
 
     #[test]
     fn hdr_note_says_what_is_kept() {
-        let all = [Codec::Av1, Codec::Hevc, Codec::H264];
-        let n = hdr_note(Dynamic::Hdr10, Engine::Nvidia, &all).unwrap();
-        assert!(n.contains("keeps its colour tags and HDR10 brightness metadata"), "{n}");
-        assert!(n.contains("H.264 is 8-bit"), "{n}");
-        assert!(!n.contains("may not"), "{n}");
-        let n = hdr_note(Dynamic::Hdr10, Engine::Cpu, &[Codec::Hevc]).unwrap();
-        assert!(n.contains("may not be carried over") && n.ends_with("The output stays 10-bit."), "{n}");
-        let n = hdr_note(Dynamic::Hlg, Engine::Nvidia, &all).unwrap();
+        let n = hdr_note(Dynamic::Hdr10, Engine::Nvidia).unwrap();
+        assert!(n.contains("keeps its colour tags and HDR10 brightness metadata") && !n.contains("may not"), "{n}");
+        assert!(hdr_note(Dynamic::Hdr10, Engine::Cpu).unwrap().contains("may not be carried over"));
+        let n = hdr_note(Dynamic::Hlg, Engine::Nvidia).unwrap();
         assert!(n.starts_with("HLG video") && !n.contains("HDR10"), "{n}");
-        assert!(hdr_note(Dynamic::Sdr, Engine::Nvidia, &all).is_none());
+        assert!(hdr_note(Dynamic::Sdr, Engine::Nvidia).is_none());
+    }
+
+    #[test]
+    fn hdr_video_is_not_offered_8_bit_formats() {
+        let mut m = media(1920, 1080);
+        m.video.color.transfer = Some("smpte2084".into());
+        let o = Offer::new(&m, &rtx(), false).unwrap();
+        let uhd = o.resolution(2160).unwrap();
+        assert_eq!(o.codecs_for(uhd), vec![Codec::Av1, Codec::Hevc]);
+        assert_eq!(o.why_not(Codec::H264, uhd), Some("Not for HDR video: this format is 8-bit and would show banding."));
+        let mut c = o.recommended;
+        c.codec = Codec::H264;
+        assert!(o.plan(&c, PathBuf::from("o.mkv"), "").is_err());
+        // SDR still gets H.264.
+        let sdr = Offer::new(&media(1920, 1080), &rtx(), false).unwrap();
+        assert!(sdr.codecs_for(sdr.resolution(2160).unwrap()).contains(&Codec::H264));
+    }
+
+    #[test]
+    fn hdr_video_with_only_an_8_bit_encoder_is_refused() {
+        let mut m = media(1920, 1080);
+        m.video.color.transfer = Some("smpte2084".into());
+        let gpu = Gpu { nvenc: vec![Codec::H264], ..Gpu::default() };
+        assert!(Offer::new(&m, &gpu, false).is_err());
     }
 
     #[test]
