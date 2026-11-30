@@ -18,6 +18,8 @@ Ground rules for every item:
 
 ## 0. First run on the RTX 5070 Ti
 
+Issue: #1
+
 **Why.** None of the GPU paths have run yet. CI has no NVIDIA card, so it builds the app and
 tests the logic but never touches NVDEC, CUDA or NVENC. Everything below builds on these paths,
 so they must be proven first.
@@ -52,6 +54,8 @@ speeds and sizes go into the README.
 
 ## 1. Before/after preview on the options screen
 
+Issue: #2
+
 **Why.** It's the most useful thing the app could show before a long job: whether Fast is
 enough, whether AI is worth hours, and which quality level is needed. It also makes the app
 easier to understand at a glance.
@@ -82,6 +86,8 @@ options change, shows the AI result when that method is chosen, and never blocks
 ---
 
 ## 2. Real-ESRGAN in chunks (bounded disk, resumable)
+
+Issue: #3
 
 **Why.** `job::ai` writes every source frame and every upscaled frame as PNG before encoding.
 That's hundreds of GB for a film (the estimate is in `Offer::ai_scratch_bytes`), and a crash
@@ -117,6 +123,8 @@ output.
 
 ## 3. NVIDIA RTX Video Super Resolution as an AI method
 
+Issue: #4
+
 **Why.** It is NVIDIA's own video upscaler, running on the Tensor cores that Real-ESRGAN
 (via Vulkan) leaves idle. It should be much faster, so AI upscaling of full films becomes
 practical on this card.
@@ -150,6 +158,8 @@ README.
 
 ## 4. Size and time estimate before starting
 
+Issue: #5
+
 **Why.** "Will this take 10 minutes or 3 hours, and 2 GB or 40 GB?" is the question the
 options screen doesn't answer yet.
 
@@ -170,6 +180,8 @@ results.
 ---
 
 ## 5. Remember choices, and a queue in the window
+
+Issue: #6
 
 **Why.** You usually upscale several files the same way, and the app forgets everything
 between launches.
@@ -192,6 +204,8 @@ choices.
 
 ## 6. Easier setup and downloadable releases
 
+Issue: #7
+
 **Why.** Today you need Rust to build the app and must fetch FFmpeg yourself.
 
 **What.**
@@ -213,6 +227,8 @@ choices.
 
 ## 7. Keep HDR10 brightness metadata
 
+Issue: #8
+
 **Why.** HDR10 video carries mastering-display and content-light-level metadata. Without
 it, TVs guess the tone mapping. The output keeps 10-bit and its colour tags today, but
 probably not this metadata.
@@ -233,6 +249,8 @@ probably not this metadata.
 ---
 
 ## 8. Tune the quality presets with measurements
+
+Issue: #9
 
 **Why.** Balanced/High/Maximum use one CQ scale for all three NVENC codecs (marked `shortcut:`
 in `Plan::encoder_args`). AV1 at CQ 21 and H.264 at CQ 21 don't look the same, so the
