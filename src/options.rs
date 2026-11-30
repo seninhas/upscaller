@@ -273,11 +273,8 @@ impl Offer {
             )),
             Engine::Cpu => notes.push("NVIDIA's encoder is not available, so everything runs on the CPU. This is much slower.".to_string()),
         }
-        match media.dynamic() {
-            Dynamic::Hdr10 | Dynamic::Hlg => notes.push(
-                "HDR video: the output stays 10-bit with the same colour tags. HDR10 brightness metadata may not be carried over.".to_string(),
-            ),
-            Dynamic::Sdr => {}
+        if let Some(note) = hdr_note(media.dynamic(), engine, &codecs) {
+            notes.push(note);
         }
         if media.video.interlaced {
             notes.push("The video is interlaced. Deinterlacing is switched on.".into());
@@ -363,6 +360,27 @@ pub fn default_output(input: &Path, width: u32, height: u32, container: Containe
 
 /// What every output's name carries after the source's name; the watcher looks for it.
 pub const UPSCALED_MARK: &str = " (upscaled ";
+
+/// What happens to HDR, for the notes on the options screen. Checked on the RTX 5070 Ti with
+/// FFmpeg 9.1: NVENC AV1, HEVC and H.264, in MKV and MP4, all keep the colour tags and the
+/// HDR10 mastering-display and content-light-level metadata. H.264 is written 8-bit. The CPU
+/// encoders have not been checked.
+fn hdr_note(dynamic: Dynamic, engine: Engine, codecs: &[Codec]) -> Option<String> {
+    let mut note = match (dynamic, engine) {
+        (Dynamic::Sdr, _) => return None,
+        (Dynamic::Hdr10, Engine::Nvidia) => "HDR10 video: the output keeps its colour tags and HDR10 brightness metadata.".to_string(),
+        (Dynamic::Hdr10, Engine::Cpu) => {
+            "HDR10 video: the output keeps its colour tags. HDR10 brightness metadata may not be carried over by the CPU encoders.".to_string()
+        }
+        (Dynamic::Hlg, _) => "HLG video: the output keeps its colour tags.".to_string(),
+    };
+    if codecs.contains(&Codec::H264) {
+        note.push_str(" AV1 and HEVC stay 10-bit; H.264 is 8-bit and may show banding.");
+    } else {
+        note.push_str(" The output stays 10-bit.");
+    }
+    Some(note)
+}
 
 /// Smallest factor Real-ESRGAN offers that reaches the target; the GPU scales the rest.
 /// shortcut: the general-photo models (`realesrgan-x4plus*`) only do 4x; the anime video
@@ -696,6 +714,20 @@ mod tests {
         let o = Offer::new(&m, &rtx(), true).unwrap();
         assert!(o.ai.is_err());
         assert!(o.notes.iter().any(|n| n.contains("HDR")));
+    }
+
+    #[test]
+    fn hdr_note_says_what_is_kept() {
+        let all = [Codec::Av1, Codec::Hevc, Codec::H264];
+        let n = hdr_note(Dynamic::Hdr10, Engine::Nvidia, &all).unwrap();
+        assert!(n.contains("keeps its colour tags and HDR10 brightness metadata"), "{n}");
+        assert!(n.contains("H.264 is 8-bit"), "{n}");
+        assert!(!n.contains("may not"), "{n}");
+        let n = hdr_note(Dynamic::Hdr10, Engine::Cpu, &[Codec::Hevc]).unwrap();
+        assert!(n.contains("may not be carried over") && n.ends_with("The output stays 10-bit."), "{n}");
+        let n = hdr_note(Dynamic::Hlg, Engine::Nvidia, &all).unwrap();
+        assert!(n.starts_with("HLG video") && !n.contains("HDR10"), "{n}");
+        assert!(hdr_note(Dynamic::Sdr, Engine::Nvidia, &all).is_none());
     }
 
     #[test]
