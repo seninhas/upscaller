@@ -1,0 +1,27 @@
+# Optional. Copy to upscaler.toml next to the app. Every key may be left out.
+
+# Leave empty to use ffmpeg.exe / ffprobe.exe next to the app, or on PATH.
+ffmpeg = ""
+ffprobe = ""
+
+# For the AI method: realesrgan-ncnn-vulkan.exe (with its "models" folder beside it).
+realesrgan = ""
+# "realesr-animevideov3" does 2x/3x/4x and suits animation and video;
+# "realesrgan-x4plus" is 4x only, for live action and photos.
+realesrgan_model = "realesr-animevideov3"
+
+# Where the AI method keeps frames while it works. Use a big, fast drive.
+# Empty: %TEMP%.
+work_dir = ""
+
+# Only for `upscaler watch` (the command line), which upscales whatever lands in a folder.
+[watch]
+input = 'D:\Videos\to-upscale'
+output = 'D:\Videos\upscaled'
+poll_seconds = 10
+extensions = ["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "wmv"]
+resolution = 2160      # short side: 1080, 1440, 2160 (4K) or 4320 (8K)
+method = "fast"        # fast | ai
+codec = "av1"          # av1 | hevc | h264
+quality = "high"       # balanced | high | maximum
+container = "mkv"      # mkv | mp4

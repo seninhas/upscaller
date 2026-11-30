@@ -1,0 +1,241 @@
+//! `upscaler`: the command-line front end, for scripts and unattended folders. The window app
+//! (`upscaler-gui`) is the main way in; both use the same engine (`src/lib.rs`).
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+
+use upscaler::config::Config;
+use upscaler::job::{self, Cancel, Settings};
+use upscaler::media::Media;
+use upscaler::options::{self, Codec, Container, Method, Offer, Quality, UPSCALED_MARK};
+use upscaler::tools::Tools;
+use upscaler::{gpu, units, watch};
+
+#[derive(Parser)]
+#[command(version, about = "GPU video upscaling for the RTX 5070 Ti (FFmpeg + NVENC, optional Real-ESRGAN)")]
+struct Cli {
+    /// Settings file (default: UPSCALER_CONFIG, then upscaler.toml next to the app or here).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(clap::Args)]
+struct Picks {
+    /// Short side of the output: 1080, 1440, 2160 (4K) or 4320 (8K). Default: the recommendation.
+    #[arg(long)]
+    resolution: Option<u32>,
+    #[arg(long, value_enum)]
+    method: Option<Method>,
+    #[arg(long, value_enum)]
+    codec: Option<Codec>,
+    #[arg(long, value_enum)]
+    quality: Option<Quality>,
+    #[arg(long, value_enum)]
+    container: Option<Container>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Show the graphics card and which encoders work.
+    Check,
+    /// Describe a video and what the app would offer for it.
+    Info { input: PathBuf },
+    /// Upscale one video (the recommended settings unless told otherwise).
+    Run {
+        input: PathBuf,
+        /// Output file (default: next to the input).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[command(flatten)]
+        picks: Picks,
+    },
+    /// Upscale every video that settles in a folder, until stopped (settings from [watch]).
+    Watch {
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Write upscaler.toml with every setting at its default.
+    InitConfig {
+        #[arg(default_value = "upscaler.toml")]
+        path: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "warn".into());
+    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let config = Config::load(cli.config.as_deref())?;
+    match cli.command {
+        Cmd::InitConfig { path, force } => {
+            if path.exists() && !force {
+                bail!("{} exists; pass --force to overwrite it", path.display());
+            }
+            std::fs::write(&path, Config::default().to_toml()?).with_context(|| format!("writing {}", path.display()))?;
+            println!("wrote {}", path.display());
+            Ok(())
+        }
+        Cmd::Check => {
+            let tools = Tools::find(&config)?;
+            println!("FFmpeg:      {}", tools.ffmpeg_version());
+            println!("Real-ESRGAN: {}", tools.realesrgan.as_ref().map_or("not installed".into(), |p| p.display().to_string()));
+            let g = gpu::detect(&tools);
+            println!("Card:        {}", g.summary());
+            if g.has_nvenc() {
+                println!("NVENC:       {}", g.nvenc.iter().map(|c| c.label()).collect::<Vec<_>>().join(", "));
+            } else {
+                println!("NVENC:       not working ({})", g.nvenc_error.as_deref().unwrap_or("unknown"));
+                println!("CPU encoders: {}", g.software.iter().map(|c| c.label()).collect::<Vec<_>>().join(", "));
+            }
+            Ok(())
+        }
+        Cmd::Info { input } => {
+            let tools = Tools::find(&config)?;
+            let media = Media::probe(&tools, &input)?;
+            let offer = Offer::new(&media, &gpu::detect(&tools), tools.realesrgan.is_some())?;
+            describe(&offer);
+            Ok(())
+        }
+        Cmd::Run { input, output, picks } => {
+            let tools = Tools::find(&config)?;
+            let g = gpu::detect(&tools);
+            let media = Media::probe(&tools, &input)?;
+            let offer = Offer::new(&media, &g, tools.realesrgan.is_some())?;
+            let mut c = offer.recommended;
+            c.resolution = picks.resolution.unwrap_or(c.resolution);
+            c.method = picks.method.unwrap_or(c.method);
+            c.codec = picks.codec.unwrap_or(c.codec);
+            c.quality = picks.quality.unwrap_or(c.quality);
+            c.container = picks.container.unwrap_or(c.container);
+            let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
+            let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container));
+            let plan = offer.plan(&c, output, &config.realesrgan_model)?;
+            upscale(&config, &tools, &plan)
+        }
+        Cmd::Watch { input, output } => {
+            let input = input.unwrap_or_else(|| config.watch.input.clone());
+            let output = output.unwrap_or_else(|| config.watch.output.clone());
+            if input.as_os_str().is_empty() || output.as_os_str().is_empty() {
+                bail!("watch needs an input and an output folder (--input/--output or [watch] in upscaler.toml)");
+            }
+            std::fs::create_dir_all(&output).with_context(|| format!("creating {}", output.display()))?;
+            if input.canonicalize().ok() == output.canonicalize().ok() {
+                bail!("the watched folder and the output folder must differ");
+            }
+            watch_loop(&config, &input, &output)
+        }
+    }
+}
+
+fn describe(o: &Offer) {
+    let m = &o.media;
+    let v = &m.video;
+    println!("{}", m.path.display());
+    println!("  {} × {}, {} fps, {} ({}), {}-bit {}", v.width, v.height, units::fps(v.fps), v.codec, v.profile, v.bit_depth, v.pix_fmt);
+    if let Some(d) = m.duration {
+        println!("  {} long, {}, {}", units::duration(d), units::bytes(m.file_size), m.container);
+    }
+    for a in &m.audio {
+        println!("  audio: {} {} {}", a.codec, units::channels(a.channels), a.language.as_deref().unwrap_or(""));
+    }
+    for s in &m.subtitles {
+        println!("  subtitles: {} {}", s.codec, s.language.as_deref().unwrap_or(""));
+    }
+    for n in &o.notes {
+        println!("  note: {n}");
+    }
+    println!("Sizes on offer:");
+    for r in &o.resolutions {
+        let star = if r.short == o.recommended.resolution { "  (recommended)" } else { "" };
+        println!("  {}{star}", r.label());
+    }
+    let r = &o.recommended;
+    println!("Recommended: {}, {}, {} quality, {}", r.method.label(), r.codec.label(), r.quality.label(), r.container.ext());
+    if let Err(why) = &o.ai {
+        println!("AI method: {why}");
+    }
+}
+
+fn upscale(config: &Config, tools: &Tools, plan: &options::Plan) -> Result<()> {
+    let settings = Settings { tools, realesrgan_model: &config.realesrgan_model, work_dir: &config.work_dir };
+    eprintln!("{} -> {} ({} × {}, {})", plan.input.display(), plan.output.display(), plan.width, plan.height, plan.encoder_name());
+    let mut last = -1i32;
+    let out = job::run(&settings, plan, &Cancel::default(), &mut |p| {
+        let pct = p.fraction.map_or(0, |f| (f * 100.0) as i32);
+        if pct / 5 != last / 5 {
+            last = pct;
+            let fps = p.fps.map(|f| format!(", {f:.0} fps")).unwrap_or_default();
+            let eta = p.eta.map(|e| format!(", {} left", units::duration(e.as_secs_f64()))).unwrap_or_default();
+            eprintln!("{}: {pct}%{fps}{eta}", p.stage);
+        }
+    })?;
+    eprintln!("done: {}", out.display());
+    Ok(())
+}
+
+fn already_done(input: &Path, dir: &Path) -> bool {
+    let Some(stem) = input.file_stem().map(|s| s.to_string_lossy().into_owned()) else { return false };
+    let prefix = format!("{stem}{UPSCALED_MARK}");
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        name.starts_with(&prefix) && !name.contains(".partial.")
+    })
+}
+
+fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
+    let tools = Tools::find(config)?;
+    let g = gpu::detect(&tools);
+    let w = &config.watch;
+    let mut watcher = watch::Watcher::default();
+    eprintln!("watching {} -> {} (Ctrl+C to stop)", input.display(), output.display());
+    loop {
+        let ready = watcher.settled(input, &w.extensions).unwrap_or_else(|e| {
+            eprintln!("warning: {e:#}");
+            Vec::new()
+        });
+        for file in ready.into_iter().filter(|f| !already_done(f, output)) {
+            let result = (|| -> Result<()> {
+                let media = Media::probe(&tools, &file)?;
+                let offer = Offer::new(&media, &g, tools.realesrgan.is_some())?;
+                let mut c = offer.recommended;
+                c.method = w.method;
+                c.container = w.container;
+                c.quality = w.quality;
+                // The configured size and codec when this file allows them, else the recommendation.
+                if offer.resolution(w.resolution).is_some() {
+                    c.resolution = w.resolution;
+                }
+                let res = offer.resolution(c.resolution).context("no size on offer")?.clone();
+                if offer.codecs_for(&res).contains(&w.codec) {
+                    c.codec = w.codec;
+                }
+                let name = options::default_output(&file, res.width, res.height, c.container);
+                let target = output.join(name.file_name().context("output name")?);
+                upscale(config, &tools, &offer.plan(&c, target, &config.realesrgan_model)?)
+            })();
+            if let Err(e) = result {
+                eprintln!("error: {}: {e:#}; not retried unless the file changes", file.display());
+                watcher.mark_failed(&file);
+            }
+        }
+        watch::sleep(w.poll_seconds);
+    }
+}

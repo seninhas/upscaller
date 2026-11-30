@@ -1,0 +1,43 @@
+[package]
+name = "video-upscaler"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "GPU video upscaling for Windows 11, tuned for an RTX 5070 Ti: FFmpeg with NVDEC, CUDA and NVENC, optionally Real-ESRGAN"
+default-run = "upscaler-gui"
+
+[lib]
+name = "upscaler"
+
+[[bin]]
+name = "upscaler"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.9", features = ["derive"] }
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow"] }
+rfd = { version = "0.18.0", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+toml = "1.2.2"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# Screen-reader support on the platform the app is for.
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["accesskit"] }
+
+# Only so the crate also builds (and its tests run) on Linux; the app is for Windows.
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["x11"] }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

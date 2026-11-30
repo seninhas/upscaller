@@ -1,0 +1,137 @@
+//! Settings: `upscaler.toml` (or the file `UPSCALER_CONFIG` names) over built-in defaults.
+//!
+//! The window app needs none of it; it is for tool locations that are not next to the app,
+//! a scratch folder on a big disk for the AI method, and the defaults of `upscaler watch`.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::options::{Codec, Container, Method, Quality};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// `ffmpeg.exe`. Empty: next to the app, then `PATH`.
+    pub ffmpeg: PathBuf,
+    /// `ffprobe.exe`. Empty: next to `ffmpeg.exe`, then `PATH`.
+    pub ffprobe: PathBuf,
+    /// `realesrgan-ncnn-vulkan.exe`, for the AI method. Empty: next to the app, then `PATH`.
+    pub realesrgan: PathBuf,
+    /// "realesr-animevideov3" does 2x/3x/4x; "realesrgan-x4plus" is 4x only.
+    pub realesrgan_model: String,
+    /// Scratch space for the AI method's frames. A 2-hour 1080p film needs hundreds of GB,
+    /// so point it at a big, fast drive. Empty: the system temp folder.
+    pub work_dir: PathBuf,
+    pub watch: Watch,
+}
+
+/// Defaults for `upscaler watch`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Watch {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub poll_seconds: u64,
+    /// File extensions (no dot) picked up from `input`.
+    pub extensions: Vec<String>,
+    /// Short side of the output, e.g. 2160 for 4K.
+    pub resolution: u32,
+    pub method: Method,
+    pub codec: Codec,
+    pub quality: Quality,
+    pub container: Container,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            ffmpeg: PathBuf::new(),
+            ffprobe: PathBuf::new(),
+            realesrgan: PathBuf::new(),
+            realesrgan_model: "realesr-animevideov3".into(),
+            work_dir: PathBuf::new(),
+            watch: Watch::default(),
+        }
+    }
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            input: PathBuf::new(),
+            output: PathBuf::new(),
+            poll_seconds: 10,
+            extensions: ["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "wmv"].map(String::from).into(),
+            resolution: 2160,
+            method: Method::Fast,
+            codec: Codec::Av1,
+            quality: Quality::High,
+            container: Container::Mkv,
+        }
+    }
+}
+
+impl Config {
+    /// First found wins: `explicit` (from `--config`), `UPSCALER_CONFIG`, `upscaler.toml`
+    /// next to the app, `upscaler.toml` in the current folder, else the defaults.
+    /// Only an explicitly named file is an error when missing.
+    pub fn load(explicit: Option<&Path>) -> Result<Self> {
+        let named = explicit.map(Path::to_path_buf).or_else(|| std::env::var_os("UPSCALER_CONFIG").map(PathBuf::from));
+        if let Some(path) = named {
+            return Self::read(&path);
+        }
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("upscaler.toml"));
+        }
+        candidates.push(PathBuf::from("upscaler.toml"));
+        match candidates.into_iter().find(|c| c.is_file()) {
+            Some(path) => Self::read(&path),
+            None => Ok(Self::default()),
+        }
+    }
+
+    fn read(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let config = toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        tracing::info!(path = %path.display(), "loaded settings");
+        Ok(config)
+    }
+
+    pub fn to_toml(&self) -> Result<String> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_file_is_the_defaults() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.watch.resolution, 2160);
+        assert_eq!(config.watch.codec, Codec::Av1);
+    }
+
+    #[test]
+    fn defaults_round_trip_through_toml() {
+        let back: Config = toml::from_str(&Config::default().to_toml().unwrap()).unwrap();
+        assert_eq!(back.watch.extensions.len(), 8);
+    }
+
+    #[test]
+    fn the_shipped_example_parses() {
+        let config: Config = toml::from_str(include_str!("../upscaler.example.toml")).unwrap();
+        assert_eq!(config.watch.input, PathBuf::from(r"D:\Videos\to-upscale"));
+    }
+
+    #[test]
+    fn unknown_keys_are_refused() {
+        assert!(toml::from_str::<Config>("qualty = 3").is_err());
+    }
+}
