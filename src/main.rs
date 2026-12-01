@@ -26,7 +26,7 @@ struct Cli {
 
 #[derive(clap::Args)]
 struct Picks {
-    /// Short side of the output: 1080, 1440, 2160 (4K) or 4320 (8K). Default: the recommendation.
+    /// Short side of the output: 1080, 1440 or 2160 (4K). Default: the recommendation.
     #[arg(long)]
     resolution: Option<u32>,
     #[arg(long, value_enum)]

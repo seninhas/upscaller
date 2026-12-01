@@ -5,9 +5,10 @@
 //! without a card or an FFmpeg install.
 //!
 //! The choices, kept to what changes the result:
-//! - **Resolution**: the standard sizes above the source (1080p, 1440p, 4K, 8K), measured on
-//!   the short side so portrait phone videos work too. 8K is NVENC's limit (8192 a side) for
-//!   AV1 and HEVC; H.264 stops at 4096, so it is not offered above 4K-wide.
+//! - **Resolution**: the standard sizes above the source, up to 4K (1080p, 1440p, 4K),
+//!   measured on the short side so portrait phone videos work too. 8K is left out: files
+//!   are huge and nothing here plays them. H.264 stops at 4096 wide, so it is not offered
+//!   for wider-than-16:9 video at 4K.
 //! - **Method**: *Fast* (CUDA Lanczos, frames never leave the card, many times real time) or
 //!   *AI* (Real-ESRGAN on the card through Vulkan; restores detail, much slower, needs
 //!   scratch disk space, SDR only because it works on 8-bit RGB pictures).
@@ -173,7 +174,7 @@ impl Resolution {
     }
 }
 
-const PRESETS: [(u32, &str); 5] = [(720, "720p HD"), (1080, "1080p Full HD"), (1440, "1440p QHD"), (2160, "4K UHD"), (4320, "8K")];
+const PRESETS: [(u32, &str); 4] = [(720, "720p HD"), (1080, "1080p Full HD"), (1440, "1440p QHD"), (2160, "4K UHD")];
 
 /// Output size with the short side at `short`, keeping the aspect ratio, in even numbers.
 pub fn fit(width: u32, height: u32, short: u32) -> (u32, u32) {
@@ -234,7 +235,7 @@ impl Offer {
             .filter(|r| r.long_side() <= 8192)
             .collect();
         if resolutions.is_empty() {
-            bail!("this video is already {w} × {h}; there is no larger standard size the card can encode");
+            bail!("this video is already {w} × {h}; 4K is the largest size this app makes");
         }
         let engine = if gpu.has_nvenc() { Engine::Nvidia } else { Engine::Cpu };
         let codecs = gpu.codecs().to_vec();
@@ -282,9 +283,6 @@ impl Offer {
         if media.video.interlaced {
             notes.push("The video is interlaced. Deinterlacing is switched on.".into());
         }
-        if short >= 2160 {
-            notes.push("This is already 4K or larger. Only 8K is left, and the files will be very large.".into());
-        }
 
         Ok(Self {
             media: media.clone(),
@@ -314,7 +312,7 @@ impl Offer {
         } else if self.media.dynamic() != Dynamic::Sdr && !codec.ten_bit() {
             Some("Not for HDR video: this format is 8-bit and would show banding.")
         } else if res.long_side() > codec.max_side() {
-            Some("Too large for this format; pick 4K or smaller.")
+            Some("Too wide for this format at this size: H.264 stops at 4096 pixels wide.")
         } else {
             None
         }
@@ -702,7 +700,7 @@ mod tests {
     #[test]
     fn a_1080p_film_gets_4k_av1_fast_on_the_card() {
         let o = Offer::new(&media(1920, 1080), &rtx(), false).unwrap();
-        assert_eq!(o.resolutions.iter().map(|r| r.short).collect::<Vec<_>>(), vec![1440, 2160, 4320]);
+        assert_eq!(o.resolutions.iter().map(|r| r.short).collect::<Vec<_>>(), vec![1440, 2160]);
         assert_eq!(o.recommended.resolution, 2160);
         assert_eq!(o.recommended.method, Method::Fast);
         assert_eq!(o.recommended.codec, Codec::Av1);
@@ -763,15 +761,20 @@ mod tests {
     }
 
     #[test]
-    fn h264_is_not_offered_for_8k() {
+    fn h264_is_not_offered_when_4k_is_wider_than_4096() {
+        let wide = Offer::new(&media(2560, 1080), &rtx(), false).unwrap();
+        let uhd = wide.resolution(2160).unwrap();
+        assert!(uhd.width > 4096, "{uhd:?}");
+        assert!(!wide.codecs_for(uhd).contains(&Codec::H264));
         let o = Offer::new(&media(1920, 1080), &rtx(), false).unwrap();
-        assert!(!o.codecs_for(o.resolution(4320).unwrap()).contains(&Codec::H264));
         assert!(o.codecs_for(o.resolution(2160).unwrap()).contains(&Codec::H264));
     }
 
     #[test]
-    fn already_8k_has_nothing_to_offer() {
-        assert!(Offer::new(&media(7680, 4320), &rtx(), false).is_err());
+    fn nothing_above_4k_is_offered() {
+        let o = Offer::new(&media(1920, 1080), &rtx(), false).unwrap();
+        assert!(o.resolution(4320).is_none());
+        assert!(Offer::new(&media(3840, 2160), &rtx(), false).is_err());
     }
 
     #[test]
