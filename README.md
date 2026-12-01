@@ -86,7 +86,7 @@ during the Real-ESRGAN step, because the CPU's PNG reading and writing can't kee
 1. Open `upscaler-gui.exe`. Then drop a video on the window or click **Choose a video…**.
    You can also drop a video onto the `.exe`, or use "Open with".
 2. Check what the app found about the file, then choose:
-   - **Upscale to**: the standard sizes above your video (1080p, 1440p, 4K, 8K), with the
+   - **Upscale to**: the standard sizes above your video (1080p, 1440p, 4K), with the
      scale factor shown.
    - **Method**: **Fast** (GPU scaling) or **AI detail** (Real-ESRGAN). The AI method is
      recommended for 720p and below. It is not offered for HDR video.
