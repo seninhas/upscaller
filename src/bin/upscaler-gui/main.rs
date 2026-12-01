@@ -518,17 +518,14 @@ fn options_screen(ui: &mut egui::Ui, state: &mut OptionsState, config: &Config) 
     changed |= choice(ui, &mut state.choices.method, Method::Ai, Method::Ai.label().into(), &ai_blurb, state.offer.ai.is_ok(), rec.method == Method::Ai);
 
     section(ui, "Format");
-    let usable = state.offer.resolution(state.choices.resolution).map(|r| state.offer.codecs_for(r)).unwrap_or_default();
+    let res = state.offer.resolution(state.choices.resolution).cloned();
     for c in [Codec::Av1, Codec::Hevc, Codec::H264] {
-        let blurb = if !state.offer.codecs.contains(&c) {
-            "Not available on this PC."
-        } else if !usable.contains(&c) {
-            "Too large for this format; pick 4K or smaller."
-        } else {
-            c.blurb()
+        let why_not = match &res {
+            Some(r) => state.offer.why_not(c, r),
+            None => Some("Pick a size first."),
         };
         let bits = if c.ten_bit() { " · 10-bit" } else { "" };
-        changed |= choice(ui, &mut state.choices.codec, c, format!("{}{bits}", c.label()), blurb, usable.contains(&c), c == rec.codec);
+        changed |= choice(ui, &mut state.choices.codec, c, format!("{}{bits}", c.label()), why_not.unwrap_or(c.blurb()), why_not.is_none(), c == rec.codec);
     }
 
     section(ui, "Quality");
@@ -647,9 +644,19 @@ fn working_screen(ui: &mut egui::Ui, w: &mut WorkState) -> Option<Action> {
     None
 }
 
+/// Explorer's `/select,` must be unquoted with only the path in quotes. `Command::arg` would quote
+/// the whole argument when the path has spaces, and Explorer then opens Documents instead.
+/// Windows paths can't contain `"`, so wrapping the path is enough.
+fn explorer_select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.display())
+}
+
 fn reveal(path: &Path) {
     #[cfg(windows)]
-    let result = tools::command("explorer".as_ref()).arg(format!("/select,{}", path.display())).spawn();
+    let result = {
+        use std::os::windows::process::CommandExt;
+        tools::command("explorer".as_ref()).raw_arg(explorer_select_arg(path)).spawn()
+    };
     #[cfg(not(windows))]
     let result = tools::command("xdg-open".as_ref()).arg(path.parent().unwrap_or(Path::new("."))).spawn();
     if let Err(e) = result {
@@ -719,4 +726,15 @@ fn failed_screen(ui: &mut egui::Ui, message: &str, has_options: bool) -> Option<
         });
     });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_select_quotes_only_the_path() {
+        let p = Path::new(r"C:\My Videos\clip (upscaled 3840x2160).mkv");
+        assert_eq!(explorer_select_arg(p), r#"/select,"C:\My Videos\clip (upscaled 3840x2160).mkv""#);
+    }
 }
