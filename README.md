@@ -12,12 +12,14 @@ The app is built for this PC: an RTX 5070 Ti with 16 GB, a Ryzen 7 9800X3D and 3
 
 - **The fast method stays on the card from start to finish.** NVDEC decodes the video, CUDA
   resizes it (Lanczos), and NVENC encodes it. The CPU only handles file reading and the audio,
-  so a 1080p→4K job with the default settings runs at about 1.6× real time (see
+  so a 1080p→4K job with the default settings runs at about 2.3× real time (see
   [Measured speed and size](#measured-speed-and-size)).
 - **AV1 is the default format.** The 5070 Ti encodes AV1 in hardware, and AV1 gives the
   smallest files. HEVC and H.264 are offered for older TVs and devices.
 - **AV1 and HEVC are written in 10-bit.** On this card that costs nothing, and it avoids
   banding in skies and gradients after scaling.
+- **AV1 and HEVC use both of the card's encoders.** Split-frame encoding gives each NVENC
+  engine half of every frame: 1.6× to 1.9× faster, with the same size and quality.
 - **The CPU fills in where the card can't.** If NVDEC can't read a file (ProRes, 4:2:2 or
   odd formats), the 9800X3D decodes it and the card does the rest. The AI method gives PNG
   reading and writing 8 threads each, which roughly triples Real-ESRGAN's default speed
@@ -40,20 +42,24 @@ come out smaller.
 
 | Format | Quality | Speed | × real time | Bitrate | Per hour of video |
 |---|---|---|---|---|---|
-| AV1 10-bit | Balanced | 137 fps | 2.3× | 39 Mbit/s | 17 GB |
-| AV1 10-bit | **High** (default) | 95 fps | 1.6× | 73 Mbit/s | 33 GB |
-| AV1 10-bit | Maximum | 66 fps | 1.1× | 94 Mbit/s | 42 GB |
-| HEVC 10-bit | Balanced | 119 fps | 2.0× | 42 Mbit/s | 19 GB |
-| HEVC 10-bit | High | 48 fps | 0.8× | 61 Mbit/s | 27 GB |
-| HEVC 10-bit | Maximum | 38 fps | 0.6× | 88 Mbit/s | 39 GB |
-| H.264 | Balanced | 78 fps | 1.3× | 53 Mbit/s | 24 GB |
-| H.264 | High | 86 fps | 1.4× | 74 Mbit/s | 33 GB |
-| H.264 | Maximum | 55 fps | 0.9× | 105 Mbit/s | 47 GB |
+| AV1 10-bit | Balanced | 222 fps | 3.7× | 36 Mbit/s | 16 GB |
+| AV1 10-bit | **High** (default) | 139 fps | 2.3× | 65 Mbit/s | 29 GB |
+| AV1 10-bit | Maximum | 104 fps | 1.7× | 80 Mbit/s | 36 GB |
+| HEVC 10-bit | Balanced | 205 fps | 3.4× | 33 Mbit/s | 15 GB |
+| HEVC 10-bit | High | 84 fps | 1.4× | 49 Mbit/s | 22 GB |
+| HEVC 10-bit | Maximum | 63 fps | 1.1× | 68 Mbit/s | 31 GB |
+| H.264 | Balanced | 79 fps | 1.3× | 41 Mbit/s | 19 GB |
+| H.264 | High | 93 fps | 1.5× | 59 Mbit/s | 27 GB |
+| H.264 | Maximum | 66 fps | 1.1× | 79 Mbit/s | 35 GB |
+
+AV1 and HEVC are with split-frame encoding. Without it, on the same clip, they ran at
+128/84/57 fps (AV1) and 117/45/34 fps (HEVC), at the same sizes. VMAF against a CPU Lanczos
+upscale of the source moved by at most 0.15 either way (AV1 High: 99.89 both ways).
 
 The quality presets use the same CQ for all three formats, so the same preset doesn't give
 the same quality in each. Tuning them is [roadmap item 8](ROADMAP.md).
 
-**Other sources, 1080p → 4K, AV1 High:**
+**Other sources, 1080p → 4K, AV1 High** (measured before split-frame encoding was on):
 
 | Source | Path | Speed |
 |---|---|---|
@@ -66,6 +72,9 @@ the same quality in each. Tuning them is [roadmap item 8](ROADMAP.md).
 60 fps clip took 78 s, about 5 hours per hour of video. Real-ESRGAN ran at 14 fps and the
 encode at 86 fps. The output was 22 Mbit/s (10 GB per hour). The card is about 60% busy
 during the Real-ESRGAN step, because the CPU's PNG reading and writing can't keep up.
+Running two Real-ESRGAN processes side by side, or using bigger tiles, made no difference
+(13 to 14 fps). The PNGs took about 0.9 bytes per pixel on disk; before it starts, the app
+checks that the frames will fit in the scratch folder.
 
 ## Setup
 

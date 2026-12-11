@@ -18,6 +18,8 @@ path = "src/main.rs"
 anyhow = "1.0.104"
 clap = { version = "4.6.9", features = ["derive"] }
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow"] }
+fs4 = { version = "1.1.1", features = ["sync"] }
+keepawake = "0.6.1"
 rfd = { version = "0.18.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
