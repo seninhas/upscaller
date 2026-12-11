@@ -331,14 +331,9 @@ impl Offer {
         out
     }
 
-    /// Rough peak scratch space for the AI method: the source frames and the upscaled frames
-    /// as PNG, both on disk at once. shortcut: bytes per pixel are guesses (PNG of video
-    /// frames runs 1.5 to 2.5), not measured.
+    /// Rough peak scratch space for the AI method at `res`; see [`ai_scratch_bytes`].
     pub fn ai_scratch_bytes(&self, res: &Resolution) -> u64 {
-        let frames = self.media.video.frames.unwrap_or(0) as f64;
-        let factor = f64::from(esrgan_factor("", self.media.short_side(), res.short));
-        let src = f64::from(self.media.video.width) * f64::from(self.media.video.height);
-        (frames * src * (2.0 + 1.5 * factor * factor)) as u64
+        ai_scratch_bytes(&self.media, esrgan_factor("", self.media.short_side(), res.short))
     }
 
     pub fn plan(&self, choices: &Choices, output: PathBuf, realesrgan_model: &str) -> Result<Plan> {
@@ -390,6 +385,17 @@ fn hdr_note(dynamic: Dynamic, engine: Engine) -> Option<&'static str> {
         ),
         (Dynamic::Hlg, _) => Some("HLG video: the output stays 10-bit and keeps its colour tags. H.264 is 8-bit, so it isn't offered."),
     }
+}
+
+/// Rough peak scratch space for the AI method: the source frames and the frames Real-ESRGAN
+/// enlarged `factor` times, as PNG, both on disk at once. Measured on 720p game footage:
+/// 0.86 bytes per pixel for the source frames, 0.92 for the upscaled ones. Grainy film
+/// compresses worse, so this allows 1.5 for both: an estimate, not a bound.
+pub fn ai_scratch_bytes(media: &Media, factor: u32) -> u64 {
+    let frames = media.video.frames.unwrap_or(0) as f64;
+    let factor = f64::from(factor);
+    let src = f64::from(media.video.width) * f64::from(media.video.height);
+    (frames * src * 1.5 * (1.0 + factor * factor)) as u64
 }
 
 /// Smallest factor Real-ESRGAN offers that reaches the target; the GPU scales the rest.
@@ -448,6 +454,13 @@ impl Plan {
                     // came out no bigger than Balanced. With one it writes High tier, which allows
                     // 160 Mbit/s at level 5.1, and CQ alone sets the rate. Measured on an RTX 5070 Ti.
                     a.extend(s(&["-tier", "high", "-maxrate", "160M", "-bufsize", "160M"]));
+                }
+                if self.choices.codec != Codec::H264 {
+                    // Split-frame encoding: the card's two NVENC engines each take half of every
+                    // frame. Measured on an RTX 5070 Ti, 1080p game footage to 1440p and 4K: AV1
+                    // and HEVC 1.6x to 1.9x faster at every quality, same size, VMAF within 0.15.
+                    // NVENC only splits these on its own at the fastest presets; H.264 can't.
+                    a.extend(s(&["-split_encode_mode", "2"]));
                 }
             }
             Engine::Cpu => {
@@ -603,7 +616,10 @@ impl Plan {
         let mut a = Self::common();
         a.push("-i".into());
         a.push(self.input.display().to_string());
-        a.extend(s(&["-map", "0:v:0", "-fps_mode", "passthrough", "-vf"]));
+        // A constant rate, so frame n sits at n / rate and step 3 can re-time the PNGs with
+        // `-framerate` without drifting from the audio. Game captures and phone video have a
+        // variable rate; this duplicates or drops the odd frame to even it out.
+        a.extend(s(&["-map", "0:v:0", "-fps_mode", "cfr", "-r", &self.media.video.frame_rate, "-vf"]));
         let deint = if self.choices.deinterlace { "bwdif=mode=send_frame," } else { "" };
         a.push(format!("{deint}scale=in_color_matrix={}:out_range=full,format=rgb24", self.source_matrix()));
         // Fast PNG compression: these files live for minutes and the 9800X3D has cores to spare.
@@ -830,6 +846,19 @@ mod tests {
     }
 
     #[test]
+    fn nvenc_av1_and_hevc_split_frames_across_both_engines() {
+        let o = Offer::new(&media(1920, 1080), &rtx(), false).unwrap();
+        let args = |codec| {
+            let mut c = o.recommended;
+            c.codec = codec;
+            o.plan(&c, PathBuf::from("o.mkv"), "").unwrap().encoder_args().join(" ")
+        };
+        assert!(args(Codec::Av1).contains("-split_encode_mode 2"));
+        assert!(args(Codec::Hevc).contains("-split_encode_mode 2"));
+        assert!(!args(Codec::H264).contains("-split_encode_mode"));
+    }
+
+    #[test]
     fn the_ai_path_extracts_upscales_and_reencodes() {
         let o = Offer::new(&media(640, 480), &rtx(), true).unwrap();
         let plan = o.plan(&o.recommended, PathBuf::from("o.mkv"), "realesr-animevideov3").unwrap();
@@ -838,6 +867,7 @@ mod tests {
         assert_eq!(r, "-i f -o u -n realesr-animevideov3 -s 3 -f png -j 8:2:8");
         let x = plan.extract_args(Path::new("f")).join(" ");
         assert!(x.contains("scale=in_color_matrix=bt709:out_range=full,format=rgb24"), "{x}");
+        assert!(x.contains("-fps_mode cfr -r 24000/1001"), "{x}");
         let e = plan.encode_args(Path::new("u"), Path::new("o.mkv")).join(" ");
         assert!(e.contains("-framerate 24000/1001 -i u"), "{e}");
         assert!(e.contains("-map 0:v:0 -map 1:a?"), "{e}");

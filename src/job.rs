@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::options::{Method, Plan};
+use crate::options::{Method, Plan, ai_scratch_bytes};
 use crate::tools::{self, Tools};
+use crate::units;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Progress {
@@ -70,6 +71,12 @@ pub struct Settings<'a> {
 }
 
 pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    // Windows would otherwise sleep after its idle timeout and kill a long job. The request
+    // belongs to this thread and ends when `_awake` is dropped, i.e. when the job does.
+    let _awake = keepawake::Builder::default().idle(true).reason("Upscaling a video").app_name("Video Upscaler").create();
+    if let Err(e) = &_awake {
+        tracing::warn!("could not keep the PC awake during the job: {e}");
+    }
     if let Some(dir) = plan.output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -165,11 +172,12 @@ fn count_files(dir: &Path) -> u64 {
 }
 
 /// Decode to PNGs, upscale them with Real-ESRGAN, encode them back with the source's audio
-/// and subtitles. shortcut: constant frame rate assumed; variable-rate video comes out at
-/// its average rate.
+/// and subtitles. Step 1 evens out a variable frame rate (see `Plan::extract_args`), so the
+/// output is constant-rate at the source's average rate and stays in step with the audio.
 fn ai(settings: &Settings, plan: &Plan, output: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
     let esrgan = settings.tools.realesrgan.as_ref().context("Real-ESRGAN is not installed")?;
-    let base = if settings.work_dir.as_os_str().is_empty() { std::env::temp_dir() } else { settings.work_dir.to_path_buf() };
+    let base = scratch_dir(settings.work_dir);
+    check_scratch_space(&base, ai_scratch_bytes(&plan.media, plan.esrgan_factor))?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let work = base.join(format!("video-upscaler-{}-{stamp}", std::process::id()));
     let (frames, upscaled) = (work.join("in"), work.join("out"));
@@ -213,6 +221,38 @@ fn ai(settings: &Settings, plan: &Plan, output: &Path, cancel: &Cancel, report: 
     ffmpeg(settings.tools.ffmpeg().args(plan.encode_args(&upscaled, output)), "Encoding (step 3 of 3)", Some(count), cancel, report)
 }
 
+/// Where the AI method keeps its frames: `work_dir`, or the system temp folder when unset.
+pub fn scratch_dir(work_dir: &Path) -> PathBuf {
+    if work_dir.as_os_str().is_empty() { std::env::temp_dir() } else { work_dir.to_path_buf() }
+}
+
+/// Free space on the drive holding `dir`, or `None` if it can't be read.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    // The folder may not exist yet; its nearest existing parent is on the same drive.
+    let existing = dir.ancestors().find(|d| d.exists())?;
+    fs4::available_space(existing).ok()
+}
+
+/// Refuses to start when the frames would not fit, instead of failing hours in with a full
+/// disk. An unreadable free-space figure lets the job go ahead.
+fn check_scratch_space(dir: &Path, need: u64) -> Result<()> {
+    match free_space(dir) {
+        Some(free) if !scratch_fits(need, free) => bail!(
+            "the AI method needs about {} of temporary space for this video, but only {} is free in {}. \
+             Free some space, set work_dir in upscaler.toml to a bigger drive, or use the Fast method.",
+            units::bytes(need),
+            units::bytes(free),
+            dir.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// The estimate is rough, so keep a 10% margin, and never fill the drive to the last 2 GB.
+pub fn scratch_fits(need: u64, free: u64) -> bool {
+    need.saturating_add(need / 10).saturating_add(2 << 30) <= free
+}
+
 struct RemoveOnDrop(PathBuf);
 
 impl Drop for RemoveOnDrop {
@@ -230,6 +270,20 @@ mod tests {
     #[test]
     fn partial_files_keep_their_container() {
         assert_eq!(partial_path(Path::new("out/a (upscaled 3840x2160).mkv")), Path::new("out/a (upscaled 3840x2160).partial.mkv"));
+    }
+
+    #[test]
+    fn scratch_space_keeps_a_margin() {
+        const GB: u64 = 1 << 30;
+        assert!(scratch_fits(100 * GB, 200 * GB));
+        assert!(!scratch_fits(100 * GB, 111 * GB)); // 10% margin + 2 GB
+        assert!(scratch_fits(100 * GB, 112 * GB));
+        assert!(!scratch_fits(0, GB)); // the last 2 GB stay free
+    }
+
+    #[test]
+    fn free_space_is_read_for_a_folder_that_does_not_exist_yet() {
+        assert!(free_space(&std::env::temp_dir().join("video-upscaler-not-created-yet/in")).is_some());
     }
 
     #[test]

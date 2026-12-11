@@ -69,6 +69,8 @@ struct OptionsState {
     output: PathBuf,
     /// The user picked the output name themselves, so changing options must not overwrite it.
     custom_output: bool,
+    /// Free space where the AI method keeps its frames, read once when the file was opened.
+    scratch_free: Option<u64>,
 }
 
 struct WorkState {
@@ -189,7 +191,8 @@ impl App {
                 }
                 Msg::Analysed(Ok(offer)) => {
                     let choices = offer.recommended;
-                    let mut state = OptionsState { offer: *offer, choices, output: PathBuf::new(), custom_output: false };
+                    let scratch_free = job::free_space(&job::scratch_dir(&self.config.work_dir));
+                    let mut state = OptionsState { offer: *offer, choices, output: PathBuf::new(), custom_output: false, scratch_free };
                     refresh_output(&mut state);
                     self.screen = Screen::Options(Box::new(state));
                 }
@@ -508,14 +511,25 @@ fn options_screen(ui: &mut egui::Ui, state: &mut OptionsState, config: &Config) 
         Engine::Cpu => ("Fast (Lanczos scaling)", "Sharp Lanczos scaling. Running on the CPU because the GPU encoder is unavailable."),
     };
     changed |= choice(ui, &mut state.choices.method, Method::Fast, fast_label.into(), fast_blurb, true, rec.method == Method::Fast);
+    let scratch = state.offer.resolution(state.choices.resolution).map(|r| state.offer.ai_scratch_bytes(r)).unwrap_or(0);
+    let fits = state.scratch_free.is_none_or(|free| job::scratch_fits(scratch, free));
     let ai_blurb = match &state.offer.ai {
-        Ok(()) => {
-            let scratch = state.offer.resolution(state.choices.resolution).map(|r| state.offer.ai_scratch_bytes(r)).unwrap_or(0);
-            format!("{} Needs about {} of temporary disk space.", Method::Ai.blurb(), units::bytes(scratch))
+        Ok(()) if fits => {
+            let free = state.scratch_free.map(|f| format!(" ({} free)", units::bytes(f))).unwrap_or_default();
+            format!("{} Needs about {} of temporary disk space{free}.", Method::Ai.blurb(), units::bytes(scratch))
         }
+        Ok(()) => format!(
+            "Needs about {} of temporary disk space, but only {} is free. Set work_dir in upscaler.toml to a bigger drive, or pick a smaller size.",
+            units::bytes(scratch),
+            units::bytes(state.scratch_free.unwrap_or(0))
+        ),
         Err(why) => why.clone(),
     };
-    changed |= choice(ui, &mut state.choices.method, Method::Ai, Method::Ai.label().into(), &ai_blurb, state.offer.ai.is_ok(), rec.method == Method::Ai);
+    let ai_usable = state.offer.ai.is_ok() && fits;
+    if !ai_usable && state.choices.method == Method::Ai {
+        state.choices.method = Method::Fast;
+    }
+    changed |= choice(ui, &mut state.choices.method, Method::Ai, Method::Ai.label().into(), &ai_blurb, ai_usable, rec.method == Method::Ai);
 
     section(ui, "Format");
     let res = state.offer.resolution(state.choices.resolution).cloned();
@@ -570,7 +584,7 @@ fn options_screen(ui: &mut egui::Ui, state: &mut OptionsState, config: &Config) 
             ui.weak("The CPU decodes this file (the card's decoder can't), then the card scales and encodes it.");
         }
         if state.choices.method == Method::Ai {
-            let place = if config.work_dir.as_os_str().is_empty() { std::env::temp_dir() } else { config.work_dir.clone() };
+            let place = job::scratch_dir(&config.work_dir);
             ui.weak(format!("AI frames are kept in {} while it works (set work_dir in upscaler.toml to change).", place.display()));
         }
     });
