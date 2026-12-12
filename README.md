@@ -2,9 +2,11 @@
 
 A Windows 11 desktop app that upscales videos on an NVIDIA RTX 5070 Ti.
 
-You choose a video, the app reads it (resolution, frame rate, length, codec, HDR, audio and
-subtitle tracks), and then it offers only the options that suit that file, with the best one
-already selected. Press **Start upscaling** and follow one progress bar.
+Drop in one video or a whole folder. The app reads each file (resolution, frame rate, length,
+codec, HDR, audio and subtitle tracks) and offers only the options that suit it, with the best
+one already selected. A before/after preview shows what you'll get, and an estimate says how
+big the file will be and how long it will take. Press **Start all** and the queue runs one
+video after another.
 
 ## The 5070 Ti and the rest of this PC
 
@@ -12,7 +14,7 @@ The app is built for this PC: an RTX 5070 Ti with 16 GB, a Ryzen 7 9800X3D and 3
 
 - **The fast method stays on the card from start to finish.** NVDEC decodes the video, CUDA
   resizes it (Lanczos), and NVENC encodes it. The CPU only handles file reading and the audio,
-  so a 1080p→4K job with the default settings runs at about 2.3× real time (see
+  so a 1080p→4K job with the default settings runs at about 2.4× real time (see
   [Measured speed and size](#measured-speed-and-size)).
 - **AV1 is the default format.** The 5070 Ti encodes AV1 in hardware, and AV1 gives the
   smallest files. HEVC and H.264 are offered for older TVs and devices.
@@ -23,8 +25,8 @@ The app is built for this PC: an RTX 5070 Ti with 16 GB, a Ryzen 7 9800X3D and 3
 - **The CPU fills in where the card can't.** If NVDEC can't read a file (ProRes, 4:2:2 or
   odd formats), the 9800X3D decodes it and the card does the rest. The AI method gives PNG
   reading and writing 8 threads each, which roughly triples Real-ESRGAN's default speed
-  (about 14 fps for 720p→4K). PNG handling on the CPU is still the limit there: the card
-  sits at about 60%.
+  (about 14 fps for 720p→4K), and extracts and encodes the next and previous chunks while
+  Real-ESRGAN works.
 - **The card is checked at start-up.** The app runs each NVENC encoder on a second of test
   video and offers only those that work. The header shows the card, its memory and the
   driver version. If NVENC fails (old driver, or an FFmpeg build without NVENC), the app
@@ -34,30 +36,44 @@ The app is built for this PC: an RTX 5070 Ti with 16 GB, a Ryzen 7 9800X3D and 3
 
 Measured on this PC (RTX 5070 Ti, driver 621.14) with FFmpeg 9.1 (gyan.dev full build). The
 test clip is 12 s of 60 fps game footage, scaled from a 1440p capture to 1080p. Each speed
-is from a single run, as the app reported it at the end of the job. Sizes depend heavily on
-the content: busy game footage like this is near the top of the range, and calm film scenes
-come out smaller.
+is from a single run. Sizes depend heavily on the content: busy game footage like this is
+near the top of the range, and calm film scenes come out smaller. The app's estimates use
+these numbers.
 
 **1080p → 4K, Fast method** (real time = 60 fps):
 
 | Format | Quality | Speed | × real time | Bitrate | Per hour of video |
 |---|---|---|---|---|---|
-| AV1 10-bit | Balanced | 222 fps | 3.7× | 36 Mbit/s | 16 GB |
-| AV1 10-bit | **High** (default) | 139 fps | 2.3× | 65 Mbit/s | 29 GB |
-| AV1 10-bit | Maximum | 104 fps | 1.7× | 80 Mbit/s | 36 GB |
-| HEVC 10-bit | Balanced | 205 fps | 3.4× | 33 Mbit/s | 15 GB |
-| HEVC 10-bit | High | 84 fps | 1.4× | 49 Mbit/s | 22 GB |
-| HEVC 10-bit | Maximum | 63 fps | 1.1× | 68 Mbit/s | 31 GB |
-| H.264 | Balanced | 79 fps | 1.3× | 41 Mbit/s | 19 GB |
-| H.264 | High | 93 fps | 1.5× | 59 Mbit/s | 27 GB |
-| H.264 | Maximum | 66 fps | 1.1× | 79 Mbit/s | 35 GB |
+| AV1 10-bit | Balanced | 210 fps | 3.5× | 20 Mbit/s | 9 GB |
+| AV1 10-bit | **High** (default) | 143 fps | 2.4× | 28 Mbit/s | 13 GB |
+| AV1 10-bit | Maximum | 95 fps | 1.6× | 65 Mbit/s | 29 GB |
+| HEVC 10-bit | Balanced | 186 fps | 3.1× | 26 Mbit/s | 12 GB |
+| HEVC 10-bit | High | 72 fps | 1.2× | 39 Mbit/s | 17 GB |
+| HEVC 10-bit | Maximum | 61 fps | 1.0× | 55 Mbit/s | 25 GB |
+| H.264 | Balanced | 76 fps | 1.3× | 37 Mbit/s | 17 GB |
+| H.264 | High | 85 fps | 1.4× | 53 Mbit/s | 24 GB |
+| H.264 | Maximum | 63 fps | 1.1× | 67 Mbit/s | 30 GB |
 
-AV1 and HEVC are with split-frame encoding. Without it, on the same clip, they ran at
-128/84/57 fps (AV1) and 117/45/34 fps (HEVC), at the same sizes. VMAF against a CPU Lanczos
-upscale of the source moved by at most 0.15 either way (AV1 High: 99.89 both ways).
+AV1 and HEVC use split-frame encoding (both NVENC engines). Without it they ran at
+128/84/57 fps (AV1) and 117/45/34 fps (HEVC), at the same sizes and quality.
 
-The quality presets use the same CQ for all three formats, so the same preset doesn't give
-the same quality in each. Tuning them is [roadmap item 8](ROADMAP.md).
+### How the quality presets were set
+
+Each preset aims for the same picture quality in every format, measured with VMAF (the 4K
+model, against a CPU Lanczos upscale of the source, so only the encoder's loss is counted):
+
+| Preset | Target VMAF | AV1 CQ | HEVC CQ | H.264 CQ |
+|---|---|---|---|---|
+| Balanced | about 98: same as the source to most eyes | 34 | 26 | 25 |
+| High | about 99.2: hard to tell apart even up close | 28 | 23 | 22 |
+| Maximum | about 99.7: margin for editing or archiving | 21 | 20 | 20 |
+
+The CQ values came from a sweep of 108 encodes on three game clips. A fourth clip that
+wasn't used for tuning scored 98.5 to 98.8 (Balanced), 99.4 to 99.6 (High) and 99.8 to 100
+(Maximum) in all three formats. The encoder's effort setting (preset p5 to p7, multipass)
+moved VMAF by less than 0.3, so it is kept for its effect on speed and size only. Before this
+tuning every format used the same CQ, and AV1 High came out at about 65 Mbit/s for the same
+quality it now gets at 28.
 
 **Other sources, 1080p → 4K, AV1 High** (measured before split-frame encoding was on):
 
@@ -69,12 +85,18 @@ the same quality in each. Tuning them is [roadmap item 8](ROADMAP.md).
 | HEVC HDR10 10-bit, 60 fps | all on the card; colour tags and HDR10 metadata kept | 93 fps |
 
 **720p → 4K, AI method** (Real-ESRGAN `realesr-animevideov3` at 3×, then AV1 High): a 15 s,
-60 fps clip took 78 s, about 5 hours per hour of video. Real-ESRGAN ran at 14 fps and the
-encode at 86 fps. The output was 22 Mbit/s (10 GB per hour). The card is about 60% busy
-during the Real-ESRGAN step, because the CPU's PNG reading and writing can't keep up.
-Running two Real-ESRGAN processes side by side, or using bigger tiles, made no difference
-(13 to 14 fps). The PNGs took about 0.9 bytes per pixel on disk; before it starts, the app
-checks that the frames will fit in the scratch folder.
+60 fps clip took 74 s, about 5 hours per hour of video. Real-ESRGAN runs at about 14 fps,
+and that is the limit: the card is about 60% busy, because the CPU's PNG reading and writing
+can't keep up. Running two Real-ESRGAN processes side by side, or using bigger tiles, made
+no difference.
+
+The AI method works in chunks of about 4 GB of frames (321 frames at 4K). Each chunk is
+extracted, upscaled, and encoded to a segment, and its PNGs are deleted. At the end the
+segments are joined without re-encoding, and the audio and subtitles are added. So scratch
+space stays at about 10 GB however long the video is. If the app is closed or crashes, the
+next run of the same job carries on from the last finished chunk. The joined output is
+frame for frame the same as encoding all the frames in one go, including on variable frame
+rate files.
 
 ## Setup
 
@@ -92,20 +114,32 @@ checks that the frames will fit in the scratch folder.
 
 ## Using the app
 
-1. Open `upscaler-gui.exe`. Then drop a video on the window or click **Choose a video…**.
-   You can also drop a video onto the `.exe`, or use "Open with".
-2. Check what the app found about the file, then choose:
+1. Open `upscaler-gui.exe`, then drop videos or folders on the window, or click
+   **Add videos**. You can also drop videos onto the `.exe`, or use "Open with".
+2. Each video goes into the queue on the left, with a thumbnail. Click one to see what the
+   app found and to choose:
    - **Upscale to**: the standard sizes above your video (1080p, 1440p, 4K), with the
      scale factor shown.
    - **Method**: **Fast** (GPU scaling) or **AI detail** (Real-ESRGAN). The AI method is
      recommended for 720p and below. It is not offered for HDR video.
-   - **Format**: AV1, HEVC or H.264. H.264 is greyed out above 4096 pixels wide.
-   - **Quality**: Balanced, High or Maximum.
+   - **Format**: AV1, HEVC or H.264.
+   - **Quality**: Balanced, High or Maximum (see
+     [How the quality presets were set](#how-the-quality-presets-were-set)).
    - **More options**: MKV or MP4 (the app shows what MP4 would drop or convert in this
      file), deinterlacing, and where to save. By default the output is saved next to the
      source as `name (upscaled 3840x2160).mkv`.
-3. **Start upscaling** shows a progress bar, frames per second, speed and time left. **Cancel**
-   stops the job, deletes the unfinished file and goes back to your choices.
+   - **Use these settings for every video** applies the choices to the rest of the queue
+     where each file allows them, and remembers them for next time.
+3. The **preview** shows one frame before and after, with a divider you can drag. Scroll to
+   zoom, drag to move around, and double-click to see it at 1:1. The slider picks the frame.
+   The AI preview takes a few seconds.
+4. The **estimate** shows the output size, how long it will take, and free disk space.
+5. **Start all** runs the queue one video at a time. The window title shows the progress, and
+   the taskbar button flashes when the queue is done. **Cancel current** stops one video;
+   **Stop all** stops the queue. Finished videos show their size, time and speed, with
+   **Play** and **Show in folder**.
+
+Your last choices and folder are saved in `%APPDATA%\Video Upscaler\settings.toml`.
 
 The output is written as `….partial.mkv` and renamed only when it is complete, so a file
 with the finished name is always a complete file.
@@ -127,12 +161,18 @@ app (see `upscaler.example.toml`). The window app works without one.
 
 | File | Role |
 |---|---|
-| `src/bin/upscaler-gui/main.rs` | the window app (egui): choose → options → working → finished |
+| `src/bin/upscaler-gui/main.rs` | the window app (egui): the queue, background work, messages |
+| `src/bin/upscaler-gui/views.rs` | the window's screens and panels |
+| `src/bin/upscaler-gui/compare.rs` | the before/after viewer (divider, zoom, pan) |
+| `src/bin/upscaler-gui/theme.rs` | colours, fonts and the shared widgets |
+| `src/bin/upscaler-gui/prefs.rs` | remembered choices |
 | `src/main.rs` | the command line |
 | `src/media.rs` | reading a file with ffprobe |
 | `src/gpu.rs` | naming the card (`nvidia-smi`) and testing each NVENC encoder |
 | `src/options.rs` | what to offer and recommend for a file, and the exact FFmpeg arguments |
-| `src/job.rs` | running a job: progress, cancel, partial-then-rename, the AI frame pipeline |
+| `src/job.rs` | running a job: progress, cancel, partial-then-rename, the chunked AI pipeline |
+| `src/preview.rs` | thumbnails and the before/after frames |
+| `src/estimate.rs` | output size and time, from the measurements above |
 | `src/tools.rs` | finding FFmpeg and Real-ESRGAN |
 | `src/watch.rs` | detecting when a file in the watched folder has finished copying |
 
@@ -140,9 +180,8 @@ app (see `upscaler.example.toml`). The window app works without one.
 
 ## Next steps
 
-The plan, in order, is in [ROADMAP.md](ROADMAP.md), with a GitHub issue for each item. The
-first item, a test run on the RTX 5070 Ti, is done: the GPU paths work, and the results are
-under [Measured speed and size](#measured-speed-and-size). CI has no NVIDIA card, so it still
-only builds the app and tests the logic. Next come a before/after preview, Real-ESRGAN in chunks,
-NVIDIA RTX Video Super Resolution, size and time estimates, remembered choices and a queue,
-downloadable releases, HDR10 metadata, and quality presets tuned by measurement.
+The plan is in [ROADMAP.md](ROADMAP.md), with a GitHub issue for each item. Done so far: the
+test run on the RTX 5070 Ti, the before/after preview, Real-ESRGAN in chunks, estimates,
+remembered choices and the queue, and the tuned quality presets. Still to come: NVIDIA RTX
+Video Super Resolution, downloadable releases, and HDR10 metadata. Upscaling images as well
+as videos is researched in [docs/image-upscaling.md](docs/image-upscaling.md).

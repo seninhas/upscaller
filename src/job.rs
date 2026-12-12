@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::options::{Method, Plan, ai_scratch_bytes};
+use crate::estimate;
+use crate::options::{Method, Plan, ai_chunk_frames};
 use crate::tools::{self, Tools};
 use crate::units;
 
@@ -171,54 +172,179 @@ fn count_files(dir: &Path) -> u64 {
     std::fs::read_dir(dir).map(|d| d.flatten().count() as u64).unwrap_or(0)
 }
 
-/// Decode to PNGs, upscale them with Real-ESRGAN, encode them back with the source's audio
-/// and subtitles. Step 1 evens out a variable frame rate (see `Plan::extract_args`), so the
-/// output is constant-rate at the source's average rate and stays in step with the audio.
+/// The AI method, in chunks of a few hundred frames so the scratch space stays at a few GB
+/// whatever the length of the video:
+///
+/// 1. FFmpeg writes a chunk's frames as PNGs, at a constant rate (see
+///    `Plan::extract_chunk_args`).
+/// 2. Real-ESRGAN upscales them.
+/// 3. FFmpeg encodes the upscaled PNGs to a video-only segment.
+/// 4. When all are done, the segments are joined, without re-encoding, with the source's
+///    audio and subtitles.
+///
+/// Real-ESRGAN sets the pace, so while it works on chunk `k`, a helper thread encodes chunk
+/// `k - 1` and reads chunk `k + 1`. Finished segments are named for the job (source and
+/// settings), so if the app or the PC dies part-way, the same job started again carries on
+/// from the last finished segment. A cancel or an error removes everything.
 fn ai(settings: &Settings, plan: &Plan, output: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
     let esrgan = settings.tools.realesrgan.as_ref().context("Real-ESRGAN is not installed")?;
     let base = scratch_dir(settings.work_dir);
-    check_scratch_space(&base, ai_scratch_bytes(&plan.media, plan.esrgan_factor))?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let work = base.join(format!("video-upscaler-{}-{stamp}", std::process::id()));
-    let (frames, upscaled) = (work.join("in"), work.join("out"));
-    std::fs::create_dir_all(&frames).and_then(|()| std::fs::create_dir_all(&upscaled)).with_context(|| format!("creating {}", work.display()))?;
-    let _cleanup = RemoveOnDrop(work);
+    check_scratch_space(&base, estimate::ai_scratch_bytes(plan))?;
+    let name = format!("video-upscaler-{:016x}", job_key(plan, settings.realesrgan_model));
+    remove_stale_work_dirs(&base, &name);
+    let work = base.join(name);
+    std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
+    let _cleanup = RemoveOnDrop(work.clone());
 
-    let total = plan.media.video.frames;
-    ffmpeg(settings.tools.ffmpeg().args(plan.extract_args(&frames)), "Reading frames (step 1 of 3)", total, cancel, report)?;
-    let count = count_files(&frames);
-    if count == 0 {
-        bail!("no frames came out of the video");
+    let chunk = ai_chunk_frames(plan.esrgan_out_px());
+    let total = plan.ai_frame_slots();
+    let chunks = total.div_ceil(chunk);
+    let segment = |k: u64| work.join(format!("seg-{k:05}.mkv"));
+    let empty = |k: u64| work.join(format!("seg-{k:05}.empty"));
+    let frames_in = |k: u64| work.join(format!("in-{k:05}"));
+    let frames_out = |k: u64| work.join(format!("out-{k:05}"));
+    let finished = |k: u64| segment(k).exists() || empty(k).exists();
+    let quiet = |args: Vec<String>| ffmpeg(settings.tools.ffmpeg().args(args), "", None, cancel, &mut |_| {});
+    let extract = |k: u64| -> Result<u64> {
+        let dir = frames_in(k);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        quiet(plan.extract_chunk_args(&dir, k * chunk, chunk))?;
+        Ok(count_files(&dir))
+    };
+    let encode = |k: u64| -> Result<()> {
+        let part = work.join(format!("seg-{k:05}.partial.mkv"));
+        quiet(plan.segment_args(&frames_out(k), &part))?;
+        std::fs::rename(&part, segment(k)).with_context(|| format!("renaming {}", part.display()))?;
+        let _ = std::fs::remove_dir_all(frames_out(k));
+        Ok(())
+    };
+
+    let todo: Vec<u64> = (0..chunks).filter(|&k| !finished(k)).collect();
+    let resumed = (chunks - todo.len() as u64) * chunk;
+    if resumed > 0 {
+        tracing::info!(chunks = chunks - todo.len() as u64, "carrying on from an earlier run");
     }
-
-    // Real-ESRGAN prints no usable progress, so count the files it has written.
-    let mut child = tools::command(esrgan)
-        .args(plan.esrgan_args(&frames, &upscaled, settings.realesrgan_model))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("starting {}", esrgan.display()))?;
+    let stage = "AI upscaling";
     let started = Instant::now();
-    let stage = "AI upscaling (step 2 of 3)";
-    loop {
+    let mut upscaled = 0u64; // in this run
+    let progress = |done_now: u64, upscaled: u64| {
+        let fps = (upscaled + done_now > 0).then(|| (upscaled + done_now) as f32 / started.elapsed().as_secs_f32());
+        estimate(stage, (resumed + upscaled + done_now).min(total), Some(total), fps, None)
+    };
+    report(progress(0, 0));
+
+    let mut ready = match todo.first() {
+        Some(&k) => Some((k, extract(k)?)),
+        None => None,
+    };
+    let mut to_encode: Option<u64> = None;
+    for (i, &k) in todo.iter().enumerate() {
+        let Some((ready_k, frames)) = ready.take() else { break };
+        debug_assert_eq!(ready_k, k);
+        let next = todo.get(i + 1).copied();
+        if frames == 0 {
+            // A chunk past the end of the video (its length is rounded up), or a gap at the start.
+            std::fs::write(empty(k), b"").with_context(|| format!("writing {}", empty(k).display()))?;
+            let _ = std::fs::remove_dir_all(frames_in(k));
+            ready = match next {
+                Some(n) => Some((n, extract(n)?)),
+                None => None,
+            };
+            continue;
+        }
+        std::fs::create_dir_all(frames_out(k)).with_context(|| format!("creating {}", frames_out(k).display()))?;
+        let mut child = tools::command(esrgan)
+            .args(plan.esrgan_args(&frames_in(k), &frames_out(k), settings.realesrgan_model))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("starting {}", esrgan.display()))?;
+        let (status, helper) = std::thread::scope(|scope| {
+            let helper = scope.spawn(|| -> Result<Option<(u64, u64)>> {
+                if let Some(prev) = to_encode {
+                    encode(prev)?;
+                }
+                next.map(|n| extract(n).map(|f| (n, f))).transpose()
+            });
+            // Real-ESRGAN prints no usable progress, so count the files it has written.
+            let status = loop {
+                if cancel.is_cancelled() {
+                    kill(&mut child);
+                    break None;
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!("checking on Real-ESRGAN: {e}");
+                        kill(&mut child);
+                        break None;
+                    }
+                }
+                report(progress(count_files(&frames_out(k)), upscaled));
+                std::thread::sleep(Duration::from_millis(500));
+            };
+            let helper = helper.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the helper thread failed")));
+            (status, helper)
+        });
         if cancel.is_cancelled() {
-            kill(&mut child);
             return Err(Cancelled.into());
         }
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                bail!("Real-ESRGAN stopped with an error ({status}). Is the models folder next to it?");
-            }
-            break;
+        match status {
+            Some(s) if s.success() => {}
+            Some(s) => bail!("Real-ESRGAN stopped with an error ({s}). Is the models folder next to it?"),
+            None => bail!("lost track of Real-ESRGAN"),
         }
-        let done = count_files(&upscaled);
-        let fps = (done > 0).then(|| done as f32 / started.elapsed().as_secs_f32());
-        report(estimate(stage, done, Some(count), fps, None));
-        std::thread::sleep(Duration::from_millis(500));
+        let made = count_files(&frames_out(k));
+        if made != frames {
+            bail!("Real-ESRGAN wrote {made} of {frames} frames");
+        }
+        upscaled += frames;
+        let _ = std::fs::remove_dir_all(frames_in(k));
+        to_encode = Some(k);
+        ready = helper?;
     }
-    let _ = std::fs::remove_dir_all(&frames); // half the disk back before encoding
+    if let Some(k) = to_encode {
+        encode(k)?;
+    }
 
-    ffmpeg(settings.tools.ffmpeg().args(plan.encode_args(&upscaled, output)), "Encoding (step 3 of 3)", Some(count), cancel, report)
+    let list = work.join("segments.txt");
+    let names: String = (0..chunks).filter(|&k| segment(k).exists()).map(|k| format!("file 'seg-{k:05}.mkv'\n")).collect();
+    if names.is_empty() {
+        bail!("no frames came out of the video");
+    }
+    std::fs::write(&list, names).with_context(|| format!("writing {}", list.display()))?;
+    ffmpeg(settings.tools.ffmpeg().args(plan.mux_args(&list, output)), "Finishing", None, cancel, report)
+}
+
+/// Names the scratch folder for a job, so a job started again finds its finished segments,
+/// and a changed source or setting starts afresh.
+fn job_key(plan: &Plan, model: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    plan.input.hash(&mut h);
+    plan.media.file_size.hash(&mut h);
+    std::fs::metadata(&plan.input).and_then(|m| m.modified()).ok().hash(&mut h);
+    model.hash(&mut h);
+    plan.esrgan_factor.hash(&mut h);
+    ai_chunk_frames(plan.esrgan_out_px()).hash(&mut h);
+    plan.segment_args(Path::new("in"), Path::new("out")).hash(&mut h);
+    plan.extract_chunk_args(Path::new("in"), 0, 1).hash(&mut h);
+    h.finish()
+}
+
+/// Scratch folders left by jobs that died and were not started again within three days.
+fn remove_stale_work_dirs(base: &Path, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(base) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(3 * 24 * 3600));
+        if name.starts_with("video-upscaler-") && name != keep && old {
+            tracing::info!("removing an old scratch folder: {name}");
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// Where the AI method keeps its frames: `work_dir`, or the system temp folder when unset.

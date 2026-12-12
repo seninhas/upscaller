@@ -1,0 +1,111 @@
+//! Rough output size and job time, before anything runs.
+//!
+//! Everything here comes from measurements on this PC (RTX 5070 Ti, Ryzen 7 9800X3D) with
+//! busy 60 fps game footage, scaled from 1080p to 4K; see the README's speed tables. Other
+//! sizes are scaled from those by pixel count. Calm film footage comes out smaller and
+//! encodes a little faster, so these lean towards the high side. They are estimates for
+//! planning ("about 3 GB, about 4 minutes"), not promises.
+
+use std::time::Duration;
+
+use crate::options::{Codec, Engine, Method, Plan, Quality, ai_chunk_frames};
+
+const PX_4K: f64 = 3840.0 * 2160.0;
+
+/// Encoding speed at 4K in frames per second, and bitrate at 4K 60 fps in Mbit/s, for the
+/// NVENC settings in `Plan::encoder_args` (split-frame encoding on, CQ from `nvenc_cq`).
+/// Measured on the README's test clip (12 s of 1080p60 game footage); see its speed table.
+fn nvenc_4k(codec: Codec, quality: Quality) -> (f64, f64) {
+    match (codec, quality) {
+        (Codec::Av1, Quality::Balanced) => (210.0, 20.0),
+        (Codec::Av1, Quality::High) => (143.0, 28.0),
+        (Codec::Av1, Quality::Maximum) => (95.0, 65.0),
+        (Codec::Hevc, Quality::Balanced) => (186.0, 26.0),
+        (Codec::Hevc, Quality::High) => (72.0, 39.0),
+        (Codec::Hevc, Quality::Maximum) => (61.0, 55.0),
+        (Codec::H264, Quality::Balanced) => (76.0, 37.0),
+        (Codec::H264, Quality::High) => (85.0, 53.0),
+        (Codec::H264, Quality::Maximum) => (63.0, 67.0),
+    }
+}
+
+/// shortcut: CPU encoder speeds at 4K are guesses (SVT-AV1 and x265/x264 on 8 cores), not
+/// measured; the CPU path only runs when NVENC is broken.
+fn cpu_4k_fps(quality: Quality) -> f64 {
+    match quality {
+        Quality::Balanced => 20.0,
+        Quality::High => 8.0,
+        Quality::Maximum => 3.0,
+    }
+}
+
+/// Real-ESRGAN's output rate in pixels per second: 14.3 fps at 3840 × 2160 (720p at 3×).
+const ESRGAN_PX_PER_S: f64 = 14.3 * PX_4K;
+
+/// When the CPU decodes (ProRes, 4:2:2), it decoded 1080p at about 90 fps.
+const CPU_DECODE_1080P_FPS: f64 = 90.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Estimate {
+    pub bytes: u64,
+    pub time: Duration,
+}
+
+/// Size and time for `plan`, or `None` when the length of the video is unknown.
+pub fn estimate(plan: &Plan) -> Option<Estimate> {
+    let v = &plan.media.video;
+    let seconds = plan.media.duration.filter(|d| *d > 0.0)?;
+    let frames = v.frames.map(|f| f as f64).unwrap_or(seconds * v.fps).max(1.0);
+    let fps = if v.fps > 0.0 { v.fps } else { 30.0 };
+    let out_px = f64::from(plan.width) * f64::from(plan.height);
+    let (fps_4k, mbps_4k) = nvenc_4k(plan.choices.codec, plan.choices.quality);
+
+    // Bitrate grows more slowly than the pixel count and the frame rate: bigger pictures and
+    // more of them each compress better.
+    let mbps = mbps_4k * (out_px / PX_4K).powf(0.75) * (fps / 60.0).powf(0.75);
+    let video = mbps * 1e6 / 8.0 * seconds;
+    let audio: f64 = plan.media.audio.len() as f64 * 256e3 / 8.0 * seconds;
+    let bytes = (video + audio) as u64;
+
+    let encode_fps = match plan.engine {
+        Engine::Nvidia => fps_4k * PX_4K / out_px,
+        Engine::Cpu => cpu_4k_fps(plan.choices.quality) * PX_4K / out_px,
+    };
+    let src_px = f64::from(v.width) * f64::from(v.height);
+    let rate = match plan.choices.method {
+        Method::Fast if !plan.gpu_decode => encode_fps.min(CPU_DECODE_1080P_FPS * 1920.0 * 1080.0 / src_px),
+        Method::Fast => encode_fps,
+        Method::Ai => {
+            // Real-ESRGAN sets the pace; reading frames and encoding run alongside it.
+            let esrgan_px = src_px * f64::from(plan.esrgan_factor).powi(2);
+            (ESRGAN_PX_PER_S / esrgan_px).min(encode_fps)
+        }
+    };
+    Some(Estimate { bytes, time: Duration::from_secs_f64(frames / rate.max(0.1)) })
+}
+
+/// Peak scratch space for the AI method: two chunks of source frames and two of upscaled
+/// frames as PNG (one being upscaled while the next is read and the last encoded), plus the
+/// finished segments, which add up to about the size of the output. Measured on 720p game
+/// footage: PNGs take 0.86 bytes per pixel for the source frames and 0.92 for the upscaled
+/// ones; grainy film compresses worse, so this allows 1.5.
+pub fn ai_scratch_bytes(plan: &Plan) -> u64 {
+    let src_px = u64::from(plan.media.video.width) * u64::from(plan.media.video.height);
+    let frames = ai_chunk_frames(plan.esrgan_out_px()).min(plan.ai_frame_slots());
+    let pngs = 2 * frames * (src_px + plan.esrgan_out_px()) * 3 / 2;
+    pngs + estimate(plan).map_or(0, |e| e.bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_4k_figures_come_back_for_4k_60fps() {
+        let (fps, mbps) = nvenc_4k(Codec::Av1, Quality::High);
+        assert!(fps > 0.0 && mbps > 0.0);
+        // 1 hour of 4K60 at 28 Mbit/s is about 12.6 GB.
+        let gb = mbps * 1e6 / 8.0 * 3600.0 / 1e9;
+        assert!((gb - 12.6).abs() < 0.1, "{gb}");
+    }
+}

@@ -1,0 +1,167 @@
+//! Single frames for the window app: thumbnails, and a before/after still of one moment.
+//!
+//! FFmpeg writes raw RGBA to a pipe, so no image decoding is needed here. The after picture
+//! is made the way the job makes it, except that the fast method's Lanczos scale runs on the
+//! CPU (the same filter as CUDA's, give or take rounding), and the picture is not encoded:
+//! it shows what the scaling does, not what compression adds.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+
+use crate::media::{Dynamic, Media};
+use crate::options::{Method, Plan, fit};
+use crate::tools::{self, Tools};
+
+/// An 8-bit RGBA picture, row by row.
+#[derive(Clone)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Picture({} × {})", self.width, self.height)
+    }
+}
+
+/// Filters that turn a frame of `media` into full-range RGB for showing on screen: tone
+/// mapping for HDR (a plain SDR look, not a faithful one), deinterlacing when asked.
+fn to_screen(media: &Media, deinterlace: bool) -> String {
+    let mut f = Vec::new();
+    if deinterlace {
+        f.push("bwdif=mode=send_frame".to_string());
+    }
+    if media.dynamic() != Dynamic::Sdr {
+        f.push("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p".into());
+    }
+    f.join(",")
+}
+
+fn matrix(media: &Media) -> &'static str {
+    match media.video.color.space.as_deref() {
+        Some("bt470bg" | "smpte170m") => "bt601",
+        Some("bt2020nc" | "bt2020c") if media.dynamic() == Dynamic::Sdr => "bt2020",
+        _ if media.short_side() < 720 && media.video.color.space.is_none() => "bt601",
+        _ => "bt709",
+    }
+}
+
+/// Seconds into the video for a fraction of its length, kept off the very end.
+pub fn moment(media: &Media, fraction: f64) -> f64 {
+    let d = media.duration.unwrap_or(0.0);
+    (d * fraction.clamp(0.0, 1.0)).min((d - 0.5).max(0.0))
+}
+
+fn run_raw(mut cmd: Command, width: u32, height: u32) -> Result<Picture> {
+    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+    let need = width as usize * height as usize * 4;
+    if !out.status.success() || out.stdout.len() < need {
+        bail!("FFmpeg could not read a frame: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut rgba = out.stdout;
+    rgba.truncate(need);
+    Ok(Picture { width, height, rgba })
+}
+
+/// One frame of `input` at `at` seconds through `filter`, scaled to `width` × `height`.
+fn grab(tools: &Tools, input: &Path, at: f64, filter: &str, scale: &str, width: u32, height: u32) -> Result<Picture> {
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss", &format!("{at:.3}"), "-i"]);
+    cmd.arg(input);
+    let mut vf = filter.to_string();
+    if !vf.is_empty() {
+        vf.push(',');
+    }
+    vf.push_str(&format!("{scale},format=rgba"));
+    cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "pipe:1"]);
+    run_raw(cmd, width, height)
+}
+
+/// A small picture of the video at a tenth of its length, fitting in `max_w` × `max_h`.
+pub fn thumbnail(tools: &Tools, media: &Media, max_w: u32, max_h: u32) -> Result<Picture> {
+    let (w, h) = (media.video.width.max(1), media.video.height.max(1));
+    let k = (f64::from(max_w) / f64::from(w)).min(f64::from(max_h) / f64::from(h));
+    let (tw, th) = (((f64::from(w) * k) as u32).max(2) & !1, ((f64::from(h) * k) as u32).max(2) & !1);
+    let scale = format!("scale={tw}:{th}:flags=bilinear:in_color_matrix={}:out_range=full", matrix(media));
+    grab(tools, &media.path, moment(media, 0.1), &to_screen(media, media.video.interlaced), &scale, tw, th)
+}
+
+/// The source frame at `at` seconds, at its own size.
+pub fn before(tools: &Tools, plan: &Plan, at: f64) -> Result<Picture> {
+    let m = &plan.media;
+    let scale = format!("scale={}:{}:in_color_matrix={}:out_range=full", m.video.width, m.video.height, matrix(m));
+    grab(tools, &m.path, at, &to_screen(m, plan.choices.deinterlace), &scale, m.video.width, m.video.height)
+}
+
+/// The same frame upscaled with `plan`'s method, at the output size. For the AI method,
+/// Real-ESRGAN runs on that one frame in a folder under `scratch`.
+pub fn after(tools: &Tools, plan: &Plan, at: f64, model: &str, scratch: &Path) -> Result<Picture> {
+    let m = &plan.media;
+    let (w, h) = (plan.width, plan.height);
+    let lanczos = format!("scale={w}:{h}:flags=lanczos:in_color_matrix={}:out_range=full", matrix(m));
+    if plan.choices.method == Method::Fast {
+        return grab(tools, &m.path, at, &to_screen(m, plan.choices.deinterlace), &lanczos, w, h);
+    }
+    let esrgan = tools.realesrgan.as_ref().context("Real-ESRGAN is not installed")?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let dir = scratch.join(format!("video-upscaler-preview-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let result = (|| {
+        let (src, big) = (dir.join("in.png"), dir.join("out.png"));
+        // The same RGB conversion as the job's (Plan::extract_chunk_args).
+        let mut cmd = tools.ffmpeg();
+        cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-ss", &format!("{at:.3}"), "-i"]);
+        cmd.arg(&m.path);
+        let deint = if plan.choices.deinterlace { "bwdif=mode=send_frame," } else { "" };
+        let vf = format!("{deint}scale=in_color_matrix={}:out_range=full,format=rgb24", plan.source_matrix());
+        cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", &vf]);
+        cmd.arg(&src);
+        let out = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+        if !out.status.success() {
+            bail!("FFmpeg could not read a frame: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let status = tools::command(esrgan)
+            .args(plan.esrgan_args(&src, &big, model))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .with_context(|| format!("starting {}", esrgan.display()))?;
+        if !status.success() || !big.exists() {
+            bail!("Real-ESRGAN could not upscale the frame ({status})");
+        }
+        // The upscaled PNG is full-range RGB already.
+        let mut cmd = tools.ffmpeg();
+        cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
+        cmd.arg(&big);
+        cmd.args(["-vf", &format!("scale={w}:{h}:flags=lanczos,format=rgba"), "-f", "rawvideo", "pipe:1"]);
+        run_raw(cmd, w, h)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// Size of a picture `media` would show at, fitting a box, for laying out a preview.
+pub fn fit_box(width: u32, height: u32, box_w: f32, box_h: f32) -> (f32, f32) {
+    let k = (box_w / width.max(1) as f32).min(box_h / height.max(1) as f32);
+    (width as f32 * k, height as f32 * k)
+}
+
+/// The output size for the short side `short`, as the job would make it.
+pub fn output_size(media: &Media, short: u32) -> (u32, u32) {
+    fit(media.video.width, media.video.height, short)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_fit_their_box() {
+        assert_eq!(fit_box(1920, 1080, 960.0, 960.0), (960.0, 540.0));
+        assert_eq!(fit_box(1080, 1920, 960.0, 540.0), (303.75, 540.0));
+    }
+}

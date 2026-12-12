@@ -123,9 +123,9 @@ impl Quality {
 
     pub fn blurb(self) -> &'static str {
         match self {
-            Quality::Balanced => "Smaller files, fastest encode.",
-            Quality::High => "Hard to tell from the source. The best trade-off.",
-            Quality::Maximum => "Largest files and the slowest encode, for archiving.",
+            Quality::Balanced => "Smallest files and the fastest encode. Looks the same as the source to most eyes.",
+            Quality::High => "Hard to tell from the source even up close. The best trade-off.",
+            Quality::Maximum => "Extra margin for archiving or editing later. Biggest files, slowest encode.",
         }
     }
 }
@@ -195,6 +195,24 @@ pub struct Choices {
     pub quality: Quality,
     pub container: Container,
     pub deinterlace: bool,
+}
+
+/// Choices someone made before, carried over to the next file where they fit it: the window
+/// app remembers them, and `upscaler watch` takes them from its settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferred {
+    /// Short side of the output.
+    pub resolution: Option<u32>,
+    pub codec: Option<Codec>,
+    pub quality: Option<Quality>,
+    pub container: Option<Container>,
+}
+
+impl From<&Choices> for Preferred {
+    fn from(c: &Choices) -> Self {
+        Self { resolution: Some(c.resolution), codec: Some(c.codec), quality: Some(c.quality), container: Some(c.container) }
+    }
 }
 
 /// What the app offers for one file.
@@ -296,6 +314,28 @@ impl Offer {
         })
     }
 
+    /// The recommendation, with each preferred choice swapped in where this file allows it.
+    /// The method stays the recommended one: whether AI is worth it depends on the source.
+    pub fn choices_for(&self, preferred: &Preferred) -> Choices {
+        let mut c = self.recommended;
+        if let Some(r) = preferred.resolution.filter(|&r| self.resolution(r).is_some()) {
+            c.resolution = r;
+        }
+        if let Some(res) = self.resolution(c.resolution) {
+            let usable = self.codecs_for(res);
+            if let Some(codec) = preferred.codec.filter(|k| usable.contains(k)) {
+                c.codec = codec;
+            } else if !usable.contains(&c.codec)
+                && let Some(&first) = usable.first()
+            {
+                c.codec = first;
+            }
+        }
+        c.quality = preferred.quality.unwrap_or(c.quality);
+        c.container = preferred.container.unwrap_or(c.container);
+        c
+    }
+
     pub fn resolution(&self, short: u32) -> Option<&Resolution> {
         self.resolutions.iter().find(|r| r.short == short)
     }
@@ -331,10 +371,6 @@ impl Offer {
         out
     }
 
-    /// Rough peak scratch space for the AI method at `res`; see [`ai_scratch_bytes`].
-    pub fn ai_scratch_bytes(&self, res: &Resolution) -> u64 {
-        ai_scratch_bytes(&self.media, esrgan_factor("", self.media.short_side(), res.short))
-    }
 
     pub fn plan(&self, choices: &Choices, output: PathBuf, realesrgan_model: &str) -> Result<Plan> {
         let res = self.resolution(choices.resolution).cloned().ok_or_else(|| anyhow::anyhow!("that size is not on offer"))?;
@@ -387,17 +423,6 @@ fn hdr_note(dynamic: Dynamic, engine: Engine) -> Option<&'static str> {
     }
 }
 
-/// Rough peak scratch space for the AI method: the source frames and the frames Real-ESRGAN
-/// enlarged `factor` times, as PNG, both on disk at once. Measured on 720p game footage:
-/// 0.86 bytes per pixel for the source frames, 0.92 for the upscaled ones. Grainy film
-/// compresses worse, so this allows 1.5 for both: an estimate, not a bound.
-pub fn ai_scratch_bytes(media: &Media, factor: u32) -> u64 {
-    let frames = media.video.frames.unwrap_or(0) as f64;
-    let factor = f64::from(factor);
-    let src = f64::from(media.video.width) * f64::from(media.video.height);
-    (frames * src * 1.5 * (1.0 + factor * factor)) as u64
-}
-
 /// Smallest factor Real-ESRGAN offers that reaches the target; the GPU scales the rest.
 /// shortcut: the general-photo models (`realesrgan-x4plus*`) only do 4x; the anime video
 /// model does 2, 3 and 4.
@@ -406,6 +431,36 @@ pub fn esrgan_factor(model: &str, source_short: u32, target_short: u32) -> u32 {
         return 4;
     }
     [2, 3, 4].into_iter().find(|&s| source_short * s >= target_short).unwrap_or(4)
+}
+
+/// NVENC's constant-quality level for each format and preset, so a preset means the same
+/// picture quality whichever format it is: VMAF (4K model, against a CPU Lanczos upscale of
+/// the source) of about 98 for Balanced, 99.2 for High and 99.7 for Maximum. All three are
+/// past the point where most people see a difference; the higher ones leave a margin.
+///
+/// Measured on the RTX 5070 Ti with two 10 s clips of 1080p game footage (60 and 30 fps)
+/// upscaled to 4K, CQ 16 to 36 in steps of 4 for every format and preset, and the level for
+/// each target read off the curve (rounded towards better quality). The same CQ gives very
+/// different quality per format: at CQ 28, AV1 scored 99.2, HEVC 97.9 and H.264 97.3. The
+/// preset's encoder effort hardly moved VMAF at a given CQ (under 0.3); it mostly costs speed.
+pub fn nvenc_cq(codec: Codec, quality: Quality) -> u8 {
+    match (codec, quality) {
+        (Codec::Av1, Quality::Balanced) => 34,
+        (Codec::Av1, Quality::High) => 28,
+        (Codec::Av1, Quality::Maximum) => 21,
+        (Codec::Hevc, Quality::Balanced) => 26,
+        (Codec::Hevc, Quality::High) => 23,
+        (Codec::Hevc, Quality::Maximum) => 20,
+        (Codec::H264, Quality::Balanced) => 25,
+        (Codec::H264, Quality::High) => 22,
+        (Codec::H264, Quality::Maximum) => 20,
+    }
+}
+
+/// Frames per AI chunk: about 4 GB of upscaled PNGs (at the 1.5 bytes per pixel allowed
+/// for), between 120 and 1000 frames.
+pub fn ai_chunk_frames(esrgan_out_px: u64) -> u64 {
+    (4_000_000_000 / (esrgan_out_px.max(1) * 3 / 2)).clamp(120, 1000)
 }
 
 /// One job, fully decided.
@@ -440,13 +495,13 @@ impl Plan {
         let q = self.choices.quality;
         match self.engine {
             Engine::Nvidia => {
-                let (preset, cq, extra): (&str, &str, &[&str]) = match q {
-                    Quality::Balanced => ("p5", "24", &["-rc-lookahead", "20", "-spatial-aq", "1"]),
-                    Quality::High => ("p6", "21", &["-multipass", "qres", "-rc-lookahead", "32", "-spatial-aq", "1", "-temporal-aq", "1"]),
-                    Quality::Maximum => ("p7", "18", &["-multipass", "fullres", "-rc-lookahead", "48", "-spatial-aq", "1", "-temporal-aq", "1"]),
+                let (preset, extra): (&str, &[&str]) = match q {
+                    Quality::Balanced => ("p5", &["-rc-lookahead", "20", "-spatial-aq", "1"]),
+                    Quality::High => ("p6", &["-multipass", "qres", "-rc-lookahead", "32", "-spatial-aq", "1", "-temporal-aq", "1"]),
+                    Quality::Maximum => ("p7", &["-multipass", "fullres", "-rc-lookahead", "48", "-spatial-aq", "1", "-temporal-aq", "1"]),
                 };
-                // shortcut: one CQ scale for all three codecs; not tuned per codec by measurement.
-                a.extend(s(&["-preset", preset, "-tune", "hq", "-rc", "vbr", "-cq", cq, "-b:v", "0"]));
+                let cq = nvenc_cq(self.choices.codec, q).to_string();
+                a.extend(s(&["-preset", preset, "-tune", "hq", "-rc", "vbr", "-cq", &cq, "-b:v", "0"]));
                 a.extend(s(extra));
                 if self.choices.codec == Codec::Hevc {
                     // Without a maxrate, hevc_nvenc holds the bitrate to the Main-tier limit of the
@@ -601,7 +656,7 @@ impl Plan {
 
     /// Input YUV matrix for turning the source into RGB for the AI model. Untagged video is
     /// BT.709 from 720p up and BT.601 below, as players assume.
-    fn source_matrix(&self) -> &'static str {
+    pub(crate) fn source_matrix(&self) -> &'static str {
         match self.media.video.color.space.as_deref() {
             Some("bt709") => "bt709",
             Some("bt470bg" | "smpte170m") => "bt601",
@@ -611,18 +666,55 @@ impl Plan {
         }
     }
 
-    /// AI step 1: the source's frames as numbered PNGs in `dir`.
-    pub fn extract_args(&self, dir: &Path) -> Vec<String> {
+    /// Pixels Real-ESRGAN writes per frame.
+    pub fn esrgan_out_px(&self) -> u64 {
+        u64::from(self.media.video.width) * u64::from(self.media.video.height) * u64::from(self.esrgan_factor).pow(2)
+    }
+
+    /// The frame rate the AI method works at: the source's average.
+    fn ai_rate(&self) -> f64 {
+        let r = crate::units::rate(&self.media.video.frame_rate);
+        if r > 0.0 { r } else { 30.0 }
+    }
+
+    /// Frame slots in the video at the AI method's constant rate, by its length.
+    pub fn ai_frame_slots(&self) -> u64 {
+        let seconds = self.media.duration.or_else(|| self.media.video.frames.map(|f| f as f64 / self.ai_rate())).unwrap_or(0.0);
+        (seconds * self.ai_rate()).ceil() as u64 + 1
+    }
+
+    /// AI step 1, per chunk: frames `first..first + count` of the video at a constant rate,
+    /// as numbered PNGs in `dir`.
+    ///
+    /// The `fps` filter puts every frame on one fixed grid, slot `n` at `n / rate` seconds
+    /// from the start of the file (`-copyts` keeps those times after the seek), and `select`
+    /// keeps this chunk's slots. So the chunks fit together exactly, whatever the source's
+    /// own timing; a variable-rate source has the odd frame repeated or dropped to even it
+    /// out, and the result stays in step with the audio.
+    pub fn extract_chunk_args(&self, dir: &Path, first: u64, count: u64) -> Vec<String> {
+        let rate = self.ai_rate();
+        // Slot 0 is where the file starts, so a video stream that starts after the audio
+        // gets its first frame repeated to fill the gap, and stays in step.
+        let origin = (self.media.start_time * rate).round();
         let mut a = Self::common();
-        a.push("-i".into());
+        if first > 0 {
+            // Seek to a second before the chunk; the decoder starts at the keyframe before that.
+            a.extend(["-ss".to_string(), format!("{:.6}", ((origin + first as f64) / rate - 1.0).max(0.0))]);
+        }
+        a.extend(s(&["-copyts", "-i"]));
         a.push(self.input.display().to_string());
-        // A constant rate, so frame n sits at n / rate and step 3 can re-time the PNGs with
-        // `-framerate` without drifting from the audio. Game captures and phone video have a
-        // variable rate; this duplicates or drops the odd frame to even it out.
-        a.extend(s(&["-map", "0:v:0", "-fps_mode", "cfr", "-r", &self.media.video.frame_rate, "-vf"]));
+        a.extend(s(&["-map", "0:v:0", "-vf"]));
         let deint = if self.choices.deinterlace { "bwdif=mode=send_frame," } else { "" };
-        a.push(format!("{deint}scale=in_color_matrix={}:out_range=full,format=rgb24", self.source_matrix()));
-        // Fast PNG compression: these files live for minutes and the 9800X3D has cores to spare.
+        let (from, to) = ((origin + first as f64 - 0.5) / rate, (origin + (first + count) as f64 - 0.5) / rate);
+        // Only the first chunk pads from the start of the file; later ones start mid-stream.
+        let start = if first == 0 { format!(":start_time={:.6}", self.media.start_time) } else { String::new() };
+        a.push(format!(
+            "{deint}fps={}{start},select='gte(t,{from:.6})*lt(t,{to:.6})',scale=in_color_matrix={}:out_range=full,format=rgb24",
+            self.media.video.frame_rate,
+            self.source_matrix()
+        ));
+        a.extend(s(&["-fps_mode", "passthrough", "-frames:v", &count.to_string()]));
+        // Fast PNG compression: these files live for a minute and the 9800X3D has cores to spare.
         a.extend(s(&["-compression_level", "1"]));
         a.push(dir.join("%08d.png").display().to_string());
         a
@@ -649,21 +741,38 @@ impl Plan {
         ]
     }
 
-    /// AI step 3: encode the upscaled PNGs in `dir`, with audio and subtitles from the source.
-    pub fn encode_args(&self, dir: &Path, output: &Path) -> Vec<String> {
+    /// AI step 3, per chunk: the upscaled PNGs in `dir` encoded to a video-only segment.
+    pub fn segment_args(&self, dir: &Path, segment: &Path) -> Vec<String> {
         let mut a = Self::common();
         if self.engine == Engine::Nvidia {
             a.extend(s(&["-init_hw_device", "cuda=gpu", "-filter_hw_device", "gpu"]));
         }
         a.extend(s(&["-framerate", &self.media.video.frame_rate, "-i"]));
         a.push(dir.join("%08d.png").display().to_string());
+        a.extend(s(&["-map", "0:v:0", "-vf"]));
+        a.push(self.filter(true));
+        // The MP4 tag goes on in the last step; Matroska segments have no use for it.
+        let enc = self.encoder_args();
+        let tag = enc.iter().position(|x| x == "-tag:v");
+        a.extend(enc.iter().enumerate().filter(|(i, _)| tag.is_none_or(|t| *i != t && *i != t + 1)).map(|(_, x)| x.clone()));
+        a.extend(self.color_args(true));
+        a.push(segment.display().to_string());
+        a
+    }
+
+    /// AI step 4: the segments listed in `list` (an FFmpeg concat file) joined without
+    /// re-encoding, with audio and subtitles from the source.
+    pub fn mux_args(&self, list: &Path, output: &Path) -> Vec<String> {
+        let mut a = Self::common();
+        a.extend(s(&["-f", "concat", "-safe", "0", "-i"]));
+        a.push(list.display().to_string());
         a.push("-i".into());
         a.push(self.input.display().to_string());
         a.extend(self.stream_args(1));
-        a.push("-vf".into());
-        a.push(self.filter(true));
-        a.extend(self.encoder_args());
-        a.extend(self.color_args(true));
+        a.extend(s(&["-c:v", "copy"]));
+        if self.choices.container == Container::Mp4 && self.choices.codec == Codec::Hevc {
+            a.extend(s(&["-tag:v", "hvc1"]));
+        }
         a.push("-shortest".into());
         a.push(output.display().to_string());
         a
@@ -681,6 +790,7 @@ mod tests {
             file_size: 1,
             container: "Matroska".into(),
             duration: Some(10.0),
+            start_time: 0.0,
             bit_rate: None,
             video: Video {
                 width: w,
@@ -800,7 +910,7 @@ mod tests {
         let a = plan.fast_args(Path::new("out.partial.mkv")).join(" ");
         assert!(a.contains("-hwaccel cuda -hwaccel_output_format cuda -i in/clip.mkv"), "{a}");
         assert!(a.contains("-vf scale_cuda=w=3840:h=2160:interp_algo=lanczos:format=p010le"), "{a}");
-        assert!(a.contains("-c:v av1_nvenc -preset p6 -tune hq -rc vbr -cq 21 -b:v 0 -multipass qres"), "{a}");
+        assert!(a.contains("-c:v av1_nvenc -preset p6 -tune hq -rc vbr -cq 28 -b:v 0 -multipass qres"), "{a}");
         assert!(a.contains("-color_primaries bt709"), "{a}");
         assert!(a.contains("-map 0:s? -map 0:t? -c:a copy"), "{a}");
     }
@@ -865,14 +975,22 @@ mod tests {
         assert_eq!(plan.esrgan_factor, 3);
         let r = plan.esrgan_args(Path::new("f"), Path::new("u"), "realesr-animevideov3").join(" ");
         assert_eq!(r, "-i f -o u -n realesr-animevideov3 -s 3 -f png -j 8:2:8");
-        let x = plan.extract_args(Path::new("f")).join(" ");
-        assert!(x.contains("scale=in_color_matrix=bt709:out_range=full,format=rgb24"), "{x}");
-        assert!(x.contains("-fps_mode cfr -r 24000/1001"), "{x}");
-        let e = plan.encode_args(Path::new("u"), Path::new("o.mkv")).join(" ");
+        let x = plan.extract_chunk_args(Path::new("f"), 0, 100).join(" ");
+        assert!(!x.contains("-ss"), "{x}");
+        assert!(x.contains("-copyts -i in"), "{x}");
+        assert!(x.contains("fps=24000/1001:start_time=0.000000,select='gte(t,-0.020854)*lt(t,4.149979)',scale=in_color_matrix=bt709:out_range=full,format=rgb24"), "{x}");
+        assert!(x.contains("-frames:v 100"), "{x}");
+        let x = plan.extract_chunk_args(Path::new("f"), 240, 100).join(" ");
+        assert!(x.contains("-ss 9.010000 -copyts"), "{x}");
+        assert!(x.contains("select='gte(t,9.989146)*lt(t,14.159979)'"), "{x}");
+        let e = plan.segment_args(Path::new("u"), Path::new("s.mkv")).join(" ");
         assert!(e.contains("-framerate 24000/1001 -i u"), "{e}");
-        assert!(e.contains("-map 0:v:0 -map 1:a?"), "{e}");
-        assert!(e.contains("format=p010le,hwupload,scale_cuda=w=1920:h=1440"), "{e}");
-        assert!(o.ai_scratch_bytes(o.resolution(1440).unwrap()) > 0);
+        assert!(e.contains("-map 0:v:0 -vf scale=out_color_matrix=bt709:out_range=limited,format=p010le,hwupload,scale_cuda=w=1920:h=1440"), "{e}");
+        assert!(!e.contains("0:a"), "{e}");
+        let m = plan.mux_args(Path::new("list.txt"), Path::new("o.mkv")).join(" ");
+        assert!(m.contains("-f concat -safe 0 -i list.txt -i in"), "{m}");
+        assert!(m.contains("-map 0:v:0 -map 1:a?"), "{m}");
+        assert!(m.contains("-c:v copy"), "{m}");
     }
 
     #[test]
@@ -883,6 +1001,29 @@ mod tests {
         let a = o.plan(&o.recommended, PathBuf::from("o.mkv"), "").unwrap().fast_args(Path::new("o.mkv")).join(" ");
         assert!(a.contains("scale=3840:2160:flags=lanczos,format=yuv420p10le -c:v libx265 -preset slow -crf 20"), "{a}");
         assert!(!a.contains("cuda"));
+    }
+
+    #[test]
+    fn ai_chunks_hold_about_4_gb_of_frames() {
+        assert_eq!(ai_chunk_frames(3840 * 2160), 321);
+        assert_eq!(ai_chunk_frames(7680 * 4320), 120);
+        assert_eq!(ai_chunk_frames(640 * 480), 1000);
+    }
+
+    #[test]
+    fn preferred_choices_apply_where_the_file_allows_them() {
+        let o = Offer::new(&media(1920, 1080), &rtx(), false).unwrap();
+        let p = Preferred { resolution: Some(1440), codec: Some(Codec::H264), quality: Some(Quality::Maximum), container: Some(Container::Mp4) };
+        let c = o.choices_for(&p);
+        assert_eq!((c.resolution, c.codec, c.quality, c.container), (1440, Codec::H264, Quality::Maximum, Container::Mp4));
+        // 720p isn't offered for a 1080p source, so the recommendation stays.
+        let c = o.choices_for(&Preferred { resolution: Some(720), ..p });
+        assert_eq!(c.resolution, o.recommended.resolution);
+        // H.264 can't do this ultrawide at 4K, so the recommended format stays.
+        let wide = Offer::new(&media(2560, 1080), &rtx(), false).unwrap();
+        let c = wide.choices_for(&Preferred { resolution: Some(2160), codec: Some(Codec::H264), ..Preferred::default() });
+        assert_eq!((c.resolution, c.codec), (2160, Codec::Av1));
+        assert_eq!(o.choices_for(&Preferred::default()), o.recommended);
     }
 
     #[test]

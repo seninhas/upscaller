@@ -9,10 +9,12 @@
 //! 5. [`job::run`] does the work, reporting [`job::Progress`] and stopping on cancel.
 
 pub mod config;
+pub mod estimate;
 pub mod gpu;
 pub mod job;
 pub mod media;
 pub mod options;
+pub mod preview;
 pub mod tools;
 pub mod units;
 pub mod watch;
