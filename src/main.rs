@@ -101,6 +101,8 @@ fn run(cli: Cli) -> Result<()> {
             let tools = Tools::find(&config)?;
             println!("FFmpeg:      {}", tools.ffmpeg_version());
             println!("Real-ESRGAN: {}", tools.realesrgan.as_ref().map_or("not installed".into(), |p| p.display().to_string()));
+            println!("TensorRT:    {}", tools.tensorrt_rtx.as_ref().map_or("not found (the AI method uses DirectML)".into(), |p| p.display().to_string()));
+            println!("AI method:   {}", tools.ai.map_or("unavailable".into(), |a| a.label()));
             let g = gpu::detect(&tools);
             println!("Card:        {}", g.summary());
             if g.has_nvenc() {
@@ -114,7 +116,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Info { input } => {
             let tools = Tools::find(&config)?;
             let media = Media::probe(&tools, &input)?;
-            let offer = Offer::new(&media, &gpu::detect(&tools), tools.realesrgan.is_some())?;
+            let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?;
             describe(&offer);
             Ok(())
         }
@@ -122,7 +124,7 @@ fn run(cli: Cli) -> Result<()> {
             let tools = Tools::find(&config)?;
             let g = gpu::detect(&tools);
             let media = Media::probe(&tools, &input)?;
-            let offer = Offer::new(&media, &g, tools.realesrgan.is_some())?;
+            let offer = Offer::new(&media, &g, tools.ai)?;
             let mut c = offer.recommended;
             c.resolution = picks.resolution.unwrap_or(c.resolution);
             c.method = picks.method.unwrap_or(c.method);
@@ -222,7 +224,7 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
         for file in ready.into_iter().filter(|f| !already_done(f, output)) {
             let result = (|| -> Result<()> {
                 let media = Media::probe(&tools, &file)?;
-                let offer = Offer::new(&media, &g, tools.realesrgan.is_some())?;
+                let offer = Offer::new(&media, &g, tools.ai)?;
                 // The configured size and codec when this file allows them, else the recommendation.
                 let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None };
                 let mut c = offer.choices_for(&preferred);

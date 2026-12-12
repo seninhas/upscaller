@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use crate::options::{Codec, Engine, Method, Plan, Quality, ai_chunk_frames};
+use crate::options::{AiEngine, Codec, Engine, Method, Plan, Provider, Quality};
 
 const PX_4K: f64 = 3840.0 * 2160.0;
 
@@ -41,6 +41,11 @@ fn cpu_4k_fps(quality: Quality) -> f64 {
 
 /// Real-ESRGAN's output rate in pixels per second: 14.3 fps at 3840 × 2160 (720p at 3×).
 const ESRGAN_PX_PER_S: f64 = 14.3 * PX_4K;
+
+/// SPAN's rate in source pixels per second, end to end with the encoder: 720p60 to 4K ran at
+/// 40 fps on TensorRT-RTX and 20 fps on DirectML (RTX 5070 Ti, AV1 High).
+const SPAN_TENSORRT_SRC_PX_PER_S: f64 = 40.2 * 1280.0 * 720.0;
+const SPAN_DIRECTML_SRC_PX_PER_S: f64 = 20.4 * 1280.0 * 720.0;
 
 /// When the CPU decodes (ProRes, 4:2:2), it decoded 1080p at about 90 fps.
 const CPU_DECODE_1080P_FPS: f64 = 90.0;
@@ -82,11 +87,15 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
     let rate = match plan.choices.method {
         Method::Fast if !plan.gpu_decode => encode_fps.min(CPU_DECODE_1080P_FPS * 1920.0 * 1080.0 / src_px),
         Method::Fast => encode_fps,
-        Method::Ai => {
-            // Real-ESRGAN sets the pace; reading frames and encoding run alongside it.
-            let esrgan_px = src_px * f64::from(plan.esrgan_factor).powi(2);
-            (ESRGAN_PX_PER_S / esrgan_px).min(encode_fps)
-        }
+        Method::Ai => match plan.ai_engine {
+            Some(AiEngine::Span(Provider::TensorRtRtx)) => (SPAN_TENSORRT_SRC_PX_PER_S / src_px).min(encode_fps),
+            Some(AiEngine::Span(Provider::DirectMl)) => (SPAN_DIRECTML_SRC_PX_PER_S / src_px).min(encode_fps),
+            _ => {
+                // Real-ESRGAN sets the pace; reading frames and encoding run alongside it.
+                let esrgan_px = src_px * f64::from(plan.esrgan_factor).powi(2);
+                (ESRGAN_PX_PER_S / esrgan_px).min(encode_fps)
+            }
+        },
     };
     Some(Estimate { bytes, time: Duration::from_secs_f64(frames / rate.max(0.1)) })
 }
@@ -98,8 +107,9 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
 /// ones; grainy film compresses worse, so this allows 1.5.
 pub fn ai_scratch_bytes(plan: &Plan) -> u64 {
     let src_px = u64::from(plan.media.video.width) * u64::from(plan.media.video.height);
-    let frames = ai_chunk_frames(plan.esrgan_out_px()).min(plan.ai_frame_slots());
-    let pngs = 2 * frames * (src_px + plan.esrgan_out_px()) * 3 / 2;
+    let frames = plan.ai_chunk().min(plan.ai_frame_slots());
+    // SPAN passes frames over pipes and writes only the segments.
+    let pngs = if matches!(plan.ai_engine, Some(AiEngine::Span(_))) { 0 } else { 2 * frames * (src_px + plan.esrgan_out_px()) * 3 / 2 };
     pngs + estimate(plan).map_or(0, |e| e.bytes)
 }
 

@@ -11,7 +11,8 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 
 use crate::media::{Dynamic, Media};
-use crate::options::{Method, Plan, fit};
+use crate::onnx;
+use crate::options::{AiEngine, Method, Plan, Provider, fit};
 use crate::tools::{self, Tools};
 
 /// An 8-bit RGBA picture, row by row.
@@ -97,6 +98,29 @@ pub fn before(tools: &Tools, plan: &Plan, at: f64) -> Result<Picture> {
     grab(tools, &m.path, at, &to_screen(m, plan.choices.deinterlace), &scale, m.video.width, m.video.height)
 }
 
+/// One frame through SPAN, exactly as the job does it: the same RGB conversion, the same
+/// model, then shown from the yuv444p it returns.
+fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider) -> Result<Picture> {
+    let m = &plan.media;
+    let (sw, sh) = (m.video.width, m.video.height);
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss", &format!("{at:.3}"), "-i"]);
+    cmd.arg(&m.path);
+    let deint = if plan.choices.deinterlace { "bwdif=mode=send_frame," } else { "" };
+    let vf = format!("{deint}scale=in_color_matrix={}:out_range=full,format=rgb24", plan.source_matrix());
+    cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "pipe:1"]);
+    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+    let need = sw as usize * sh as usize * 3;
+    if !out.status.success() || out.stdout.len() < need {
+        bail!("FFmpeg could not read a frame: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut rgb = out.stdout;
+    rgb.truncate(need);
+    let mut model = onnx::Upscaler::open(provider, tools.tensorrt_rtx.as_deref(), (sw, sh), (plan.width, plan.height))?;
+    let yuv = model.run(rgb)?;
+    Ok(Picture { width: plan.width, height: plan.height, rgba: onnx::yuv444_to_rgba(&yuv, plan.width, plan.height) })
+}
+
 /// The same frame upscaled with `plan`'s method, at the output size. For the AI method,
 /// Real-ESRGAN runs on that one frame in a folder under `scratch`.
 pub fn after(tools: &Tools, plan: &Plan, at: f64, model: &str, scratch: &Path) -> Result<Picture> {
@@ -105,6 +129,9 @@ pub fn after(tools: &Tools, plan: &Plan, at: f64, model: &str, scratch: &Path) -
     let lanczos = format!("scale={w}:{h}:flags=lanczos:in_color_matrix={}:out_range=full", matrix(m));
     if plan.choices.method == Method::Fast {
         return grab(tools, &m.path, at, &to_screen(m, plan.choices.deinterlace), &lanczos, w, h);
+    }
+    if let Some(AiEngine::Span(provider)) = plan.ai_engine {
+        return after_span(tools, plan, at, provider);
     }
     let esrgan = tools.realesrgan.as_ref().context("Real-ESRGAN is not installed")?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);

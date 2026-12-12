@@ -92,27 +92,40 @@ quality it now gets at 28.
 | H.264 1080i, 30 fps | all on the card, deinterlaced by `bwdif_cuda` to 60p (a frame per field) | 144 fps out, 2.4× real time |
 | HEVC HDR10 10-bit, 60 fps | all on the card; colour tags and HDR10 metadata kept | 93 fps |
 
-**720p → 4K, AI method** (Real-ESRGAN `realesr-animevideov3` at 3×, then AV1 High): a 15 s,
-60 fps clip took 74 s, about 5 hours per hour of video. Real-ESRGAN runs at about 14 fps,
-and that is the limit: the card is about 60% busy, because the CPU's PNG reading and writing
-can't keep up. Running two Real-ESRGAN processes side by side, or using bigger tiles, made
-no difference.
+**AI method** (SPAN 4×, then AV1 High). The model runs in ONNX Runtime on NVIDIA's
+TensorRT-RTX. Frames go from one FFmpeg to the model and on to another FFmpeg over pipes,
+and nothing touches the disk but the finished video:
 
-The AI method works in chunks of about 4 GB of frames (321 frames at 4K). Each chunk is
-extracted, upscaled, and encoded to a segment, and its PNGs are deleted. At the end the
-segments are joined without re-encoding, and the audio and subtitles are added. So scratch
-space stays at about 10 GB however long the video is. If the app is closed or crashes, the
-next run of the same job carries on from the last finished chunk. The joined output is
-frame for frame the same as encoding all the frames in one go, including on variable frame
-rate files.
+| Source → 4K | AI runtime | Speed |
+|---|---|---|
+| 720p60 game footage | TensorRT-RTX | 43 fps, about 1.4× real time |
+| 720p60 game footage | DirectML (no TensorRT files) | 20 fps |
+| 1080i 30 fps (60p out) | TensorRT-RTX | 23 fps |
+| 720p60, the old way (Real-ESRGAN `realesr-animevideov3`) | ncnn / Vulkan | 12 fps (74 s for 15 s) |
+
+SPAN keeps fine texture such as grass and gravel, where Real-ESRGAN's video model paints it
+flat. The comparison is in [docs/ai-spike-results.md](docs/ai-spike-results.md). The first
+job at a new size spends a few seconds preparing TensorRT for it; after that it is cached in
+`%LOCALAPPDATA%\Video Upscaler\tensorrt-cache`.
+
+The AI method works in one-minute chunks. Each chunk is encoded to a segment; at the end the
+segments are joined without re-encoding, and the audio and subtitles are added. If the app
+is closed or crashes, the next run of the same job carries on from the last finished chunk.
+With Real-ESRGAN (`ai_engine = "realesrgan"` in `upscaler.toml`), each chunk holds about 4 GB
+of PNG frames, so scratch space stays at about 10 GB however long the video is.
 
 ## Setup
 
 1. **FFmpeg**: download a *full* build from <https://www.gyan.dev/ffmpeg/builds/>. Put
    `ffmpeg.exe` and `ffprobe.exe` next to `upscaler-gui.exe`, or anywhere on `PATH`.
-2. **Optional, for AI upscaling**: download `realesrgan-ncnn-vulkan` from
-   <https://github.com/xinntao/Real-ESRGAN/releases>. Put the `.exe` and its `models`
-   folder next to the app.
+2. **Optional, for faster AI upscaling on an NVIDIA RTX card**: the AI method works out of
+   the box on DirectML. For twice the speed, get NVIDIA's TensorRT-RTX for ONNX Runtime: the
+   Python wheel `onnxruntime-ep-nv-tensorrt-rtx-cu13` from
+   <https://pypi.org/project/onnxruntime-ep-nv-tensorrt-rtx-cu13/> (a `.whl` is a zip file).
+   Copy the DLLs and NVIDIA's two `TRTRTX_*.txt` files from its
+   `onnxruntime_ep_nv_tensorrt_rtx` folder into a `tensorrt-rtx` folder next to the app
+   (about 220 MB). `upscaler check` shows which runtime the AI method
+   will use.
 3. **Build** (Rust from <https://rustup.rs>; the toolchain is pinned in `rust-toolchain.toml`):
    ```
    cargo build --release --locked
@@ -128,8 +141,8 @@ rate files.
    app found and to choose:
    - **Upscale to**: the standard sizes above your video (1080p, 1440p, 4K), with the
      scale factor shown.
-   - **Method**: **Fast** (GPU scaling) or **AI detail** (Real-ESRGAN). The AI method is
-     recommended for 720p and below. It is not offered for HDR video.
+   - **Method**: **Fast** (GPU scaling) or **AI detail** (the SPAN neural network). The AI
+     method is recommended for 720p and below. It is not offered for HDR video.
    - **Format**: AV1, HEVC or H.264.
    - **Quality**: Balanced, High or Maximum (see
      [How the quality presets were set](#how-the-quality-presets-were-set)).
@@ -141,7 +154,7 @@ rate files.
      where each file allows them, and remembers them for next time.
 3. The **preview** shows one frame before and after, with a divider you can drag. Scroll to
    zoom, drag to move around, and double-click to see it at 1:1. The slider picks the frame.
-   The AI preview takes a few seconds.
+   The AI preview takes about two seconds.
 4. The **estimate** shows the output size, how long it will take, and free disk space.
 5. **Start all** runs the queue one video at a time. The window title shows the progress, and
    the taskbar button flashes when the queue is done. **Cancel current** stops one video;
@@ -164,8 +177,8 @@ upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3
 upscaler watch --input D:\in --output D:\out   # upscale whatever lands in a folder
 ```
 
-Settings for `watch`, tool paths, and the AI scratch folder go in `upscaler.toml` next to the
-app (see `upscaler.example.toml`). The window app works without one.
+Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
+`upscaler.toml` next to the app (see `upscaler.example.toml`). The window app works without one.
 
 ## How it is organised
 
@@ -181,17 +194,20 @@ app (see `upscaler.example.toml`). The window app works without one.
 | `src/gpu.rs` | naming the card (`nvidia-smi`) and testing each NVENC encoder |
 | `src/options.rs` | what to offer and recommend for a file, and the exact FFmpeg arguments |
 | `src/job.rs` | running a job: progress, cancel, partial-then-rename, the chunked AI pipeline |
+| `src/onnx.rs` | the AI model in ONNX Runtime (TensorRT-RTX or DirectML) |
+| `assets/onnx/` | the AI model, with its licence (`scripts/build_onnx_models.py` makes it) |
 | `src/preview.rs` | thumbnails and the before/after frames |
 | `src/estimate.rs` | output size and time, from the measurements above |
-| `src/tools.rs` | finding FFmpeg and Real-ESRGAN |
+| `src/tools.rs` | finding FFmpeg, and what runs the AI method |
 | `src/watch.rs` | detecting when a file in the watched folder has finished copying |
 
-`cargo test` runs without a GPU or FFmpeg.
+`cargo test` runs without a GPU or FFmpeg. `cargo test -- --ignored` also runs the AI model
+on DirectML.
 
 ## Next steps
 
 The plan is in [ROADMAP.md](ROADMAP.md), with a GitHub issue for each item. Done so far: the
-test run on the RTX 5070 Ti, the before/after preview, Real-ESRGAN in chunks, estimates,
-remembered choices and the queue, and the tuned quality presets. Still to come: NVIDIA RTX
-Video Super Resolution, downloadable releases, and HDR10 metadata. Upscaling images as well
+test run on the RTX 5070 Ti, the before/after preview, the AI method in chunks, estimates,
+remembered choices and the queue, the tuned quality presets, and SPAN on TensorRT-RTX in
+place of Real-ESRGAN. Still to come: downloadable releases, and HDR10 metadata. Upscaling images as well
 as videos is researched in [docs/image-upscaling.md](docs/image-upscaling.md).

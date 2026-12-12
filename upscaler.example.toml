@@ -4,13 +4,24 @@
 ffmpeg = ""
 ffprobe = ""
 
-# For the AI method: realesrgan-ncnn-vulkan.exe (with its "models" folder beside it).
+# What runs the AI method:
+#   "auto"       SPAN (built in), on NVIDIA TensorRT-RTX when its files are found, else on
+#                DirectML (any DirectX 12 card, about half the speed).
+#   "realesrgan" realesrgan-ncnn-vulkan.exe, e.g. for its anime model.
+ai_engine = "auto"
+# Folder with TensorRT-RTX's files (onnxruntime_providers_nv_tensorrt_rtx.dll and the
+# DLLs beside it). Empty: the "tensorrt-rtx" folder next to the app.
+tensorrt_rtx = ""
+
+# Only with ai_engine = "realesrgan": realesrgan-ncnn-vulkan.exe (with its "models" folder
+# beside it). Empty: next to the app, then PATH.
 realesrgan = ""
 # "realesr-animevideov3" does 2x/3x/4x and suits animation and video;
 # "realesrgan-x4plus" is 4x only, for live action and photos.
 realesrgan_model = "realesr-animevideov3"
 
-# Where the AI method keeps frames while it works. Use a big, fast drive.
+# Where the AI method keeps its work while it runs: the finished parts of the video (about
+# the size of the output), and with Real-ESRGAN also frames as PNG. Use a big, fast drive.
 # Empty: %TEMP%.
 work_dir = ""
 

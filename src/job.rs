@@ -7,7 +7,7 @@
 //! No async runtime: each external program runs as a child process and this thread reads its
 //! `-progress` lines. Cancelling kills the child and removes what it wrote.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::estimate;
-use crate::options::{Method, Plan, ai_chunk_frames};
+use crate::onnx::Upscaler;
+use crate::options::{AiEngine, Method, Plan, Provider};
 use crate::tools::{self, Tools};
 use crate::units;
 
@@ -89,7 +90,11 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
             let total = plan.out_frames();
             ffmpeg(settings.tools.ffmpeg().args(plan.fast_args(&partial)), "Upscaling", total, cancel, report)
         }
-        Method::Ai => ai(settings, plan, &partial, cancel, report),
+        Method::Ai => match plan.ai_engine {
+            Some(AiEngine::Span(provider)) => ai_span(settings, plan, provider, &partial, cancel, report),
+            Some(AiEngine::RealEsrgan) => ai(settings, plan, &partial, cancel, report),
+            None => Err(anyhow::anyhow!("no AI runtime was found on this PC")),
+        },
     };
     if let Err(e) = result {
         let _ = std::fs::remove_file(&partial);
@@ -196,7 +201,7 @@ fn ai(settings: &Settings, plan: &Plan, output: &Path, cancel: &Cancel, report: 
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
     let _cleanup = RemoveOnDrop(work.clone());
 
-    let chunk = ai_chunk_frames(plan.esrgan_out_px());
+    let chunk = plan.ai_chunk();
     let total = plan.ai_frame_slots();
     let chunks = total.div_ceil(chunk);
     let segment = |k: u64| work.join(format!("seg-{k:05}.mkv"));
@@ -309,6 +314,12 @@ fn ai(settings: &Settings, plan: &Plan, output: &Path, cancel: &Cancel, report: 
         encode(k)?;
     }
 
+    join_segments(settings, plan, &work, chunks, output, cancel, report)
+}
+
+/// The last AI step: the finished segments joined, with the source's audio and subtitles.
+fn join_segments(settings: &Settings, plan: &Plan, work: &Path, chunks: u64, output: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
+    let segment = |k: u64| work.join(format!("seg-{k:05}.mkv"));
     let list = work.join("segments.txt");
     let names: String = (0..chunks).filter(|&k| segment(k).exists()).map(|k| format!("file 'seg-{k:05}.mkv'\n")).collect();
     if names.is_empty() {
@@ -316,6 +327,146 @@ fn ai(settings: &Settings, plan: &Plan, output: &Path, cancel: &Cancel, report: 
     }
     std::fs::write(&list, names).with_context(|| format!("writing {}", list.display()))?;
     ffmpeg(settings.tools.ffmpeg().args(plan.mux_args(&list, output)), "Finishing", None, cancel, report)
+}
+
+/// The AI method with SPAN in ONNX Runtime ([`crate::onnx`]): per chunk, one FFmpeg decodes
+/// frames onto a pipe as rgb24 (on the same constant-rate grid as the Real-ESRGAN method), the
+/// model turns each into the final-size yuv444p frame on the graphics card, and a second
+/// FFmpeg encodes them from a pipe to a segment. No frames touch the disk, so the scratch
+/// space is only the finished segments. Segments are kept and resumed exactly as in [`ai`].
+fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
+    let base = scratch_dir(settings.work_dir);
+    check_scratch_space(&base, estimate::ai_scratch_bytes(plan))?;
+    let name = format!("video-upscaler-{:016x}", job_key(plan, &format!("span4x-nomos/{}", provider.label())));
+    remove_stale_work_dirs(&base, &name);
+    let work = base.join(name);
+    std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
+    let _cleanup = RemoveOnDrop(work.clone());
+
+    let chunk = plan.ai_chunk();
+    let total = plan.ai_frame_slots();
+    let chunks = total.div_ceil(chunk);
+    let segment = |k: u64| work.join(format!("seg-{k:05}.mkv"));
+    let empty = |k: u64| work.join(format!("seg-{k:05}.empty"));
+    let todo: Vec<u64> = (0..chunks).filter(|&k| !segment(k).exists() && !empty(k).exists()).collect();
+    let resumed = (chunks - todo.len() as u64) * chunk;
+    if resumed > 0 {
+        tracing::info!(chunks = chunks - todo.len() as u64, "carrying on from an earlier run");
+    }
+
+    report(estimate("Loading the AI model", 0, None, None, None));
+    let size = (plan.media.video.width, plan.media.video.height);
+    let mut model = Upscaler::open(provider, settings.tools.tensorrt_rtx.as_deref(), size, (plan.width, plan.height))?;
+    tracing::info!(provider = provider.label(), "AI model loaded");
+
+    let started = Instant::now();
+    let mut upscaled = 0u64; // in this run
+    for k in todo {
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        let part = work.join(format!("seg-{k:05}.partial.mkv"));
+        let made = span_chunk(settings.tools, plan, &mut model, k * chunk, chunk, &part, cancel, &mut |n| {
+            let done = upscaled + n;
+            let fps = (done > 0).then(|| done as f32 / started.elapsed().as_secs_f32());
+            report(estimate("AI upscaling", (resumed + done).min(total), Some(total), fps, None));
+        })?;
+        if made == 0 {
+            // A chunk past the end of the video (its length is rounded up).
+            let _ = std::fs::remove_file(&part);
+            std::fs::write(empty(k), b"").with_context(|| format!("writing {}", empty(k).display()))?;
+        } else {
+            std::fs::rename(&part, segment(k)).with_context(|| format!("renaming {}", part.display()))?;
+        }
+        upscaled += made;
+    }
+    join_segments(settings, plan, &work, chunks, output, cancel, report)
+}
+
+/// One chunk through the pipes: frames `first..first + count` decoded, upscaled and encoded to
+/// `part`. Returns how many frames there were (fewer than `count` at the end of the video).
+#[allow(clippy::too_many_arguments)]
+fn span_chunk(tools: &Tools, plan: &Plan, model: &mut Upscaler, first: u64, count: u64, part: &Path, cancel: &Cancel, tick: &mut dyn FnMut(u64)) -> Result<u64> {
+    let mut dec = tools.ffmpeg().args(plan.pipe_read_args(first, count)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
+    let mut enc = match tools.ffmpeg().args(plan.pipe_segment_args(part)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            kill(&mut dec);
+            return Err(e).context("starting FFmpeg");
+        }
+    };
+    let frame_len = model.in_len();
+    let (dec_out, dec_err, enc_in, enc_err) = (dec.stdout.take(), dec.stderr.take(), enc.stdin.take(), enc.stderr.take());
+    let result = std::thread::scope(|scope| -> Result<u64> {
+        let dec_err = scope.spawn(move || dec_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
+        let enc_err = scope.spawn(move || enc_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
+        // A few frames buffered each way, so decoding and encoding run alongside the model.
+        let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+        scope.spawn(move || {
+            let Some(mut r) = dec_out else { return };
+            loop {
+                let mut buf = vec![0u8; frame_len];
+                if r.read_exact(&mut buf).is_err() || in_tx.send(buf).is_err() {
+                    return;
+                }
+            }
+        });
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            let Some(mut w) = enc_in else { return Ok(()) };
+            for frame in out_rx {
+                w.write_all(&frame)?;
+            }
+            Ok(()) // dropping `w` closes the pipe, which ends the encoder
+        });
+        let mut n = 0u64;
+        let mut failed: Option<anyhow::Error> = None;
+        for frame in in_rx {
+            if cancel.is_cancelled() {
+                failed = Some(Cancelled.into());
+                break;
+            }
+            match model.run(frame) {
+                Ok(out) => {
+                    if out_tx.send(out).is_err() {
+                        break; // the encoder stopped; its error is reported below
+                    }
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+            n += 1;
+            if n.is_multiple_of(15) {
+                tick(n);
+            }
+        }
+        drop(out_tx);
+        if failed.is_some() {
+            kill(&mut dec);
+            kill(&mut enc);
+        }
+        let wrote = writer.join().unwrap_or(Ok(()));
+        let dec_status = dec.wait();
+        let enc_status = enc.wait();
+        let (dec_err, enc_err) = (dec_err.join().unwrap_or_default(), enc_err.join().unwrap_or_default());
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        tick(n);
+        if !dec_status.as_ref().is_ok_and(|s| s.success()) {
+            bail!("FFmpeg could not read the video: {}", dec_err.trim());
+        }
+        if n > 0 && (wrote.is_err() || !enc_status.as_ref().is_ok_and(|s| s.success())) {
+            bail!("FFmpeg could not encode the upscaled frames: {}", enc_err.trim());
+        }
+        Ok(n)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(part);
+    }
+    result
 }
 
 /// Names the scratch folder for a job, so a job started again finds its finished segments,
@@ -328,7 +479,7 @@ fn job_key(plan: &Plan, model: &str) -> u64 {
     std::fs::metadata(&plan.input).and_then(|m| m.modified()).ok().hash(&mut h);
     model.hash(&mut h);
     plan.esrgan_factor.hash(&mut h);
-    ai_chunk_frames(plan.esrgan_out_px()).hash(&mut h);
+    plan.ai_chunk().hash(&mut h);
     plan.segment_args(Path::new("in"), Path::new("out")).hash(&mut h);
     plan.extract_chunk_args(Path::new("in"), 0, 1).hash(&mut h);
     h.finish()

@@ -17,6 +17,14 @@ pub struct Config {
     pub ffmpeg: PathBuf,
     /// `ffprobe.exe`. Empty: next to `ffmpeg.exe`, then `PATH`.
     pub ffprobe: PathBuf,
+    /// What runs the AI method: "auto" (SPAN in ONNX Runtime, on TensorRT-RTX when its files
+    /// are next to the app, else DirectML), or "realesrgan" (`realesrgan-ncnn-vulkan`, e.g.
+    /// with its anime model).
+    pub ai_engine: AiPreference,
+    /// Folder with NVIDIA's TensorRT-RTX files for ONNX Runtime
+    /// (`onnxruntime_providers_nv_tensorrt_rtx.dll` and the DLLs beside it). Empty: the
+    /// `tensorrt-rtx` folder next to the app.
+    pub tensorrt_rtx: PathBuf,
     /// `realesrgan-ncnn-vulkan.exe`, for the AI method. Empty: next to the app, then `PATH`.
     pub realesrgan: PathBuf,
     /// "realesr-animevideov3" does 2x/3x/4x; "realesrgan-x4plus" is 4x only.
@@ -25,6 +33,14 @@ pub struct Config {
     /// so point it at a big, fast drive. Empty: the system temp folder.
     pub work_dir: PathBuf,
     pub watch: Watch,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiPreference {
+    #[default]
+    Auto,
+    Realesrgan,
 }
 
 /// Defaults for `upscaler watch`.
@@ -49,6 +65,8 @@ impl Default for Config {
         Self {
             ffmpeg: PathBuf::new(),
             ffprobe: PathBuf::new(),
+            ai_engine: AiPreference::Auto,
+            tensorrt_rtx: PathBuf::new(),
             realesrgan: PathBuf::new(),
             realesrgan_model: "realesr-animevideov3".into(),
             work_dir: PathBuf::new(),
