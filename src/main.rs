@@ -37,6 +37,10 @@ struct Picks {
     quality: Option<Quality>,
     #[arg(long, value_enum)]
     container: Option<Container>,
+    /// AV1 only: about 15-20% smaller files at the same quality, about 3x slower to encode
+    /// (needs an RTX 50 series card).
+    #[arg(long)]
+    smaller: bool,
 }
 
 #[derive(Subcommand)]
@@ -125,6 +129,10 @@ fn run(cli: Cli) -> Result<()> {
             c.codec = picks.codec.unwrap_or(c.codec);
             c.quality = picks.quality.unwrap_or(c.quality);
             c.container = picks.container.unwrap_or(c.container);
+            if picks.smaller && (!offer.smaller_ok || c.codec != options::Codec::Av1) {
+                bail!("--smaller needs AV1 on an RTX 50 series card (av1_nvenc with -tune uhq)");
+            }
+            c.smaller = picks.smaller;
             let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
             let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container));
             let plan = offer.plan(&c, output, &config.realesrgan_model)?;
@@ -216,7 +224,7 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
                 let media = Media::probe(&tools, &file)?;
                 let offer = Offer::new(&media, &g, tools.realesrgan.is_some())?;
                 // The configured size and codec when this file allows them, else the recommendation.
-                let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container) };
+                let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None };
                 let mut c = offer.choices_for(&preferred);
                 c.method = w.method;
                 let res = offer.resolution(c.resolution).context("no size on offer")?.clone();

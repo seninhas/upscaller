@@ -23,6 +23,8 @@ pub struct Card {
     pub name: String,
     pub memory_mb: Option<u64>,
     pub driver: Option<String>,
+    /// CUDA compute capability, e.g. 12.0 for the RTX 50 series (Blackwell).
+    pub compute: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -35,11 +37,19 @@ pub struct Gpu {
     pub nvenc_error: Option<String>,
     /// Software encoders that passed, used only when NVENC did not.
     pub software: Vec<Codec>,
+    /// `av1_nvenc` takes `-tune uhq` (RTX 50 series and later).
+    pub av1_uhq: bool,
 }
 
 impl Gpu {
     pub fn has_nvenc(&self) -> bool {
         !self.nvenc.is_empty()
+    }
+
+    /// Whether NVDEC reads 4:2:2 H.264 and HEVC: new with Blackwell (compute capability 10
+    /// and up), so on the RTX 50 series but not before.
+    pub fn decodes_422(&self) -> bool {
+        self.card.as_ref().and_then(|c| c.compute).is_some_and(|c| c >= 10.0)
     }
 
     pub fn codecs(&self) -> &[Codec] {
@@ -72,7 +82,19 @@ fn card() -> Option<Card> {
     if !out.status.success() {
         return None;
     }
-    parse_smi(&String::from_utf8_lossy(&out.stdout))
+    let mut card = parse_smi(&String::from_utf8_lossy(&out.stdout))?;
+    // Asked separately: drivers older than about 510 don't know this field and fail the query.
+    card.compute = command("nvidia-smi".as_ref())
+        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_compute(&String::from_utf8_lossy(&o.stdout)));
+    Some(card)
+}
+
+fn parse_compute(text: &str) -> Option<f32> {
+    text.lines().find(|l| !l.trim().is_empty())?.trim().parse().ok()
 }
 
 fn parse_smi(text: &str) -> Option<Card> {
@@ -81,11 +103,11 @@ fn parse_smi(text: &str) -> Option<Card> {
     let name = parts.next()?.to_string();
     let memory_mb = parts.next().and_then(|m| m.parse().ok());
     let driver = parts.next().map(str::to_string).filter(|d| !d.is_empty());
-    Some(Card { name, memory_mb, driver })
+    Some(Card { name, memory_mb, driver, compute: None })
 }
 
 /// Encodes 8 generated frames: uploaded to the card, resized there, encoded by `encoder`.
-fn try_encoder(tools: &Tools, encoder: &str, cuda: bool) -> Result<()> {
+fn try_encoder(tools: &Tools, encoder: &str, cuda: bool, extra: &[&str]) -> Result<()> {
     let mut cmd = tools.ffmpeg();
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
     if cuda {
@@ -93,7 +115,7 @@ fn try_encoder(tools: &Tools, encoder: &str, cuda: bool) -> Result<()> {
     }
     cmd.args(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=8:duration=1", "-frames:v", "8", "-vf"]);
     cmd.arg(if cuda { "format=nv12,hwupload,scale_cuda=w=640:h=360:interp_algo=lanczos:format=p010le" } else { "scale=640:360:flags=lanczos" });
-    cmd.args(["-c:v", encoder, "-f", "null", "-"]);
+    cmd.args(["-c:v", encoder]).args(extra).args(["-f", "null", "-"]);
     let out = cmd.stdout(Stdio::null()).output()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -106,7 +128,7 @@ pub fn detect(tools: &Tools) -> Gpu {
     let card = card();
     let mut gpu = Gpu { card, ..Gpu::default() };
     for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
-        match try_encoder(tools, codec.nvenc(), true) {
+        match try_encoder(tools, codec.nvenc(), true, &[]) {
             Ok(()) => gpu.nvenc.push(codec),
             Err(e) => {
                 tracing::info!(encoder = codec.nvenc(), "not usable: {e:#}");
@@ -114,16 +136,19 @@ pub fn detect(tools: &Tools) -> Gpu {
             }
         }
     }
+    if gpu.nvenc.contains(&Codec::Av1) {
+        gpu.av1_uhq = try_encoder(tools, Codec::Av1.nvenc(), true, &["-tune", "uhq"]).is_ok();
+    }
     if gpu.has_nvenc() {
         gpu.nvenc_error = None;
     } else {
         for codec in [Codec::Hevc, Codec::Av1, Codec::H264] {
-            if try_encoder(tools, codec.software(), false).is_ok() {
+            if try_encoder(tools, codec.software(), false, &[]).is_ok() {
                 gpu.software.push(codec);
             }
         }
     }
-    tracing::info!(card = %gpu.summary(), nvenc = ?gpu.nvenc, software = ?gpu.software, "graphics checked");
+    tracing::info!(card = %gpu.summary(), nvenc = ?gpu.nvenc, av1_uhq = gpu.av1_uhq, software = ?gpu.software, "graphics checked");
     gpu
 }
 
@@ -139,5 +164,14 @@ mod tests {
         let gpu = Gpu { card: Some(c), ..Gpu::default() };
         assert_eq!(gpu.summary(), "NVIDIA GeForce RTX 5070 Ti · 16 GB · driver 581.57");
         assert!(parse_smi("\n").is_none());
+        assert!(!gpu.decodes_422(), "unknown generation");
+    }
+
+    #[test]
+    fn only_blackwell_decodes_4_2_2() {
+        let gpu = |cc: &str| Gpu { card: Some(Card { compute: parse_compute(cc), ..parse_smi("x, 1, 1").unwrap() }), ..Gpu::default() };
+        assert!(gpu("12.0\n").decodes_422());
+        assert!(!gpu("8.9\n").decodes_422());
+        assert!(!gpu("[N/A]\n").decodes_422());
     }
 }

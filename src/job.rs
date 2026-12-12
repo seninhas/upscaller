@@ -86,7 +86,7 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
     tracing::info!(input = %plan.input.display(), output = %plan.output.display(), encoder = plan.encoder_name(), "starting");
     let result = match plan.choices.method {
         Method::Fast => {
-            let total = plan.media.video.frames;
+            let total = plan.out_frames();
             ffmpeg(settings.tools.ffmpeg().args(plan.fast_args(&partial)), "Upscaling", total, cancel, report)
         }
         Method::Ai => ai(settings, plan, &partial, cancel, report),

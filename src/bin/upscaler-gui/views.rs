@@ -587,7 +587,16 @@ fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable:
                     ui.label(RichText::new(losses.join(" ")).color(WARN).size(12.5));
                 }
                 if offer.media.video.interlaced || item.choices.deinterlace {
-                    changed |= ui.checkbox(&mut item.choices.deinterlace, "Deinterlace (the source is interlaced)").changed();
+                    changed |= ui
+                        .checkbox(&mut item.choices.deinterlace, "Deinterlace (the source is interlaced)")
+                        .on_hover_text("Makes a frame of each field, so 50i becomes 50p and motion stays as smooth as on a TV.")
+                        .changed();
+                }
+                if offer.smaller_ok && item.choices.codec == Codec::Av1 {
+                    changed |= ui
+                        .checkbox(&mut item.choices.smaller, "Smaller files, much slower encode")
+                        .on_hover_text("About 15–20% smaller at the same quality, but about 3× slower to encode. Uses NVENC's ultra-high-quality AV1 mode on RTX 50 series cards.")
+                        .changed();
                 }
                 theme::section(ui, "Save as");
                 ui.horizontal(|ui| {

@@ -195,6 +195,8 @@ pub struct Choices {
     pub quality: Quality,
     pub container: Container,
     pub deinterlace: bool,
+    /// AV1 only: NVENC's slowest tuning, for smaller files at the same quality.
+    pub smaller: bool,
 }
 
 /// Choices someone made before, carried over to the next file where they fit it: the window
@@ -207,11 +209,12 @@ pub struct Preferred {
     pub codec: Option<Codec>,
     pub quality: Option<Quality>,
     pub container: Option<Container>,
+    pub smaller: Option<bool>,
 }
 
 impl From<&Choices> for Preferred {
     fn from(c: &Choices) -> Self {
-        Self { resolution: Some(c.resolution), codec: Some(c.codec), quality: Some(c.quality), container: Some(c.container) }
+        Self { resolution: Some(c.resolution), codec: Some(c.codec), quality: Some(c.quality), container: Some(c.container), smaller: Some(c.smaller) }
     }
 }
 
@@ -226,6 +229,8 @@ pub struct Offer {
     pub codecs: Vec<Codec>,
     /// NVDEC can read this file (else the CPU decodes and uploads frames to the card).
     pub gpu_decode: bool,
+    /// The "smaller files" AV1 setting works here (see [`nvenc_cq`]).
+    pub smaller_ok: bool,
     pub recommended: Choices,
     /// Things worth telling the user about this file, in plain words.
     pub notes: Vec<String>,
@@ -233,6 +238,17 @@ pub struct Offer {
 
 const NVDEC_CODECS: &[&str] = &["h264", "hevc", "av1", "vp9", "vp8", "mpeg2video", "mpeg4", "vc1"];
 const NVDEC_FORMATS: &[&str] = &["yuv420p", "yuvj420p", "nv12", "yuv420p10le", "p010le"];
+/// 4:2:2 that the RTX 50 series' decoder reads, for H.264 and HEVC only. Measured on an
+/// RTX 5070 Ti: 8- and 10-bit 4:2:2 in both decode on the card. Older cards can't, so this
+/// depends on the card's generation.
+const NVDEC_422_CODECS: &[&str] = &["h264", "hevc"];
+const NVDEC_422_FORMATS: &[&str] = &["yuv422p", "yuvj422p", "yuv422p10le"];
+
+/// Whether NVDEC on `gpu` reads this codec and pixel format.
+fn nvdec_reads(gpu: &Gpu, codec: &str, pix_fmt: &str) -> bool {
+    (NVDEC_CODECS.contains(&codec) && NVDEC_FORMATS.contains(&pix_fmt))
+        || (gpu.decodes_422() && NVDEC_422_CODECS.contains(&codec) && NVDEC_422_FORMATS.contains(&pix_fmt))
+}
 /// Audio an MP4 can hold as is; anything else becomes AAC.
 const MP4_AUDIO: &[&str] = &["aac", "ac3", "eac3", "mp3", "opus", "flac", "alac"];
 
@@ -269,9 +285,7 @@ impl Offer {
             Ok(())
         };
 
-        let gpu_decode = engine == Engine::Nvidia
-            && NVDEC_CODECS.contains(&media.video.codec.as_str())
-            && NVDEC_FORMATS.contains(&media.video.pix_fmt.as_str());
+        let gpu_decode = engine == Engine::Nvidia && nvdec_reads(gpu, &media.video.codec, &media.video.pix_fmt);
 
         let method = if ai.is_ok() && short <= 720 { Method::Ai } else { Method::Fast };
         let max_factor = if method == Method::Ai { 4.0 } else { 3.0 };
@@ -309,7 +323,8 @@ impl Offer {
             ai,
             codecs,
             gpu_decode,
-            recommended: Choices { resolution, method, codec, quality: Quality::High, container: Container::Mkv, deinterlace: media.video.interlaced },
+            smaller_ok: engine == Engine::Nvidia && gpu.av1_uhq,
+            recommended: Choices { resolution, method, codec, quality: Quality::High, container: Container::Mkv, deinterlace: media.video.interlaced, smaller: false },
             notes,
         })
     }
@@ -333,6 +348,7 @@ impl Offer {
         }
         c.quality = preferred.quality.unwrap_or(c.quality);
         c.container = preferred.container.unwrap_or(c.container);
+        c.smaller = self.smaller_ok && preferred.smaller.unwrap_or(false);
         c
     }
 
@@ -482,6 +498,16 @@ fn s(v: &[&str]) -> Vec<String> {
 }
 
 impl Plan {
+    /// The "smaller files" setting is on and applies: AV1 on NVENC.
+    ///
+    /// It switches `av1_nvenc` to `-tune uhq` (lookahead and temporal filtering, new for AV1
+    /// on the RTX 50 series). Measured on an RTX 5070 Ti, 1080p60 game footage to 4K, at the
+    /// same VMAF (4K NEG model): about 15 to 20% smaller files at about a third of the speed
+    /// (AV1 High: 147 → 50 fps). HEVC gained only about 5% at half the speed, so it isn't offered.
+    pub fn smaller(&self) -> bool {
+        self.choices.smaller && self.choices.codec == Codec::Av1 && self.engine == Engine::Nvidia
+    }
+
     pub fn encoder_name(&self) -> &'static str {
         match self.engine {
             Engine::Nvidia => self.choices.codec.nvenc(),
@@ -500,8 +526,14 @@ impl Plan {
                     Quality::High => ("p6", &["-multipass", "qres", "-rc-lookahead", "32", "-spatial-aq", "1", "-temporal-aq", "1"]),
                     Quality::Maximum => ("p7", &["-multipass", "fullres", "-rc-lookahead", "48", "-spatial-aq", "1", "-temporal-aq", "1"]),
                 };
-                let cq = nvenc_cq(self.choices.codec, q).to_string();
-                a.extend(s(&["-preset", preset, "-tune", "hq", "-rc", "vbr", "-cq", &cq, "-b:v", "0"]));
+                let (tune, cq) = if self.smaller() {
+                    // One CQ step lower keeps the quality of the normal setting.
+                    ("uhq", nvenc_cq(self.choices.codec, q) - 1)
+                } else {
+                    ("hq", nvenc_cq(self.choices.codec, q))
+                };
+                let cq = cq.to_string();
+                a.extend(s(&["-preset", preset, "-tune", tune, "-rc", "vbr", "-cq", &cq, "-b:v", "0"]));
                 a.extend(s(extra));
                 if self.choices.codec == Codec::Hevc {
                     // Without a maxrate, hevc_nvenc holds the bitrate to the Main-tier limit of the
@@ -567,13 +599,13 @@ impl Plan {
                     f.push("hwupload".into());
                 }
                 if deint {
-                    f.push("bwdif_cuda=mode=send_frame".into());
+                    f.push("bwdif_cuda=mode=send_field".into());
                 }
                 f.push(format!("scale_cuda=w={w}:h={h}:interp_algo=lanczos:format={fmt}"));
             }
             Engine::Cpu => {
                 if deint {
-                    f.push("bwdif=mode=send_frame".into());
+                    f.push("bwdif=mode=send_field".into());
                 }
                 let matrix = if from_png { ":out_color_matrix=bt709:out_range=limited" } else { "" };
                 f.push(format!("scale={w}:{h}:flags=lanczos{matrix}"));
@@ -671,15 +703,37 @@ impl Plan {
         u64::from(self.media.video.width) * u64::from(self.media.video.height) * u64::from(self.esrgan_factor).pow(2)
     }
 
-    /// The frame rate the AI method works at: the source's average.
+    /// The output's frame rate, as FFmpeg writes it: the source's, or twice that when
+    /// deinterlacing, which makes a frame of each field (50i becomes 50p, not 25p), so motion
+    /// stays as smooth as on a TV.
+    pub fn out_frame_rate(&self) -> String {
+        let r = &self.media.video.frame_rate;
+        if !self.choices.deinterlace {
+            return r.clone();
+        }
+        match r.split_once('/') {
+            Some((n, d)) => match n.trim().parse::<u64>() {
+                Ok(n) => format!("{}/{}", n * 2, d.trim()),
+                Err(_) => format!("{:.6}", crate::units::rate(r) * 2.0),
+            },
+            None => format!("{:.6}", crate::units::rate(r) * 2.0),
+        }
+    }
+
+    /// Frames in the output, when the source says how many it has.
+    pub fn out_frames(&self) -> Option<u64> {
+        self.media.video.frames.map(|f| if self.choices.deinterlace { f * 2 } else { f })
+    }
+
+    /// The frame rate the AI method works at: the output's.
     fn ai_rate(&self) -> f64 {
-        let r = crate::units::rate(&self.media.video.frame_rate);
+        let r = crate::units::rate(&self.out_frame_rate());
         if r > 0.0 { r } else { 30.0 }
     }
 
     /// Frame slots in the video at the AI method's constant rate, by its length.
     pub fn ai_frame_slots(&self) -> u64 {
-        let seconds = self.media.duration.or_else(|| self.media.video.frames.map(|f| f as f64 / self.ai_rate())).unwrap_or(0.0);
+        let seconds = self.media.duration.or_else(|| self.out_frames().map(|f| f as f64 / self.ai_rate())).unwrap_or(0.0);
         (seconds * self.ai_rate()).ceil() as u64 + 1
     }
 
@@ -704,13 +758,13 @@ impl Plan {
         a.extend(s(&["-copyts", "-i"]));
         a.push(self.input.display().to_string());
         a.extend(s(&["-map", "0:v:0", "-vf"]));
-        let deint = if self.choices.deinterlace { "bwdif=mode=send_frame," } else { "" };
+        let deint = if self.choices.deinterlace { "bwdif=mode=send_field," } else { "" };
         let (from, to) = ((origin + first as f64 - 0.5) / rate, (origin + (first + count) as f64 - 0.5) / rate);
         // Only the first chunk pads from the start of the file; later ones start mid-stream.
         let start = if first == 0 { format!(":start_time={:.6}", self.media.start_time) } else { String::new() };
         a.push(format!(
             "{deint}fps={}{start},select='gte(t,{from:.6})*lt(t,{to:.6})',scale=in_color_matrix={}:out_range=full,format=rgb24",
-            self.media.video.frame_rate,
+            self.out_frame_rate(),
             self.source_matrix()
         ));
         a.extend(s(&["-fps_mode", "passthrough", "-frames:v", &count.to_string()]));
@@ -747,7 +801,7 @@ impl Plan {
         if self.engine == Engine::Nvidia {
             a.extend(s(&["-init_hw_device", "cuda=gpu", "-filter_hw_device", "gpu"]));
         }
-        a.extend(s(&["-framerate", &self.media.video.frame_rate, "-i"]));
+        a.extend(s(&["-framerate", &self.out_frame_rate(), "-i"]));
         a.push(dir.join("%08d.png").display().to_string());
         a.extend(s(&["-map", "0:v:0", "-vf"]));
         a.push(self.filter(true));
@@ -925,8 +979,65 @@ mod tests {
         let o = Offer::new(&m, &rtx(), false).unwrap();
         assert!(!o.gpu_decode);
         let plan = o.plan(&o.recommended, PathBuf::from("o.mkv"), "").unwrap();
-        assert_eq!(plan.filter(false), "format=p010le,hwupload,bwdif_cuda=mode=send_frame,scale_cuda=w=3840:h=2160:interp_algo=lanczos:format=p010le");
+        assert_eq!(plan.filter(false), "format=p010le,hwupload,bwdif_cuda=mode=send_field,scale_cuda=w=3840:h=2160:interp_algo=lanczos:format=p010le");
         assert!(plan.fast_args(Path::new("o.mkv")).join(" ").contains("-init_hw_device cuda=gpu -filter_hw_device gpu -i"));
+    }
+
+    #[test]
+    fn rtx_50_cards_decode_4_2_2_h264_and_hevc() {
+        let mut m = media(1920, 1080);
+        m.video.pix_fmt = "yuv422p10le".into();
+        let blackwell = Gpu { card: Some(crate::gpu::Card { name: "RTX 5070 Ti".into(), memory_mb: None, driver: None, compute: Some(12.0) }), ..rtx() };
+        assert!(Offer::new(&m, &blackwell, false).unwrap().gpu_decode);
+        assert!(!Offer::new(&m, &rtx(), false).unwrap().gpu_decode, "older or unknown cards decode 4:2:2 on the CPU");
+        m.video.codec = "av1".into();
+        assert!(!Offer::new(&m, &blackwell, false).unwrap().gpu_decode, "only H.264 and HEVC");
+    }
+
+    #[test]
+    fn deinterlacing_makes_a_frame_of_each_field() {
+        let mut m = media(1920, 1080);
+        m.video.interlaced = true;
+        m.video.frame_rate = "25/1".into();
+        m.video.frames = Some(250);
+        let o = Offer::new(&m, &rtx(), false).unwrap();
+        assert!(o.recommended.deinterlace);
+        let plan = o.plan(&o.recommended, PathBuf::from("o.mkv"), "").unwrap();
+        assert!(plan.filter(false).contains("bwdif_cuda=mode=send_field"));
+        assert_eq!(plan.out_frame_rate(), "50/1");
+        assert_eq!(plan.out_frames(), Some(500));
+        let mut c = o.recommended;
+        c.deinterlace = false;
+        let plan = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap();
+        assert_eq!((plan.out_frame_rate().as_str(), plan.out_frames()), ("25/1", Some(250)));
+    }
+
+    #[test]
+    fn deinterlaced_ai_frames_are_extracted_and_encoded_at_the_field_rate() {
+        let mut m = media(720, 576);
+        m.video.interlaced = true;
+        m.video.frame_rate = "30000/1001".into();
+        let o = Offer::new(&m, &rtx(), true).unwrap();
+        let plan = o.plan(&o.recommended, PathBuf::from("o.mkv"), "realesr-animevideov3").unwrap();
+        let x = plan.extract_chunk_args(Path::new("f"), 0, 10).join(" ");
+        assert!(x.contains("bwdif=mode=send_field,fps=60000/1001:"), "{x}");
+        assert!(plan.segment_args(Path::new("u"), Path::new("s.mkv")).join(" ").contains("-framerate 60000/1001"));
+    }
+
+    #[test]
+    fn smaller_files_switch_av1_to_uhq_one_step_lower() {
+        let o = Offer::new(&media(1920, 1080), &Gpu { av1_uhq: true, ..rtx() }, false).unwrap();
+        assert!(o.smaller_ok);
+        let mut c = o.recommended;
+        c.smaller = true;
+        let a = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap().encoder_args().join(" ");
+        assert!(a.contains("-tune uhq -rc vbr -cq 27"), "{a}");
+        c.codec = Codec::Hevc;
+        let a = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap().encoder_args().join(" ");
+        assert!(a.contains("-tune hq") && a.contains("-cq 23"), "HEVC ignores it: {a}");
+        // Cards without uhq never get it, even when it was remembered.
+        let o = Offer::new(&media(1920, 1080), &rtx(), false).unwrap();
+        assert!(!o.choices_for(&Preferred { smaller: Some(true), ..Preferred::default() }).smaller);
     }
 
     #[test]
@@ -1013,7 +1124,7 @@ mod tests {
     #[test]
     fn preferred_choices_apply_where_the_file_allows_them() {
         let o = Offer::new(&media(1920, 1080), &rtx(), false).unwrap();
-        let p = Preferred { resolution: Some(1440), codec: Some(Codec::H264), quality: Some(Quality::Maximum), container: Some(Container::Mp4) };
+        let p = Preferred { resolution: Some(1440), codec: Some(Codec::H264), quality: Some(Quality::Maximum), container: Some(Container::Mp4), smaller: None };
         let c = o.choices_for(&p);
         assert_eq!((c.resolution, c.codec, c.quality, c.container), (1440, Codec::H264, Quality::Maximum, Container::Mp4));
         // 720p isn't offered for a 1080p source, so the recommendation stays.
