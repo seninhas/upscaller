@@ -22,6 +22,9 @@ pub struct Media {
     /// ffprobe's long container name, e.g. "Matroska / WebM".
     pub container: String,
     pub duration: Option<f64>,
+    /// Where the file's timeline starts, in seconds: usually 0, but MPEG-TS and some
+    /// recordings start later, and a stream can start after the file does.
+    pub start_time: f64,
     pub bit_rate: Option<u64>,
     pub video: Video,
     pub audio: Vec<Audio>,
@@ -126,6 +129,7 @@ struct Disposition {
 struct Format {
     format_long_name: Option<String>,
     duration: Option<String>,
+    start_time: Option<String>,
     bit_rate: Option<String>,
     size: Option<String>,
 }
@@ -188,6 +192,7 @@ impl Media {
             file_size: format.size.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
             container: format.format_long_name.unwrap_or_default(),
             duration,
+            start_time: format.start_time.as_deref().and_then(|t| t.parse::<f64>().ok()).filter(|t| t.is_finite()).unwrap_or(0.0),
             bit_rate: format.bit_rate.as_deref().and_then(|b| b.parse().ok()),
             video: Video {
                 width: v.width.unwrap_or(0),

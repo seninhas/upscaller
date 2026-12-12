@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use upscaler::config::Config;
 use upscaler::job::{self, Cancel, Settings};
 use upscaler::media::Media;
-use upscaler::options::{self, Codec, Container, Method, Offer, Quality, UPSCALED_MARK};
+use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, UPSCALED_MARK};
 use upscaler::tools::Tools;
 use upscaler::{gpu, units, watch};
 
@@ -215,18 +215,11 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
             let result = (|| -> Result<()> {
                 let media = Media::probe(&tools, &file)?;
                 let offer = Offer::new(&media, &g, tools.realesrgan.is_some())?;
-                let mut c = offer.recommended;
-                c.method = w.method;
-                c.container = w.container;
-                c.quality = w.quality;
                 // The configured size and codec when this file allows them, else the recommendation.
-                if offer.resolution(w.resolution).is_some() {
-                    c.resolution = w.resolution;
-                }
+                let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container) };
+                let mut c = offer.choices_for(&preferred);
+                c.method = w.method;
                 let res = offer.resolution(c.resolution).context("no size on offer")?.clone();
-                if offer.codecs_for(&res).contains(&w.codec) {
-                    c.codec = w.codec;
-                }
                 let name = options::default_output(&file, res.width, res.height, c.container);
                 let target = output.join(name.file_name().context("output name")?);
                 upscale(config, &tools, &offer.plan(&c, target, &config.realesrgan_model)?)

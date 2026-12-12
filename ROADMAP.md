@@ -20,6 +20,8 @@ Ground rules for every item:
 
 Issue: #1
 
+**Status: done.** Fixes in #10; measured speeds and sizes are in the README.
+
 **Why.** None of the GPU paths have run yet. CI has no NVIDIA card, so it builds the app and
 tests the logic but never touches NVDEC, CUDA or NVENC. Everything below builds on these paths,
 so they must be proven first.
@@ -56,6 +58,8 @@ speeds and sizes go into the README.
 
 Issue: #2
 
+**Status: done.** `src/preview.rs` and `src/bin/upscaler-gui/compare.rs`. The frame is taken a third of the way in by default (movable with a slider); the Fast preview is a CPU Lanczos frame, since the card's Lanczos gives the same picture. The viewer has a draggable divider, scroll zoom around the pointer, drag to pan, and double-click for 1:1.
+
 **Why.** It's the most useful thing the app could show before a long job: whether Fast is
 enough, whether AI is worth hours, and which quality level is needed. It also makes the app
 easier to understand at a glance.
@@ -88,6 +92,8 @@ options change, shows the AI result when that method is chosen, and never blocks
 ## 2. Real-ESRGAN in chunks (bounded disk, resumable)
 
 Issue: #3
+
+**Status: done.** Chunks are sized by memory, not a fixed count: about 4 GB of PNGs (321 frames at 4K). Chunks are cut on a constant-rate frame grid (`fps` + `select` in `Plan::extract_chunk_args`), so variable frame rate files work and the output matches the one-pass method frame for frame. The next and previous chunks are extracted and encoded while Real-ESRGAN works, which made it about 9% faster.
 
 **Why.** `job::ai` writes every source frame and every upscaled frame as PNG before encoding.
 That's hundreds of GB for a film (the estimate is in `Offer::ai_scratch_bytes`), and a crash
@@ -160,6 +166,8 @@ README.
 
 Issue: #5
 
+**Status: done.** `src/estimate.rs`, from the README's measured table, shown beside the options and as totals under the queue.
+
 **Why.** "Will this take 10 minutes or 3 hours, and 2 GB or 40 GB?" is the question the
 options screen doesn't answer yet.
 
@@ -182,6 +190,8 @@ results.
 ## 5. Remember choices, and a queue in the window
 
 Issue: #6
+
+**Status: done.** Remembered choices in `%APPDATA%\Video Upscaler\settings.toml` (`src/bin/upscaler-gui/prefs.rs`); the queue, folders and "Use these settings for every video" in the window. The window title shows progress and the taskbar button flashes when the queue ends; a taskbar progress bar would need COM calls, so `unsafe`.
 
 **Why.** You usually upscale several files the same way, and the app forgets everything
 between launches.
@@ -251,6 +261,8 @@ probably not this metadata.
 ## 8. Tune the quality presets with measurements
 
 Issue: #9
+
+**Status: done.** CQ per format and preset (`nvenc_cq` in `src/options.rs`) from a 108-encode VMAF sweep; the method and results are in the README.
 
 **Why.** Balanced/High/Maximum use one CQ scale for all three NVENC codecs (marked `shortcut:`
 in `Plan::encoder_args`). AV1 at CQ 21 and H.264 at CQ 21 don't look the same, so the

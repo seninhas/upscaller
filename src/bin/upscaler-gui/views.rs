@@ -1,0 +1,722 @@
+//! What the window shows: the top bar, the queue, the chosen video (options, preview,
+//! progress or result) and the bottom bar with the queue's totals and Start.
+//!
+//! Views only draw and collect [`Action`]s; `App::handle` acts on them after the frame.
+
+use std::time::Duration;
+
+use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
+
+use upscaler::config::Config;
+use upscaler::media::Dynamic;
+use upscaler::options::{Codec, Container, Engine, Method, Quality};
+use upscaler::units;
+
+use crate::theme::{self, ACCENT, BAD, BORDER, GOOD, RAISED, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
+use crate::{Action, App, Item, Status, compare};
+
+// ---------------------------------------------------------------------------------------
+// Top bar
+
+pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    let frame = egui::Frame::new().fill(theme::BG).inner_margin(Margin::symmetric(18, 12)).stroke(Stroke::new(1.0, BORDER));
+    egui::Panel::top("top").frame(frame).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 7, ACCENT);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "⬆", egui::FontId::proportional(15.0), Color32::WHITE);
+            ui.label(theme::strong("Video Upscaler", 17.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &app.setup {
+                None => {
+                    ui.label(theme::weak("Checking the graphics card…"));
+                    ui.spinner();
+                }
+                Some(Err(_)) => {
+                    theme::pill(ui, "Setup needed", BAD);
+                }
+                Some(Ok((tools, g))) => {
+                    let (text, color) = if tools.realesrgan.is_some() { ("AI ready", GOOD) } else { ("AI not installed", WEAK) };
+                    theme::pill(ui, text, color).on_hover_text(match &tools.realesrgan {
+                        Some(p) => format!("Real-ESRGAN: {}", p.display()),
+                        None => "Put realesrgan-ncnn-vulkan.exe and its models folder next to this app for the AI method.".into(),
+                    });
+                    if g.has_nvenc() {
+                        let ready = g.nvenc.iter().map(|c| c.label()).collect::<Vec<_>>().join(", ");
+                        theme::pill(ui, format!("●  {}", g.summary()), GOOD).on_hover_text(format!("GPU encoding ready for {ready}"));
+                    } else {
+                        theme::pill(ui, format!("{} · GPU encoder unavailable", g.summary()), WARN).on_hover_text(g.nvenc_error.clone().unwrap_or_default());
+                        if ui.small_button("Check again").clicked() {
+                            actions.push(Action::RetrySetup);
+                        }
+                    }
+                }
+            });
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Queue
+
+fn status_line(item: &Item) -> (String, Color32) {
+    match &item.status {
+        Status::Analysing => ("Reading…".into(), WEAK),
+        Status::Unusable(_) => ("Can't be upscaled".into(), BAD),
+        Status::Ready => (summary(item), WEAK),
+        Status::Queued => (format!("Queued · {}", summary(item)), theme::ACCENT_HI),
+        Status::Working(w) => {
+            let pct = w.progress.fraction.map(|f| format!("{:.0}%", f * 100.0)).unwrap_or_else(|| "Starting".into());
+            let eta = w.progress.eta.map(|e| format!(" · {} left", units::duration(e.as_secs_f64()))).unwrap_or_default();
+            (if w.cancelling { "Stopping…".into() } else { format!("{pct}{eta}") }, theme::ACCENT_HI)
+        }
+        Status::Done(d) => (format!("Done · {} · {}", units::bytes(d.bytes), units::duration(d.took.as_secs_f64())), GOOD),
+        Status::Failed(_) => ("Failed".into(), BAD),
+    }
+}
+
+fn summary(item: &Item) -> String {
+    let Some(offer) = &item.offer else { return String::new() };
+    let to = offer.resolution(item.choices.resolution).map(|r| short_name(r.short)).unwrap_or_default();
+    let method = if item.choices.method == Method::Ai { "AI" } else { "Fast" };
+    format!("{} → {to} · {method} · {} {}", short_name(offer.media.short_side()), codec_short(item.choices.codec), item.choices.quality.label())
+}
+
+fn short_name(short: u32) -> String {
+    if short == 2160 { "4K".into() } else { format!("{short}p") }
+}
+
+fn codec_short(c: Codec) -> &'static str {
+    match c {
+        Codec::Av1 => "AV1",
+        Codec::Hevc => "HEVC",
+        Codec::H264 => "H.264",
+    }
+}
+
+fn thumbnail(ui: &mut egui::Ui, item: &Item, size: Vec2) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(rect, 6, RAISED);
+    if let Some(t) = &item.thumb {
+        let tex = t.size_vec2();
+        let k = (size.x / tex.x).min(size.y / tex.y);
+        let inner = egui::Rect::from_center_size(rect.center(), tex * k);
+        ui.painter().image(t.id(), inner, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
+    } else if matches!(item.status, Status::Analysing) {
+        ui.put(rect, egui::Spinner::new());
+    }
+    r
+}
+
+pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, BORDER));
+    egui::Panel::left("queue").frame(frame).resizable(false).exact_size(318.0).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(theme::strong("Queue", 16.0));
+            theme::pill(ui, app.items.len().to_string(), WEAK);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new("+  Add videos").corner_radius(8)).clicked() {
+                    actions.push(Action::Pick);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for item in &app.items {
+                let selected = app.selected == Some(item.id);
+                let fill = if selected { RAISED } else { Color32::TRANSPARENT };
+                let stroke = if selected { Stroke::new(1.0, ACCENT) } else { Stroke::NONE };
+                let inner = egui::Frame::new().fill(fill).stroke(stroke).corner_radius(10).inner_margin(Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        thumbnail(ui, item, Vec2::new(88.0, 50.0));
+                        ui.vertical(|ui| {
+                            ui.set_width(ui.available_width() - 22.0);
+                            ui.add(egui::Label::new(theme::strong(item.name(), 13.5)).truncate());
+                            let (line, color) = status_line(item);
+                            ui.add(egui::Label::new(RichText::new(line).color(color).size(12.0)).truncate());
+                            if let Status::Working(w) = &item.status {
+                                theme::progress(ui, w.progress.fraction, 5.0);
+                            }
+                        });
+                    });
+                });
+                let r = inner.response.interact(egui::Sense::click());
+                if r.hovered() && !selected {
+                    ui.painter().rect_filled(r.rect, 10, Color32::from_white_alpha(6));
+                }
+                // A small remove button in the corner, on hover.
+                let close = egui::Rect::from_center_size(r.rect.right_top() + Vec2::new(-14.0, 14.0), Vec2::splat(18.0));
+                let mut removed = false;
+                if r.hovered() || ui.rect_contains_pointer(close) {
+                    let c = ui.interact(close, ui.scope_id().with(("remove", item.id)), egui::Sense::click());
+                    let col = if c.hovered() { BAD } else { WEAK };
+                    ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(12.0), col);
+                    let tip = if matches!(item.status, Status::Working(_)) { "Cancel and keep in the queue" } else { "Remove from the queue" };
+                    if c.on_hover_text(tip).clicked() {
+                        actions.push(Action::Remove(item.id));
+                        removed = true;
+                    }
+                }
+                if r.clicked() && !removed {
+                    actions.push(Action::Select(item.id));
+                }
+                ui.add_space(2.0);
+            }
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Bottom bar
+
+pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    if app.items.is_empty() {
+        return;
+    }
+    let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(18, 12)).stroke(Stroke::new(1.0, BORDER));
+    egui::Panel::bottom("bottom").frame(frame).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let ready: Vec<&Item> = app.items.iter().filter(|i| matches!(i.status, Status::Ready) && i.blocker(&app.config).is_none()).collect();
+            let queued: Vec<&Item> = app.items.iter().filter(|i| matches!(i.status, Status::Queued)).collect();
+            let done = app.items.iter().filter(|i| matches!(i.status, Status::Done(_))).count();
+            let ahead: Vec<&Item> = if app.running { queued.clone() } else { ready.clone() };
+            let time: Duration = ahead.iter().filter_map(|i| i.estimate.map(|e| e.time)).sum();
+            let bytes: u64 = ahead.iter().filter_map(|i| i.estimate.map(|e| e.bytes)).sum();
+
+            ui.vertical(|ui| {
+                if let Some(Item { status: Status::Working(w), .. }) = app.working() {
+                    let name = app.working().map(Item::name).unwrap_or_default();
+                    ui.label(theme::strong(format!("Upscaling {name}"), 14.0));
+                    let left = w.progress.eta.map(|e| format!(" · {} left", units::duration(e.as_secs_f64()))).unwrap_or_default();
+                    let more = if queued.is_empty() { String::new() } else { format!(" · {} more queued", queued.len()) };
+                    ui.label(theme::weak(format!("{}{left}{more}", w.progress.stage)));
+                } else if ahead.is_empty() {
+                    let text = if done > 0 { format!("{done} finished") } else { "Nothing ready to start yet".into() };
+                    ui.label(theme::strong(text, 14.0));
+                    ui.label(theme::weak("Add videos with the button on the left, or drop them anywhere."));
+                } else {
+                    ui.label(theme::strong(format!("{} video{} ready", ahead.len(), if ahead.len() == 1 { "" } else { "s" }), 14.0));
+                    ui.label(theme::weak(format!("About {} · about {} in all", units::duration(time.as_secs_f64()), units::bytes(bytes))));
+                }
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let setup_ok = matches!(app.setup, Some(Ok(_)));
+                if app.running {
+                    if theme::secondary(ui, "Stop all").on_hover_text("Cancel the current video and unqueue the rest").clicked() {
+                        actions.push(Action::StopAll);
+                    }
+                    if theme::secondary(ui, "Cancel current").clicked() {
+                        actions.push(Action::CancelCurrent);
+                    }
+                    if !ready.is_empty() && theme::primary(ui, &format!("Queue {} more", ready.len()), true).clicked() {
+                        actions.push(Action::Start);
+                    }
+                } else {
+                    let label = if ready.len() > 1 { format!("Start all ({})", ready.len()) } else { "Start upscaling".into() };
+                    if theme::primary(ui, &label, setup_ok && !ready.is_empty()).clicked() {
+                        actions.push(Action::Start);
+                    }
+                }
+                if done > 0 && theme::secondary(ui, "Clear finished").clicked() {
+                    actions.push(Action::ClearFinished);
+                }
+            });
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Middle
+
+pub fn central(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
+    let frame = egui::Frame::new().fill(theme::BG).inner_margin(Margin::symmetric(24, 18));
+    egui::CentralPanel::default_margins().frame(frame).show(ui, |ui| {
+        if let Some(Err(message)) = &app.setup {
+            setup_needed(ui, message, actions);
+            return;
+        }
+        let selected = app.selected.and_then(|id| app.items.iter().position(|i| i.id == id));
+        let Some(index) = selected else {
+            welcome(ui, app, actions);
+            return;
+        };
+        let item_count = app.items.iter().filter(|i| i.editable()).count();
+        let config = app.config.clone();
+        let item = &mut app.items[index];
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            detail(ui, item, &config, item_count, actions);
+        });
+    });
+}
+
+fn setup_needed(ui: &mut egui::Ui, message: &str, actions: &mut Vec<Action>) {
+    ui.add_space(40.0);
+    theme::card(ui, |ui| {
+        ui.label(theme::strong("FFmpeg is needed", 20.0));
+        ui.add_space(4.0);
+        ui.label(theme::weak(message));
+        ui.add_space(8.0);
+        ui.hyperlink_to("Download FFmpeg (choose a \"full\" build)", upscaler::tools::FFMPEG_DOWNLOAD);
+        ui.label(theme::weak("Put ffmpeg.exe and ffprobe.exe next to this app, then check again."));
+        ui.add_space(8.0);
+        if theme::primary(ui, "Check again", true).clicked() {
+            actions.push(Action::RetrySetup);
+        }
+    });
+}
+
+fn welcome(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    let avail = ui.available_size();
+    ui.add_space((avail.y * 0.12).max(20.0));
+    ui.vertical_centered(|ui| {
+        ui.set_max_width(640.0);
+        let stroke = if hovering { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.5, BORDER) };
+        egui::Frame::new().fill(SURFACE).stroke(stroke).corner_radius(18).inner_margin(Margin::symmetric(40, 44)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("⬆").size(40.0).color(ACCENT));
+                ui.add_space(6.0);
+                ui.label(theme::strong(if hovering { "Drop to add them" } else { "Drop videos here" }, 26.0));
+                ui.add_space(2.0);
+                ui.label(theme::weak("Files or whole folders. Each one gets options that suit it."));
+                ui.add_space(18.0);
+                if theme::primary(ui, "Add videos…", true).clicked() {
+                    actions.push(Action::Pick);
+                }
+            });
+        });
+        ui.add_space(18.0);
+        ui.columns(3, |cols| {
+            let facts = [
+                ("Fast", "Lanczos scaling and NVENC encoding, all on the graphics card. Several times real time."),
+                ("AI detail", "Real-ESRGAN redraws detail in soft or low-resolution video. Slower, best below 1080p."),
+                ("Queue", "Add several videos and walk away. Your last choices carry over to the next one."),
+            ];
+            for (col, (title, text)) in cols.iter_mut().zip(facts) {
+                theme::card(col, |ui| {
+                    ui.label(theme::strong(title, 14.0));
+                    ui.label(RichText::new(text).color(WEAK).size(12.5));
+                });
+            }
+        });
+        if let Some(Ok((tools, _))) = &app.setup
+            && tools.realesrgan.is_none()
+        {
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::weak("For the AI method, put realesrgan-ncnn-vulkan.exe and its models folder next to this app."));
+                ui.hyperlink_to("Get Real-ESRGAN", upscaler::tools::REALESRGAN_DOWNLOAD);
+            });
+        }
+    });
+}
+
+/// Tells the GUI where the user is dropping files.
+pub fn drop_overlay(ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    if ctx.input(|i| i.raw.hovered_files.is_empty()) {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-overlay")));
+    let rect = ctx.content_rect();
+    painter.rect_filled(rect, 0, Color32::from_rgba_unmultiplied(14, 16, 21, 200));
+    painter.rect_stroke(rect.shrink(12.0), 16, Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Drop to add to the queue", egui::FontId::new(26.0, egui::FontFamily::Name(theme::SEMIBOLD.into())), TEXT);
+}
+
+fn header(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
+    ui.horizontal(|ui| {
+        thumbnail(ui, item, Vec2::new(144.0, 81.0));
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.add(egui::Label::new(theme::strong(item.name(), 21.0)).truncate());
+            ui.add(egui::Label::new(theme::weak(item.path.parent().map(|p| p.display().to_string()).unwrap_or_default())).truncate());
+            if let Some(offer) = &item.offer {
+                let m = &offer.media;
+                let v = &m.video;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    theme::pill(ui, format!("{} × {}{}", v.width, v.height, if v.interlaced { " interlaced" } else { "" }), TEXT);
+                    theme::pill(ui, format!("{} fps", units::fps(v.fps)), TEXT);
+                    if let Some(d) = m.duration {
+                        theme::pill(ui, units::duration(d), TEXT);
+                    }
+                    theme::pill(ui, format!("{} {}-bit", v.codec.to_uppercase(), v.bit_depth), TEXT).on_hover_text(format!("{} {}", v.codec_long, v.profile));
+                    match m.dynamic() {
+                        Dynamic::Sdr => {}
+                        Dynamic::Hdr10 => {
+                            theme::pill(ui, "HDR10", WARN);
+                        }
+                        Dynamic::Hlg => {
+                            theme::pill(ui, "HLG", WARN);
+                        }
+                    }
+                    theme::pill(ui, units::bytes(m.file_size), TEXT);
+                    if !m.audio.is_empty() {
+                        let tip = m.audio.iter().map(|a| format!("{} {}{}", a.codec.to_uppercase(), units::channels(a.channels), a.language.as_ref().map(|l| format!(" ({l})")).unwrap_or_default())).collect::<Vec<_>>().join("\n");
+                        theme::pill(ui, format!("{} audio", m.audio.len()), TEXT).on_hover_text(tip);
+                    }
+                    if !m.subtitles.is_empty() {
+                        theme::pill(ui, format!("{} subtitles", m.subtitles.len()), TEXT);
+                    }
+                });
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            if !matches!(item.status, Status::Working(_)) && ui.add(egui::Button::new("Remove").corner_radius(8)).clicked() {
+                actions.push(Action::Remove(item.id));
+            }
+        });
+    });
+}
+
+fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable_items: usize, actions: &mut Vec<Action>) {
+    header(ui, item, actions);
+    ui.add_space(14.0);
+    match &item.status {
+        Status::Analysing => {
+            theme::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading the video…");
+                });
+            });
+            return;
+        }
+        Status::Unusable(message) => {
+            theme::card(ui, |ui| {
+                ui.label(theme::strong("This video can't be upscaled", 16.0).color(BAD));
+                ui.label(theme::weak(message));
+            });
+            return;
+        }
+        Status::Working(_) => working_card(ui, item, actions),
+        Status::Done(_) => done_card(ui, item),
+        Status::Failed(message) => {
+            let message = message.clone();
+            theme::card(ui, |ui| {
+                ui.label(theme::strong("Something went wrong", 16.0).color(BAD));
+                let mut text = message;
+                ui.add(egui::TextEdit::multiline(&mut text).desired_rows(3).desired_width(f32::INFINITY));
+                if theme::primary(ui, "Try again", true).clicked() {
+                    actions.push(Action::Retry(item.id));
+                }
+            });
+            ui.add_space(12.0);
+        }
+        Status::Ready | Status::Queued => {}
+    }
+
+    let wide = ui.available_width() > 860.0;
+    let editable = item.editable();
+    if wide {
+        ui.columns(2, |cols| {
+            cols[0].set_max_width(cols[0].available_width());
+            options_column(&mut cols[0], item, config, editable, editable_items, actions);
+            preview_card(&mut cols[1], item, actions);
+        });
+    } else {
+        options_column(ui, item, config, editable, editable_items, actions);
+        ui.add_space(12.0);
+        preview_card(ui, item, actions);
+    }
+}
+
+fn working_card(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
+    let Status::Working(w) = &item.status else { return };
+    theme::card(ui, |ui| {
+        let p = &w.progress;
+        ui.horizontal(|ui| {
+            let stage = if w.cancelling {
+                "Stopping…"
+            } else if p.stage.is_empty() {
+                "Starting…"
+            } else {
+                &p.stage
+            };
+            ui.label(theme::strong(stage, 16.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!w.cancelling, egui::Button::new("Cancel").corner_radius(8)).clicked() {
+                    actions.push(Action::CancelCurrent);
+                }
+                if let Some(f) = p.fraction {
+                    ui.label(theme::strong(format!("{:.0}%", f * 100.0), 20.0).color(theme::ACCENT_HI));
+                }
+            });
+        });
+        ui.add_space(4.0);
+        theme::progress(ui, p.fraction, 10.0);
+        ui.add_space(6.0);
+        let mut facts = vec![format!("{} elapsed", units::duration(w.started.elapsed().as_secs_f64()))];
+        if let Some(eta) = p.eta {
+            facts.push(format!("about {} left", units::duration(eta.as_secs_f64())));
+        }
+        if let Some(fps) = p.fps {
+            facts.push(format!("{fps:.0} frames/s"));
+        }
+        if let Some(speed) = p.speed {
+            facts.push(format!("{speed:.1}× real time"));
+        }
+        ui.label(theme::weak(facts.join("   ·   ")));
+    });
+    ui.add_space(12.0);
+}
+
+fn done_card(ui: &mut egui::Ui, item: &Item) {
+    let Status::Done(d) = &item.status else { return };
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(theme::strong("✔  Finished", 17.0).color(GOOD));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::secondary(ui, "Show in folder").clicked() {
+                    crate::reveal(&d.output);
+                }
+                if theme::primary(ui, "▶  Play", true).clicked() {
+                    crate::play(&d.output);
+                }
+            });
+        });
+        ui.add(egui::Label::new(theme::weak(d.output.display().to_string())).truncate());
+        let secs = d.took.as_secs_f64().max(0.001);
+        let mut facts = vec![units::bytes(d.bytes), format!("took {}", units::duration(secs))];
+        if let Some(offer) = &item.offer {
+            if let Some(frames) = offer.media.video.frames {
+                facts.push(format!("{:.0} frames/s", frames as f64 / secs));
+            }
+            if let Some(len) = offer.media.duration {
+                facts.push(format!("{:.1}× real time", len / secs));
+            }
+        }
+        ui.label(RichText::new(facts.join("   ·   ")).color(TEXT));
+    });
+    ui.add_space(12.0);
+}
+
+fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable: bool, editable_items: usize, actions: &mut Vec<Action>) {
+    let Some(offer) = item.offer.clone() else { return };
+    let rec = offer.recommended;
+    let mut changed = false;
+    ui.add_enabled_ui(editable, |ui| {
+        theme::card(ui, |ui| {
+            theme::section(ui, "Upscale to");
+            let segments: Vec<theme::Segment<u32>> = offer
+                .resolutions
+                .iter()
+                .map(|r| theme::Segment {
+                    value: r.short,
+                    label: short_name(r.short),
+                    enabled: Ok(()),
+                    hover: format!("{} · {:.1}× the original", r.label(), f64::from(r.short) / f64::from(offer.media.short_side())),
+                    recommended: r.short == rec.resolution,
+                })
+                .collect();
+            changed |= theme::segmented(ui, &mut item.choices.resolution, &segments);
+            if let Some(r) = offer.resolution(item.choices.resolution) {
+                ui.label(theme::weak(format!("{} × {} · {:.1}× the original", r.width, r.height, f64::from(r.short) / f64::from(offer.media.short_side()))));
+            }
+
+            theme::section(ui, "Method");
+            ui.columns(2, |cols| {
+                let fast_blurb = match offer.engine {
+                    Engine::Nvidia => "Sharp Lanczos scaling on the graphics card. Several times real time.",
+                    Engine::Cpu => "Sharp Lanczos scaling, on the CPU because the GPU encoder is unavailable.",
+                };
+                let badge = (rec.method == Method::Fast).then_some(("Recommended", GOOD));
+                let w = cols[0].available_width();
+                if theme::tile(&mut cols[0], item.choices.method == Method::Fast, true, "Fast", badge, fast_blurb, w).clicked() && item.choices.method != Method::Fast {
+                    item.choices.method = Method::Fast;
+                    changed = true;
+                }
+                let scratch = item.ai_scratch(config).unwrap_or(0);
+                let fits = item.free_scratch.is_none_or(|f| upscaler::job::scratch_fits(scratch, f));
+                let (ai_ok, ai_blurb) = match &offer.ai {
+                    Ok(()) if fits => (true, format!("A neural network redraws detail. Much slower. Needs about {} of disk space while it works.", units::bytes(scratch))),
+                    Ok(()) => (false, format!("Needs about {} of disk space, but only {} is free.", units::bytes(scratch), units::bytes(item.free_scratch.unwrap_or(0)))),
+                    Err(why) => (false, why.clone()),
+                };
+                let badge = (rec.method == Method::Ai).then_some(("Recommended", GOOD));
+                let w = cols[1].available_width();
+                if theme::tile(&mut cols[1], item.choices.method == Method::Ai, ai_ok, "AI detail", badge, &ai_blurb, w).clicked() && item.choices.method != Method::Ai {
+                    item.choices.method = Method::Ai;
+                    changed = true;
+                }
+            });
+
+            theme::section(ui, "Format");
+            let res = offer.resolution(item.choices.resolution).cloned();
+            let segments: Vec<theme::Segment<Codec>> = [Codec::Av1, Codec::Hevc, Codec::H264]
+                .into_iter()
+                .map(|c| {
+                    let why = match &res {
+                        Some(r) => offer.why_not(c, r),
+                        None => Some("Pick a size first."),
+                    };
+                    theme::Segment {
+                        value: c,
+                        label: format!("{}{}", codec_short(c), if c.ten_bit() { " 10-bit" } else { "" }),
+                        enabled: why.map_or(Ok(()), |w| Err(w.to_string())),
+                        hover: c.blurb().into(),
+                        recommended: c == rec.codec,
+                    }
+                })
+                .collect();
+            changed |= theme::segmented(ui, &mut item.choices.codec, &segments);
+            ui.label(theme::weak(item.choices.codec.blurb()));
+
+            theme::section(ui, "Quality");
+            let segments: Vec<theme::Segment<Quality>> = [Quality::Balanced, Quality::High, Quality::Maximum]
+                .into_iter()
+                .map(|q| theme::Segment { value: q, label: q.label().into(), enabled: Ok(()), hover: q.blurb().into(), recommended: q == rec.quality })
+                .collect();
+            changed |= theme::segmented(ui, &mut item.choices.quality, &segments);
+            ui.label(theme::weak(item.choices.quality.blurb()));
+
+            ui.add_space(8.0);
+            egui::CollapsingHeader::new(RichText::new("More options").color(TEXT)).id_salt(("more", item.id)).show(ui, |ui| {
+                theme::section(ui, "Container");
+                let losses = offer.mp4_losses();
+                let mp4_hover = if losses.is_empty() { "Plays on the widest range of devices.".to_string() } else { format!("Plays on more devices. {}", losses.join(" ")) };
+                let segments = [
+                    theme::Segment { value: Container::Mkv, label: "MKV".into(), enabled: Ok(()), hover: "Keeps every audio and subtitle track exactly as it is.".into(), recommended: true },
+                    theme::Segment { value: Container::Mp4, label: "MP4".into(), enabled: Ok(()), hover: mp4_hover, recommended: false },
+                ];
+                changed |= theme::segmented(ui, &mut item.choices.container, &segments);
+                if item.choices.container == Container::Mp4 && !losses.is_empty() {
+                    ui.label(RichText::new(losses.join(" ")).color(WARN).size(12.5));
+                }
+                if offer.media.video.interlaced || item.choices.deinterlace {
+                    changed |= ui.checkbox(&mut item.choices.deinterlace, "Deinterlace (the source is interlaced)").changed();
+                }
+                theme::section(ui, "Save as");
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(RichText::new(item.output.display().to_string()).size(12.5)).truncate());
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Change…").clicked() {
+                        let ext = item.choices.container.ext();
+                        let mut dialog = rfd::FileDialog::new().set_title("Save the upscaled video as").add_filter(ext.to_uppercase(), &[ext]);
+                        if let Some(dir) = item.output.parent() {
+                            dialog = dialog.set_directory(dir);
+                        }
+                        if let Some(name) = item.output.file_name() {
+                            dialog = dialog.set_file_name(name.to_string_lossy());
+                        }
+                        if let Some(path) = dialog.save_file() {
+                            item.output = path;
+                            item.custom_output = true;
+                            changed = true;
+                        }
+                    }
+                    if item.custom_output && ui.button("Use the default name").clicked() {
+                        item.custom_output = false;
+                        changed = true;
+                    }
+                });
+                if item.choices.method == Method::Ai {
+                    let place = upscaler::job::scratch_dir(&config.work_dir);
+                    ui.label(theme::weak(format!("AI frames are kept in {} while it works (work_dir in upscaler.toml changes it).", place.display())));
+                }
+            });
+            if !offer.notes.is_empty() {
+                ui.add_space(6.0);
+                for n in &offer.notes {
+                    ui.label(RichText::new(format!("•  {n}")).color(WEAK).size(12.5));
+                }
+            }
+        });
+    });
+
+    ui.add_space(10.0);
+    estimate_card(ui, item, config);
+    if editable && editable_items > 1 {
+        ui.add_space(6.0);
+        if ui.button("Use these settings for every video in the queue").on_hover_text("Each video gets the closest choices it allows").clicked() {
+            actions.push(Action::ApplyToAll(item.id));
+        }
+    }
+    if changed {
+        actions.push(Action::Changed(item.id));
+    }
+}
+
+fn estimate_card(ui: &mut egui::Ui, item: &Item, config: &Config) {
+    let Some(e) = item.estimate else { return };
+    theme::card(ui, |ui| {
+        ui.columns(3, |cols| {
+            let stat = |ui: &mut egui::Ui, value: String, label: &str| {
+                ui.label(theme::strong(value, 18.0));
+                ui.label(theme::weak(label));
+            };
+            stat(&mut cols[0], format!("≈ {}", units::bytes(e.bytes)), "file size");
+            stat(&mut cols[1], format!("≈ {}", units::duration(e.time.as_secs_f64())), "to finish");
+            if let Some(r) = item.offer.as_ref().and_then(|o| o.resolution(item.choices.resolution)) {
+                stat(&mut cols[2], format!("{} × {}", r.width, r.height), "output");
+            }
+        });
+        if item.free_output.is_some_and(|free| free < e.bytes) {
+            ui.label(RichText::new(format!("Only {} is free where the output goes.", units::bytes(item.free_output.unwrap_or(0)))).color(WARN));
+        }
+        if item.output.exists() && !matches!(item.status, Status::Done(_)) {
+            ui.label(RichText::new("A file with the output's name already exists and will be replaced.").color(WARN).size(12.5));
+        }
+        if let Some(why) = item.blocker(config) {
+            ui.label(RichText::new(why).color(BAD));
+        }
+        ui.label(RichText::new("Estimates from measurements of busy game footage on this PC; calm video comes out smaller.").color(WEAK).size(11.5));
+    });
+}
+
+fn preview_card(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
+    let Some(offer) = item.offer.clone() else { return };
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(theme::strong("Preview", 16.0));
+            if item.preview.pending.is_some() {
+                ui.spinner();
+                let what = if item.choices.method == Method::Ai { "Running Real-ESRGAN on one frame…" } else { "Scaling one frame…" };
+                ui.label(theme::weak(what));
+            }
+        });
+        ui.add_space(4.0);
+        let wanted = item.preview_key();
+        match &item.preview.shown {
+            Some((key, before, after)) => {
+                let aspect = before.size_vec2().x / before.size_vec2().y.max(1.0);
+                let method = if key.method == Method::Ai { "AI" } else { "Fast" };
+                let after_label = format!("After · {method} · {}", short_name(key.resolution));
+                let pair = compare::Pair { before: before.id(), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("Before", &after_label) };
+                compare::show(ui, &mut item.preview.view, &pair, 520.0);
+                if *key != wanted && item.preview.pending.is_none() {
+                    ui.label(theme::weak("Shows the earlier settings; updating…"));
+                }
+            }
+            None => {
+                let h = (ui.available_width() / 16.0 * 9.0).min(400.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 10, Color32::BLACK);
+                let text = if item.preview.error.is_some() { "No preview" } else { "Making a preview…" };
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(14.0), WEAK);
+            }
+        }
+        if let Some(e) = &item.preview.error {
+            ui.label(RichText::new(e).color(BAD).size(12.5));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let at = upscaler::preview::moment(&offer.media, f64::from(item.preview.at));
+            ui.label(theme::weak(format!("Frame at {}", units::duration(at))));
+            ui.spacing_mut().slider_width = (ui.available_width() - 10.0).max(80.0);
+            let r = ui.add(egui::Slider::new(&mut item.preview.at, 0.0..=1.0).show_value(false));
+            let dragging = r.dragged();
+            if !dragging && item.preview.pending.is_none() && item.preview.shown.as_ref().is_none_or(|(k, _, _)| *k != wanted) && item.preview.error.is_none() {
+                actions.push(Action::Preview(item.id));
+            }
+            if r.drag_stopped() || (r.changed() && !dragging) {
+                item.preview.error = None;
+            }
+        });
+        ui.label(RichText::new("Shows the scaling only: the video's compression isn't in the preview.").color(WEAK).size(11.5));
+    });
+}
