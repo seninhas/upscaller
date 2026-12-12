@@ -22,8 +22,10 @@ The app is built for this PC: an RTX 5070 Ti with 16 GB, a Ryzen 7 9800X3D and 3
   banding in skies and gradients after scaling.
 - **AV1 and HEVC use both of the card's encoders.** Split-frame encoding gives each NVENC
   engine half of every frame: 1.6× to 1.9× faster, with the same size and quality.
-- **The CPU fills in where the card can't.** If NVDEC can't read a file (ProRes, 4:2:2 or
-  odd formats), the 9800X3D decodes it and the card does the rest. The AI method gives PNG
+- **The CPU fills in where the card can't.** If NVDEC can't read a file (ProRes or odd
+  formats), the 9800X3D decodes it and the card does the rest. The RTX 50 series decodes
+  4:2:2 H.264 and HEVC itself, so those stay on the card (135 fps against 93 fps when the CPU
+  decoded them). The AI method gives PNG
   reading and writing 8 threads each, which roughly triples Real-ESRGAN's default speed
   (about 14 fps for 720p→4K), and extracts and encodes the next and previous chunks while
   Real-ESRGAN works.
@@ -57,6 +59,12 @@ these numbers.
 AV1 and HEVC use split-frame encoding (both NVENC engines). Without it they ran at
 128/84/57 fps (AV1) and 117/45/34 fps (HEVC), at the same sizes and quality.
 
+**Smaller files (AV1, under More options):** NVENC's ultra-high-quality mode (`-tune uhq`, new
+for AV1 on the RTX 50 series), one CQ step lower so the quality stays the same. On the same
+clip, at the same VMAF (4K NEG model), files were about 19% smaller on High and about 15% on
+Balanced and Maximum, at about a third of the speed (High: 147 → 50 fps, 0.8× real time).
+HEVC's version saved only about 5% at half the speed, so it isn't offered.
+
 ### How the quality presets were set
 
 Each preset aims for the same picture quality in every format, measured with VMAF (the 4K
@@ -80,8 +88,8 @@ quality it now gets at 28.
 | Source | Path | Speed |
 |---|---|---|
 | ProRes 422 HQ, 25 fps | CPU decodes, card scales and encodes | 71 fps |
-| H.264 4:2:2, 60 fps | CPU decodes, card scales and encodes | 93 fps |
-| H.264 1080i, 30 fps | all on the card, deinterlaced by `bwdif_cuda` | 87 fps |
+| H.264 4:2:2, 60 fps | CPU decodes, card scales and encodes (now decoded on the card: 135 fps) | 93 fps |
+| H.264 1080i, 30 fps | all on the card, deinterlaced by `bwdif_cuda` to 60p (a frame per field) | 144 fps out, 2.4× real time |
 | HEVC HDR10 10-bit, 60 fps | all on the card; colour tags and HDR10 metadata kept | 93 fps |
 
 **720p → 4K, AI method** (Real-ESRGAN `realesr-animevideov3` at 3×, then AV1 High): a 15 s,
@@ -126,7 +134,8 @@ rate files.
    - **Quality**: Balanced, High or Maximum (see
      [How the quality presets were set](#how-the-quality-presets-were-set)).
    - **More options**: MKV or MP4 (the app shows what MP4 would drop or convert in this
-     file), deinterlacing, and where to save. By default the output is saved next to the
+     file), deinterlacing, smaller AV1 files (slower), and where to save. Deinterlacing
+     makes a frame of each field, so 50i becomes 50p and motion stays smooth. By default the output is saved next to the
      source as `name (upscaled 3840x2160).mkv`.
    - **Use these settings for every video** applies the choices to the rest of the queue
      where each file allows them, and remembers them for next time.
@@ -151,6 +160,7 @@ upscaler check                      # card, driver and which encoders work
 upscaler info  movie.mkv            # what the app would show and recommend
 upscaler run   movie.mkv            # upscale with the recommended settings
 upscaler run   movie.mkv --resolution 2160 --codec hevc --quality maximum --container mp4
+upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
 upscaler watch --input D:\in --output D:\out   # upscale whatever lands in a folder
 ```
 

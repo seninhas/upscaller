@@ -55,10 +55,17 @@ pub struct Estimate {
 pub fn estimate(plan: &Plan) -> Option<Estimate> {
     let v = &plan.media.video;
     let seconds = plan.media.duration.filter(|d| *d > 0.0)?;
-    let frames = v.frames.map(|f| f as f64).unwrap_or(seconds * v.fps).max(1.0);
-    let fps = if v.fps > 0.0 { v.fps } else { 30.0 };
+    let src_fps = if v.fps > 0.0 { v.fps } else { 30.0 };
+    // Deinterlacing makes a frame of each field, so twice as many frames to encode.
+    let fps = if plan.choices.deinterlace { src_fps * 2.0 } else { src_fps };
+    let frames = plan.out_frames().map(|f| f as f64).unwrap_or(seconds * fps).max(1.0);
     let out_px = f64::from(plan.width) * f64::from(plan.height);
-    let (fps_4k, mbps_4k) = nvenc_4k(plan.choices.codec, plan.choices.quality);
+    let (mut fps_4k, mut mbps_4k) = nvenc_4k(plan.choices.codec, plan.choices.quality);
+    if plan.smaller() {
+        // Measured: about a third of the speed, about 18% smaller (see `Plan::smaller`).
+        fps_4k *= 0.35;
+        mbps_4k *= 0.82;
+    }
 
     // Bitrate grows more slowly than the pixel count and the frame rate: bigger pictures and
     // more of them each compress better.

@@ -329,6 +329,7 @@ impl App {
                     quality: options::Quality::High,
                     container: options::Container::Mkv,
                     deinterlace: false,
+                    smaller: false,
                 },
                 output: PathBuf::new(),
                 custom_output: false,
