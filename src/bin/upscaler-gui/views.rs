@@ -9,7 +9,7 @@ use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 
 use upscaler::config::Config;
 use upscaler::media::Dynamic;
-use upscaler::options::{Codec, Container, Engine, Method, Quality};
+use upscaler::options::{AiEngine, Codec, Container, Engine, Method, Provider, Quality};
 use upscaler::units;
 
 use crate::theme::{self, ACCENT, BAD, BORDER, GOOD, RAISED, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
@@ -35,10 +35,20 @@ pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     theme::pill(ui, "Setup needed", BAD);
                 }
                 Some(Ok((tools, g))) => {
-                    let (text, color) = if tools.realesrgan.is_some() { ("AI ready", GOOD) } else { ("AI not installed", WEAK) };
-                    theme::pill(ui, text, color).on_hover_text(match &tools.realesrgan {
-                        Some(p) => format!("Real-ESRGAN: {}", p.display()),
-                        None => "Put realesrgan-ncnn-vulkan.exe and its models folder next to this app for the AI method.".into(),
+                    let (text, color) = match tools.ai {
+                        Some(AiEngine::Span(Provider::TensorRtRtx)) => ("AI ready · TensorRT", GOOD),
+                        Some(AiEngine::Span(Provider::DirectMl)) => ("AI ready · DirectML", GOOD),
+                        Some(AiEngine::RealEsrgan) => ("AI ready · Real-ESRGAN", GOOD),
+                        None => ("AI unavailable", WEAK),
+                    };
+                    theme::pill(ui, text, color).on_hover_text(match tools.ai {
+                        Some(AiEngine::Span(Provider::TensorRtRtx)) => "The AI method runs SPAN on NVIDIA TensorRT-RTX, the fastest way on this card.".to_string(),
+                        Some(AiEngine::Span(Provider::DirectMl)) => format!(
+                            "The AI method runs SPAN on DirectML. Put NVIDIA's TensorRT-RTX files in a \"{}\" folder next to this app to make it about twice as fast.",
+                            upscaler::tools::TENSORRT_RTX_FOLDER
+                        ),
+                        Some(AiEngine::RealEsrgan) => "The AI method runs Real-ESRGAN (ai_engine = \"realesrgan\" in upscaler.toml).".to_string(),
+                        None => "No AI runtime was found.".to_string(),
                     });
                     if g.has_nvenc() {
                         let ready = g.nvenc.iter().map(|c| c.label()).collect::<Vec<_>>().join(", ");
@@ -302,7 +312,7 @@ fn welcome(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             }
         });
         if let Some(Ok((tools, _))) = &app.setup
-            && tools.realesrgan.is_none()
+            && tools.ai.is_none()
         {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
@@ -532,7 +542,10 @@ fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable:
                 let scratch = item.ai_scratch(config).unwrap_or(0);
                 let fits = item.free_scratch.is_none_or(|f| upscaler::job::scratch_fits(scratch, f));
                 let (ai_ok, ai_blurb) = match &offer.ai {
-                    Ok(()) if fits => (true, format!("A neural network redraws detail. Much slower. Needs about {} of disk space while it works.", units::bytes(scratch))),
+                    Ok(()) if fits => (true, match offer.ai_engine {
+                        Some(AiEngine::Span(_)) => "A neural network (SPAN) redraws fine detail and texture. Slower than Fast: about 40 frames a second for 720p to 4K on TensorRT.".to_string(),
+                        _ => format!("A neural network redraws detail. Much slower. Needs about {} of disk space while it works.", units::bytes(scratch)),
+                    }),
                     Ok(()) => (false, format!("Needs about {} of disk space, but only {} is free.", units::bytes(scratch), units::bytes(item.free_scratch.unwrap_or(0)))),
                     Err(why) => (false, why.clone()),
                 };

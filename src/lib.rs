@@ -2,7 +2,7 @@
 //! (`upscaler`).
 //!
 //! The flow is the same everywhere:
-//! 1. [`tools::Tools::find`] finds FFmpeg (and Real-ESRGAN if it is installed).
+//! 1. [`tools::Tools::find`] finds FFmpeg, and what runs the AI method on this PC.
 //! 2. [`gpu::detect`] names the graphics card and tests which NVENC encoders really work.
 //! 3. [`media::Media::probe`] reads the chosen file.
 //! 4. [`options::Offer::new`] works out what makes sense for that file on this card.
@@ -13,6 +13,7 @@ pub mod estimate;
 pub mod gpu;
 pub mod job;
 pub mod media;
+pub mod onnx;
 pub mod options;
 pub mod preview;
 pub mod tools;

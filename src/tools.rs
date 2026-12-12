@@ -8,7 +8,13 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 
-use crate::config::Config;
+use crate::config::{AiPreference, Config};
+use crate::options::{AiEngine, Provider};
+
+/// Where TensorRT-RTX's files go by default: this folder next to the app.
+pub const TENSORRT_RTX_FOLDER: &str = "tensorrt-rtx";
+/// The ONNX Runtime plugin in that folder; the DLLs it needs sit beside it.
+pub const TENSORRT_RTX_PLUGIN: &str = "onnxruntime_providers_nv_tensorrt_rtx.dll";
 
 pub const FFMPEG_DOWNLOAD: &str = "https://www.gyan.dev/ffmpeg/builds/";
 pub const REALESRGAN_DOWNLOAD: &str = "https://github.com/xinntao/Real-ESRGAN/releases";
@@ -18,6 +24,10 @@ pub struct Tools {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
     pub realesrgan: Option<PathBuf>,
+    /// The folder holding TensorRT-RTX's ONNX Runtime plugin, when it is there.
+    pub tensorrt_rtx: Option<PathBuf>,
+    /// What runs the AI method on this PC, if anything.
+    pub ai: Option<AiEngine>,
 }
 
 /// `program` started with no console window (the window app has none to share) and no stdin.
@@ -64,7 +74,15 @@ impl Tools {
         })?;
         let ffprobe = locate(&config.ffprobe, "ffprobe", Some(&ffmpeg)).context("ffprobe.exe was not found next to ffmpeg.exe")?;
         let realesrgan = locate(&config.realesrgan, "realesrgan-ncnn-vulkan", None);
-        Ok(Self { ffmpeg, ffprobe, realesrgan })
+        let tensorrt_rtx = if config.tensorrt_rtx.as_os_str().is_empty() {
+            std::env::current_exe().ok().and_then(|me| me.parent().map(|d| d.join(TENSORRT_RTX_FOLDER)))
+        } else {
+            // ONNX Runtime reads a relative path from the app's folder, not the current one.
+            std::path::absolute(&config.tensorrt_rtx).ok()
+        }
+        .filter(|d| d.join(TENSORRT_RTX_PLUGIN).is_file());
+        let ai = pick_ai(config.ai_engine, tensorrt_rtx.is_some(), realesrgan.is_some());
+        Ok(Self { ffmpeg, ffprobe, realesrgan, tensorrt_rtx, ai })
     }
 
     pub fn ffmpeg(&self) -> Command {
@@ -85,9 +103,31 @@ impl Tools {
     }
 }
 
+/// SPAN in ONNX Runtime unless Real-ESRGAN is asked for: on TensorRT-RTX when its files are
+/// there, else on DirectML, which comes with Windows 10 and 11. Off Windows (where the app is
+/// only built for its tests), Real-ESRGAN if installed.
+fn pick_ai(preference: AiPreference, tensorrt_rtx: bool, realesrgan: bool) -> Option<AiEngine> {
+    match preference {
+        AiPreference::Realesrgan => realesrgan.then_some(AiEngine::RealEsrgan),
+        AiPreference::Auto if tensorrt_rtx => Some(AiEngine::Span(Provider::TensorRtRtx)),
+        AiPreference::Auto if cfg!(windows) => Some(AiEngine::Span(Provider::DirectMl)),
+        AiPreference::Auto => realesrgan.then_some(AiEngine::RealEsrgan),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn span_runs_on_tensorrt_when_its_files_are_there() {
+        assert_eq!(pick_ai(AiPreference::Auto, true, true), Some(AiEngine::Span(Provider::TensorRtRtx)));
+        assert_eq!(pick_ai(AiPreference::Realesrgan, true, true), Some(AiEngine::RealEsrgan));
+        assert_eq!(pick_ai(AiPreference::Realesrgan, true, false), None);
+        if cfg!(windows) {
+            assert_eq!(pick_ai(AiPreference::Auto, false, false), Some(AiEngine::Span(Provider::DirectMl)));
+        }
+    }
 
     #[test]
     fn a_configured_path_is_taken_as_is() {

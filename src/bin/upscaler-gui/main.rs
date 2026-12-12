@@ -361,7 +361,7 @@ impl App {
         for (id, path) in jobs {
             let (tools, gpu) = (tools.clone(), gpu.clone());
             self.spawn("upscaler-probe", move |tx| {
-                let result = Media::probe(&tools, &path).and_then(|m| Offer::new(&m, &gpu, tools.realesrgan.is_some())).map(|offer| {
+                let result = Media::probe(&tools, &path).and_then(|m| Offer::new(&m, &gpu, tools.ai)).map(|offer| {
                     let thumb = preview::thumbnail(&tools, &offer.media, 320, 180).map_err(|e| tracing::warn!("thumbnail: {e:#}")).ok();
                     (Box::new(offer), thumb)
                 });

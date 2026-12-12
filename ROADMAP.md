@@ -280,3 +280,25 @@ presets don't mean the same thing for each format.
 
 **Done when** the three presets land at similar VMAF across AV1, HEVC and H.264 on all three
 clips.
+
+## 9. A faster, better AI model: SPAN in ONNX Runtime
+
+**Status: done.** `src/onnx.rs`, `job::ai_span`, `assets/onnx/`. Measurements in
+[docs/ai-spike-results.md](docs/ai-spike-results.md) and the README.
+
+**Why.** Real-ESRGAN ran at 12 fps for 720p to 4K, held back by PNG files on the CPU, and its
+video model paints fine texture flat. Item 3 (RTX Video Super Resolution) remains an option
+to compare against.
+
+**What was built.** The SPAN 4x model `4xNomosUni_span_multijpg` (CC BY 4.0), wrapped so the
+whole frame is processed on the card: rgb24 in, resized to the output size and converted to
+yuv444p out. It runs in ONNX Runtime (`ort`) on NVIDIA's TensorRT-RTX when its files are next
+to the app, else on DirectML. Frames go over pipes, so no frames are written to disk, and the
+one-minute segments resume as before. Real-ESRGAN stays available with
+`ai_engine = "realesrgan"`.
+
+**Results.** 720p60 to 4K at 43 fps on TensorRT-RTX (3.5x the old speed), 20 fps on DirectML.
+
+**Still open.** Flicker checks on long clips of different kinds; a 2x model for 1080p
+sources (today they are upscaled 4x and resized down); I/O binding to skip the CPU copy of
+each 4K frame; and shipping the TensorRT-RTX files with releases (item 6).
