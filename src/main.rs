@@ -41,6 +41,12 @@ struct Picks {
     /// (needs an RTX 50 series card).
     #[arg(long)]
     smaller: bool,
+    /// AI method: the Sharp style (Real-ESRGAN x4plus) for soft or blurry video up to 720p,
+    /// about ten times slower than the default Natural style. --natural forces Natural.
+    #[arg(long, conflicts_with = "natural")]
+    sharp: bool,
+    #[arg(long)]
+    natural: bool,
 }
 
 #[derive(Subcommand)]
@@ -160,6 +166,12 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("--smaller needs AV1 on an RTX 50 series card (av1_nvenc with -tune uhq)");
             }
             c.smaller = picks.smaller;
+            if picks.sharp && !offer.sharp_ok {
+                bail!("--sharp needs the built-in AI engine (SPAN, not ai_engine = \"realesrgan\") and a video of at most 720p");
+            }
+            if picks.sharp || picks.natural {
+                c.sharp = picks.sharp;
+            }
             let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
             let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container));
             let plan = offer.plan(&c, output, &config.realesrgan_model)?;
@@ -203,7 +215,9 @@ fn describe(o: &Offer) {
         println!("  {}{star}", r.label());
     }
     let r = &o.recommended;
-    println!("Recommended: {}, {}, {} quality, {}", r.method.label(), r.codec.label(), r.quality.label(), r.container.ext());
+    let style = if !o.sharp_ok { "" } else if r.sharp { " (Sharp style)" } else { " (Natural style; --sharp for soft video)" };
+    let method = if r.method == Method::Ai { format!("{}{style}", r.method.label()) } else { r.method.label().to_string() };
+    println!("Recommended: {method}, {}, {} quality, {}", r.codec.label(), r.quality.label(), r.container.ext());
     if let Err(why) = &o.ai {
         println!("AI method: {why}");
     }
@@ -269,7 +283,7 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
                 let media = Media::probe(&tools, &file)?;
                 let offer = Offer::new(&media, &g, tools.ai)?;
                 // The configured size and codec when this file allows them, else the recommendation.
-                let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None };
+                let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None, sharp: None };
                 let mut c = offer.choices_for(&preferred);
                 c.method = w.method;
                 let res = offer.resolution(c.resolution).context("no size on offer")?.clone();

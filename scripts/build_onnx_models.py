@@ -2,6 +2,10 @@
 
     python -m venv .venv && .venv\\Scripts\\pip install onnx numpy
     .venv\\Scripts\\python scripts\\build_onnx_models.py <4xNomosUni_span_multijpg_fp16_opset17.onnx>
+    .venv\\Scripts\\python scripts\\build_onnx_models.py x4plus <RealESRGAN_x4plus.pth> assets\\onnx\\realesrgan-x4plus.onnx
+
+The second makes the Sharp style's model from Real-ESRGAN's x4plus weights (BSD-3,
+https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.1.0).
 
 The model is SPAN 4x "4xNomosUni_span_multijpg" by Philip Hofmann (Phhofm), CC BY 4.0:
 https://github.com/Phhofm/models/releases/tag/4xNomosUni_span_multijpg
@@ -14,7 +18,11 @@ size is a placeholder that the app patches in before loading (`onnx::OUT_SIZE_SE
 Two versions, because the two runtimes each refuse one resize: TensorRT-RTX has no
 antialiased resize, and DirectML runs a cubic one on the CPU.
 """
+import collections
+import io
+import pickle
 import sys
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -25,7 +33,9 @@ SENTINEL_H, SENTINEL_W = 7_777_001, 7_777_002
 OUT = Path(__file__).resolve().parent.parent / "assets" / "onnx"
 
 
-def pipeline(span: onnx.ModelProto, resize: dict) -> onnx.ModelProto:
+def pipeline(span: onnx.ModelProto, resize: dict | None) -> onnx.ModelProto:
+    """`span` wrapped to take rgb24 and give yuv444p. With `resize` None, the output stays at
+    the model's own scale (FFmpeg resizes it), and the size needs no placeholder."""
     g = span.graph
     fp16 = g.input[0].type.tensor_type.elem_type == TensorProto.FLOAT16
     ft, npf = (TensorProto.FLOAT16, np.float16) if fp16 else (TensorProto.FLOAT, np.float32)
@@ -42,8 +52,11 @@ def pipeline(span: onnx.ModelProto, resize: dict) -> onnx.ModelProto:
     i.append(numpy_helper.from_array(np.array(1 / 255, npf), "inv255"))
     n.append(helper.make_node("Mul", ["nchw", "inv255"], ["x"]))
     n += core
-    i.append(numpy_helper.from_array(np.array([1, 3, SENTINEL_H, SENTINEL_W], np.int64), "out_size"))
-    n.append(helper.make_node("Resize", ["y", "", "", "out_size"], ["sized"], **resize))
+    if resize is None:
+        n.append(helper.make_node("Identity", ["y"], ["sized"]))
+    else:
+        i.append(numpy_helper.from_array(np.array([1, 3, SENTINEL_H, SENTINEL_W], np.int64), "out_size"))
+        n.append(helper.make_node("Resize", ["y", "", "", "out_size"], ["sized"], **resize))
     i.append(numpy_helper.from_array(np.array(0, npf), "zero"))
     i.append(numpy_helper.from_array(np.array(1, npf), "one"))
     n.append(helper.make_node("Clip", ["sized", "zero", "one"], ["rgb_out"]))
@@ -61,7 +74,7 @@ def pipeline(span: onnx.ModelProto, resize: dict) -> onnx.ModelProto:
     n.append(helper.make_node("Squeeze", ["yuv_f", "axis0"], ["yuv3"]))
     n.append(helper.make_node("Cast", ["yuv3"], ["yuv"], to=TensorProto.UINT8))
     graph = helper.make_graph(
-        n, "span4x_pipeline",
+        n, g.name + "_pipeline",
         [helper.make_tensor_value_info("rgb", TensorProto.UINT8, ["h", "w", 3])],
         [helper.make_tensor_value_info("yuv", TensorProto.UINT8, [3, "oh", "ow"])],
         i,
@@ -72,7 +85,135 @@ def pipeline(span: onnx.ModelProto, resize: dict) -> onnx.ModelProto:
     return model
 
 
+# --- Real-ESRGAN x4plus (RRDBNet), from its .pth ----------------------------------------
+# The .pth is read with a restricted unpickler that only builds arrays: nothing in the file can
+# run code.
+DTYPES = {"FloatStorage": np.float32, "HalfStorage": np.float16}
+
+
+class _Storage:
+    pass
+
+
+def _rebuild_tensor(storage, offset, size, stride, *_):
+    arr = storage.data
+    return np.lib.stride_tricks.as_strided(arr[offset:], shape=size, strides=[s * arr.itemsize for s in stride]).copy()
+
+
+class _SafeUnpickler(pickle.Unpickler):
+    def __init__(self, f, zf, prefix):
+        super().__init__(f)
+        self.zf, self.prefix = zf, prefix
+
+    def find_class(self, module, name):
+        if (module, name) == ("torch._utils", "_rebuild_tensor_v2"):
+            return _rebuild_tensor
+        if (module, name) == ("collections", "OrderedDict"):
+            return collections.OrderedDict
+        if module == "torch" and name in DTYPES:
+            return name
+        raise pickle.UnpicklingError(f"refusing {module}.{name}")
+
+    def persistent_load(self, pid):
+        _, kind, key, _location, _numel = pid
+        st = _Storage()
+        st.data = np.frombuffer(self.zf.read(f"{self.prefix}/data/{key}"), dtype=DTYPES[kind])
+        return st
+
+
+def load_pth(path: Path) -> dict:
+    zf = zipfile.ZipFile(path)
+    pkl = next(n for n in zf.namelist() if n.endswith("data.pkl"))
+    obj = _SafeUnpickler(io.BytesIO(zf.read(pkl)), zf, pkl[: -len("/data.pkl")]).load()
+    for k in ("params_ema", "params"):
+        if isinstance(obj, dict) and k in obj:
+            obj = obj[k]
+    return obj
+
+
+def rrdbnet(sd: dict) -> onnx.ModelProto:
+    """RRDBNet (64 features, 23 blocks, growth 32, 4x) in fp16, input "x" [1,3,h,w] in 0..1."""
+    nodes, inits = [], []
+    ft = TensorProto.FLOAT16
+    counter = [0]
+
+    def name(prefix):
+        counter[0] += 1
+        return f"{prefix}_{counter[0]}"
+
+    def conv(x, key, act):
+        w, b = f"{key}.weight", f"{key}.bias"
+        if w not in [t.name for t in inits[-2:]]:
+            inits.append(numpy_helper.from_array(sd[w].astype(np.float16), w))
+            inits.append(numpy_helper.from_array(sd[b].astype(np.float16), b))
+        y = name(key)
+        nodes.append(helper.make_node("Conv", [x, w, b], [y], pads=[1, 1, 1, 1]))
+        if act:
+            z = name(key + "_act")
+            nodes.append(helper.make_node("LeakyRelu", [y], [z], alpha=0.2))
+            return z
+        return y
+
+    inits.append(numpy_helper.from_array(np.array(0.2, np.float16), "k02"))
+
+    def scaled_add(a, residual):
+        m = name("scaled")
+        nodes.append(helper.make_node("Mul", [a, "k02"], [m]))
+        out = name("sum")
+        nodes.append(helper.make_node("Add", [m, residual], [out]))
+        return out
+
+    def rdb(x, key):
+        feats = [x]
+        for c in range(1, 6):
+            if len(feats) == 1:
+                inp = x
+            else:
+                inp = name("cat")
+                nodes.append(helper.make_node("Concat", feats, [inp], axis=1))
+            y = conv(inp, f"{key}.conv{c}", act=c < 5)
+            feats.append(y)
+        return scaled_add(feats[-1], x)
+
+    def up2(x):
+        y = name("up")
+        nodes.append(helper.make_node("Resize", [x, "", "up_scales"], [y], mode="nearest"))
+        return y
+
+    inits.append(numpy_helper.from_array(np.array([1, 1, 2, 2], np.float32), "up_scales"))
+    feat = conv("x", "conv_first", act=False)
+    body = feat
+    blocks = sorted({int(k.split(".")[1]) for k in sd if k.startswith("body.")})
+    for b in blocks:
+        h = body
+        for r in (1, 2, 3):
+            h = rdb(h, f"body.{b}.rdb{r}")
+        body = scaled_add(h, body)
+    body = conv(body, "conv_body", act=False)
+    trunk = name("trunk")
+    nodes.append(helper.make_node("Add", [feat, body], [trunk]))
+    x = conv(up2(trunk), "conv_up1", act=True)
+    x = conv(up2(x), "conv_up2", act=True)
+    x = conv(x, "conv_hr", act=True)
+    y = conv(x, "conv_last", act=False)
+    nodes.append(helper.make_node("Identity", [y], ["y_out"]))
+    graph = helper.make_graph(
+        nodes, "realesrgan_x4plus",
+        [helper.make_tensor_value_info("x", ft, [1, 3, "h", "w"])],
+        [helper.make_tensor_value_info("y_out", ft, [1, 3, "oh", "ow"])],
+        inits,
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+
+
 def main():
+    if sys.argv[1] == "x4plus":
+        # The Sharp style: Real-ESRGAN x4plus, one file for both runtimes (no resize inside).
+        model = pipeline(rrdbnet(load_pth(Path(sys.argv[2]))), None)
+        onnx.checker.check_model(model)
+        Path(sys.argv[3]).write_bytes(model.SerializeToString())
+        print(sys.argv[3], Path(sys.argv[3]).stat().st_size)
+        return
     span = Path(sys.argv[1])
     OUT.mkdir(parents=True, exist_ok=True)
     for name, resize in [

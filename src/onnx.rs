@@ -33,6 +33,11 @@ const TENSORRT_MODEL: &[u8] = include_bytes!("../assets/onnx/span4x-tensorrt.onn
 /// with antialiasing, which suits the 0.75x shrink from 4x to 3x.
 const DIRECTML_MODEL: &[u8] = include_bytes!("../assets/onnx/span4x-directml.onnx");
 
+/// The Sharp style: Real-ESRGAN x4plus (BSD-3), much sharper on soft video and about ten
+/// times slower than SPAN. Its output stays at 4x (no resize inside), so this one file serves
+/// both runtimes, and the encoder's FFmpeg resizes the frames.
+const X4PLUS_MODEL: &[u8] = include_bytes!("../assets/onnx/realesrgan-x4plus.onnx");
+
 /// The model for `provider` with the output size filled in.
 pub fn model_bytes(provider: Provider, out_w: u32, out_h: u32) -> Result<Vec<u8>> {
     let template = match provider {
@@ -96,9 +101,13 @@ pub struct Upscaler {
 impl Upscaler {
     /// Loads the model for frames of `in_w` × `in_h`, giving `out_w` × `out_h`. With
     /// TensorRT-RTX, the first load for a size builds an engine (a few seconds) and caches it.
-    pub fn open(provider: Provider, tensorrt_rtx: Option<&Path>, (in_w, in_h): (u32, u32), (out_w, out_h): (u32, u32)) -> Result<Self> {
+    /// `sharp` picks Real-ESRGAN x4plus, whose output is always 4x the input.
+    pub fn open(provider: Provider, sharp: bool, tensorrt_rtx: Option<&Path>, (in_w, in_h): (u32, u32), (out_w, out_h): (u32, u32)) -> Result<Self> {
         let env = environment()?;
-        let model = model_bytes(provider, out_w, out_h)?;
+        if sharp && (out_w, out_h) != (in_w * 4, in_h * 4) {
+            bail!("the Sharp model gives 4x frames, not {out_w} × {out_h}");
+        }
+        let model = if sharp { X4PLUS_MODEL.to_vec() } else { model_bytes(provider, out_w, out_h)? };
         let err = |e: ort::Error<_>| anyhow::anyhow!("{e}");
         let mut builder = Session::builder(&env).map_err(|e| anyhow::anyhow!("{e}"))?;
         builder = match provider {
@@ -193,7 +202,7 @@ mod tests {
     #[test]
     #[ignore = "needs a graphics card; run with --ignored"]
     fn directml_upscales_a_frame() {
-        let mut u = Upscaler::open(Provider::DirectMl, None, (64, 36), (192, 108)).unwrap();
+        let mut u = Upscaler::open(Provider::DirectMl, false, None, (64, 36), (192, 108)).unwrap();
         let out = u.run(vec![128; 64 * 36 * 3]).unwrap();
         assert_eq!(out.len(), 192 * 108 * 3);
         // Mid grey stays about mid grey in the middle of the frame (edges can shade a little):

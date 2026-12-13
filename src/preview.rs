@@ -116,9 +116,35 @@ fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider) -> Result
     }
     let mut rgb = out.stdout;
     rgb.truncate(need);
-    let mut model = onnx::Upscaler::open(provider, tools.tensorrt_rtx.as_deref(), (sw, sh), (plan.width, plan.height))?;
+    let (mw, mh) = plan.ai_out_size();
+    let mut model = onnx::Upscaler::open(provider, plan.sharp(), tools.tensorrt_rtx.as_deref(), (sw, sh), (mw, mh))?;
     let yuv = model.run(rgb)?;
-    Ok(Picture { width: plan.width, height: plan.height, rgba: onnx::yuv444_to_rgba(&yuv, plan.width, plan.height) })
+    if (mw, mh) == (plan.width, plan.height) {
+        return Ok(Picture { width: plan.width, height: plan.height, rgba: onnx::yuv444_to_rgba(&yuv, plan.width, plan.height) });
+    }
+    // Sharp gives 4x frames; resized to the output size as the job's encoder does.
+    resize_yuv(tools, &yuv, (mw, mh), (plan.width, plan.height))
+}
+
+/// A yuv444p frame (BT.709, limited range) resized with Lanczos, as RGBA.
+fn resize_yuv(tools: &Tools, yuv: &[u8], (w, h): (u32, u32), (ow, oh): (u32, u32)) -> Result<Picture> {
+    use std::io::Write;
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv444p", "-s", &format!("{w}x{h}"), "-i", "pipe:0"]);
+    cmd.args(["-vf", &format!("scale={ow}:{oh}:flags=lanczos:in_color_matrix=bt709:out_range=full,format=rgba"), "-f", "rawvideo", "pipe:1"]);
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
+    let mut stdin = child.stdin.take().context("FFmpeg's input")?;
+    let frame = yuv.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&frame));
+    let out = child.wait_with_output().context("running FFmpeg")?;
+    let _ = writer.join();
+    let need = ow as usize * oh as usize * 4;
+    if !out.status.success() || out.stdout.len() < need {
+        bail!("FFmpeg could not resize the frame: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut rgba = out.stdout;
+    rgba.truncate(need);
+    Ok(Picture { width: ow, height: oh, rgba })
 }
 
 /// The same frame upscaled with `plan`'s method, at the output size. For the AI method,

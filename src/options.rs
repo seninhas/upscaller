@@ -10,7 +10,7 @@
 //!   are huge and nothing here plays them. H.264 stops at 4096 wide, so it is not offered
 //!   for wider-than-16:9 video at 4K.
 //! - **Method**: *Fast* (CUDA Lanczos, frames never leave the card, many times real time) or
-//!   *AI* (Real-ESRGAN on the card through Vulkan; restores detail, much slower, needs
+//!   *AI* (a neural network on the graphics card; restores detail, slower, needs
 //!   scratch disk space, SDR only because it works on 8-bit RGB pictures).
 //! - **Format**: AV1 (smallest files; the 5070 Ti encodes it in hardware), HEVC (plays on
 //!   most TVs), H.264 (plays everywhere, biggest files). AV1 and HEVC are written in 10-bit,
@@ -92,7 +92,7 @@ impl Method {
     pub fn label(self) -> &'static str {
         match self {
             Method::Fast => "Fast (GPU scaling)",
-            Method::Ai => "AI detail (Real-ESRGAN)",
+            Method::Ai => "AI detail",
         }
     }
 
@@ -197,6 +197,9 @@ pub struct Choices {
     pub deinterlace: bool,
     /// AV1 only: NVENC's slowest tuning, for smaller files at the same quality.
     pub smaller: bool,
+    /// AI method, SPAN engine only: the Sharp style (Real-ESRGAN x4plus) instead of Natural
+    /// (SPAN). Much slower; for soft, low-resolution video.
+    pub sharp: bool,
 }
 
 /// Choices someone made before, carried over to the next file where they fit it: the window
@@ -210,11 +213,12 @@ pub struct Preferred {
     pub quality: Option<Quality>,
     pub container: Option<Container>,
     pub smaller: Option<bool>,
+    pub sharp: Option<bool>,
 }
 
 impl From<&Choices> for Preferred {
     fn from(c: &Choices) -> Self {
-        Self { resolution: Some(c.resolution), codec: Some(c.codec), quality: Some(c.quality), container: Some(c.container), smaller: Some(c.smaller) }
+        Self { resolution: Some(c.resolution), codec: Some(c.codec), quality: Some(c.quality), container: Some(c.container), smaller: Some(c.smaller), sharp: Some(c.sharp) }
     }
 }
 
@@ -268,6 +272,9 @@ pub struct Offer {
     pub gpu_decode: bool,
     /// The "smaller files" AV1 setting works here (see [`nvenc_cq`]).
     pub smaller_ok: bool,
+    /// The Sharp AI style can be used: the ONNX engine runs the AI method, and the video is
+    /// at most 720p (x4plus at 4x of anything bigger needs more memory and time than is sane).
+    pub sharp_ok: bool,
     pub recommended: Choices,
     /// Things worth telling the user about this file, in plain words.
     pub notes: Vec<String>,
@@ -353,6 +360,7 @@ impl Offer {
             notes.push("The video is interlaced. Deinterlacing is switched on.".into());
         }
 
+        let sharp_ok = matches!(ai_engine, Some(AiEngine::Span(_))) && ai.is_ok() && media.short_side() <= SHARP_MAX;
         Ok(Self {
             media: media.clone(),
             engine,
@@ -362,7 +370,17 @@ impl Offer {
             codecs,
             gpu_decode,
             smaller_ok: engine == Engine::Nvidia && gpu.av1_uhq,
-            recommended: Choices { resolution, method, codec, quality: Quality::High, container: Container::Mkv, deinterlace: media.video.interlaced, smaller: false },
+            sharp_ok,
+            recommended: Choices {
+                resolution,
+                method,
+                codec,
+                quality: Quality::High,
+                container: Container::Mkv,
+                deinterlace: media.video.interlaced,
+                smaller: false,
+                sharp: sharp_ok && media.short_side() <= SHARP_RECOMMENDED_MAX,
+            },
             notes,
         })
     }
@@ -387,6 +405,8 @@ impl Offer {
         c.quality = preferred.quality.unwrap_or(c.quality);
         c.container = preferred.container.unwrap_or(c.container);
         c.smaller = self.smaller_ok && preferred.smaller.unwrap_or(false);
+        // Sharp is only suggested for SD video: a remembered "Sharp" is not carried to 720p.
+        c.sharp = self.sharp_ok && self.media.short_side() <= SHARP_RECOMMENDED_MAX && preferred.sharp.unwrap_or(true);
         c
     }
 
@@ -453,6 +473,11 @@ impl Offer {
         })
     }
 }
+
+/// Sharp is suggested up to this short side (SD video). It can be chosen up to 720p.
+pub const SHARP_RECOMMENDED_MAX: u32 = 576;
+/// The largest short side Sharp works on.
+pub const SHARP_MAX: u32 = 720;
 
 /// `D:\Videos\clip.mp4` → `D:\Videos\clip (upscaled 3840x2160).mkv`, next to the source.
 pub fn default_output(input: &Path, width: u32, height: u32, container: Container) -> PathBuf {
@@ -542,6 +567,17 @@ fn s(v: &[&str]) -> Vec<String> {
 }
 
 impl Plan {
+    /// The Sharp AI style is on and applies (see [`Choices::sharp`]).
+    pub fn sharp(&self) -> bool {
+        self.choices.method == Method::Ai && self.choices.sharp && matches!(self.ai_engine, Some(AiEngine::Span(_)))
+    }
+
+    /// What the ONNX model gives per frame: the output size for SPAN (resized inside the
+    /// model), 4x the source for Sharp (the encoder's FFmpeg resizes it).
+    pub fn ai_out_size(&self) -> (u32, u32) {
+        if self.sharp() { (self.media.video.width * 4, self.media.video.height * 4) } else { (self.width, self.height) }
+    }
+
     /// The "smaller files" setting is on and applies: AV1 on NVENC.
     ///
     /// It switches `av1_nvenc` to `-tune uhq` (lookahead and temporal filtering, new for AV1
@@ -893,14 +929,21 @@ impl Plan {
     pub fn pipe_segment_args(&self, segment: &Path) -> Vec<String> {
         let mut a = Self::common();
         let fmt = self.pixel_format();
+        let (mw, mh) = self.ai_out_size();
+        let resize = (mw, mh) != (self.width, self.height);
         let vf = match self.engine {
             Engine::Nvidia => {
                 a.extend(s(&["-init_hw_device", "cuda=gpu", "-filter_hw_device", "gpu"]));
-                format!("hwupload,scale_cuda=format={fmt}")
+                if resize {
+                    format!("hwupload,scale_cuda=w={}:h={}:interp_algo=lanczos:format={fmt}", self.width, self.height)
+                } else {
+                    format!("hwupload,scale_cuda=format={fmt}")
+                }
             }
+            Engine::Cpu if resize => format!("scale={}:{}:flags=lanczos,format={fmt}", self.width, self.height),
             Engine::Cpu => format!("format={fmt}"),
         };
-        let size = format!("{}x{}", self.width, self.height);
+        let size = format!("{mw}x{mh}");
         a.extend(s(&["-f", "rawvideo", "-pix_fmt", "yuv444p", "-s", &size, "-framerate", &self.out_frame_rate(), "-i", "pipe:0"]));
         a.extend(s(&["-map", "0:v:0", "-vf", &vf]));
         let enc = self.encoder_args();
@@ -1138,6 +1181,35 @@ mod tests {
     }
 
     #[test]
+    fn sharp_is_for_soft_small_video_and_gives_4x_frames_that_ffmpeg_resizes() {
+        let span = Some(AiEngine::Span(Provider::TensorRtRtx));
+        // 480p: offered and suggested.
+        let o = Offer::new(&media(854, 480), &rtx(), span).unwrap();
+        assert!(o.sharp_ok && o.recommended.sharp);
+        let mut c = o.recommended;
+        c.method = Method::Ai;
+        c.resolution = 2160;
+        let plan = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap();
+        assert!(plan.sharp());
+        assert_eq!(plan.ai_out_size(), (3416, 1920));
+        let a = plan.pipe_segment_args(Path::new("seg.mkv")).join(" ");
+        assert!(a.contains("-s 3416x1920"), "{a}");
+        assert!(a.contains(&format!("scale_cuda=w={}:h={}:interp_algo=lanczos", plan.width, plan.height)), "{a}");
+        // Natural: the model gives the output size itself.
+        c.sharp = false;
+        let plan = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap();
+        assert_eq!(plan.ai_out_size(), (plan.width, plan.height));
+        assert!(plan.pipe_segment_args(Path::new("seg.mkv")).join(" ").contains("hwupload,scale_cuda=format="));
+        // 720p: offered, not suggested, even when Sharp was remembered.
+        let o = Offer::new(&media(1280, 720), &rtx(), span).unwrap();
+        assert!(o.sharp_ok && !o.recommended.sharp);
+        assert!(!o.choices_for(&Preferred { sharp: Some(true), ..Preferred::default() }).sharp);
+        // 1080p, or the Real-ESRGAN engine: not offered.
+        assert!(!Offer::new(&media(1920, 1080), &rtx(), span).unwrap().sharp_ok);
+        assert!(!Offer::new(&media(854, 480), &rtx(), Some(AiEngine::RealEsrgan)).unwrap().sharp_ok);
+    }
+
+    #[test]
     fn mp4_converts_what_it_cannot_carry() {
         let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
         assert_eq!(o.mp4_losses().len(), 2);
@@ -1221,7 +1293,7 @@ mod tests {
     #[test]
     fn preferred_choices_apply_where_the_file_allows_them() {
         let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
-        let p = Preferred { resolution: Some(1440), codec: Some(Codec::H264), quality: Some(Quality::Maximum), container: Some(Container::Mp4), smaller: None };
+        let p = Preferred { resolution: Some(1440), codec: Some(Codec::H264), quality: Some(Quality::Maximum), container: Some(Container::Mp4), smaller: None, sharp: None };
         let c = o.choices_for(&p);
         assert_eq!((c.resolution, c.codec, c.quality, c.container), (1440, Codec::H264, Quality::Maximum, Container::Mp4));
         // 720p isn't offered for a 1080p source, so the recommendation stays.

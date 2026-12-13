@@ -530,6 +530,18 @@ fn link_box(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
         ui.set_width(ui.available_width());
         ui.label(theme::strong("Add a video from the web", 13.5));
         let edit = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Paste a link: YouTube, Vimeo, or a video file").desired_width(f32::INFINITY));
+        // egui's text boxes have no menu of their own; this one pastes on right-click.
+        edit.context_menu(|ui| {
+            if ui.button("Paste").clicked() {
+                edit.request_focus();
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ui.close();
+            }
+            if ui.button("Clear").clicked() {
+                text.clear();
+                ui.close();
+            }
+        });
         let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let why = tools.and_then(|t| upscaler::fetch::why_not(t, text.trim())).filter(|_| !text.trim().is_empty());
         if let Some(why) = &why {
@@ -693,6 +705,31 @@ fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable:
                     changed = true;
                 }
             });
+            if item.choices.method == Method::Ai && offer.sharp_ok {
+                theme::section(ui, "AI style");
+                let segments = [
+                    theme::Segment {
+                        value: false,
+                        label: "Natural".into(),
+                        enabled: Ok(()),
+                        hover: "SPAN: true to the source, never invents texture. Fast. Best for video that is already fairly clean.".into(),
+                        recommended: !rec.sharp,
+                    },
+                    theme::Segment {
+                        value: true,
+                        label: "Sharp".into(),
+                        enabled: Ok(()),
+                        hover: "Real-ESRGAN x4plus: crisp edges on soft, blurry or heavily compressed video, with a slightly painted look on fine texture. About ten times slower.".into(),
+                        recommended: rec.sharp,
+                    },
+                ];
+                changed |= theme::segmented(ui, &mut item.choices.sharp, &segments);
+                ui.label(theme::weak(if item.choices.sharp {
+                    "Crisp edges for soft or blurry video. Slow: about 4 frames a second for 480p."
+                } else {
+                    "Faithful detail, nothing invented. For soft or blurry video, try Sharp."
+                }));
+            }
 
             theme::section(ui, "Format");
             let res = offer.resolution(item.choices.resolution).cloned();
