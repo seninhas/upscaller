@@ -7,6 +7,10 @@
 //! - Anything else (a page on YouTube, Vimeo, …): yt-dlp, which knows thousands of sites. It
 //!   needs Deno for YouTube. Sites change often to stop downloaders, and yt-dlp is fixed within
 //!   days, so an old yt-dlp is the usual reason a download fails: [`update_ytdlp`].
+//!
+//! Some videos are shown only to signed-in viewers (on X, posts marked sensitive). For those,
+//! yt-dlp can use the sign-in from a browser on this PC ([`Browser`]): it reads that site's
+//! cookies from the browser's profile and sends them only to the site.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -14,6 +18,7 @@ use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::job::{Cancel, Cancelled, Progress};
@@ -23,6 +28,63 @@ use crate::tools::{self, Tools};
 pub const YTDLP_DOWNLOAD: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest";
 /// Where Deno comes from.
 pub const DENO_DOWNLOAD: &str = "https://github.com/denoland/deno/releases/latest";
+
+/// A browser whose sign-ins yt-dlp can use (`--cookies-from-browser`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Browser {
+    Firefox,
+    Edge,
+    Chrome,
+    Brave,
+}
+
+impl Browser {
+    pub const ALL: [Browser; 4] = [Browser::Firefox, Browser::Edge, Browser::Chrome, Browser::Brave];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Browser::Firefox => "Firefox",
+            Browser::Edge => "Edge",
+            Browser::Chrome => "Chrome",
+            Browser::Brave => "Brave",
+        }
+    }
+
+    /// yt-dlp's name for it.
+    pub fn ytdlp_name(self) -> &'static str {
+        match self {
+            Browser::Firefox => "firefox",
+            Browser::Edge => "edge",
+            Browser::Chrome => "chrome",
+            Browser::Brave => "brave",
+        }
+    }
+
+    /// From a name as typed in `upscaler.toml` or on the command line.
+    pub fn parse(name: &str) -> Option<Browser> {
+        Browser::ALL.into_iter().find(|b| b.ytdlp_name().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// The browsers with a profile on this PC, Firefox first (the one yt-dlp reads most
+    /// reliably: Chromium browsers lock their cookies while open and encrypt them).
+    pub fn installed() -> Vec<Browser> {
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+        Browser::ALL
+            .into_iter()
+            .filter(|b| {
+                let (base, rest) = match b {
+                    Browser::Firefox => (&roaming, r"Mozilla\Firefox\Profiles"),
+                    Browser::Edge => (&local, r"Microsoft\Edge\User Data"),
+                    Browser::Chrome => (&local, r"Google\Chrome\User Data"),
+                    Browser::Brave => (&local, r"BraveSoftware\Brave-Browser\User Data"),
+                };
+                base.as_ref().is_some_and(|d| d.join(rest).is_dir())
+            })
+            .collect()
+    }
+}
 
 /// File endings of links FFmpeg can read by itself.
 const DIRECT: &[&str] = &["mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "m3u8", "mpd"];
@@ -65,25 +127,32 @@ pub fn why_not(tools: &Tools, url: &str) -> Option<String> {
 }
 
 /// Downloads `url` into `dir` and returns the finished file. `report` gets progress; the
-/// stage text names the video once its title is known.
-pub fn download(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+/// stage text names the video once its title is known. `sign_in` lets yt-dlp use that
+/// browser's sign-in to the site.
+pub fn download(tools: &Tools, url: &str, dir: &Path, sign_in: Option<Browser>, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
     if let Some(why) = why_not(tools, url) {
         bail!("{why}");
     }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    if is_direct(url) { direct(tools, url.trim(), dir, cancel, report) } else { site(tools, url.trim(), dir, cancel, report) }
+    if is_direct(url) { direct(tools, url.trim(), dir, cancel, report) } else { site(tools, url.trim(), dir, sign_in, cancel, report) }
 }
 
 // ---------------------------------------------------------------------------------------------
 // yt-dlp
 
 /// yt-dlp's arguments for `url`.
-pub fn ytdlp_args(tools: &Tools, url: &str, dir: &Path) -> Vec<String> {
+pub fn ytdlp_args(tools: &Tools, url: &str, dir: &Path, sign_in: Option<Browser>) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
+    if let Some(b) = sign_in {
+        a.extend(["--cookies-from-browser".into(), b.ytdlp_name().into()]);
+    }
     if let Some(deno) = &tools.deno {
         a.extend(["--js-runtimes".into(), format!("deno:{}", deno.display())]);
     }
     a.extend(["--ffmpeg-location".into(), tools.ffmpeg.display().to_string()]);
+    // Through a pipe yt-dlp would print in the console's code page, which can't hold titles
+    // such as "𝐉𝐃" or emoji: the printed path would not be the file's.
+    a.extend(["--encoding".into(), "utf-8".into()]);
     a.extend(
         [
             "--no-playlist",
@@ -109,6 +178,7 @@ pub fn ytdlp_args(tools: &Tools, url: &str, dir: &Path) -> Vec<String> {
     a.extend(["-P".into(), dir.display().to_string(), "-o".into(), "%(title).150B [%(id)s].%(ext)s".into()]);
     a.extend(["--progress-template".into(), "download:dl %(progress.status)s %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s".into()]);
     a.extend(["--print".into(), "before_dl:info %(width)s %(height)s %(format_id)s %(title)s".into()]);
+    a.extend(["--print".into(), "before_dl:id %(id)s".into()]);
     a.extend(["--print".into(), "after_move:done %(filepath)s".into()]);
     a.push("--".into());
     a.push(url.into());
@@ -122,6 +192,8 @@ pub enum Line {
     Info { width: Option<u32>, height: Option<u32>, streams: usize, title: String },
     /// Progress of the stream being downloaded.
     Bytes { finished: bool, done: u64, total: Option<u64>, speed: Option<f64> },
+    /// The video's id on the site, which is in the file name as "[id]".
+    Id(String),
     /// The finished file.
     Done(PathBuf),
     Other,
@@ -142,19 +214,40 @@ pub fn parse_line(line: &str) -> Line {
         let total = num(f.get(2).copied()).or(num(f.get(3).copied())).map(|v| v as u64).filter(|&t| t > 0);
         return Line::Bytes { finished: f.first() == Some(&"finished"), done, total, speed: num(f.get(4).copied()) };
     }
+    if let Some(id) = line.strip_prefix("id ") {
+        return Line::Id(id.trim().to_string());
+    }
     if let Some(path) = line.strip_prefix("done ") {
         return Line::Done(PathBuf::from(path.trim()));
     }
     Line::Other
 }
 
-/// A clearer message for what yt-dlp said when it failed.
-pub fn explain_error(stderr: &str) -> String {
+/// A clearer message for what yt-dlp said when it failed, given the browser whose sign-in
+/// was used (if any).
+pub fn explain_error(stderr: &str, sign_in: Option<Browser>) -> String {
     let error = stderr.lines().rev().find(|l| l.starts_with("ERROR:")).map(|l| l.trim_start_matches("ERROR:").trim()).unwrap_or_else(|| stderr.trim());
     let lower = error.to_lowercase();
-    if lower.contains("sign in") || lower.contains("login") || lower.contains("members-only") || lower.contains("private video") {
-        format!("This video needs a sign-in, which the app can't do. ({error})")
-    } else if lower.contains("drm") {
+    let cookie_trouble = lower.contains("cookie") || lower.contains("dpapi") || lower.contains("decrypt");
+    if let (Some(b), true) = (sign_in, cookie_trouble) {
+        let hint = match b {
+            Browser::Firefox => "Close Firefox and try again.".to_string(),
+            _ => format!("{} keeps its sign-ins locked while it is open, and newer versions encrypt them so that other programs can't read them. Close {} completely and try again, or sign in to the site in Firefox and use that.", b.label(), b.label()),
+        };
+        return format!("Couldn't read the sign-in from {}. {hint} ({error})", b.label());
+    }
+    // X answers a guest with an empty post when its video is shown only to signed-in
+    // viewers (posts marked sensitive), and says the same for deleted videos.
+    let x_hidden = lower.contains("[twitter]") && (lower.contains("no video could be found") || lower.contains("is unavailable"));
+    let needs_sign_in = x_hidden || lower.contains("sign in") || lower.contains("login") || lower.contains("log in") || lower.contains("members-only") || lower.contains("private video") || lower.contains("age-restricted") || lower.contains("nsfw");
+    if needs_sign_in {
+        let what = if x_hidden { "X shows this video only to signed-in viewers, or it was deleted." } else { "This video needs a sign-in." };
+        return match sign_in {
+            None => format!("{what} If it plays for you in your browser, pick that browser under \"Use my sign-in from\" and try again (command line: sign_in_browser in upscaler.toml). ({error})"),
+            Some(b) => format!("{what} The sign-in from {} didn't get it either: check that you are signed in to the site there, and that the video still plays. ({error})", b.label()),
+        };
+    }
+    if lower.contains("drm") {
         format!("This video is copy-protected (DRM) and can't be downloaded. ({error})")
     } else if lower.contains("unsupported url") {
         format!("No video was found at that link. ({error})")
@@ -163,25 +256,29 @@ pub fn explain_error(stderr: &str) -> String {
     }
 }
 
-fn site(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+fn site(tools: &Tools, url: &str, dir: &Path, sign_in: Option<Browser>, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
     let ytdlp = tools.ytdlp.as_ref().context("yt-dlp is not installed")?;
     report(stage("Looking up the video", None, None, None));
     let mut child = tools::command(ytdlp)
-        .args(ytdlp_args(tools, url, dir))
+        .args(ytdlp_args(tools, url, dir, sign_in))
+        .env("PYTHONIOENCODING", "utf-8")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting {}", ytdlp.display()))?;
     let stderr = child.stderr.take().map(|e| std::thread::spawn(move || std::io::read_to_string(e).unwrap_or_default()));
-    let (mut title, mut streams, mut stream, mut file) = (String::new(), 1usize, 0usize, None);
+    let (mut title, mut streams, mut stream, mut file, mut id) = (String::new(), 1usize, 0usize, None, None);
     let mut too_big = None;
     if let Some(out) = child.stdout.take() {
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
+        // Read as bytes: one line that isn't UTF-8 must not end the reading.
+        for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim_end_matches('\r');
             if cancel.is_cancelled() {
                 kill_tree(&mut child);
                 return Err(Cancelled.into());
             }
-            match parse_line(&line) {
+            match parse_line(line) {
                 Line::Info { width, height, streams: n, title: t } => {
                     (title, streams, stream) = (t, n.max(1), 0);
                     // The app makes 4K at most, so a 4K original is as big as it gets.
@@ -210,6 +307,7 @@ fn site(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dyn 
                         }
                     }
                 }
+                Line::Id(i) => id = Some(i),
                 Line::Done(path) => file = Some(path),
                 Line::Other => {}
             }
@@ -224,12 +322,30 @@ fn site(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dyn 
         bail!("{why}");
     }
     if !status.success() {
-        bail!("{}", explain_error(&errors));
+        bail!("{}", explain_error(&errors, sign_in));
     }
     match file {
         Some(f) if f.is_file() => Ok(f),
-        _ => bail!("yt-dlp finished but no video file came out. {}", errors.trim()),
+        // The printed path didn't come through as it is on disk: the file is named "… [id].ext".
+        _ => match id.as_deref().and_then(|id| find_by_id(dir, id)) {
+            Some(f) => Ok(f),
+            None => bail!("yt-dlp finished but no video file came out. {}", errors.trim()),
+        },
     }
+}
+
+/// The newest finished file in `dir` whose name has "[id]" in it.
+fn find_by_id(dir: &Path, id: &str) -> Option<PathBuf> {
+    let tag = format!("[{id}].");
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.contains(&tag) && !name.ends_with(".part") && !name.ends_with(".ytdl") && e.path().is_file()
+        })
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .map(|e| e.path())
 }
 
 /// yt-dlp's version, if it runs.
@@ -409,9 +525,8 @@ mod tests {
         assert_eq!(parse_line("[youtube] Extracting URL"), Line::Other);
     }
 
-    #[test]
-    fn ytdlp_skips_youtubes_own_upscales_and_gets_the_best_original() {
-        let tools = Tools {
+    fn test_tools() -> Tools {
+        Tools {
             ffmpeg: PathBuf::from(r"C:\app\ffmpeg.exe"),
             ffprobe: PathBuf::from(r"C:\app\ffprobe.exe"),
             realesrgan: None,
@@ -419,8 +534,14 @@ mod tests {
             ai: None,
             ytdlp: Some(PathBuf::from(r"C:\app\yt-dlp.exe")),
             deno: Some(PathBuf::from(r"C:\app\deno.exe")),
-        };
-        let a = ytdlp_args(&tools, "https://www.youtube.com/watch?v=x", Path::new(r"D:\dl"));
+        }
+    }
+
+    #[test]
+    fn ytdlp_skips_youtubes_own_upscales_and_gets_the_best_original() {
+        let tools = test_tools();
+        let a = ytdlp_args(&tools, "https://www.youtube.com/watch?v=x", Path::new(r"D:\dl"), None);
+        assert!(!a.iter().any(|v| v == "--cookies-from-browser"), "no sign-in unless asked");
         let after = |flag: &str| a.iter().position(|x| x == flag).map(|i| a[i + 1].as_str());
         assert_eq!(after("-f"), Some("bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]"));
         assert_eq!(after("-S"), Some("res,fps,br"));
@@ -433,8 +554,37 @@ mod tests {
 
     #[test]
     fn ytdlp_errors_are_explained() {
-        assert!(explain_error("ERROR: [youtube] x: Sign in to confirm your age").starts_with("This video needs a sign-in"));
-        assert!(explain_error("ERROR: Unsupported URL: https://example.com").starts_with("No video was found"));
-        assert!(explain_error("WARNING: a\nERROR: HTTP Error 403: Forbidden").contains("update yt-dlp"));
+        assert!(explain_error("ERROR: [youtube] x: Sign in to confirm your age", None).starts_with("This video needs a sign-in. If it plays"));
+        assert!(explain_error("ERROR: Unsupported URL: https://example.com", None).starts_with("No video was found"));
+        assert!(explain_error("WARNING: a\nERROR: HTTP Error 403: Forbidden", None).contains("update yt-dlp"));
+        // X's answer to a guest for a post whose video is for signed-in viewers only.
+        let x = "ERROR: [twitter] 2131775495369072921: No video could be found in this tweet";
+        assert!(explain_error(x, None).starts_with("X shows this video only to signed-in viewers") && explain_error(x, None).contains("Use my sign-in from"));
+        assert!(explain_error("ERROR: [twitter] 1: Video #1 is unavailable", None).starts_with("X shows"));
+        assert!(explain_error(x, Some(Browser::Firefox)).contains("The sign-in from Firefox didn't get it either"));
+        let locked = "ERROR: Could not copy Chrome cookie database. See  https://github.com/yt-dlp/yt-dlp/issues/7271";
+        assert!(explain_error(locked, Some(Browser::Edge)).starts_with("Couldn't read the sign-in from Edge. Edge keeps"));
+    }
+
+    #[test]
+    fn a_file_is_found_by_its_id_when_the_printed_path_is_off() {
+        let dir = std::env::temp_dir().join(format!("upscaler-find-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("𝐉𝐃 clip ✨ [1866].mp4"), b"x").unwrap();
+        std::fs::write(dir.join("other [1866].mp4.part"), b"x").unwrap();
+        std::fs::write(dir.join("other [99].mp4"), b"x").unwrap();
+        assert_eq!(find_by_id(&dir, "1866").unwrap().file_name().unwrap().to_string_lossy(), "𝐉𝐃 clip ✨ [1866].mp4");
+        assert!(find_by_id(&dir, "5").is_none());
+        assert_eq!(parse_line("id 1866"), Line::Id("1866".into()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_browser_sign_in_is_passed_to_ytdlp() {
+        let tools = test_tools();
+        let a = ytdlp_args(&tools, "https://x.com/a/status/1", Path::new(r"D:\dl"), Some(Browser::Edge));
+        assert_eq!(a[..2], ["--cookies-from-browser", "edge"]);
+        assert_eq!(Browser::parse(" Firefox "), Some(Browser::Firefox));
+        assert_eq!(Browser::parse("safari"), None);
     }
 }

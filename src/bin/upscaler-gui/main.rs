@@ -67,6 +67,8 @@ pub enum Msg {
     Preview(u64, PreviewKey, Result<(Picture, Picture), String>),
     Downloaded(u64, Result<PathBuf, String>),
     YtdlpUpdated(Result<String, String>),
+    /// The original of a finished item went to the Recycle Bin (or didn't).
+    OriginalRecycled(u64, Result<(), String>),
 }
 
 /// What a preview was made for; a new one is needed when any of it changes.
@@ -105,6 +107,12 @@ pub struct Done {
     pub output: PathBuf,
     pub took: Duration,
     pub bytes: u64,
+    /// The original went to the Recycle Bin, so the video can't be done again.
+    pub original_gone: bool,
+    /// The original is on its way to the Recycle Bin.
+    pub deleting: bool,
+    /// Why the last delete didn't work.
+    pub delete_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -216,6 +224,8 @@ pub enum Action {
     AddLink(String),
     RetryDownload(u64),
     UpdateYtdlp,
+    /// Use this browser's sign-ins for downloads from now on (none: as a guest).
+    SetSignIn(Option<fetch::Browser>),
     Add(Vec<PathBuf>),
     Select(u64),
     Remove(u64),
@@ -228,11 +238,19 @@ pub enum Action {
     Retry(u64),
     Preview(u64),
     RetrySetup,
+    /// A finished video back to Ready, with its options open, to be done again.
+    Redo(u64),
+    /// Asks before the original of a finished item goes to the Recycle Bin.
+    AskDeleteOriginal(u64),
+    CancelDelete,
+    DeleteOriginal(u64),
 }
 
 pub struct App {
     pub config: Config,
     pub prefs: prefs::Prefs,
+    /// Browsers with a profile on this PC, for "Use my sign-in from".
+    pub browsers: Vec<fetch::Browser>,
     pub setup: Option<Result<(Tools, Gpu), String>>,
     pub items: Vec<Item>,
     pub selected: Option<u64>,
@@ -241,6 +259,8 @@ pub struct App {
     next_id: u64,
     /// What the last yt-dlp update said, or that one is running (`None` in the result).
     pub ytdlp_update: Option<Option<Result<String, String>>>,
+    /// A delete waiting for the user's yes.
+    pub confirm: Option<u64>,
     /// Links given before the start-up check finished; they start once it has.
     pending_links: Vec<String>,
     tx: Sender<Msg>,
@@ -259,12 +279,14 @@ impl App {
         let mut app = Self {
             config,
             prefs: prefs::Prefs::load(),
+            browsers: fetch::Browser::installed(),
             setup: None,
             items: Vec::new(),
             selected: None,
             running: false,
             next_id: 1,
             ytdlp_update: None,
+            confirm: None,
             pending_links: Vec::new(),
             tx,
             rx,
@@ -444,18 +466,48 @@ impl App {
             return;
         };
         let dir = fetch::download_dir(&self.config);
+        let sign_in = self.prefs.sign_in;
         let Some(item) = self.item_mut(id) else { return };
         let Some(url) = item.link.clone() else { return };
         let cancel = Cancel::default();
         item.status = Status::Downloading(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: cancel.clone(), cancelling: false }));
         self.spawn("upscaler-download", move |tx| {
             let progress_tx = tx.clone();
-            let result = fetch::download(&tools, &url, &dir, &cancel, &mut |p| {
+            let result = fetch::download(&tools, &url, &dir, sign_in, &cancel, &mut |p| {
                 let _ = progress_tx.send(Msg::Progress(id, p));
             });
             let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
             let _ = tx.send(Msg::Downloaded(id, result));
         });
+    }
+
+    /// Sends the original of a finished item to the Recycle Bin, once the upscaled video is
+    /// really there.
+    fn delete_original(&mut self, id: u64) {
+        let Some(item) = self.item_mut(id) else { return };
+        let original = item.path.clone();
+        let Status::Done(d) = &mut item.status else { return };
+        if d.deleting || d.original_gone {
+            return;
+        }
+        if !d.output.is_file() || d.output == original {
+            d.delete_error = Some("The upscaled video isn't there any more, so the original stays.".into());
+            return;
+        }
+        d.deleting = true;
+        d.delete_error = None;
+        self.spawn("upscaler-recycle", move |tx| {
+            let _ = tx.send(Msg::OriginalRecycled(id, recycle(&original)));
+        });
+    }
+
+    fn original_recycled(&mut self, id: u64, result: Result<(), String>) {
+        let Some(Item { status: Status::Done(d), .. }) = self.item_mut(id) else { return };
+        d.deleting = false;
+        match result {
+            Ok(()) => d.original_gone = true,
+            Err(e) => d.delete_error = Some(e),
+        }
     }
 
     fn update_ytdlp(&mut self) {
@@ -499,6 +551,7 @@ impl App {
                     }
                 }
                 Msg::YtdlpUpdated(result) => self.ytdlp_update = Some(Some(result)),
+                Msg::OriginalRecycled(id, result) => self.original_recycled(id, result),
                 Msg::Analysed(id, result) => {
                     let preferred = self.prefs.choices;
                     let config = self.config.clone();
@@ -534,7 +587,7 @@ impl App {
                         item.status = match result {
                             Ok(output) => {
                                 let bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
-                                Status::Done(Box::new(Done { output, took, bytes }))
+                                Status::Done(Box::new(Done { output, took, bytes, original_gone: false, deleting: false, delete_error: None }))
                             }
                             Err(m) if m == CANCELLED => Status::Ready,
                             Err(m) => Status::Failed(m),
@@ -639,6 +692,10 @@ impl App {
             Action::AddLink(url) => self.add_link(url),
             Action::RetryDownload(id) => self.download(id),
             Action::UpdateYtdlp => self.update_ytdlp(),
+            Action::SetSignIn(b) => {
+                self.prefs.sign_in = b;
+                self.prefs.save();
+            }
             Action::Remove(id) => {
                 // A download stops first, then the item goes (`Msg::Downloaded`).
                 if let Some(Item { status: Status::Working(w) | Status::Downloading(w), .. }) = self.item_mut(id) {
@@ -717,6 +774,21 @@ impl App {
                 }
             }
             Action::Preview(id) => self.request_preview(id),
+            Action::Redo(id) => {
+                if let Some(i) = self.item_mut(id)
+                    && let Status::Done(d) = &i.status
+                    && !d.original_gone
+                {
+                    i.status = Status::Ready;
+                    self.selected = Some(id);
+                }
+            }
+            Action::AskDeleteOriginal(id) => self.confirm = Some(id),
+            Action::CancelDelete => self.confirm = None,
+            Action::DeleteOriginal(id) => {
+                self.confirm = None;
+                self.delete_original(id);
+            }
             Action::RetrySetup => {
                 self.setup = None;
                 self.check_setup();
@@ -772,6 +844,7 @@ impl eframe::App for App {
             views::queue_panel(ui, self, &mut actions);
         }
         views::central(ui, self, &mut actions);
+        views::confirm_delete(ui, self, &mut actions);
         views::drop_overlay(ui);
 
         for a in actions {
@@ -825,6 +898,30 @@ pub fn reveal(path: &Path) {
     }
 }
 
+/// Sends a file to the Recycle Bin, so a delete can be undone from there.
+pub fn recycle(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        // The path goes in through the environment, so no character in it needs quoting.
+        let script = "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:UPSCALER_RECYCLE, 'OnlyErrorDialogs', 'SendToRecycleBin')";
+        let out = tools::command("powershell".as_ref())
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("UPSCALER_RECYCLE", path)
+            .output()
+            .map_err(|e| format!("Couldn't start PowerShell to delete it: {e}"))?;
+        if path.exists() {
+            let why = String::from_utf8_lossy(&out.stderr).lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+            return Err(format!("Couldn't move {} to the Recycle Bin. Is it open in a player? {why}", path.display()));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    std::fs::remove_file(path).map_err(|e| format!("Couldn't delete {}: {e}", path.display()))
+}
+
 pub fn play(path: &Path) {
     #[cfg(windows)]
     let result = tools::command("explorer".as_ref()).arg(path).spawn();
@@ -838,6 +935,21 @@ pub fn play(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Puts a small file in the real Recycle Bin, so not run by default:
+    /// `cargo test --bin upscaler-gui recycle -- --ignored`.
+    #[test]
+    #[ignore]
+    fn recycle_moves_awkward_names_to_the_recycle_bin() {
+        let dir = std::env::temp_dir().join(format!("upscaler-recycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("it's 𝐉𝐃 ✨ $env_x [1].mp4");
+        std::fs::write(&file, b"x").unwrap();
+        recycle(&file).unwrap();
+        assert!(!file.exists());
+        recycle(&file).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn explorer_select_quotes_only_the_path() {

@@ -213,12 +213,13 @@ pub struct Preferred {
     pub quality: Option<Quality>,
     pub container: Option<Container>,
     pub smaller: Option<bool>,
-    pub sharp: Option<bool>,
+    // The AI style isn't remembered: Sharp is right for soft, small video and too slow for
+    // the rest, so each video gets the style recommended for it.
 }
 
 impl From<&Choices> for Preferred {
     fn from(c: &Choices) -> Self {
-        Self { resolution: Some(c.resolution), codec: Some(c.codec), quality: Some(c.quality), container: Some(c.container), smaller: Some(c.smaller), sharp: Some(c.sharp) }
+        Self { resolution: Some(c.resolution), codec: Some(c.codec), quality: Some(c.quality), container: Some(c.container), smaller: Some(c.smaller) }
     }
 }
 
@@ -405,8 +406,7 @@ impl Offer {
         c.quality = preferred.quality.unwrap_or(c.quality);
         c.container = preferred.container.unwrap_or(c.container);
         c.smaller = self.smaller_ok && preferred.smaller.unwrap_or(false);
-        // Sharp is only suggested for SD video: a remembered "Sharp" is not carried to 720p.
-        c.sharp = self.sharp_ok && self.media.short_side() <= SHARP_RECOMMENDED_MAX && preferred.sharp.unwrap_or(true);
+        c.sharp = self.recommended.sharp;
         c
     }
 
@@ -1203,7 +1203,10 @@ mod tests {
         // 720p: offered, not suggested, even when Sharp was remembered.
         let o = Offer::new(&media(1280, 720), &rtx(), span).unwrap();
         assert!(o.sharp_ok && !o.recommended.sharp);
-        assert!(!o.choices_for(&Preferred { sharp: Some(true), ..Preferred::default() }).sharp);
+        assert!(!o.choices_for(&Preferred::default()).sharp);
+        // The style is never carried over: a soft 480p video gets Sharp whatever came before.
+        let o = Offer::new(&media(854, 480), &rtx(), span).unwrap();
+        assert!(o.choices_for(&Preferred::from(&Choices { sharp: false, ..o.recommended })).sharp);
         // 1080p, or the Real-ESRGAN engine: not offered.
         assert!(!Offer::new(&media(1920, 1080), &rtx(), span).unwrap().sharp_ok);
         assert!(!Offer::new(&media(854, 480), &rtx(), Some(AiEngine::RealEsrgan)).unwrap().sharp_ok);
@@ -1293,7 +1296,7 @@ mod tests {
     #[test]
     fn preferred_choices_apply_where_the_file_allows_them() {
         let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
-        let p = Preferred { resolution: Some(1440), codec: Some(Codec::H264), quality: Some(Quality::Maximum), container: Some(Container::Mp4), smaller: None, sharp: None };
+        let p = Preferred { resolution: Some(1440), codec: Some(Codec::H264), quality: Some(Quality::Maximum), container: Some(Container::Mp4), smaller: None };
         let c = o.choices_for(&p);
         assert_eq!((c.resolution, c.codec, c.quality, c.container), (1440, Codec::H264, Quality::Maximum, Container::Mp4));
         // 720p isn't offered for a 1080p source, so the recommendation stays.

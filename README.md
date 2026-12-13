@@ -152,6 +152,10 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    queue like any other video. The app picks the best original copy: on YouTube, the
    highest resolution with the most bits, never YouTube's own AI-upscaled copies. Only
    download videos you have the right to: your own, Creative Commons or public domain.
+   Some videos are shown only to signed-in viewers (on X, posts marked sensitive). For
+   those, pick your browser under **Use my sign-in from**: yt-dlp then uses your sign-in
+   from that browser, sending it only to the site. Firefox works best; Edge and Chrome
+   must be closed completely, and newer versions may refuse.
 2. Each video goes into the queue on the left, with a thumbnail. Click one to see what the
    app found and to choose:
    - **Upscale to**: the standard sizes above your video (1080p, 1440p, 4K), with the
@@ -195,6 +199,7 @@ upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft vide
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
 upscaler download <link>            # only download, into the download folder
 upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
+# sign_in_browser = "firefox" in upscaler.toml: download with your sign-in from that browser
 upscaler watch --input D:\in --output D:\out   # upscale whatever lands in a folder
 ```
 

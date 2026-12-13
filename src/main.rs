@@ -226,8 +226,12 @@ fn describe(o: &Offer) {
 /// Downloads `url` into the download folder, printing progress, and returns the file.
 fn download(config: &Config, tools: &Tools, url: &str) -> Result<PathBuf> {
     let dir = fetch::download_dir(config);
+    let sign_in = match config.sign_in_browser.trim() {
+        "" => None,
+        name => Some(fetch::Browser::parse(name).with_context(|| format!("sign_in_browser = \"{name}\" is not one of firefox, edge, chrome, brave"))?),
+    };
     let mut last = (String::new(), -1i32);
-    let file = fetch::download(tools, url, &dir, &Cancel::default(), &mut |p| {
+    let file = fetch::download(tools, url, &dir, sign_in, &Cancel::default(), &mut |p| {
         let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
         let what = p.stage.split(" · ").next().unwrap_or("").to_string();
         if what != last.0 || pct / 10 != last.1 / 10 {
@@ -283,7 +287,7 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
                 let media = Media::probe(&tools, &file)?;
                 let offer = Offer::new(&media, &g, tools.ai)?;
                 // The configured size and codec when this file allows them, else the recommendation.
-                let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None, sharp: None };
+                let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None };
                 let mut c = offer.choices_for(&preferred);
                 c.method = w.method;
                 let res = offer.resolution(c.resolution).context("no size on offer")?.clone();

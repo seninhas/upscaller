@@ -123,9 +123,13 @@ Roughly 400 lines with tests. About the size of the preview feature.
    6 (downloadable releases), which would then also need yt-dlp's self-update.
 2. **Playlists.** Start with single videos (`--no-playlist`). A playlist could later add one
    queue item per video.
-3. **Sign-in.** Some videos need an account (age-restricted, members-only). yt-dlp can read
-   a browser's cookies, but Chrome's are encrypted on Windows and this often fails. Leave it
-   out at first, and say "This video needs a sign-in" when yt-dlp reports that.
+3. **Sign-in.** Some videos need an account (age-restricted, members-only; on X, posts marked
+   sensitive, which X answers with an empty post for guests). **Done:** "Use my sign-in
+   from" (window; `sign_in_browser` in `upscaler.toml` for the command line) passes
+   `--cookies-from-browser`, so yt-dlp reads that site's cookies from the browser's profile
+   and sends them only to the site. Firefox works best. Edge and Chrome lock their cookies
+   while open and encrypt them (app-bound encryption), so yt-dlp can fail to read them; the
+   error then says so and suggests Firefox.
 4. **Keep or delete the download** after upscaling? Keep it by default (it is the source);
    offer to delete it once the upscale is done.
 

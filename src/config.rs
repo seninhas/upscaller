@@ -38,6 +38,10 @@ pub struct Config {
     pub deno: PathBuf,
     /// Where videos from links are saved. Empty: a "Downloaded" folder in your Videos folder.
     pub download_dir: PathBuf,
+    /// Use this browser's sign-ins for videos from web pages (`upscaler run <link>`):
+    /// "firefox", "edge", "chrome" or "brave". Empty: download as a guest. The window app
+    /// has its own setting.
+    pub sign_in_browser: String,
     pub watch: Watch,
 }
 
@@ -79,6 +83,7 @@ impl Default for Config {
             ytdlp: PathBuf::new(),
             deno: PathBuf::new(),
             download_dir: PathBuf::new(),
+            sign_in_browser: String::new(),
             watch: Watch::default(),
         }
     }
