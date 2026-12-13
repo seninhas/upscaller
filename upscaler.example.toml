@@ -25,6 +25,14 @@ realesrgan_model = "realesr-animevideov3"
 # Empty: %TEMP%.
 work_dir = ""
 
+# For videos from web pages (YouTube, Vimeo, ...): yt-dlp.exe, and deno.exe, which yt-dlp
+# needs for YouTube. Empty: next to the app, then PATH. Direct links to video files and
+# streams (.mp4, .m3u8, ...) need neither: FFmpeg downloads those.
+ytdlp = ""
+deno = ""
+# Where videos from links are saved. Empty: a "Downloaded" folder in your Videos folder.
+download_dir = ""
+
 # Only for `upscaler watch` (the command line), which upscales whatever lands in a folder.
 [watch]
 input = 'D:\Videos\to-upscale'

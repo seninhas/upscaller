@@ -70,6 +70,12 @@ pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
 
 fn status_line(item: &Item) -> (String, Color32) {
     match &item.status {
+        Status::Downloading(w) => {
+            let pct = w.progress.fraction.map(|f| format!("Downloading {:.0}%", f * 100.0)).unwrap_or_else(|| "Looking up the video".into());
+            let speed = w.progress.stage.split_once(" · ").map(|(_, s)| format!(" · {s}")).unwrap_or_default();
+            (if w.cancelling { "Stopping…".into() } else { format!("{pct}{speed}") }, theme::ACCENT_HI)
+        }
+        Status::DownloadFailed(_) => ("Download failed".into(), BAD),
         Status::Analysing => ("Reading…".into(), WEAK),
         Status::Unusable(_) => ("Can't be upscaled".into(), BAD),
         Status::Ready => (summary(item), WEAK),
@@ -111,7 +117,7 @@ fn thumbnail(ui: &mut egui::Ui, item: &Item, size: Vec2) -> egui::Response {
         let k = (size.x / tex.x).min(size.y / tex.y);
         let inner = egui::Rect::from_center_size(rect.center(), tex * k);
         ui.painter().image(t.id(), inner, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
-    } else if matches!(item.status, Status::Analysing) {
+    } else if matches!(item.status, Status::Analysing | Status::Downloading(_)) {
         ui.put(rect, egui::Spinner::new());
     }
     r
@@ -127,8 +133,12 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                 if ui.add(egui::Button::new("+  Add videos").corner_radius(8)).clicked() {
                     actions.push(Action::Pick);
                 }
+                if ui.add(egui::Button::new("Link").corner_radius(8)).on_hover_text("Add a video from a web link (or press Ctrl+V with a link copied)").clicked() {
+                    toggle_link_box(ui);
+                }
             });
         });
+        link_box(ui, app, actions);
         ui.add_space(6.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for item in &app.items {
@@ -144,7 +154,7 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                             ui.add(egui::Label::new(theme::strong(item.name(), 13.5)).truncate());
                             let (line, color) = status_line(item);
                             ui.add(egui::Label::new(RichText::new(line).color(color).size(12.0)).truncate());
-                            if let Status::Working(w) = &item.status {
+                            if let Status::Working(w) | Status::Downloading(w) = &item.status {
                                 theme::progress(ui, w.progress.fraction, 5.0);
                             }
                         });
@@ -161,7 +171,11 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     let c = ui.interact(close, ui.scope_id().with(("remove", item.id)), egui::Sense::click());
                     let col = if c.hovered() { BAD } else { WEAK };
                     ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(12.0), col);
-                    let tip = if matches!(item.status, Status::Working(_)) { "Cancel and keep in the queue" } else { "Remove from the queue" };
+                    let tip = match item.status {
+                        Status::Working(_) => "Cancel and keep in the queue",
+                        Status::Downloading(_) => "Stop the download and remove it",
+                        _ => "Remove from the queue",
+                    };
                     if c.on_hover_text(tip).clicked() {
                         actions.push(Action::Remove(item.id));
                         removed = true;
@@ -295,14 +309,20 @@ fn welcome(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                 if theme::primary(ui, "Add videos…", true).clicked() {
                     actions.push(Action::Pick);
                 }
+                ui.add_space(8.0);
+                if ui.add(egui::Button::new("Add from a link…").corner_radius(8)).clicked() {
+                    toggle_link_box(ui);
+                }
+                ui.add_space(4.0);
+                link_box(ui, app, actions);
             });
         });
         ui.add_space(18.0);
         ui.columns(3, |cols| {
             let facts = [
                 ("Fast", "Lanczos scaling and NVENC encoding, all on the graphics card. Several times real time."),
-                ("AI detail", "Real-ESRGAN redraws detail in soft or low-resolution video. Slower, best below 1080p."),
-                ("Queue", "Add several videos and walk away. Your last choices carry over to the next one."),
+                ("AI detail", "A neural network redraws fine detail in soft or low-resolution video. Slower, best below 1080p."),
+                ("Queue", "Add several videos, or links from the web, and walk away. Your last choices carry over."),
             ];
             for (col, (title, text)) in cols.iter_mut().zip(facts) {
                 theme::card(col, |ui| {
@@ -316,7 +336,7 @@ fn welcome(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
         {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(theme::weak("For the AI method, put realesrgan-ncnn-vulkan.exe and its models folder next to this app."));
+                ui.label(theme::weak("ai_engine = \"realesrgan\" is set, so for the AI method put realesrgan-ncnn-vulkan.exe and its models folder next to this app."));
                 ui.hyperlink_to("Get Real-ESRGAN", upscaler::tools::REALESRGAN_DOWNLOAD);
             });
         }
@@ -386,6 +406,28 @@ fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable_items: u
     header(ui, item, actions);
     ui.add_space(14.0);
     match &item.status {
+        Status::Downloading(_) => {
+            download_card(ui, item, actions);
+            return;
+        }
+        Status::DownloadFailed(message) => {
+            let message = message.clone();
+            let site = item.link.as_deref().is_some_and(|l| !upscaler::fetch::is_direct(l));
+            theme::card(ui, |ui| {
+                ui.label(theme::strong("The download didn't work", 16.0).color(BAD));
+                let mut text = message;
+                ui.add(egui::TextEdit::multiline(&mut text).desired_rows(3).desired_width(f32::INFINITY));
+                ui.horizontal(|ui| {
+                    if theme::primary(ui, "Try again", true).clicked() {
+                        actions.push(Action::RetryDownload(item.id));
+                    }
+                    if site && ui.add(egui::Button::new("Update yt-dlp").corner_radius(8)).on_hover_text("Sites change often; a newer yt-dlp usually fixes failed downloads.").clicked() {
+                        actions.push(Action::UpdateYtdlp);
+                    }
+                });
+            });
+            return;
+        }
         Status::Analysing => {
             theme::card(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -432,6 +474,101 @@ fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable_items: u
         ui.add_space(12.0);
         preview_card(ui, item, actions);
     }
+}
+
+fn download_card(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
+    let Status::Downloading(w) = &item.status else { return };
+    theme::card(ui, |ui| {
+        let p = &w.progress;
+        ui.horizontal(|ui| {
+            let stage = if w.cancelling { "Stopping…" } else if p.stage.is_empty() { "Starting…" } else { p.stage.split(" · ").next().unwrap_or("") };
+            ui.add(egui::Label::new(theme::strong(stage, 16.0)).truncate());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!w.cancelling, egui::Button::new("Cancel").corner_radius(8)).clicked() {
+                    actions.push(Action::Remove(item.id));
+                }
+                if let Some(f) = p.fraction {
+                    ui.label(theme::strong(format!("{:.0}%", f * 100.0), 20.0).color(theme::ACCENT_HI));
+                }
+            });
+        });
+        ui.add_space(4.0);
+        theme::progress(ui, p.fraction, 10.0);
+        ui.add_space(6.0);
+        let mut facts = vec![format!("{} elapsed", units::duration(w.started.elapsed().as_secs_f64()))];
+        if let Some((_, speed)) = p.stage.split_once(" · ") {
+            facts.push(speed.to_string());
+        }
+        if let Some(eta) = p.eta {
+            facts.push(format!("about {} left", units::duration(eta.as_secs_f64())));
+        }
+        ui.label(theme::weak(facts.join("   ·   ")));
+        ui.add_space(4.0);
+        ui.label(theme::weak("When it has downloaded, it is read and gets its options like any other video."));
+    });
+}
+
+/// Opens or closes the "Add from link" box.
+fn toggle_link_box(ui: &egui::Ui) {
+    let id = egui::Id::unique("link-box-open");
+    ui.ctx().data_mut(|d| {
+        let open = d.get_temp::<bool>(id).unwrap_or(false);
+        d.insert_temp(id, !open);
+    });
+}
+
+/// The "Add from link" box, when open: a link in, a queue item out.
+fn link_box(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    let (open_id, text_id) = (egui::Id::unique("link-box-open"), egui::Id::unique("link-box-text"));
+    if !ui.ctx().data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)) {
+        return;
+    }
+    let mut text: String = ui.ctx().data(|d| d.get_temp(text_id).unwrap_or_default());
+    let tools = app.tools();
+    let mut close = false;
+    egui::Frame::new().fill(RAISED).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::strong("Add a video from the web", 13.5));
+        let edit = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Paste a link: YouTube, Vimeo, or a video file").desired_width(f32::INFINITY));
+        let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let why = tools.and_then(|t| upscaler::fetch::why_not(t, text.trim())).filter(|_| !text.trim().is_empty());
+        if let Some(why) = &why {
+            ui.label(RichText::new(why).color(WARN).size(12.0));
+        }
+        ui.horizontal(|ui| {
+            let ok = tools.is_some() && !text.trim().is_empty() && why.is_none();
+            if (theme::primary(ui, "Download", ok).clicked() || (entered && ok)) && ok {
+                actions.push(Action::AddLink(text.trim().to_string()));
+                text.clear();
+                close = true;
+            }
+            if ui.add(egui::Button::new("Close").corner_radius(8)).clicked() {
+                close = true;
+            }
+        });
+        let saved_to = upscaler::fetch::download_dir(&app.config);
+        ui.label(RichText::new(format!("Saved to {}. Only download videos you have the right to: your own, Creative Commons or public domain.", saved_to.display())).color(WEAK).size(11.5));
+        if tools.is_some_and(|t| t.ytdlp.is_none()) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Direct links to video files work as they are. For YouTube and other sites, put yt-dlp.exe and deno.exe next to this app.").color(WEAK).size(11.5));
+                ui.hyperlink_to(RichText::new("Get yt-dlp").size(11.5), upscaler::fetch::YTDLP_DOWNLOAD);
+            });
+        }
+        if let Some(update) = &app.ytdlp_update {
+            let (msg, color) = match update {
+                None => ("Updating yt-dlp…".to_string(), WEAK),
+                Some(Ok(m)) => (format!("yt-dlp: {m}"), GOOD),
+                Some(Err(e)) => (e.clone(), BAD),
+            };
+            ui.label(RichText::new(msg).color(color).size(11.5));
+        }
+    });
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(text_id, text);
+        if close {
+            d.insert_temp(open_id, false);
+        }
+    });
 }
 
 fn working_card(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
@@ -697,7 +834,7 @@ fn preview_card(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
             ui.label(theme::strong("Preview", 16.0));
             if item.preview.pending.is_some() {
                 ui.spinner();
-                let what = if item.choices.method == Method::Ai { "Running Real-ESRGAN on one frame…" } else { "Scaling one frame…" };
+                let what = if item.choices.method == Method::Ai { "Running the AI on one frame…" } else { "Scaling one frame…" };
                 ui.label(theme::weak(what));
             }
         });

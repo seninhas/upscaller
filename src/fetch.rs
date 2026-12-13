@@ -1,0 +1,440 @@
+//! Videos from the web: a link in, a video file in the download folder out, which then goes
+//! through the app like any other file.
+//!
+//! Two routes, by link (see `docs/web-download.md`):
+//! - A direct link to a video file or stream (`.mp4`, `.m3u8`, …): FFmpeg copies it, without
+//!   re-encoding. Nothing else is needed.
+//! - Anything else (a page on YouTube, Vimeo, …): yt-dlp, which knows thousands of sites. It
+//!   needs Deno for YouTube. Sites change often to stop downloaders, and yt-dlp is fixed within
+//!   days, so an old yt-dlp is the usual reason a download fails: [`update_ytdlp`].
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+use crate::config::Config;
+use crate::job::{Cancel, Cancelled, Progress};
+use crate::tools::{self, Tools};
+
+/// Where yt-dlp comes from.
+pub const YTDLP_DOWNLOAD: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest";
+/// Where Deno comes from.
+pub const DENO_DOWNLOAD: &str = "https://github.com/denoland/deno/releases/latest";
+
+/// File endings of links FFmpeg can read by itself.
+const DIRECT: &[&str] = &["mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "m3u8", "mpd"];
+
+/// `text` is a web link (one, with nothing around it).
+pub fn is_link(text: &str) -> bool {
+    let t = text.trim();
+    (t.starts_with("https://") || t.starts_with("http://")) && t.len() > 10 && !t.contains(char::is_whitespace)
+}
+
+/// The link points straight at a video file or stream, by its file ending.
+pub fn is_direct(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let after_host = path.splitn(4, '/').nth(3).unwrap_or("");
+    let last = after_host.rsplit('/').next().unwrap_or("");
+    last.rsplit_once('.').is_some_and(|(_, ext)| DIRECT.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// The folder downloads go to: `download_dir` from the settings, else "Downloaded" in the
+/// user's Videos folder.
+pub fn download_dir(config: &Config) -> PathBuf {
+    if !config.download_dir.as_os_str().is_empty() {
+        return config.download_dir.clone();
+    }
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    home.join("Videos").join("Downloaded")
+}
+
+/// Why `url` can't be fetched on this PC, if it can't.
+pub fn why_not(tools: &Tools, url: &str) -> Option<String> {
+    if !is_link(url) {
+        return Some("That is not a web link.".into());
+    }
+    if !is_direct(url) && tools.ytdlp.is_none() {
+        return Some(format!(
+            "Links to web pages need yt-dlp. Put yt-dlp.exe (from {YTDLP_DOWNLOAD}), and for YouTube deno.exe (from {DENO_DOWNLOAD}), next to this app. Direct links to video files work without it."
+        ));
+    }
+    None
+}
+
+/// Downloads `url` into `dir` and returns the finished file. `report` gets progress; the
+/// stage text names the video once its title is known.
+pub fn download(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    if let Some(why) = why_not(tools, url) {
+        bail!("{why}");
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    if is_direct(url) { direct(tools, url.trim(), dir, cancel, report) } else { site(tools, url.trim(), dir, cancel, report) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// yt-dlp
+
+/// yt-dlp's arguments for `url`.
+pub fn ytdlp_args(tools: &Tools, url: &str, dir: &Path) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    if let Some(deno) = &tools.deno {
+        a.extend(["--js-runtimes".into(), format!("deno:{}", deno.display())]);
+    }
+    a.extend(["--ffmpeg-location".into(), tools.ffmpeg.display().to_string()]);
+    a.extend(
+        [
+            "--no-playlist",
+            "--newline",
+            "--no-colors",
+            "--no-warnings",
+            "--progress",
+            // The file's date is when it was downloaded, not when it was uploaded.
+            "--no-mtime",
+            // The best original: YouTube also offers its own AI-upscaled copies ("-sr"
+            // formats, "1080p, AI-upscaled"), which would be upscaling an upscale.
+            "-f",
+            "bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]",
+            // Highest resolution, then frame rate, then bitrate: at the same size the copy
+            // with more bits has less compression damage for the upscaler to work around.
+            "-S",
+            "res,fps,br",
+            "--merge-output-format",
+            "mkv",
+        ]
+        .map(String::from),
+    );
+    a.extend(["-P".into(), dir.display().to_string(), "-o".into(), "%(title).150B [%(id)s].%(ext)s".into()]);
+    a.extend(["--progress-template".into(), "download:dl %(progress.status)s %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s".into()]);
+    a.extend(["--print".into(), "before_dl:info %(width)s %(height)s %(format_id)s %(title)s".into()]);
+    a.extend(["--print".into(), "after_move:done %(filepath)s".into()]);
+    a.push("--".into());
+    a.push(url.into());
+    a
+}
+
+/// One line of yt-dlp's output, as asked for by [`ytdlp_args`].
+#[derive(Debug, PartialEq)]
+pub enum Line {
+    /// The chosen copy, before downloading: size, how many streams ("137+251" is two), title.
+    Info { width: Option<u32>, height: Option<u32>, streams: usize, title: String },
+    /// Progress of the stream being downloaded.
+    Bytes { finished: bool, done: u64, total: Option<u64>, speed: Option<f64> },
+    /// The finished file.
+    Done(PathBuf),
+    Other,
+}
+
+pub fn parse_line(line: &str) -> Line {
+    let num = |s: Option<&str>| s.and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0);
+    if let Some(rest) = line.strip_prefix("info ") {
+        let mut it = rest.splitn(4, ' ');
+        let width = num(it.next()).map(|v| v as u32);
+        let height = num(it.next()).map(|v| v as u32);
+        let streams = it.next().map_or(1, |f| f.split('+').count());
+        return Line::Info { width, height, streams, title: it.next().unwrap_or("").trim().to_string() };
+    }
+    if let Some(rest) = line.strip_prefix("dl ") {
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let done = num(f.get(1).copied()).unwrap_or(0.0) as u64;
+        let total = num(f.get(2).copied()).or(num(f.get(3).copied())).map(|v| v as u64).filter(|&t| t > 0);
+        return Line::Bytes { finished: f.first() == Some(&"finished"), done, total, speed: num(f.get(4).copied()) };
+    }
+    if let Some(path) = line.strip_prefix("done ") {
+        return Line::Done(PathBuf::from(path.trim()));
+    }
+    Line::Other
+}
+
+/// A clearer message for what yt-dlp said when it failed.
+pub fn explain_error(stderr: &str) -> String {
+    let error = stderr.lines().rev().find(|l| l.starts_with("ERROR:")).map(|l| l.trim_start_matches("ERROR:").trim()).unwrap_or_else(|| stderr.trim());
+    let lower = error.to_lowercase();
+    if lower.contains("sign in") || lower.contains("login") || lower.contains("members-only") || lower.contains("private video") {
+        format!("This video needs a sign-in, which the app can't do. ({error})")
+    } else if lower.contains("drm") {
+        format!("This video is copy-protected (DRM) and can't be downloaded. ({error})")
+    } else if lower.contains("unsupported url") {
+        format!("No video was found at that link. ({error})")
+    } else {
+        format!("yt-dlp could not download it: {error}. If this keeps happening, update yt-dlp.")
+    }
+}
+
+fn site(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    let ytdlp = tools.ytdlp.as_ref().context("yt-dlp is not installed")?;
+    report(stage("Looking up the video", None, None, None));
+    let mut child = tools::command(ytdlp)
+        .args(ytdlp_args(tools, url, dir))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("starting {}", ytdlp.display()))?;
+    let stderr = child.stderr.take().map(|e| std::thread::spawn(move || std::io::read_to_string(e).unwrap_or_default()));
+    let (mut title, mut streams, mut stream, mut file) = (String::new(), 1usize, 0usize, None);
+    let mut too_big = None;
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if cancel.is_cancelled() {
+                kill_tree(&mut child);
+                return Err(Cancelled.into());
+            }
+            match parse_line(&line) {
+                Line::Info { width, height, streams: n, title: t } => {
+                    (title, streams, stream) = (t, n.max(1), 0);
+                    // The app makes 4K at most, so a 4K original is as big as it gets.
+                    if let (Some(w), Some(h)) = (width, height)
+                        && w.min(h) >= 2160
+                    {
+                        too_big = Some(format!("“{title}” is already {w} × {h}, as big as the app makes videos, so there's nothing to upscale."));
+                        kill_tree(&mut child);
+                        break;
+                    }
+                    report(stage(&format!("Downloading “{title}”"), Some(0.0), None, None));
+                }
+                Line::Bytes { finished, done, total, speed } => {
+                    let part = total.map_or(0.0, |t| (done as f64 / t as f64).min(1.0));
+                    let fraction = (((stream as f64) + if finished { 1.0 } else { part }) / streams as f64).min(1.0);
+                    let eta = match (total, speed) {
+                        (Some(t), Some(s)) if s > 0.0 && t > done => Some(Duration::from_secs_f64((t - done) as f64 / s)),
+                        _ => None,
+                    };
+                    let what = if title.is_empty() { "Downloading".to_string() } else { format!("Downloading “{title}”") };
+                    report(stage(&what, Some(fraction as f32), speed, eta));
+                    if finished {
+                        stream = (stream + 1).min(streams);
+                        if stream == streams && streams > 1 {
+                            report(stage("Joining picture and sound", Some(1.0), None, None));
+                        }
+                    }
+                }
+                Line::Done(path) => file = Some(path),
+                Line::Other => {}
+            }
+        }
+    }
+    let status = child.wait()?;
+    let errors = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+    if let Some(why) = too_big {
+        bail!("{why}");
+    }
+    if !status.success() {
+        bail!("{}", explain_error(&errors));
+    }
+    match file {
+        Some(f) if f.is_file() => Ok(f),
+        _ => bail!("yt-dlp finished but no video file came out. {}", errors.trim()),
+    }
+}
+
+/// yt-dlp's version, if it runs.
+pub fn ytdlp_version(tools: &Tools) -> Option<String> {
+    let out = tools::command(tools.ytdlp.as_ref()?).arg("--version").stdout(Stdio::piped()).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Updates yt-dlp to its latest release (`yt-dlp -U`) and says what happened.
+pub fn update_ytdlp(tools: &Tools) -> Result<String> {
+    let ytdlp = tools.ytdlp.as_ref().context("yt-dlp is not installed")?;
+    let out = tools::command(ytdlp).args(["-U", "--no-colors"]).output().with_context(|| format!("starting {}", ytdlp.display()))?;
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let last = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
+    if !out.status.success() {
+        bail!("yt-dlp could not update itself: {last}");
+    }
+    Ok(last)
+}
+
+/// Stops yt-dlp and what it started. The official `yt-dlp.exe` is a small launcher that runs
+/// the real program as a second process, which killing the launcher alone leaves running.
+fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let _ = tools::command(Path::new("taskkill"))
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Direct links, with FFmpeg
+
+/// A file name for a direct link: its own name ("clip.mp4" → "clip"), or for streams with
+/// generic names ("index.m3u8") the site and the folder too, made safe for Windows.
+pub fn direct_name(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let mut parts = path.split('/').filter(|p| !p.is_empty() && !p.ends_with(':'));
+    let host = parts.next().unwrap_or("video").trim_start_matches("www.").to_string();
+    let segs: Vec<&str> = parts.collect();
+    let file = segs.last().copied().unwrap_or("video");
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    let generic = ["index", "master", "playlist", "manifest", "stream", "video", "main"].contains(&stem.to_ascii_lowercase().as_str());
+    let name = if generic {
+        let folder = segs.len().checked_sub(2).and_then(|i| segs.get(i)).copied().unwrap_or("");
+        [host.as_str(), folder, stem].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ")
+    } else {
+        stem.to_string()
+    };
+    let decoded = name.replace("%20", " ");
+    let safe: String = decoded.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+    let safe = safe.trim().trim_end_matches('.').chars().take(150).collect::<String>();
+    if safe.is_empty() { "video".into() } else { safe }
+}
+
+fn direct(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    report(stage("Looking up the video", None, None, None));
+    let name = direct_name(url);
+    let mut out = dir.join(format!("{name}.mkv"));
+    for n in 2.. {
+        if !out.exists() {
+            break;
+        }
+        out = dir.join(format!("{name} ({n}).mkv"));
+    }
+    let partial = out.with_extension("partial.mkv");
+    let duration = tools
+        .ffprobe()
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok())
+        .filter(|d| *d > 0.0);
+    tracing::debug!(?duration, "length of the linked video");
+    let title = out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    // No -map: FFmpeg picks the biggest picture and the best sound, which for a stream with
+    // several quality levels is the top one. Copied as they are, not re-encoded.
+    let mut child = tools
+        .ffmpeg()
+        .args(["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-i", url, "-c", "copy", "-dn"])
+        .arg(&partial)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting FFmpeg")?;
+    let stderr = child.stderr.take().map(|e| std::thread::spawn(move || std::io::read_to_string(e).unwrap_or_default()));
+    let started = Instant::now();
+    if let Some(stdout) = child.stdout.take() {
+        let mut bytes = 0u64;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if cancel.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&partial);
+                return Err(Cancelled.into());
+            }
+            if let Some(v) = line.strip_prefix("total_size=") {
+                bytes = v.trim().parse().unwrap_or(bytes);
+            } else if let Some(v) = line.strip_prefix("out_time_us=") {
+                let seconds = v.trim().parse::<f64>().unwrap_or(0.0) / 1e6;
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                let fraction = duration.map(|d| (seconds / d).clamp(0.0, 1.0) as f32);
+                let eta = duration.filter(|_| seconds > 0.0).map(|d| Duration::from_secs_f64(((d - seconds) * elapsed / seconds).max(0.0)));
+                report(stage(&format!("Downloading “{title}”"), fraction, Some(bytes as f64 / elapsed), eta));
+            }
+        }
+    }
+    let status = child.wait()?;
+    let errors = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+    if cancel.is_cancelled() {
+        let _ = std::fs::remove_file(&partial);
+        return Err(Cancelled.into());
+    }
+    if !status.success() || !partial.is_file() {
+        let _ = std::fs::remove_file(&partial);
+        bail!("FFmpeg could not download it: {}", errors.trim());
+    }
+    std::fs::rename(&partial, &out).with_context(|| format!("renaming {}", partial.display()))?;
+    Ok(out)
+}
+
+/// Progress for a download; `speed` is in bytes per second and goes into the stage text, since
+/// [`Progress::speed`] means times real time.
+fn stage(what: &str, fraction: Option<f32>, speed: Option<f64>, eta: Option<Duration>) -> Progress {
+    let text = match speed.filter(|s| *s > 0.0) {
+        Some(s) => format!("{what} · {}/s", crate::units::bytes(s as u64)),
+        None => what.to_string(),
+    };
+    Progress { stage: text, fraction, eta, ..Default::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_are_told_apart() {
+        assert!(is_link(" https://www.youtube.com/watch?v=YE7VzlLtp-4 "));
+        assert!(!is_link("D:\\Videos\\clip.mp4"));
+        assert!(!is_link("https://a b"));
+        assert!(is_direct("https://example.com/films/clip.MP4?token=1"));
+        assert!(is_direct("https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"));
+        assert!(!is_direct("https://www.youtube.com/watch?v=YE7VzlLtp-4"));
+        assert!(!is_direct("https://vimeo.com/1084537"));
+        // A site whose name ends like a file type is still a page.
+        assert!(!is_direct("https://example.ts/"));
+    }
+
+    #[test]
+    fn direct_links_get_readable_names() {
+        assert_eq!(direct_name("https://example.com/films/Big%20Buck%20Bunny.mp4?x=1"), "Big Buck Bunny");
+        assert_eq!(direct_name("https://cdn.example.com/show/ep1/index.m3u8"), "cdn.example.com ep1 index");
+        assert_eq!(direct_name("https://www.example.com/a:b*c.mp4"), "a_b_c");
+    }
+
+    #[test]
+    fn ytdlp_lines_are_read() {
+        assert_eq!(
+            parse_line("info 1280 720 232+258 Big Buck Bunny"),
+            Line::Info { width: Some(1280), height: Some(720), streams: 2, title: "Big Buck Bunny".into() }
+        );
+        assert_eq!(parse_line("info NA NA 18 Song"), Line::Info { width: None, height: None, streams: 1, title: "Song".into() });
+        // HLS formats have no exact size, only an estimate.
+        assert_eq!(
+            parse_line("dl downloading 16644768 NA 72091890.0 10953488.78"),
+            Line::Bytes { finished: false, done: 16644768, total: Some(72091890), speed: Some(10953488.78) }
+        );
+        assert_eq!(parse_line("dl finished 28921366 28921366 NA NA"), Line::Bytes { finished: true, done: 28921366, total: Some(28921366), speed: None });
+        assert_eq!(parse_line(r"done C:\Videos\Downloaded\Big Buck Bunny [YE7VzlLtp-4].mkv"), Line::Done(PathBuf::from(r"C:\Videos\Downloaded\Big Buck Bunny [YE7VzlLtp-4].mkv")));
+        assert_eq!(parse_line("[youtube] Extracting URL"), Line::Other);
+    }
+
+    #[test]
+    fn ytdlp_skips_youtubes_own_upscales_and_gets_the_best_original() {
+        let tools = Tools {
+            ffmpeg: PathBuf::from(r"C:\app\ffmpeg.exe"),
+            ffprobe: PathBuf::from(r"C:\app\ffprobe.exe"),
+            realesrgan: None,
+            tensorrt_rtx: None,
+            ai: None,
+            ytdlp: Some(PathBuf::from(r"C:\app\yt-dlp.exe")),
+            deno: Some(PathBuf::from(r"C:\app\deno.exe")),
+        };
+        let a = ytdlp_args(&tools, "https://www.youtube.com/watch?v=x", Path::new(r"D:\dl"));
+        let after = |flag: &str| a.iter().position(|x| x == flag).map(|i| a[i + 1].as_str());
+        assert_eq!(after("-f"), Some("bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]"));
+        assert_eq!(after("-S"), Some("res,fps,br"));
+        assert_eq!(after("--js-runtimes"), Some(r"deno:C:\app\deno.exe"));
+        assert_eq!(after("--ffmpeg-location"), Some(r"C:\app\ffmpeg.exe"));
+        assert!(a.contains(&"--no-playlist".to_string()));
+        // The link comes last, after "--", so a link can never be read as an option.
+        assert_eq!(&a[a.len() - 2..], ["--", "https://www.youtube.com/watch?v=x"]);
+    }
+
+    #[test]
+    fn ytdlp_errors_are_explained() {
+        assert!(explain_error("ERROR: [youtube] x: Sign in to confirm your age").starts_with("This video needs a sign-in"));
+        assert!(explain_error("ERROR: Unsupported URL: https://example.com").starts_with("No video was found"));
+        assert!(explain_error("WARNING: a\nERROR: HTTP Error 403: Forbidden").contains("update yt-dlp"));
+    }
+}

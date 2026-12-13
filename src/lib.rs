@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod estimate;
+pub mod fetch;
 pub mod gpu;
 pub mod job;
 pub mod media;

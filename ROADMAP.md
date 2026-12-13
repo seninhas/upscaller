@@ -302,3 +302,15 @@ one-minute segments resume as before. Real-ESRGAN stays available with
 **Still open.** Flicker checks on long clips of different kinds; a 2x model for 1080p
 sources (today they are upscaled 4x and resized down); I/O binding to skip the CPU copy of
 each 4K frame; and shipping the TensorRT-RTX files with releases (item 6).
+
+## 10. Videos from the web
+
+**Status: done.** `src/fetch.rs`; the design and the spike's findings are in
+[docs/web-download.md](docs/web-download.md).
+
+Paste a link (button or Ctrl+V) or give one to `upscaler run`. Direct links to video files
+and streams are copied by FFmpeg; web pages go through yt-dlp (with Deno for YouTube). The
+download joins the queue like any other video.
+
+**Still open.** Playlists (one queue item per video); videos that need a sign-in; shipping
+yt-dlp and Deno with releases (item 6), which would also need yt-dlp kept up to date.

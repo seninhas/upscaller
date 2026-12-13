@@ -12,7 +12,7 @@ use upscaler::job::{self, Cancel, Settings};
 use upscaler::media::Media;
 use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, UPSCALED_MARK};
 use upscaler::tools::Tools;
-use upscaler::{gpu, units, watch};
+use upscaler::{fetch, gpu, units, watch};
 
 #[derive(Parser)]
 #[command(version, about = "GPU video upscaling for the RTX 5070 Ti (FFmpeg + NVENC, optional Real-ESRGAN)")]
@@ -49,7 +49,8 @@ enum Cmd {
     Check,
     /// Describe a video and what the app would offer for it.
     Info { input: PathBuf },
-    /// Upscale one video (the recommended settings unless told otherwise).
+    /// Upscale one video (the recommended settings unless told otherwise). A web link is
+    /// downloaded first (see `download`).
     Run {
         input: PathBuf,
         /// Output file (default: next to the input).
@@ -58,6 +59,11 @@ enum Cmd {
         #[command(flatten)]
         picks: Picks,
     },
+    /// Download a video from a web link into the download folder: direct links to video files
+    /// and streams with FFmpeg, web pages (YouTube, Vimeo, ...) with yt-dlp.
+    Download { url: String },
+    /// Update yt-dlp to its latest release; sites change often, and an old yt-dlp stops working.
+    UpdateYtdlp,
     /// Upscale every video that settles in a folder, until stopped (settings from [watch]).
     Watch {
         #[arg(long)]
@@ -103,6 +109,10 @@ fn run(cli: Cli) -> Result<()> {
             println!("Real-ESRGAN: {}", tools.realesrgan.as_ref().map_or("not installed".into(), |p| p.display().to_string()));
             println!("TensorRT:    {}", tools.tensorrt_rtx.as_ref().map_or("not found (the AI method uses DirectML)".into(), |p| p.display().to_string()));
             println!("AI method:   {}", tools.ai.map_or("unavailable".into(), |a| a.label()));
+            println!(
+                "yt-dlp:      {}",
+                fetch::ytdlp_version(&tools).map_or_else(|| "not installed (only direct links to video files can be downloaded)".to_string(), |v| format!("{v}, Deno {}", if tools.deno.is_some() { "found" } else { "not found (needed for YouTube)" }))
+            );
             let g = gpu::detect(&tools);
             println!("Card:        {}", g.summary());
             if g.has_nvenc() {
@@ -114,14 +124,29 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Info { input } => {
+            if fetch::is_link(&input.to_string_lossy()) {
+                bail!("download it first with `upscaler download <link>`, then run `upscaler info` on the file");
+            }
             let tools = Tools::find(&config)?;
             let media = Media::probe(&tools, &input)?;
             let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?;
             describe(&offer);
             Ok(())
         }
+        Cmd::Download { url } => {
+            let tools = Tools::find(&config)?;
+            let file = download(&config, &tools, &url)?;
+            println!("{}", file.display());
+            Ok(())
+        }
+        Cmd::UpdateYtdlp => {
+            let tools = Tools::find(&config)?;
+            println!("{}", fetch::update_ytdlp(&tools)?);
+            Ok(())
+        }
         Cmd::Run { input, output, picks } => {
             let tools = Tools::find(&config)?;
+            let input = if fetch::is_link(&input.to_string_lossy()) { download(&config, &tools, &input.to_string_lossy())? } else { input };
             let g = gpu::detect(&tools);
             let media = Media::probe(&tools, &input)?;
             let offer = Offer::new(&media, &g, tools.ai)?;
@@ -182,6 +207,24 @@ fn describe(o: &Offer) {
     if let Err(why) = &o.ai {
         println!("AI method: {why}");
     }
+}
+
+/// Downloads `url` into the download folder, printing progress, and returns the file.
+fn download(config: &Config, tools: &Tools, url: &str) -> Result<PathBuf> {
+    let dir = fetch::download_dir(config);
+    let mut last = (String::new(), -1i32);
+    let file = fetch::download(tools, url, &dir, &Cancel::default(), &mut |p| {
+        let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
+        let what = p.stage.split(" · ").next().unwrap_or("").to_string();
+        if what != last.0 || pct / 10 != last.1 / 10 {
+            let eta = p.eta.map(|e| format!(", {} left", units::duration(e.as_secs_f64()))).unwrap_or_default();
+            let pct_text = if pct >= 0 { format!(": {pct}%") } else { String::new() };
+            eprintln!("{}{pct_text}{eta}", p.stage);
+            last = (what, pct);
+        }
+    })?;
+    eprintln!("downloaded: {}", file.display());
+    Ok(file)
 }
 
 fn upscale(config: &Config, tools: &Tools, plan: &options::Plan) -> Result<()> {
