@@ -28,6 +28,9 @@ pub struct Tools {
     pub tensorrt_rtx: Option<PathBuf>,
     /// What runs the AI method on this PC, if anything.
     pub ai: Option<AiEngine>,
+    /// yt-dlp, for videos from web pages, and Deno, which it needs for YouTube.
+    pub ytdlp: Option<PathBuf>,
+    pub deno: Option<PathBuf>,
 }
 
 /// `program` started with no console window (the window app has none to share) and no stdin.
@@ -82,7 +85,9 @@ impl Tools {
         }
         .filter(|d| d.join(TENSORRT_RTX_PLUGIN).is_file());
         let ai = pick_ai(config.ai_engine, tensorrt_rtx.is_some(), realesrgan.is_some());
-        Ok(Self { ffmpeg, ffprobe, realesrgan, tensorrt_rtx, ai })
+        let ytdlp = locate(&config.ytdlp, "yt-dlp", None);
+        let deno = locate(&config.deno, "deno", ytdlp.as_deref());
+        Ok(Self { ffmpeg, ffprobe, realesrgan, tensorrt_rtx, ai, ytdlp, deno })
     }
 
     pub fn ffmpeg(&self) -> Command {

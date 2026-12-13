@@ -28,6 +28,7 @@ use eframe::egui;
 
 use upscaler::config::Config;
 use upscaler::estimate::{self, Estimate};
+use upscaler::fetch;
 use upscaler::gpu::{self, Gpu};
 use upscaler::job::{self, Cancel, Cancelled, Progress, Settings};
 use upscaler::media::Media;
@@ -59,11 +60,13 @@ fn main() -> eframe::Result {
 }
 
 pub enum Msg {
-    Setup(Result<(Tools, Gpu), String>),
+    Setup(Box<Result<(Tools, Gpu), String>>),
     Analysed(u64, Result<(Box<Offer>, Option<Picture>), String>),
     Progress(u64, Progress),
     Finished(u64, Result<PathBuf, String>),
     Preview(u64, PreviewKey, Result<(Picture, Picture), String>),
+    Downloaded(u64, Result<PathBuf, String>),
+    YtdlpUpdated(Result<String, String>),
 }
 
 /// What a preview was made for; a new one is needed when any of it changes.
@@ -76,6 +79,10 @@ pub struct PreviewKey {
 }
 
 pub enum Status {
+    /// Coming from a web link (see `upscaler::fetch`).
+    Downloading(Box<Work>),
+    /// The download failed; the item keeps its link so it can be tried again.
+    DownloadFailed(String),
     /// Being read (or waiting for the start-up check to finish first).
     Analysing,
     /// Can't be upscaled: unreadable, too big already, or the like.
@@ -112,7 +119,10 @@ pub struct PreviewState {
 
 pub struct Item {
     pub id: u64,
+    /// Empty until a video from a link has been downloaded.
     pub path: PathBuf,
+    /// The web link the video came from.
+    pub link: Option<String>,
     pub thumb: Option<egui::TextureHandle>,
     pub offer: Option<Box<Offer>>,
     pub choices: Choices,
@@ -130,6 +140,11 @@ pub struct Item {
 
 impl Item {
     pub fn name(&self) -> String {
+        if self.path.as_os_str().is_empty()
+            && let Some(link) = &self.link
+        {
+            return link.clone();
+        }
         self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.path.display().to_string())
     }
 
@@ -198,6 +213,9 @@ impl Item {
 #[derive(Debug)]
 pub enum Action {
     Pick,
+    AddLink(String),
+    RetryDownload(u64),
+    UpdateYtdlp,
     Add(Vec<PathBuf>),
     Select(u64),
     Remove(u64),
@@ -221,6 +239,10 @@ pub struct App {
     /// Start was pressed and there may be more to do.
     pub running: bool,
     next_id: u64,
+    /// What the last yt-dlp update said, or that one is running (`None` in the result).
+    pub ytdlp_update: Option<Option<Result<String, String>>>,
+    /// Links given before the start-up check finished; they start once it has.
+    pending_links: Vec<String>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: egui::Context,
@@ -242,6 +264,8 @@ impl App {
             selected: None,
             running: false,
             next_id: 1,
+            ytdlp_update: None,
+            pending_links: Vec::new(),
             tx,
             rx,
             ctx: ctx.clone(),
@@ -250,7 +274,9 @@ impl App {
         app.check_setup();
         // Videos dropped on the .exe, or opened with "Open with", arrive as arguments.
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-        app.add(args);
+        let (links, files): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|a| fetch::is_link(&a.to_string_lossy()));
+        app.add(files);
+        app.pending_links = links.iter().map(|l| l.to_string_lossy().into_owned()).collect();
         app
     }
 
@@ -272,7 +298,7 @@ impl App {
                 let g = gpu::detect(&t);
                 (t, g)
             });
-            let _ = tx.send(Msg::Setup(result.map_err(|e| format!("{e:#}"))));
+            let _ = tx.send(Msg::Setup(Box::new(result.map_err(|e| format!("{e:#}")))));
         });
     }
 
@@ -320,6 +346,7 @@ impl App {
             self.items.push(Item {
                 id,
                 path,
+                link: None,
                 thumb: None,
                 offer: None,
                 choices: Choices {
@@ -370,6 +397,73 @@ impl App {
         }
     }
 
+    /// Adds a video from a web link: it is downloaded first, then read like a dropped file.
+    fn add_link(&mut self, url: String) {
+        let url = url.trim().to_string();
+        if self.items.iter().any(|i| i.link.as_deref() == Some(url.as_str()) && !matches!(i.status, Status::Done(_))) {
+            return;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.push(Item {
+            id,
+            path: PathBuf::new(),
+            link: Some(url),
+            thumb: None,
+            offer: None,
+            choices: Choices {
+                resolution: 0,
+                method: Method::Fast,
+                codec: options::Codec::Av1,
+                quality: options::Quality::High,
+                container: options::Container::Mkv,
+                deinterlace: false,
+                smaller: false,
+            },
+            output: PathBuf::new(),
+            custom_output: false,
+            status: Status::DownloadFailed(String::new()),
+            estimate: None,
+            free_scratch: None,
+            free_output: None,
+            preview: PreviewState { at: 0.33, ..Default::default() },
+            probing: false,
+        });
+        self.selected = Some(id);
+        self.download(id);
+    }
+
+    /// Starts (or restarts) the download of a link item.
+    fn download(&mut self, id: u64) {
+        let Some(tools) = self.tools().cloned() else {
+            if let Some(item) = self.item_mut(id) {
+                item.status = Status::DownloadFailed("The app is still checking this PC; try again in a moment.".into());
+            }
+            return;
+        };
+        let dir = fetch::download_dir(&self.config);
+        let Some(item) = self.item_mut(id) else { return };
+        let Some(url) = item.link.clone() else { return };
+        let cancel = Cancel::default();
+        item.status = Status::Downloading(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: cancel.clone(), cancelling: false }));
+        self.spawn("upscaler-download", move |tx| {
+            let progress_tx = tx.clone();
+            let result = fetch::download(&tools, &url, &dir, &cancel, &mut |p| {
+                let _ = progress_tx.send(Msg::Progress(id, p));
+            });
+            let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::Downloaded(id, result));
+        });
+    }
+
+    fn update_ytdlp(&mut self) {
+        let Some(tools) = self.tools().cloned() else { return };
+        self.ytdlp_update = Some(None);
+        self.spawn("upscaler-ytdlp-update", move |tx| {
+            let _ = tx.send(Msg::YtdlpUpdated(fetch::update_ytdlp(&tools).map_err(|e| format!("{e:#}"))));
+        });
+    }
+
     fn texture(&self, name: String, p: &Picture) -> egui::TextureHandle {
         let image = egui::ColorImage::from_rgba_unmultiplied([p.width as usize, p.height as usize], &p.rgba);
         self.ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
@@ -379,9 +473,30 @@ impl App {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Setup(result) => {
-                    self.setup = Some(result);
+                    self.setup = Some(*result);
                     self.analyse_waiting();
+                    for link in std::mem::take(&mut self.pending_links) {
+                        self.add_link(link);
+                    }
                 }
+                Msg::Downloaded(id, result) => {
+                    let Some(item) = self.item_mut(id) else { continue };
+                    match result {
+                        Ok(path) => {
+                            item.path = path;
+                            item.status = Status::Analysing;
+                            self.analyse_waiting();
+                        }
+                        Err(m) if m == CANCELLED => {
+                            self.items.retain(|i| i.id != id);
+                            if self.selected == Some(id) {
+                                self.selected = self.items.first().map(|i| i.id);
+                            }
+                        }
+                        Err(m) => item.status = Status::DownloadFailed(m),
+                    }
+                }
+                Msg::YtdlpUpdated(result) => self.ytdlp_update = Some(Some(result)),
                 Msg::Analysed(id, result) => {
                     let preferred = self.prefs.choices;
                     let config = self.config.clone();
@@ -404,7 +519,7 @@ impl App {
                     }
                 }
                 Msg::Progress(id, p) => {
-                    if let Some(Item { status: Status::Working(w), .. }) = self.item_mut(id) {
+                    if let Some(Item { status: Status::Working(w) | Status::Downloading(w), .. }) = self.item_mut(id) {
                         w.progress = p;
                     }
                 }
@@ -519,8 +634,12 @@ impl App {
             }
             Action::Add(paths) => self.add(paths),
             Action::Select(id) => self.selected = Some(id),
+            Action::AddLink(url) => self.add_link(url),
+            Action::RetryDownload(id) => self.download(id),
+            Action::UpdateYtdlp => self.update_ytdlp(),
             Action::Remove(id) => {
-                if let Some(Item { status: Status::Working(w), .. }) = self.item_mut(id) {
+                // A download stops first, then the item goes (`Msg::Downloaded`).
+                if let Some(Item { status: Status::Working(w) | Status::Downloading(w), .. }) = self.item_mut(id) {
                     w.cancel.cancel();
                     w.cancelling = true;
                     return;
@@ -633,6 +752,17 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             actions.push(Action::Add(dropped));
         }
+        // Ctrl+V of a web link anywhere but in a text box adds it.
+        if ui.ctx().memory(|m| m.focused().is_none()) {
+            let pasted: Vec<String> = ui.ctx().input(|i| {
+                i.events.iter().filter_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }).collect()
+            });
+            for text in pasted {
+                for link in text.lines().map(str::trim).filter(|l| fetch::is_link(l)) {
+                    actions.push(Action::AddLink(link.to_string()));
+                }
+            }
+        }
 
         views::top_bar(ui, self, &mut actions);
         views::bottom_bar(ui, self, &mut actions);
@@ -646,23 +776,31 @@ impl eframe::App for App {
             self.handle(a);
         }
         self.update_title();
-        let busy = self.setup.is_none() || self.items.iter().any(|i| matches!(i.status, Status::Analysing | Status::Working(_)) || i.preview.pending.is_some());
+        let busy = self.setup.is_none() || self.items.iter().any(|i| matches!(i.status, Status::Analysing | Status::Working(_) | Status::Downloading(_)) || i.preview.pending.is_some())
+            || self.ytdlp_update.as_ref().is_some_and(Option::is_none);
         if busy {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Stop the running job so FFmpeg and Real-ESRGAN don't carry on without the app.
-        let Some(Status::Working(w)) = self.working().map(|i| &i.status) else { return };
-        w.cancel.cancel();
+        // Stop the running job and downloads, so FFmpeg, Real-ESRGAN and yt-dlp don't carry on
+        // without the app. yt-dlp keeps what it has and carries on from there next time.
+        let mut waiting = 0;
+        for i in &self.items {
+            if let Status::Working(w) | Status::Downloading(w) = &i.status {
+                w.cancel.cancel();
+                waiting += 1;
+            }
+        }
         let until = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < until {
-            if let Ok(Msg::Finished(..)) = self.rx.recv_timeout(Duration::from_millis(100)) {
-                break;
+        while waiting > 0 && Instant::now() < until {
+            if let Ok(Msg::Finished(..) | Msg::Downloaded(..)) = self.rx.recv_timeout(Duration::from_millis(100)) {
+                waiting -= 1;
             }
         }
     }
+
 }
 
 /// Explorer's `/select,` must be unquoted with only the path in quotes. `Command::arg` would quote

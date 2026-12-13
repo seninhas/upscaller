@@ -32,6 +32,12 @@ pub struct Config {
     /// Scratch space for the AI method's frames. A 2-hour 1080p film needs hundreds of GB,
     /// so point it at a big, fast drive. Empty: the system temp folder.
     pub work_dir: PathBuf,
+    /// `yt-dlp.exe`, for videos from web pages. Empty: next to the app, then `PATH`.
+    pub ytdlp: PathBuf,
+    /// `deno.exe`, which yt-dlp needs for YouTube. Empty: next to yt-dlp, the app, then `PATH`.
+    pub deno: PathBuf,
+    /// Where videos from links are saved. Empty: a "Downloaded" folder in your Videos folder.
+    pub download_dir: PathBuf,
     pub watch: Watch,
 }
 
@@ -70,6 +76,9 @@ impl Default for Config {
             realesrgan: PathBuf::new(),
             realesrgan_model: "realesr-animevideov3".into(),
             work_dir: PathBuf::new(),
+            ytdlp: PathBuf::new(),
+            deno: PathBuf::new(),
+            download_dir: PathBuf::new(),
             watch: Watch::default(),
         }
     }

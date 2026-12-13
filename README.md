@@ -126,7 +126,11 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    `onnxruntime_ep_nv_tensorrt_rtx` folder into a `tensorrt-rtx` folder next to the app
    (about 220 MB). `upscaler check` shows which runtime the AI method
    will use.
-3. **Build** (Rust from <https://rustup.rs>; the toolchain is pinned in `rust-toolchain.toml`):
+3. **Optional, for videos from web pages** (YouTube, Vimeo, …): put `yt-dlp.exe` from
+   <https://github.com/yt-dlp/yt-dlp/releases/latest> next to the app. For YouTube, put
+   `deno.exe` from <https://github.com/denoland/deno/releases/latest> there too. Direct links
+   to video files and streams (`.mp4`, `.m3u8`, …) need neither.
+4. **Build** (Rust from <https://rustup.rs>; the toolchain is pinned in `rust-toolchain.toml`):
    ```
    cargo build --release --locked
    ```
@@ -137,6 +141,11 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
 
 1. Open `upscaler-gui.exe`, then drop videos or folders on the window, or click
    **Add videos**. You can also drop videos onto the `.exe`, or use "Open with".
+   For a video on the web, click **Link** and paste its address, or just press Ctrl+V with
+   a link copied. It downloads to `Videos\Downloaded` in your user folder, then joins the
+   queue like any other video. The app picks the best original copy: on YouTube, the
+   highest resolution with the most bits, never YouTube's own AI-upscaled copies. Only
+   download videos you have the right to: your own, Creative Commons or public domain.
 2. Each video goes into the queue on the left, with a thumbnail. Click one to see what the
    app found and to choose:
    - **Upscale to**: the standard sizes above your video (1080p, 1440p, 4K), with the
@@ -174,6 +183,9 @@ upscaler info  movie.mkv            # what the app would show and recommend
 upscaler run   movie.mkv            # upscale with the recommended settings
 upscaler run   movie.mkv --resolution 2160 --codec hevc --quality maximum --container mp4
 upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
+upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
+upscaler download <link>            # only download, into the download folder
+upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
 upscaler watch --input D:\in --output D:\out   # upscale whatever lands in a folder
 ```
 
@@ -198,7 +210,8 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `assets/onnx/` | the AI model, with its licence (`scripts/build_onnx_models.py` makes it) |
 | `src/preview.rs` | thumbnails and the before/after frames |
 | `src/estimate.rs` | output size and time, from the measurements above |
-| `src/tools.rs` | finding FFmpeg, and what runs the AI method |
+| `src/tools.rs` | finding FFmpeg, yt-dlp, and what runs the AI method |
+| `src/fetch.rs` | downloading a video from a link (FFmpeg for direct links, yt-dlp for web pages) |
 | `src/watch.rs` | detecting when a file in the watched folder has finished copying |
 
 `cargo test` runs without a GPU or FFmpeg. `cargo test -- --ignored` also runs the AI model
