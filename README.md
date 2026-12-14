@@ -1,12 +1,14 @@
-# Video Upscaler
+# Upscaler
 
-A Windows 11 desktop app that upscales videos on an NVIDIA RTX 5070 Ti.
+A Windows 11 desktop app that upscales videos and pictures on an NVIDIA RTX 5070 Ti. (It was
+called Video Upscaler until pictures came along.)
 
-Drop in one video or a whole folder. The app reads each file (resolution, frame rate, length,
-codec, HDR, audio and subtitle tracks) and offers only the options that suit it, with the best
-one already selected. A before/after preview shows what you'll get, and an estimate says how
-big the file will be and how long it will take. Press **Start all** and the queue runs one
-video after another.
+Drop in videos, pictures or a whole folder. The app reads each file (resolution, frame rate,
+length, codec, HDR, audio and subtitle tracks; for a picture its size, format, transparency
+and orientation) and offers only the options that suit it, with the best one already
+selected. A before/after preview shows what you'll get, and an estimate says how big the file
+will be and how long it will take. Press **Start all** and the queue runs one item after
+another.
 
 ## The 5070 Ti and the rest of this PC
 
@@ -112,7 +114,7 @@ TensorRT-RTX. It gives crisp edges, but fine texture looks slightly painted, and
 slower: about 4 fps for 480p to 4K (2 fps on DirectML), where SPAN runs at about 70.
 It is offered for video up to 720p, and suggested up to 576p. The comparison is in [docs/ai-spike-results.md](docs/ai-spike-results.md). The first
 job at a new size spends a few seconds preparing TensorRT for it; after that it is cached in
-`%LOCALAPPDATA%\Video Upscaler\tensorrt-cache`.
+`%LOCALAPPDATA%\Upscaler\tensorrt-cache`.
 
 The AI method works in one-minute chunks. Each chunk is encoded to a segment; at the end the
 segments are joined without re-encoding, and the audio and subtitles are added. If the app
@@ -145,8 +147,8 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
 
 ## Using the app
 
-1. Open `upscaler-gui.exe`, then drop videos or folders on the window, or click
-   **Add videos**. You can also drop videos onto the `.exe`, or use "Open with".
+1. Open `upscaler-gui.exe`, then drop videos, pictures or folders on the window, or click
+   **Add**. You can also drop them onto the `.exe`, or use "Open with".
    For a video on the web, click **Link** and paste its address, or just press Ctrl+V with
    a link copied. It downloads to `Videos\Downloaded` in your user folder, then joins the
    queue like any other video. The app picks the best original copy: on YouTube, the
@@ -182,7 +184,32 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    **Stop all** stops the queue. Finished videos show their size, time and speed, with
    **Play** and **Show in folder**.
 
-Your last choices and folder are saved in `%APPDATA%\Video Upscaler\settings.toml`.
+Your last choices and folder are saved in `%APPDATA%\Upscaler\settings.toml` (read from
+the old `%APPDATA%\Video Upscaler` folder until the first save).
+
+### Pictures
+
+PNG, JPEG, WebP, AVIF, BMP, TIFF and still GIF pictures go in the same queue. A picture's
+options are:
+
+- **Upscale to**: 2×, 3× or 4×, or 4K or 8K on the long side.
+- **Method**: **Fast** (Lanczos) or **AI detail**, with the same **Natural** and **Sharp**
+  styles as video. AI is offered up to 4096 pixels on the long side, for 8-bit pictures.
+- **Format**: the original's, PNG, JPEG, WebP or AVIF. Formats that would lose the picture's
+  transparency are greyed out.
+
+For a picture, the preview *is* the result: the app does the whole job and shows it in the
+before/after viewer, and **Start** saves that file without doing the work again. The picture
+is turned upright from its EXIF orientation, and transparency is kept exactly. PNG and JPEG
+keep the colour profile; WebP and AVIF are written as sRGB.
+
+| 4000 × 3000 photo to 8000 × 6000 | Time |
+|---|---|
+| Fast | 0.4 s |
+| AI, Natural (TensorRT-RTX) | 3.4 s |
+| AI, Sharp (TensorRT-RTX) | 13 s |
+
+How it works, and what was measured, is in [docs/image-upscaling.md](docs/image-upscaling.md).
 
 The output is written as `….partial.mkv` and renamed only when it is complete, so a file
 with the finished name is always a complete file.
@@ -197,10 +224,12 @@ upscaler run   movie.mkv --resolution 2160 --codec hevc --quality maximum --cont
 upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
 upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft video (--natural for SPAN)
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
+upscaler run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale or --long, --format
+upscaler run   https://example.com/photo.png   # a direct link to a picture works too
 upscaler download <link>            # only download, into the download folder
 upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
 # sign_in_browser = "firefox" in upscaler.toml: download with your sign-in from that browser
-upscaler watch --input D:\in --output D:\out   # upscale whatever lands in a folder
+upscaler watch --input D:\in --output D:\out   # upscale videos and pictures that land in a folder
 ```
 
 Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
@@ -218,14 +247,16 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/main.rs` | the command line |
 | `src/media.rs` | reading a file with ffprobe |
 | `src/gpu.rs` | naming the card (`nvidia-smi`) and testing each NVENC encoder |
-| `src/options.rs` | what to offer and recommend for a file, and the exact FFmpeg arguments |
-| `src/job.rs` | running a job: progress, cancel, partial-then-rename, the chunked AI pipeline |
+| `src/options.rs` | what to offer and recommend for a video, and the exact FFmpeg arguments |
+| `src/picture.rs` | the same for a picture: sizes, method, format, and the FFmpeg arguments |
+| `src/image.rs` | running an AI model on a picture in overlapping tiles |
+| `src/job.rs` | running a job: progress, cancel, partial-then-rename, the chunked AI pipeline, pictures |
 | `src/onnx.rs` | the AI model in ONNX Runtime (TensorRT-RTX or DirectML) |
 | `assets/onnx/` | the AI model, with its licence (`scripts/build_onnx_models.py` makes it) |
 | `src/preview.rs` | thumbnails and the before/after frames |
 | `src/estimate.rs` | output size and time, from the measurements above |
 | `src/tools.rs` | finding FFmpeg, yt-dlp, and what runs the AI method |
-| `src/fetch.rs` | downloading a video from a link (FFmpeg for direct links, yt-dlp for web pages) |
+| `src/fetch.rs` | downloading from a link (FFmpeg for direct links to videos and pictures, yt-dlp for web pages) |
 | `src/watch.rs` | detecting when a file in the watched folder has finished copying |
 
 `cargo test` runs without a GPU or FFmpeg. `cargo test -- --ignored` also runs the AI model
@@ -236,5 +267,5 @@ on DirectML.
 The plan is in [ROADMAP.md](ROADMAP.md), with a GitHub issue for each item. Done so far: the
 test run on the RTX 5070 Ti, the before/after preview, the AI method in chunks, estimates,
 remembered choices and the queue, the tuned quality presets, and SPAN on TensorRT-RTX in
-place of Real-ESRGAN. Still to come: downloadable releases, and HDR10 metadata. Upscaling images as well
-as videos is researched in [docs/image-upscaling.md](docs/image-upscaling.md).
+place of Real-ESRGAN, and pictures. Still to come: downloadable releases, HDR10 metadata, and
+AI editing of pictures by text prompt (researched first).

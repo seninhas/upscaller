@@ -1,12 +1,15 @@
-//! The window app: a queue of videos on the left, the chosen one's options, preview and
-//! progress in the middle, and the queue's totals and Start button along the bottom.
+//! The window app: a queue of videos and pictures on the left, the chosen one's options,
+//! preview and progress in the middle, and the queue's totals and Start button along the
+//! bottom.
 //!
-//! - **Add videos** by dropping files or folders anywhere, with "Add videos…", or by opening
-//!   one with the app. Each is read in the background and gets a thumbnail and options that
-//!   fit it: the recommendation, with the choices made last time carried over where they
-//!   fit (remembered in `%APPDATA%\Video Upscaler\settings.toml`).
-//! - **Preview** a frame before and after, with the method and size chosen.
-//! - **Start** runs every ready video one after the other. A video's options can still be
+//! - **Add videos and pictures** by dropping files or folders anywhere, with "Add…", or by
+//!   opening one with the app. Each is read in the background and gets a thumbnail and
+//!   options that fit it: the recommendation, with the choices made last time carried over
+//!   where they fit (remembered in `%APPDATA%\Upscaler\settings.toml`, videos and pictures
+//!   apart).
+//! - **Preview** a frame before and after, with the method and size chosen. For a picture
+//!   the preview is the finished result, and Start saves it without doing the work again.
+//! - **Start** runs every ready item one after the other. An item's options can still be
 //!   changed until its turn comes. Cancel stops the current one; Stop all also unqueues the
 //!   rest.
 //!
@@ -31,26 +34,25 @@ use upscaler::estimate::{self, Estimate};
 use upscaler::fetch;
 use upscaler::gpu::{self, Gpu};
 use upscaler::job::{self, Cancel, Cancelled, Progress, Settings};
-use upscaler::media::Media;
+use upscaler::media::{self, IMAGE_EXTENSIONS, Media, VIDEO_EXTENSIONS};
 use upscaler::options::{self, Choices, Method, Offer, Plan, Preferred};
+use upscaler::picture;
 use upscaler::preview::{self, Picture};
 use upscaler::tools::{self, Tools};
-
-pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "mts", "wmv", "flv", "mpg", "mpeg", "vob", "3gp"];
 
 fn main() -> eframe::Result {
     let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Video Upscaler")
+            .with_title(upscaler::APP_NAME)
             .with_inner_size([1280.0, 860.0])
             .with_min_inner_size([980.0, 640.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(
-        "Video Upscaler",
+        upscaler::APP_NAME,
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
@@ -61,23 +63,58 @@ fn main() -> eframe::Result {
 
 pub enum Msg {
     Setup(Box<Result<(Tools, Gpu), String>>),
-    Analysed(u64, Result<(Box<Offer>, Option<Picture>), String>),
+    Analysed(u64, Result<(Analysis, Option<Picture>), String>),
     Progress(u64, Progress),
     Finished(u64, Result<PathBuf, String>),
-    Preview(u64, PreviewKey, Result<(Picture, Picture), String>),
+    Preview(u64, PreviewKey, Result<PreviewDone, String>),
     Downloaded(u64, Result<PathBuf, String>),
     YtdlpUpdated(Result<String, String>),
     /// The original of a finished item went to the Recycle Bin (or didn't).
     OriginalRecycled(u64, Result<(), String>),
 }
 
+/// What reading a file found: a video or a picture, and what is on offer for it.
+pub enum Analysis {
+    Video(Box<Offer>),
+    Picture(Box<picture::Offer>),
+}
+
+/// A finished preview: before and after, and for a picture the finished file it showed.
+pub struct PreviewDone {
+    pub before: Picture,
+    pub after: Picture,
+    pub made: Option<(picture::Choices, PathBuf)>,
+}
+
 /// What a preview was made for; a new one is needed when any of it changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewKey {
     pub method: Method,
+    /// The short side for a video, the output width for a picture.
     pub resolution: u32,
     pub deinterlace: bool,
+    pub sharp: bool,
+    /// A picture's format: its preview is the finished file, so that Start can save it.
+    pub format: Option<picture::Format>,
     pub at_ms: u64,
+}
+
+/// A picture's offer and choices.
+pub struct PictureItem {
+    pub offer: Box<picture::Offer>,
+    pub choices: picture::Choices,
+    /// The preview's finished file, and the choices it was made with: Start saves it when the
+    /// choices are still the same.
+    pub made: Option<(picture::Choices, PathBuf)>,
+}
+
+impl PictureItem {
+    /// Forgets the preview's file, removing it.
+    fn drop_made(&mut self) {
+        if let Some((_, f)) = self.made.take() {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }
 
 pub enum Status {
@@ -132,8 +169,11 @@ pub struct Item {
     /// The web link the video came from.
     pub link: Option<String>,
     pub thumb: Option<egui::TextureHandle>,
+    /// A video's offer and choices (none for a picture).
     pub offer: Option<Box<Offer>>,
     pub choices: Choices,
+    /// Set for a picture.
+    pub pic: Option<PictureItem>,
     pub output: PathBuf,
     /// The user named the output, so changing options keeps their name.
     pub custom_output: bool,
@@ -160,6 +200,28 @@ impl Item {
         self.offer.as_ref()?.plan(&self.choices, self.output.clone(), model).ok()
     }
 
+    pub fn picture_plan(&self) -> Option<picture::Plan> {
+        let p = self.pic.as_ref()?;
+        p.offer.plan(&p.choices, self.output.clone()).ok()
+    }
+
+    /// What was read from the file, for a video or a picture.
+    pub fn media(&self) -> Option<&Media> {
+        self.offer.as_ref().map(|o| &o.media).or_else(|| self.pic.as_ref().map(|p| &p.offer.media))
+    }
+
+    pub fn is_picture(&self) -> bool {
+        self.pic.is_some()
+    }
+
+    /// The output's size with the current choices.
+    pub fn out_size(&self) -> Option<(u32, u32)> {
+        if let Some(p) = &self.pic {
+            return Some(p.choices.size.of(p.offer.media.video.width, p.offer.media.video.height));
+        }
+        self.offer.as_ref()?.resolution(self.choices.resolution).map(|r| (r.width, r.height))
+    }
+
     pub fn editable(&self) -> bool {
         matches!(self.status, Status::Ready | Status::Queued | Status::Failed(_))
     }
@@ -167,6 +229,23 @@ impl Item {
     /// Keeps the codec, the suggested output name, the estimate and free space in step with
     /// the choices.
     pub fn refresh(&mut self, config: &Config) {
+        if let Some(p) = &mut self.pic {
+            if p.offer.ai.is_err() {
+                p.choices.method = Method::Fast;
+            }
+            if p.offer.why_not(p.choices.format, p.choices.size).is_some() {
+                p.choices.format = picture::Format::Png;
+            }
+            let (w, h) = p.choices.size.of(p.offer.media.video.width, p.offer.media.video.height);
+            if self.custom_output {
+                self.output.set_extension(p.choices.format.ext());
+            } else {
+                self.output = picture::default_output(&p.offer.media.path, w, h, p.choices.format);
+            }
+            self.estimate = self.picture_plan().map(|plan| estimate::picture(&plan));
+            self.free_output = self.output.parent().and_then(job::free_space);
+            return;
+        }
         let Some(offer) = &self.offer else { return };
         let Some(res) = offer.resolution(self.choices.resolution).cloned() else { return };
         let codecs = offer.codecs_for(&res);
@@ -198,17 +277,22 @@ impl Item {
     }
 
     pub fn preview_key(&self) -> PreviewKey {
+        if let Some(p) = &self.pic {
+            let (w, _) = self.out_size().unwrap_or_default();
+            return PreviewKey { method: p.choices.method, resolution: w, deinterlace: false, sharp: p.choices.sharp, format: Some(p.choices.format), at_ms: 0 };
+        }
         let at = self.offer.as_ref().map_or(0.0, |o| preview::moment(&o.media, f64::from(self.preview.at)));
-        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, at_ms: (at * 1000.0) as u64 }
+        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, format: None, at_ms: (at * 1000.0) as u64 }
     }
 
     /// Why this item can't start as it is, if it can't.
     pub fn blocker(&self, config: &Config) -> Option<String> {
-        let offer = self.offer.as_ref()?;
-        if self.output == offer.media.path {
+        if self.media().is_some_and(|m| m.path == self.output) {
             return Some("The output can't replace the original. Choose another name under More options.".into());
         }
-        if self.choices.method == Method::Ai
+        // The AI's scratch space is a video matter: pictures need none.
+        if self.offer.is_some()
+            && self.choices.method == Method::Ai
             && let (Some(need), Some(free)) = (self.ai_scratch(config), self.free_scratch)
             && !job::scratch_fits(need, free)
         {
@@ -276,6 +360,8 @@ impl App {
             tracing::warn!("{e:#}; using defaults");
             Config::default()
         });
+        let scratch = job::scratch_dir(&config.work_dir);
+        let _ = std::thread::Builder::new().name("upscaler-sweep".into()).spawn(move || sweep_previews(&scratch));
         let mut app = Self {
             config,
             prefs: prefs::Prefs::load(),
@@ -339,13 +425,13 @@ impl App {
         self.items.iter_mut().find(|i| i.id == id)
     }
 
-    /// Adds videos, and the videos directly inside folders, skipping ones already waiting
-    /// and unfinished outputs.
+    /// Adds videos and pictures, and those directly inside folders, skipping ones already
+    /// waiting and unfinished outputs.
     fn add(&mut self, paths: Vec<PathBuf>) {
         let mut files = Vec::new();
         for p in paths {
             if p.is_dir() {
-                let mut inside: Vec<PathBuf> = std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()).filter(|f| f.is_file() && is_video(f)).collect();
+                let mut inside: Vec<PathBuf> = std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()).filter(|f| f.is_file() && media::is_media_file(f)).collect();
                 inside.sort();
                 files.extend(inside);
             } else if p.is_file() {
@@ -381,6 +467,7 @@ impl App {
                     smaller: false,
                     sharp: false,
                 },
+                pic: None,
                 output: PathBuf::new(),
                 custom_output: false,
                 status: Status::Analysing,
@@ -411,10 +498,22 @@ impl App {
         for (id, path) in jobs {
             let (tools, gpu) = (tools.clone(), gpu.clone());
             self.spawn("upscaler-probe", move |tx| {
-                let result = Media::probe(&tools, &path).and_then(|m| Offer::new(&m, &gpu, tools.ai)).map(|offer| {
-                    let thumb = preview::thumbnail(&tools, &offer.media, 320, 180).map_err(|e| tracing::warn!("thumbnail: {e:#}")).ok();
-                    (Box::new(offer), thumb)
-                });
+                let result = Media::probe(&tools, &path)
+                    .and_then(|m| {
+                        if m.is_image() {
+                            picture::Offer::new(&m, tools.ai).map(|o| Analysis::Picture(Box::new(o)))
+                        } else {
+                            Offer::new(&m, &gpu, tools.ai).map(|o| Analysis::Video(Box::new(o)))
+                        }
+                    })
+                    .map(|analysis| {
+                        let media = match &analysis {
+                            Analysis::Video(o) => &o.media,
+                            Analysis::Picture(o) => &o.media,
+                        };
+                        let thumb = preview::thumbnail(&tools, media, 320, 180).map_err(|e| tracing::warn!("thumbnail: {e:#}")).ok();
+                        (analysis, thumb)
+                    });
                 let _ = tx.send(Msg::Analysed(id, result.map_err(|e| format!("{e:#}"))));
             });
         }
@@ -444,6 +543,7 @@ impl App {
                 smaller: false,
                 sharp: false,
             },
+            pic: None,
             output: PathBuf::new(),
             custom_output: false,
             status: Status::DownloadFailed(String::new()),
@@ -553,7 +653,7 @@ impl App {
                 Msg::YtdlpUpdated(result) => self.ytdlp_update = Some(Some(result)),
                 Msg::OriginalRecycled(id, result) => self.original_recycled(id, result),
                 Msg::Analysed(id, result) => {
-                    let preferred = self.prefs.choices;
+                    let (preferred, preferred_picture) = (self.prefs.choices, self.prefs.picture);
                     let config = self.config.clone();
                     let running = self.running;
                     let thumb = match &result {
@@ -562,9 +662,16 @@ impl App {
                     };
                     let Some(item) = self.item_mut(id) else { continue };
                     match result {
-                        Ok((offer, _)) => {
-                            item.choices = offer.choices_for(&preferred);
-                            item.offer = Some(offer);
+                        Ok((analysis, _)) => {
+                            match analysis {
+                                Analysis::Video(offer) => {
+                                    item.choices = offer.choices_for(&preferred);
+                                    item.offer = Some(offer);
+                                }
+                                Analysis::Picture(offer) => {
+                                    item.pic = Some(PictureItem { choices: offer.choices_for(&preferred_picture), offer, made: None });
+                                }
+                            }
                             item.thumb = thumb;
                             item.refresh(&config);
                             // Added while the queue runs: it joins the queue.
@@ -596,19 +703,27 @@ impl App {
                     self.start_next();
                 }
                 Msg::Preview(id, key, result) => {
-                    let textures = result.as_ref().ok().map(|(b, a)| (self.texture(format!("before-{id}"), b), self.texture(format!("after-{id}"), a)));
-                    if let Some(item) = self.item_mut(id) {
-                        if item.preview.pending == Some(key) {
-                            item.preview.pending = None;
+                    let textures = result.as_ref().ok().map(|d| (self.texture(format!("before-{id}"), &d.before), self.texture(format!("after-{id}"), &d.after)));
+                    let Some(item) = self.item_mut(id) else {
+                        if let Ok(PreviewDone { made: Some((_, f)), .. }) = result {
+                            let _ = std::fs::remove_file(f);
                         }
-                        match (result, textures) {
-                            (Ok(_), Some((b, a))) => {
-                                item.preview.shown = Some((key, b, a));
-                                item.preview.error = None;
+                        continue;
+                    };
+                    if item.preview.pending == Some(key) {
+                        item.preview.pending = None;
+                    }
+                    match (result, textures) {
+                        (Ok(done), Some((b, a))) => {
+                            item.preview.shown = Some((key, b, a));
+                            item.preview.error = None;
+                            if let (Some(p), Some(made)) = (&mut item.pic, done.made) {
+                                p.drop_made();
+                                p.made = Some(made);
                             }
-                            (Err(e), _) => item.preview.error = Some(e),
-                            (Ok(_), None) => {}
                         }
+                        (Err(e), _) => item.preview.error = Some(e),
+                        (Ok(_), None) => {}
                     }
                 }
             }
@@ -631,6 +746,9 @@ impl App {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
             return;
         };
+        if item.pic.is_some() {
+            return self.start_picture();
+        }
         let plan = match item.offer.as_ref().map(|o| o.plan(&item.choices, item.output.clone(), &config.realesrgan_model)) {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
@@ -657,11 +775,56 @@ impl App {
         });
     }
 
+    /// Starts the next queued item, a picture: its preview's file when that was made with the
+    /// same choices, else the job.
+    fn start_picture(&mut self) {
+        let Some(tools) = self.tools().cloned() else { return };
+        let config = self.config.clone();
+        let Some(item) = self.items.iter_mut().find(|i| matches!(i.status, Status::Queued)) else { return };
+        let plan = match item.picture_plan() {
+            Some(p) => p,
+            None => {
+                item.status = Status::Failed("these options can't be used for this picture".into());
+                return self.start_next();
+            }
+        };
+        let id = item.id;
+        let made = item.pic.as_mut().and_then(|p| {
+            let fits = p.made.as_ref().is_some_and(|(c, f)| *c == p.choices && f.is_file());
+            if fits {
+                p.made.take().map(|(_, f)| f)
+            } else {
+                p.drop_made();
+                None
+            }
+        });
+        let cancel = Cancel::default();
+        item.status = Status::Working(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: cancel.clone(), cancelling: false }));
+        let (model, work_dir) = (config.realesrgan_model.clone(), config.work_dir.clone());
+        self.spawn("upscaler-job", move |tx| {
+            let result = match made {
+                Some(file) => save_made(&file, &plan.output),
+                None => {
+                    let settings = Settings { tools: &tools, realesrgan_model: &model, work_dir: &work_dir };
+                    let progress_tx = tx.clone();
+                    job::run_picture(&settings, &plan, &cancel, &mut |p| {
+                        let _ = progress_tx.send(Msg::Progress(id, p));
+                    })
+                }
+            };
+            let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::Finished(id, result));
+        });
+    }
+
     fn request_preview(&mut self, id: u64) {
         let Some(tools) = self.tools().cloned() else { return };
         let config = self.config.clone();
         let Some(item) = self.item_mut(id) else { return };
         let key = item.preview_key();
+        if item.is_picture() {
+            return Self::request_picture_preview(self, id, key, tools, config);
+        }
         let Some(plan) = item.plan(&config.realesrgan_model) else { return };
         if item.preview.pending == Some(key) {
             return;
@@ -671,7 +834,34 @@ impl App {
         let at = key.at_ms as f64 / 1000.0;
         let scratch = job::scratch_dir(&config.work_dir);
         self.spawn("upscaler-preview", move |tx| {
-            let result = preview::before(&tools, &plan, at).and_then(|b| preview::after(&tools, &plan, at, &config.realesrgan_model, &scratch).map(|a| (b, a)));
+            let result = preview::before(&tools, &plan, at)
+                .and_then(|before| preview::after(&tools, &plan, at, &config.realesrgan_model, &scratch).map(|after| PreviewDone { before, after, made: None }));
+            let _ = tx.send(Msg::Preview(id, key, result.map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    /// A picture's preview is the job itself, written to the scratch folder; the result is
+    /// shown, and kept for Start.
+    fn request_picture_preview(&mut self, id: u64, key: PreviewKey, tools: Tools, config: Config) {
+        let Some(item) = self.item_mut(id) else { return };
+        let Some(mut plan) = item.picture_plan() else { return };
+        if item.preview.pending == Some(key) {
+            return;
+        }
+        let Some(choices) = item.pic.as_ref().map(|p| p.choices) else { return };
+        item.preview.pending = Some(key);
+        item.preview.error = None;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        plan.output = job::scratch_dir(&config.work_dir).join(format!("upscaler-preview-{}-{id}-{stamp}.{}", std::process::id(), choices.format.ext()));
+        self.spawn("upscaler-preview", move |tx| {
+            let settings = Settings { tools: &tools, realesrgan_model: &config.realesrgan_model, work_dir: &config.work_dir };
+            let result = job::run_picture(&settings, &plan, &Cancel::default(), &mut |_| {}).and_then(|made| {
+                let pair = preview::picture_pair(&tools, &plan.input, &made, (plan.width, plan.height));
+                if pair.is_err() {
+                    let _ = std::fs::remove_file(&made);
+                }
+                pair.map(|(before, after)| PreviewDone { before, after, made: Some((choices, made)) })
+            });
             let _ = tx.send(Msg::Preview(id, key, result.map_err(|e| format!("{e:#}"))));
         });
     }
@@ -679,7 +869,13 @@ impl App {
     fn handle(&mut self, action: Action) {
         match action {
             Action::Pick => {
-                let mut dialog = rfd::FileDialog::new().set_title("Add videos to upscale").add_filter("Video", VIDEO_EXTENSIONS).add_filter("All files", &["*"]);
+                let both: Vec<&str> = VIDEO_EXTENSIONS.iter().chain(IMAGE_EXTENSIONS).copied().collect();
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Add videos or pictures to upscale")
+                    .add_filter("Videos and pictures", &both)
+                    .add_filter("Videos", VIDEO_EXTENSIONS)
+                    .add_filter("Pictures", IMAGE_EXTENSIONS)
+                    .add_filter("All files", &["*"]);
                 if let Some(dir) = &self.prefs.last_dir {
                     dialog = dialog.set_directory(dir);
                 }
@@ -704,12 +900,20 @@ impl App {
                     return;
                 }
                 let at = self.items.iter().position(|i| i.id == id);
+                if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
+                    p.drop_made();
+                }
                 self.items.retain(|i| i.id != id);
                 if self.selected == Some(id) {
                     self.selected = at.and_then(|a| self.items.get(a.min(self.items.len().saturating_sub(1)))).map(|i| i.id);
                 }
             }
             Action::ClearFinished => {
+                for i in self.items.iter_mut().filter(|i| matches!(i.status, Status::Done(_))) {
+                    if let Some(p) = &mut i.pic {
+                        p.drop_made();
+                    }
+                }
                 self.items.retain(|i| !matches!(i.status, Status::Done(_)));
                 if self.selected.is_some_and(|s| self.item(s).is_none()) {
                     self.selected = self.items.first().map(|i| i.id);
@@ -750,13 +954,33 @@ impl App {
                 let config = self.config.clone();
                 if let Some(item) = self.item_mut(id) {
                     item.refresh(&config);
-                    let remembered = Preferred::from(&item.choices);
-                    self.prefs.choices = remembered;
+                    match &item.pic {
+                        Some(p) => {
+                            // The format is remembered only when it isn't simply the original's.
+                            let format = (p.choices.format != p.offer.recommended.format).then_some(p.choices.format);
+                            self.prefs.picture = picture::Preferred { size: Some(p.choices.size), format };
+                        }
+                        None => self.prefs.choices = Preferred::from(&item.choices),
+                    }
                     self.prefs.save();
                 }
             }
             Action::ApplyToAll(id) => {
                 let config = self.config.clone();
+                if let Some(p) = self.item(id).and_then(|i| i.pic.as_ref()) {
+                    let preferred = picture::Preferred { size: Some(p.choices.size), format: Some(p.choices.format) };
+                    let (method, sharp) = (p.choices.method, p.choices.sharp);
+                    for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
+                        if let Some(q) = &mut i.pic {
+                            let mut c = q.offer.choices_for(&preferred);
+                            c.method = if q.offer.ai.is_ok() { method } else { Method::Fast };
+                            c.sharp = sharp && q.offer.styles;
+                            q.choices = c;
+                            i.refresh(&config);
+                        }
+                    }
+                    return;
+                }
                 let Some((preferred, method)) = self.item(id).map(|i| (Preferred::from(&i.choices), i.choices.method)) else { return };
                 for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
                     if let Some(offer) = &i.offer {
@@ -799,10 +1023,10 @@ impl App {
     fn update_title(&mut self) {
         let title = match self.working().map(|i| &i.status) {
             Some(Status::Working(w)) => match w.progress.fraction {
-                Some(f) => format!("{:.0}% · Video Upscaler", f * 100.0),
-                None => "Working · Video Upscaler".into(),
+                Some(f) => format!("{:.0}% · {}", f * 100.0, upscaler::APP_NAME),
+                None => format!("Working · {}", upscaler::APP_NAME),
             },
-            _ => "Video Upscaler".into(),
+            _ => upscaler::APP_NAME.into(),
         };
         if title != self.title {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -813,8 +1037,31 @@ impl App {
 
 pub const CANCELLED: &str = "cancelled";
 
-fn is_video(p: &Path) -> bool {
-    p.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+/// Removes picture previews an earlier run left behind (one that was closed by force), once
+/// they are an hour old so that another window's are left alone.
+fn sweep_previews(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(3600));
+        if old && e.file_name().to_string_lossy().starts_with("upscaler-preview-") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Puts a picture made by the preview at `output`: moved when it can be, copied across drives.
+fn save_made(made: &Path, output: &Path) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+    if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    if std::fs::rename(made, output).is_err() {
+        let partial = job::partial_path(output);
+        std::fs::copy(made, &partial).with_context(|| format!("copying the picture to {}", output.display()))?;
+        std::fs::rename(&partial, output).with_context(|| format!("renaming {} into place", partial.display()))?;
+        let _ = std::fs::remove_file(made);
+    }
+    Ok(output.to_path_buf())
 }
 
 impl eframe::App for App {
@@ -859,6 +1106,11 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        for i in &mut self.items {
+            if let Some(p) = &mut i.pic {
+                p.drop_made();
+            }
+        }
         // Stop the running job and downloads, so FFmpeg, Real-ESRGAN and yt-dlp don't carry on
         // without the app. yt-dlp keeps what it has and carries on from there next time.
         let mut waiting = 0;
@@ -958,8 +1210,9 @@ mod tests {
     }
 
     #[test]
-    fn videos_are_known_by_their_extension() {
-        assert!(is_video(Path::new("a/b.MKV")));
-        assert!(!is_video(Path::new("a/b.png")));
+    fn videos_and_pictures_are_known_by_their_extension() {
+        assert!(media::is_media_file(Path::new("a/b.MKV")));
+        assert!(media::is_media_file(Path::new("a/b.png")));
+        assert!(!media::is_media_file(Path::new("a/b.txt")));
     }
 }

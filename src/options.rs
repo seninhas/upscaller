@@ -981,6 +981,7 @@ mod tests {
     fn media(w: u32, h: u32) -> Media {
         Media {
             path: PathBuf::from("in/clip.mkv"),
+            kind: crate::media::Kind::Video,
             file_size: 1,
             container: "Matroska".into(),
             duration: Some(10.0),
@@ -999,6 +1000,7 @@ mod tests {
                 frames: Some(240),
                 interlaced: false,
                 color: Color { primaries: Some("bt709".into()), transfer: Some("bt709".into()), space: Some("bt709".into()), range: Some("tv".into()) },
+                alpha: false,
             },
             audio: vec![Audio { codec: "dts".into(), channels: 6, language: None, title: None }, Audio { codec: "aac".into(), channels: 2, language: None, title: None }],
             subtitles: vec![Subtitle { codec: "subrip".into(), language: None, bitmap: false }],

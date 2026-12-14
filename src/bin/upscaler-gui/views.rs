@@ -1,5 +1,5 @@
-//! What the window shows: the top bar, the queue, the chosen video (options, preview,
-//! progress or result) and the bottom bar with the queue's totals and Start.
+//! What the window shows: the top bar, the queue, the chosen video or picture (options,
+//! preview, progress or result) and the bottom bar with the queue's totals and Start.
 //!
 //! Views only draw and collect [`Action`]s; `App::handle` acts on them after the frame.
 
@@ -11,6 +11,7 @@ use upscaler::config::Config;
 use upscaler::fetch::Browser;
 use upscaler::media::Dynamic;
 use upscaler::options::{AiEngine, Codec, Container, Engine, Method, Provider, Quality};
+use upscaler::picture::{self, Format};
 use upscaler::units;
 
 use crate::theme::{self, ACCENT, BAD, BORDER, GOOD, RAISED, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
@@ -26,7 +27,7 @@ pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
             ui.painter().rect_filled(rect, 7, ACCENT);
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "⬆", egui::FontId::proportional(15.0), Color32::WHITE);
-            ui.label(theme::strong("Video Upscaler", 17.0));
+            ui.label(theme::strong(upscaler::APP_NAME, 17.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &app.setup {
                 None => {
                     ui.label(theme::weak("Checking the graphics card…"));
@@ -92,6 +93,16 @@ fn status_line(item: &Item) -> (String, Color32) {
 }
 
 fn summary(item: &Item) -> String {
+    if let Some(p) = &item.pic {
+        let v = &p.offer.media.video;
+        let method = match (p.choices.method, p.choices.sharp && p.offer.styles) {
+            (Method::Fast, _) => "Fast",
+            (Method::Ai, true) => "AI Sharp",
+            (Method::Ai, false) => "AI",
+        };
+        let (w, h) = p.choices.size.of(v.width, v.height);
+        return format!("{} × {} → {w} × {h} · {method} · {}", v.width, v.height, p.choices.format.label());
+    }
     let Some(offer) = &item.offer else { return String::new() };
     let to = offer.resolution(item.choices.resolution).map(|r| short_name(r.short)).unwrap_or_default();
     let method = if item.choices.method == Method::Ai { "AI" } else { "Fast" };
@@ -131,10 +142,10 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             ui.label(theme::strong("Queue", 16.0));
             theme::pill(ui, app.items.len().to_string(), WEAK);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new("+  Add videos").corner_radius(8)).clicked() {
+                if ui.add(egui::Button::new("+  Add").corner_radius(8)).on_hover_text("Add videos or pictures").clicked() {
                     actions.push(Action::Pick);
                 }
-                if ui.add(egui::Button::new("Link").corner_radius(8)).on_hover_text("Add a video from a web link (or press Ctrl+V with a link copied)").clicked() {
+                if ui.add(egui::Button::new("Link").corner_radius(8)).on_hover_text("Add a video or picture from a web link (or press Ctrl+V with a link copied)").clicked() {
                     toggle_link_box(ui);
                 }
             });
@@ -218,9 +229,9 @@ pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                 } else if ahead.is_empty() {
                     let text = if done > 0 { format!("{done} finished") } else { "Nothing ready to start yet".into() };
                     ui.label(theme::strong(text, 14.0));
-                    ui.label(theme::weak("Add videos with the button on the left, or drop them anywhere."));
+                    ui.label(theme::weak("Add videos or pictures with the button on the left, or drop them anywhere."));
                 } else {
-                    ui.label(theme::strong(format!("{} video{} ready", ahead.len(), if ahead.len() == 1 { "" } else { "s" }), 14.0));
+                    ui.label(theme::strong(format!("{} ready", things(&ahead)), 14.0));
                     ui.label(theme::weak(format!("About {} · about {} in all", units::duration(time.as_secs_f64()), units::bytes(bytes))));
                 }
             });
@@ -228,7 +239,7 @@ pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let setup_ok = matches!(app.setup, Some(Ok(_)));
                 if app.running {
-                    if theme::secondary(ui, "Stop all").on_hover_text("Cancel the current video and unqueue the rest").clicked() {
+                    if theme::secondary(ui, "Stop all").on_hover_text("Cancel the current one and unqueue the rest").clicked() {
                         actions.push(Action::StopAll);
                     }
                     if theme::secondary(ui, "Cancel current").clicked() {
@@ -249,6 +260,23 @@ pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             });
         });
     });
+}
+
+/// "3 videos", "1 picture", "2 videos and 4 pictures".
+fn things(items: &[&Item]) -> String {
+    let pictures = items.iter().filter(|i| i.is_picture()).count();
+    let videos = items.len() - pictures;
+    let n = |k: usize, one: &str| format!("{k} {one}{}", if k == 1 { "" } else { "s" });
+    match (videos, pictures) {
+        (v, 0) => n(v, "video"),
+        (0, p) => n(p, "picture"),
+        (v, p) => format!("{} and {}", n(v, "video"), n(p, "picture")),
+    }
+}
+
+/// "video" or "picture", for messages about one item.
+fn kind(item: &Item) -> &'static str {
+    if item.is_picture() { "picture" } else { "video" }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -304,11 +332,11 @@ fn welcome(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("⬆").size(40.0).color(ACCENT));
                 ui.add_space(6.0);
-                ui.label(theme::strong(if hovering { "Drop to add them" } else { "Drop videos here" }, 26.0));
+                ui.label(theme::strong(if hovering { "Drop to add them" } else { "Drop videos or pictures here" }, 26.0));
                 ui.add_space(2.0);
                 ui.label(theme::weak("Files or whole folders. Each one gets options that suit it."));
                 ui.add_space(18.0);
-                if theme::primary(ui, "Add videos…", true).clicked() {
+                if theme::primary(ui, "Add videos or pictures…", true).clicked() {
                     actions.push(Action::Pick);
                 }
                 ui.add_space(8.0);
@@ -323,8 +351,8 @@ fn welcome(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
         ui.columns(3, |cols| {
             let facts = [
                 ("Fast", "Lanczos scaling and NVENC encoding, all on the graphics card. Several times real time."),
-                ("AI detail", "A neural network redraws fine detail in soft or low-resolution video. Slower, best below 1080p."),
-                ("Queue", "Add several videos, or links from the web, and walk away. Your last choices carry over."),
+                ("AI detail", "A neural network redraws fine detail in soft or low-resolution video and pictures. Slower than Fast."),
+                ("Queue", "Add several videos and pictures, or links from the web, and walk away. Your last choices carry over."),
             ];
             for (col, (title, text)) in cols.iter_mut().zip(facts) {
                 theme::card(col, |ui| {
@@ -365,6 +393,22 @@ fn header(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
         ui.vertical(|ui| {
             ui.add(egui::Label::new(theme::strong(item.name(), 21.0)).truncate());
             ui.add(egui::Label::new(theme::weak(item.path.parent().map(|p| p.display().to_string()).unwrap_or_default())).truncate());
+            if let Some(p) = &item.pic {
+                let m = &p.offer.media;
+                let v = &m.video;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    theme::pill(ui, "Picture", theme::ACCENT_HI);
+                    theme::pill(ui, format!("{} × {}", v.width, v.height), TEXT);
+                    theme::pill(ui, format!("{:.1} MP", f64::from(v.width) * f64::from(v.height) / 1e6), TEXT);
+                    let codec = if v.codec == "mjpeg" { "JPEG".to_string() } else { v.codec.to_uppercase() };
+                    theme::pill(ui, format!("{codec} {}-bit", v.bit_depth), TEXT);
+                    if v.alpha {
+                        theme::pill(ui, "Transparency", TEXT);
+                    }
+                    theme::pill(ui, units::bytes(m.file_size), TEXT);
+                });
+            }
             if let Some(offer) = &item.offer {
                 let m = &offer.media;
                 let v = &m.video;
@@ -441,14 +485,14 @@ fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, sign_in: &SignIn,
             theme::card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Reading the video…");
+                    ui.label("Reading the file…");
                 });
             });
             return;
         }
         Status::Unusable(message) => {
             theme::card(ui, |ui| {
-                ui.label(theme::strong("This video can't be upscaled", 16.0).color(BAD));
+                ui.label(theme::strong("This file can't be upscaled", 16.0).color(BAD));
                 ui.label(theme::weak(message));
             });
             return;
@@ -472,6 +516,20 @@ fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, sign_in: &SignIn,
 
     let wide = ui.available_width() > 860.0;
     let editable = item.editable();
+    if item.is_picture() {
+        if wide {
+            ui.columns(2, |cols| {
+                cols[0].set_max_width(cols[0].available_width());
+                picture_options(&mut cols[0], item, config, editable, editable_items, actions);
+                picture_preview(&mut cols[1], item, actions);
+            });
+        } else {
+            picture_options(ui, item, config, editable, editable_items, actions);
+            ui.add_space(12.0);
+            picture_preview(ui, item, actions);
+        }
+        return;
+    }
     if wide {
         ui.columns(2, |cols| {
             cols[0].set_max_width(cols[0].available_width());
@@ -670,7 +728,7 @@ fn done_card(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
                 if theme::secondary(ui, "Show in folder").clicked() {
                     crate::reveal(&d.output);
                 }
-                if theme::primary(ui, "▶  Play", true).clicked() {
+                if theme::primary(ui, if item.is_picture() { "Open" } else { "▶  Play" }, true).clicked() {
                     crate::play(&d.output);
                 }
             });
@@ -695,7 +753,7 @@ fn done_card(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
             if !d.original_gone
                 && ui
                     .add_enabled(!busy, egui::Button::new("↻  Redo with other options").corner_radius(8))
-                    .on_hover_text("Not what you hoped for? Opens the options again; starting replaces this upscaled video.")
+                    .on_hover_text(format!("Not what you hoped for? Opens the options again; starting replaces this upscaled {}.", kind(item)))
                     .clicked()
             {
                 actions.push(Action::Redo(item.id));
@@ -703,7 +761,7 @@ fn done_card(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
             if !d.original_gone
                 && ui
                     .add_enabled(!busy && d.output.is_file(), egui::Button::new("Delete original…").corner_radius(8))
-                    .on_hover_text("Keeps only the upscaled video. The original goes to the Recycle Bin.")
+                    .on_hover_text(format!("Keeps only the upscaled {}. The original goes to the Recycle Bin.", kind(item)))
                     .clicked()
             {
                 actions.push(Action::AskDeleteOriginal(item.id));
@@ -716,7 +774,7 @@ fn done_card(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
             });
         }
         if d.original_gone {
-            ui.label(theme::weak("The original is in the Recycle Bin; restore it from there to do this video again."));
+            ui.label(theme::weak(format!("The original is in the Recycle Bin; restore it from there to do this {} again.", kind(item))));
         }
         if let Some(e) = &d.delete_error {
             ui.label(RichText::new(e).color(BAD).size(12.5));
@@ -732,7 +790,7 @@ pub fn confirm_delete(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
     if !matches!(item.status, Status::Done(_)) {
         return;
     }
-    let (title, path, after) = ("Delete the original video?", &item.path, "Only the upscaled video will be left.");
+    let (title, path, after) = (format!("Delete the original {}?", kind(item)), &item.path, format!("Only the upscaled {} will be left.", kind(item)));
     let modal = egui::Modal::new(egui::Id::unique("confirm-delete")).show(ui.ctx(), |ui| {
         ui.set_width(460.0);
         ui.label(theme::strong(title, 16.0));
@@ -949,8 +1007,8 @@ fn estimate_card(ui: &mut egui::Ui, item: &Item, config: &Config) {
             };
             stat(&mut cols[0], format!("≈ {}", units::bytes(e.bytes)), "file size");
             stat(&mut cols[1], format!("≈ {}", units::duration(e.time.as_secs_f64())), "to finish");
-            if let Some(r) = item.offer.as_ref().and_then(|o| o.resolution(item.choices.resolution)) {
-                stat(&mut cols[2], format!("{} × {}", r.width, r.height), "output");
+            if let Some((w, h)) = item.out_size() {
+                stat(&mut cols[2], format!("{w} × {h}"), "output");
             }
         });
         if item.free_output.is_some_and(|free| free < e.bytes) {
@@ -962,7 +1020,12 @@ fn estimate_card(ui: &mut egui::Ui, item: &Item, config: &Config) {
         if let Some(why) = item.blocker(config) {
             ui.label(RichText::new(why).color(BAD));
         }
-        ui.label(RichText::new("Estimates from measurements of busy game footage on this PC; calm video comes out smaller.").color(WEAK).size(11.5));
+        let note = if item.is_picture() {
+            "Estimates from measurements on this PC; file sizes vary a lot from picture to picture."
+        } else {
+            "Estimates from measurements of busy game footage on this PC; calm video comes out smaller."
+        };
+        ui.label(RichText::new(note).color(WEAK).size(11.5));
     });
 }
 
@@ -1016,5 +1079,192 @@ fn preview_card(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
             }
         });
         ui.label(RichText::new("Shows the scaling only: the video's compression isn't in the preview.").color(WEAK).size(11.5));
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Pictures
+
+fn picture_options(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable: bool, editable_items: usize, actions: &mut Vec<Action>) {
+    let Some(p) = &item.pic else { return };
+    let offer = p.offer.clone();
+    let (w0, h0) = (offer.media.video.width, offer.media.video.height);
+    let rec = offer.recommended;
+    let mut c = p.choices;
+    let mut changed = false;
+    let mut save_as = None;
+    let mut default_name = false;
+    ui.add_enabled_ui(editable, |ui| {
+        theme::card(ui, |ui| {
+            theme::section(ui, "Upscale to");
+            let segments: Vec<theme::Segment<picture::Size>> = offer
+                .sizes
+                .iter()
+                .map(|&s| {
+                    let (w, h) = s.of(w0, h0);
+                    theme::Segment { value: s, label: s.label(), enabled: Ok(()), hover: format!("{w} × {h} · {:.1}× the original", f64::from(w) / f64::from(w0)), recommended: s == rec.size }
+                })
+                .collect();
+            changed |= theme::segmented(ui, &mut c.size, &segments);
+            let (w, h) = c.size.of(w0, h0);
+            ui.label(theme::weak(format!("{w} × {h} · {:.1} megapixels", f64::from(w) * f64::from(h) / 1e6)));
+
+            theme::section(ui, "Method");
+            ui.columns(2, |cols| {
+                let badge = (rec.method == Method::Fast).then_some(("Recommended", GOOD));
+                let width = cols[0].available_width();
+                if theme::tile(&mut cols[0], c.method == Method::Fast, true, "Fast", badge, "Lanczos scaling. Instant, and adds no detail that isn't there.", width).clicked() && c.method != Method::Fast {
+                    c.method = Method::Fast;
+                    changed = true;
+                }
+                let (ai_ok, blurb) = match &offer.ai {
+                    Ok(()) => (true, "A neural network redraws detail and texture. A few seconds for a photo.".to_string()),
+                    Err(why) => (false, why.clone()),
+                };
+                let badge = (rec.method == Method::Ai).then_some(("Recommended", GOOD));
+                let width = cols[1].available_width();
+                if theme::tile(&mut cols[1], c.method == Method::Ai, ai_ok, "AI detail", badge, &blurb, width).clicked() && c.method != Method::Ai {
+                    c.method = Method::Ai;
+                    changed = true;
+                }
+            });
+            if c.method == Method::Ai && offer.styles {
+                theme::section(ui, "AI style");
+                let segments = [
+                    theme::Segment { value: false, label: "Natural".into(), enabled: Ok(()), hover: "SPAN: true to the original, never invents texture. Under a second for most photos.".into(), recommended: !rec.sharp },
+                    theme::Segment { value: true, label: "Sharp".into(), enabled: Ok(()), hover: "Real-ESRGAN x4plus: crisp edges and redrawn texture, best for soft, small or compressed pictures. About a second per megapixel.".into(), recommended: rec.sharp },
+                ];
+                changed |= theme::segmented(ui, &mut c.sharp, &segments);
+                ui.label(theme::weak(if c.sharp { "Crisp edges and redrawn texture." } else { "Faithful detail, nothing invented. For soft pictures, try Sharp." }));
+            }
+
+            theme::section(ui, "Format");
+            // BMP, TIFF and GIF come out as PNG, which isn't "as original".
+            let original = Some(Format::of(&offer.media)).filter(|&f| f != Format::Png || offer.media.video.codec == "png");
+            let segments: Vec<theme::Segment<Format>> = Format::ALL
+                .into_iter()
+                .map(|f| theme::Segment {
+                    value: f,
+                    label: if Some(f) == original { format!("{} (as original)", f.label()) } else { f.label().into() },
+                    enabled: offer.why_not(f, c.size).map_or(Ok(()), |w| Err(w.to_string())),
+                    hover: f.blurb().into(),
+                    recommended: f == rec.format,
+                })
+                .collect();
+            changed |= theme::segmented(ui, &mut c.format, &segments);
+            ui.label(theme::weak(c.format.blurb()));
+
+            ui.add_space(8.0);
+            egui::CollapsingHeader::new(RichText::new("More options").color(TEXT)).id_salt(("more", item.id)).show(ui, |ui| {
+                theme::section(ui, "Save as");
+                ui.add(egui::Label::new(RichText::new(item.output.display().to_string()).size(12.5)).truncate());
+                ui.horizontal(|ui| {
+                    if ui.button("Change…").clicked() {
+                        let ext = c.format.ext();
+                        let mut dialog = rfd::FileDialog::new().set_title("Save the upscaled picture as").add_filter(ext.to_uppercase(), &[ext]);
+                        if let Some(dir) = item.output.parent() {
+                            dialog = dialog.set_directory(dir);
+                        }
+                        if let Some(name) = item.output.file_name() {
+                            dialog = dialog.set_file_name(name.to_string_lossy());
+                        }
+                        save_as = dialog.save_file();
+                    }
+                    if item.custom_output && ui.button("Use the default name").clicked() {
+                        default_name = true;
+                    }
+                });
+            });
+            if !offer.notes.is_empty() {
+                ui.add_space(6.0);
+                for n in &offer.notes {
+                    ui.label(RichText::new(format!("•  {n}")).color(WEAK).size(12.5));
+                }
+            }
+        });
+    });
+    if let Some(path) = save_as {
+        item.output = path;
+        item.custom_output = true;
+        changed = true;
+    }
+    if default_name {
+        item.custom_output = false;
+        changed = true;
+    }
+    if let Some(p) = &mut item.pic {
+        p.choices = c;
+    }
+
+    ui.add_space(10.0);
+    estimate_card(ui, item, config);
+    if editable && editable_items > 1 {
+        ui.add_space(6.0);
+        if ui.button("Use these settings for every picture in the queue").on_hover_text("Each picture gets the closest choices it allows").clicked() {
+            actions.push(Action::ApplyToAll(item.id));
+        }
+    }
+    if changed {
+        actions.push(Action::Changed(item.id));
+    }
+}
+
+fn picture_preview(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
+    let Some(p) = &item.pic else { return };
+    let ai = p.choices.method == Method::Ai;
+    let styles = p.offer.styles;
+    let (w, h) = item.out_size().unwrap_or((1, 1));
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(theme::strong("Preview", 16.0));
+            if item.preview.pending.is_some() {
+                ui.spinner();
+                ui.label(theme::weak(if ai { "Running the AI on the picture…" } else { "Scaling the picture…" }));
+            }
+        });
+        ui.add_space(4.0);
+        let wanted = item.preview_key();
+        match &item.preview.shown {
+            Some((key, before, after)) => {
+                let aspect = before.size_vec2().x / before.size_vec2().y.max(1.0);
+                let method = match (key.method, key.sharp && styles) {
+                    (Method::Fast, _) => "Fast",
+                    (Method::Ai, true) => "AI Sharp",
+                    (Method::Ai, false) => "AI",
+                };
+                let after_label = format!("After · {method} · {} px wide", key.resolution);
+                let pair = compare::Pair { before: before.id(), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("Before", &after_label) };
+                compare::show(ui, &mut item.preview.view, &pair, 520.0);
+                if *key != wanted && item.preview.pending.is_none() {
+                    ui.label(theme::weak("Shows the earlier settings; updating…"));
+                }
+            }
+            None => {
+                let height = (ui.available_width() * h as f32 / w.max(1) as f32).min(400.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 10, Color32::BLACK);
+                let text = if item.preview.error.is_some() { "No preview" } else { "Making a preview…" };
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(14.0), WEAK);
+            }
+        }
+        let mut retry = false;
+        if let Some(e) = &item.preview.error {
+            ui.label(RichText::new(e).color(BAD).size(12.5));
+            retry = ui.button("Try again").clicked();
+        }
+        if retry {
+            item.preview.error = None;
+        }
+        let idle = item.preview.pending.is_none() && item.preview.error.is_none();
+        if idle && item.editable() && item.preview.shown.as_ref().is_none_or(|(k, _, _)| *k != wanted) {
+            actions.push(Action::Preview(item.id));
+        }
+        let max = upscaler::preview::PICTURE_PREVIEW_MAX;
+        let note = if w.max(h) > max {
+            format!("This is the finished picture, shown at up to {max} pixels across; Start saves it without redoing the work.")
+        } else {
+            "This is the finished picture; Start saves it without redoing the work.".to_string()
+        };
+        ui.label(RichText::new(note).color(WEAK).size(11.5));
     });
 }

@@ -8,14 +8,20 @@
 //! 4. [`options::Offer::new`] works out what makes sense for that file on this card.
 //! 5. [`job::run`] does the work, reporting [`job::Progress`] and stopping on cancel.
 
+/// The app's name, in the window title and its folders under `%APPDATA%` and `%LOCALAPPDATA%`.
+/// It was "Video Upscaler" before it did images; settings are still read from there once.
+pub const APP_NAME: &str = "Upscaler";
+
 pub mod config;
 pub mod estimate;
 pub mod fetch;
 pub mod gpu;
+pub mod image;
 pub mod job;
 pub mod media;
 pub mod onnx;
 pub mod options;
+pub mod picture;
 pub mod preview;
 pub mod tools;
 pub mod units;

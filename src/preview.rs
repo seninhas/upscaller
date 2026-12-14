@@ -71,8 +71,12 @@ fn run_raw(mut cmd: Command, width: u32, height: u32) -> Result<Picture> {
 /// One frame of `input` at `at` seconds through `filter`, scaled to `width` × `height`.
 fn grab(tools: &Tools, input: &Path, at: f64, filter: &str, scale: &str, width: u32, height: u32) -> Result<Picture> {
     let mut cmd = tools.ffmpeg();
-    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss", &format!("{at:.3}"), "-i"]);
-    cmd.arg(input);
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
+    // A seek, even to 0, leaves FFmpeg with no frame from a JPEG.
+    if at > 0.0 {
+        cmd.args(["-ss", &format!("{at:.3}")]);
+    }
+    cmd.arg("-i").arg(input);
     let mut vf = filter.to_string();
     if !vf.is_empty() {
         vf.push(',');
@@ -117,7 +121,7 @@ fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider) -> Result
     let mut rgb = out.stdout;
     rgb.truncate(need);
     let (mw, mh) = plan.ai_out_size();
-    let mut model = onnx::Upscaler::open(provider, plan.sharp(), tools.tensorrt_rtx.as_deref(), (sw, sh), (mw, mh))?;
+    let mut model = onnx::Upscaler::open(provider, plan.sharp(), onnx::Output::Yuv, tools.tensorrt_rtx.as_deref(), (sw, sh), (mw, mh))?;
     let yuv = model.run(rgb)?;
     if (mw, mh) == (plan.width, plan.height) {
         return Ok(Picture { width: plan.width, height: plan.height, rgba: onnx::yuv444_to_rgba(&yuv, plan.width, plan.height) });
@@ -195,6 +199,26 @@ pub fn after(tools: &Tools, plan: &Plan, at: f64, model: &str, scratch: &Path) -
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// The largest side a picture's before/after is shown at: bigger textures cost the window a
+/// lot of memory, and the viewer's zoom stops being 1:1 only past this.
+pub const PICTURE_PREVIEW_MAX: u32 = 4096;
+
+/// Before and after for a picture: the original enlarged (bicubic, as a viewer would) and the
+/// finished result in `made`, both at the output size or shrunk to fit
+/// [`PICTURE_PREVIEW_MAX`].
+pub fn picture_pair(tools: &Tools, original: &Path, made: &Path, (w, h): (u32, u32)) -> Result<(Picture, Picture)> {
+    let k = (f64::from(PICTURE_PREVIEW_MAX) / f64::from(w.max(h).max(1))).min(1.0);
+    let (dw, dh) = (((f64::from(w) * k).round() as u32).max(1), ((f64::from(h) * k).round() as u32).max(1));
+    let show = |input: &Path, flags: &str| {
+        let mut cmd = tools.ffmpeg();
+        cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
+        cmd.arg(input);
+        cmd.args(["-frames:v", "1", "-vf", &format!("scale={dw}:{dh}:flags={flags}:out_range=full,format=rgba"), "-f", "rawvideo", "pipe:1"]);
+        run_raw(cmd, dw, dh)
+    };
+    Ok((show(original, "bicubic")?, show(made, if k < 1.0 { "area" } else { "neighbor" })?))
 }
 
 /// Size of a picture `media` would show at, fitting a box, for laying out a preview.

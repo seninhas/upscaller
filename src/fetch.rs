@@ -96,11 +96,23 @@ pub fn is_link(text: &str) -> bool {
 }
 
 /// The link points straight at a video file or stream, by its file ending.
-pub fn is_direct(url: &str) -> bool {
+/// The file extension at the end of a link's path, lower case ("" for none).
+fn link_ext(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or("");
     let after_host = path.splitn(4, '/').nth(3).unwrap_or("");
     let last = after_host.rsplit('/').next().unwrap_or("");
-    last.rsplit_once('.').is_some_and(|(_, ext)| DIRECT.contains(&ext.to_ascii_lowercase().as_str()))
+    last.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// A link straight to a video file or stream, or to a picture: FFmpeg fetches these.
+pub fn is_direct(url: &str) -> bool {
+    let ext = link_ext(url);
+    DIRECT.contains(&ext.as_str()) || is_picture_link(url)
+}
+
+/// A link straight to a picture file (by its extension).
+pub fn is_picture_link(url: &str) -> bool {
+    crate::media::IMAGE_EXTENSIONS.contains(&link_ext(url).as_str())
 }
 
 /// The folder downloads go to: `download_dir` from the settings, else "Downloaded" in the
@@ -120,7 +132,7 @@ pub fn why_not(tools: &Tools, url: &str) -> Option<String> {
     }
     if !is_direct(url) && tools.ytdlp.is_none() {
         return Some(format!(
-            "Links to web pages need yt-dlp. Put yt-dlp.exe (from {YTDLP_DOWNLOAD}), and for YouTube deno.exe (from {DENO_DOWNLOAD}), next to this app. Direct links to video files work without it."
+            "Links to web pages need yt-dlp. Put yt-dlp.exe (from {YTDLP_DOWNLOAD}), and for YouTube deno.exe (from {DENO_DOWNLOAD}), next to this app. Direct links to video files and pictures work without it."
         ));
     }
     None
@@ -134,7 +146,13 @@ pub fn download(tools: &Tools, url: &str, dir: &Path, sign_in: Option<Browser>, 
         bail!("{why}");
     }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    if is_direct(url) { direct(tools, url.trim(), dir, cancel, report) } else { site(tools, url.trim(), dir, sign_in, cancel, report) }
+    if is_picture_link(url) {
+        direct_picture(tools, url.trim(), dir, cancel, report)
+    } else if is_direct(url) {
+        direct(tools, url.trim(), dir, cancel, report)
+    } else {
+        site(tools, url.trim(), dir, sign_in, cancel, report)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -474,6 +492,42 @@ fn direct(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dy
     Ok(out)
 }
 
+/// The FFmpeg arguments that copy a linked picture to `out` unchanged: one packet of a
+/// picture is the whole file, which FFmpeg's image writer stores as it is (checked for PNG,
+/// JPEG, WebP, AVIF and GIF: byte for byte the same).
+pub fn picture_copy_args(url: &str, ext: &str, out: &Path) -> Vec<String> {
+    let muxer = if ext == "avif" { "avif" } else { "image2" };
+    let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-i", url, "-map", "0:v:0", "-c", "copy", "-frames:v", "1", "-f", muxer, "-update", "1"].iter().map(|s| s.to_string()).collect();
+    a.push(out.display().to_string());
+    a
+}
+
+fn direct_picture(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    let ext = link_ext(url);
+    let name = direct_name(url);
+    let name = if name == "video" { "picture".to_string() } else { name };
+    let mut out = dir.join(format!("{name}.{ext}"));
+    for n in 2.. {
+        if !out.exists() {
+            break;
+        }
+        out = dir.join(format!("{name} ({n}).{ext}"));
+    }
+    let partial = crate::job::partial_path(&out);
+    report(stage(&format!("Downloading “{name}”"), None, None, None));
+    let result = tools.ffmpeg().args(picture_copy_args(url, &ext, &partial)).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+    if cancel.is_cancelled() {
+        let _ = std::fs::remove_file(&partial);
+        return Err(Cancelled.into());
+    }
+    if !result.status.success() || !partial.is_file() {
+        let _ = std::fs::remove_file(&partial);
+        bail!("FFmpeg could not download the picture: {}", String::from_utf8_lossy(&result.stderr).trim());
+    }
+    std::fs::rename(&partial, &out).with_context(|| format!("renaming {}", partial.display()))?;
+    Ok(out)
+}
+
 /// Progress for a download; `speed` is in bytes per second and goes into the stage text, since
 /// [`Progress::speed`] means times real time.
 fn stage(what: &str, fraction: Option<f32>, speed: Option<f64>, eta: Option<Duration>) -> Progress {
@@ -495,6 +549,12 @@ mod tests {
         assert!(!is_link("https://a b"));
         assert!(is_direct("https://example.com/films/clip.MP4?token=1"));
         assert!(is_direct("https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"));
+        assert!(is_direct("https://upload.example.org/photos/Cat.JPG?width=800") && is_picture_link("https://upload.example.org/photos/Cat.JPG?width=800"));
+        assert!(!is_picture_link("https://example.com/films/clip.mp4"));
+        assert_eq!(
+            picture_copy_args("https://e.org/a.avif", "avif", Path::new("a.partial.avif")).join(" "),
+            "-hide_banner -nostdin -y -loglevel error -i https://e.org/a.avif -map 0:v:0 -c copy -frames:v 1 -f avif -update 1 a.partial.avif"
+        );
         assert!(!is_direct("https://www.youtube.com/watch?v=YE7VzlLtp-4"));
         assert!(!is_direct("https://vimeo.com/1084537"));
         // A site whose name ends like a file type is still a page.
