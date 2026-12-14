@@ -191,7 +191,7 @@ results.
 
 Issue: #6
 
-**Status: done.** Remembered choices in `%APPDATA%\Video Upscaler\settings.toml` (`src/bin/upscaler-gui/prefs.rs`); the queue, folders and "Use these settings for every video" in the window. The window title shows progress and the taskbar button flashes when the queue ends; a taskbar progress bar would need COM calls, so `unsafe`.
+**Status: done.** Remembered choices in `%APPDATA%\Upscaler\settings.toml` (`Video Upscaler` before the rename) (`src/bin/upscaler-gui/prefs.rs`); the queue, folders and "Use these settings for every video" in the window. The window title shows progress and the taskbar button flashes when the queue ends; a taskbar progress bar would need COM calls, so `unsafe`.
 
 **Why.** You usually upscale several files the same way, and the app forgets everything
 between launches.
@@ -330,3 +330,51 @@ so one file serves both runtimes. Sharp is offered up to 720p and suggested up t
 
 **Still open.** A lighter sharp model (x4plus is about 15 TFLOP a frame at 480p); a strength
 setting that blends Natural and Sharp.
+
+## 12. Pictures
+
+**Status: done.** `src/picture.rs`, `src/image.rs`, `job::run_picture`; the design and the
+measurements are in [docs/image-upscaling.md](docs/image-upscaling.md). The app is now called
+Upscaler.
+
+**Why.** Everything a picture needs was already in the app: FFmpeg reads and writes the
+formats, the AI models upscale single frames, and the queue, preview and estimates work the
+same way.
+
+**What was built.** Pictures join the queue beside videos, with their own options: 2×, 3×,
+4×, or 4K and 8K on the long side; Fast or AI (Natural or Sharp); PNG, JPEG, WebP or AVIF.
+The AI runs in 768-pixel tiles with blended overlaps, on a fixed shape so TensorRT-RTX and
+DirectML both stay fast, and returns RGB (a new `span4x-rgb.onnx`, and an `rgb24` output on
+x4plus) because the video models' YUV loses levels. The preview is the finished picture, and
+Start saves it. Orientation, transparency and (for PNG and JPEG) colour profiles are kept.
+Direct links to pictures, `upscaler run photo.jpg`, `info` and `watch` work too.
+
+**Results.** A 12 MP photo to 2×: Fast 0.4 s, Natural 3.4 s, Sharp 13 s on TensorRT-RTX.
+
+**Still open.** Gallery pages (`gallery-dl`); a quick crop preview for very large pictures;
+more picture models; HEIC and JPEG XR, which FFmpeg can't read.
+
+## 13. AI editing of pictures by text prompt
+
+**Status: to research.** A write-up first, `docs/ai-editing.md`, like the AI spike.
+
+**Why.** After upscaling, the next thing to want is changing a picture: "make the sky
+stormy", "remove the car". Locally, with no service in between.
+
+**What to find out.**
+- **The edit model.** The Qwen 4B models on this PC are text models: they can plan an edit
+  but not change pixels. That needs an image-editing diffusion model. Compare
+  Qwen-Image-Edit (the Qwen-Image weights are already in the Hugging Face cache), FLUX.1
+  Kontext and smaller ones, for quality, seconds per edit at 1 MP, memory on 16 GB, licence,
+  and any filter built into the model.
+- **How to run it**, keeping the app's shape of a tool found next to it, like FFmpeg:
+  `stable-diffusion.cpp` (one exe, CUDA, quantised GGUF; the leading candidate), a ComfyUI
+  server, or a small Python sidecar.
+- **Whether a prompt helper helps**: the local Qwen 4B rewriting a casual request into the
+  edit model's prompt style, kept only if it measurably improves results.
+
+**Then build.** "Edit…" on a picture: a prompt, the edit on a thread with progress and cancel,
+the result in the before/after viewer, saved as `name (edited).ext`, and chainable with
+upscaling. The tool works on your own pictures, locally, with no filter added by the app; it
+won't have features aimed at sexual edits of real, identifiable people or anything involving
+minors.

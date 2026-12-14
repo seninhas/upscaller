@@ -1,10 +1,10 @@
 [package]
-name = "video-upscaler"
+name = "upscaler"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
-description = "GPU video upscaling for Windows 11, tuned for an RTX 5070 Ti: FFmpeg with NVDEC, CUDA and NVENC, optionally Real-ESRGAN"
+description = "GPU video and image upscaling for Windows 11, tuned for an RTX 5070 Ti: FFmpeg with NVDEC, CUDA and NVENC, and AI models in ONNX Runtime"
 default-run = "upscaler-gui"
 
 [lib]

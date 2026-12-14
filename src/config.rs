@@ -95,7 +95,7 @@ impl Default for Watch {
             input: PathBuf::new(),
             output: PathBuf::new(),
             poll_seconds: 10,
-            extensions: ["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "wmv"].map(String::from).into(),
+            extensions: ["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "wmv", "png", "jpg", "jpeg", "webp", "avif"].map(String::from).into(),
             resolution: 2160,
             method: Method::Fast,
             codec: Codec::Av1,
@@ -153,7 +153,7 @@ mod tests {
     #[test]
     fn defaults_round_trip_through_toml() {
         let back: Config = toml::from_str(&Config::default().to_toml().unwrap()).unwrap();
-        assert_eq!(back.watch.extensions.len(), 8);
+        assert_eq!(back.watch.extensions.len(), 13);
     }
 
     #[test]

@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::estimate;
-use crate::onnx::Upscaler;
+use crate::image;
+use crate::onnx::{self, Upscaler};
 use crate::options::{AiEngine, Method, Plan, Provider};
+use crate::picture::{self, AiPicture};
 use crate::tools::{self, Tools};
 use crate::units;
 
@@ -73,9 +75,11 @@ pub struct Settings<'a> {
 }
 
 pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    // A model kept from a run of pictures would hold graphics memory a video needs.
+    onnx::release_tiles();
     // Windows would otherwise sleep after its idle timeout and kill a long job. The request
     // belongs to this thread and ends when `_awake` is dropped, i.e. when the job does.
-    let _awake = keepawake::Builder::default().idle(true).reason("Upscaling a video").app_name("Video Upscaler").create();
+    let _awake = keepawake::Builder::default().idle(true).reason("Upscaling").app_name(crate::APP_NAME).create();
     if let Err(e) = &_awake {
         tracing::warn!("could not keep the PC awake during the job: {e}");
     }
@@ -103,6 +107,88 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
     std::fs::rename(&partial, &plan.output).with_context(|| format!("renaming {} into place", partial.display()))?;
     tracing::info!(output = %plan.output.display(), seconds = started.elapsed().as_secs(), "done");
     Ok(plan.output.clone())
+}
+
+/// Upscales one picture: FFmpeg alone for Fast; for AI, FFmpeg decodes it, the model upscales
+/// it in tiles (or Real-ESRGAN does, from a PNG), and FFmpeg writes the result. Written to
+/// `<name>.partial.<ext>` and renamed, like videos.
+pub fn run_picture(settings: &Settings, plan: &picture::Plan, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    if let Some(dir) = plan.output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let partial = partial_path(&plan.output);
+    let started = Instant::now();
+    tracing::info!(input = %plan.input.display(), output = %plan.output.display(), ai = plan.ai(), sharp = plan.sharp(), "starting a picture");
+    let stage = |s: &str, fraction: Option<f32>| Progress { stage: s.into(), fraction, ..Progress::default() };
+    let result = (|| -> Result<()> {
+        match (plan.ai(), plan.ai_engine) {
+            (false, _) => {
+                report(stage("Upscaling", None));
+                run_capture(settings.tools.ffmpeg().args(plan.encode_args(None, &partial)), None, "write the picture")?;
+            }
+            (true, Some(AiEngine::Span(provider))) => {
+                report(stage("Reading the picture", None));
+                let (w, h) = (plan.media.video.width, plan.media.video.height);
+                let rgb = run_capture(settings.tools.ffmpeg().args(plan.decode_args()), None, "read the picture")?;
+                let rgb = image::Rgb::new(w, h, rgb).context("FFmpeg read the picture at an unexpected size")?;
+                report(stage("Loading the AI model", None));
+                let up = onnx::with_tiles(provider, plan.sharp(), settings.tools.tensorrt_rtx.as_deref(), |model| {
+                    image::upscale(model, &rgb, cancel, &mut |f| report(stage("AI upscaling", Some(f as f32))))
+                })?;
+                drop(rgb);
+                if cancel.is_cancelled() {
+                    bail!(Cancelled);
+                }
+                report(stage("Saving", Some(1.0)));
+                let ai = AiPicture::Pipe(up.width, up.height);
+                run_capture(settings.tools.ffmpeg().args(plan.encode_args(Some(&ai), &partial)), Some(up.data), "write the picture")?;
+            }
+            (true, Some(AiEngine::RealEsrgan)) => {
+                let esrgan = settings.tools.realesrgan.as_ref().context("Real-ESRGAN is not installed")?;
+                let work = scratch_dir(settings.work_dir).join(format!("upscaler-picture-{}-{}", std::process::id(), started.elapsed().as_nanos()));
+                std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
+                let _cleanup = RemoveOnDrop(work.clone());
+                let (src, up) = (work.join("in.png"), work.join("out.png"));
+                report(stage("Reading the picture", None));
+                run_capture(settings.tools.ffmpeg().args(plan.esrgan_input_args(&src)), None, "read the picture")?;
+                report(stage("AI upscaling", None));
+                let mut cmd = tools::command(esrgan);
+                run_capture(cmd.args(plan.esrgan_args(&src, &up)), None, "upscale the picture with Real-ESRGAN")?;
+                if cancel.is_cancelled() {
+                    bail!(Cancelled);
+                }
+                report(stage("Saving", Some(1.0)));
+                run_capture(settings.tools.ffmpeg().args(plan.encode_args(Some(&AiPicture::File(up)), &partial)), None, "write the picture")?;
+            }
+            (true, None) => bail!("no AI runtime was found on this PC"),
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
+    std::fs::rename(&partial, &plan.output).with_context(|| format!("renaming {} into place", partial.display()))?;
+    tracing::info!(output = %plan.output.display(), seconds = started.elapsed().as_secs_f32(), "picture done");
+    Ok(plan.output.clone())
+}
+
+/// Runs a program to the end, feeding it `stdin` if given, and returns what it wrote to
+/// stdout. `what` finishes "could not …" in the error.
+fn run_capture(cmd: &mut Command, stdin: Option<Vec<u8>>, what: &str) -> Result<Vec<u8>> {
+    let mut child = cmd
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("could not start the program to {what}"))?;
+    let writer = child.stdin.take().zip(stdin).map(|(mut w, data)| std::thread::spawn(move || w.write_all(&data)));
+    let out = child.wait_with_output().with_context(|| format!("could not {what}"))?;
+    let wrote = writer.map(|t| t.join().unwrap_or(Ok(()))).unwrap_or(Ok(()));
+    if !out.status.success() || wrote.is_err() {
+        bail!("could not {what}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
 }
 
 /// One `-progress` block's worth of state.
@@ -357,7 +443,7 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
 
     report(estimate("Loading the AI model", 0, None, None, None));
     let size = (plan.media.video.width, plan.media.video.height);
-    let mut model = Upscaler::open(provider, plan.sharp(), settings.tools.tensorrt_rtx.as_deref(), size, plan.ai_out_size())?;
+    let mut model = Upscaler::open(provider, plan.sharp(), onnx::Output::Yuv, settings.tools.tensorrt_rtx.as_deref(), size, plan.ai_out_size())?;
     tracing::info!(provider = provider.label(), "AI model loaded");
 
     let started = Instant::now();

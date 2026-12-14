@@ -121,9 +121,58 @@ pub fn ai_scratch_bytes(plan: &Plan) -> u64 {
     pngs + estimate(plan).map_or(0, |e| e.bytes)
 }
 
+/// Time and size for one picture. Measured on this PC with photos and video frames:
+/// - The AI in 768-pixel tiles, per source megapixel: SPAN 0.09 s on TensorRT-RTX and 0.12 s
+///   on DirectML; Sharp (x4plus) 0.88 s and 1.24 s. Loading a model takes about a second,
+///   once for a run of pictures.
+/// - Real-ESRGAN (ncnn) with x4plus: 4.5 s for 0.9 MP and 5.3 s for 1.4 MP, all told.
+/// - Writing, per output megapixel: AVIF 0.11 s, PNG 0.08 s, WebP 0.05 s, JPEG 0.02 s.
+/// - Size per output pixel: PNG about 1.0 bytes, JPEG 0.1, WebP 0.04, AVIF 0.03. Upscaled
+///   pictures are smooth and compress well, but they vary a lot.
+/// - Checked: a 12 MP JPEG to 2x took 3.4 s with Natural (3.3 s estimated) and 13.0 s with
+///   Sharp (12.8 s estimated).
+pub fn picture(plan: &crate::picture::Plan) -> Estimate {
+    use crate::picture::Format;
+    let src_mp = f64::from(plan.media.video.width) * f64::from(plan.media.video.height) / 1e6;
+    let out_mp = f64::from(plan.width) * f64::from(plan.height) / 1e6;
+    // Bytes per output pixel from upscaled photos on this PC: smooth, so they compress
+    // better than camera photos of the same size.
+    let (write_s, bytes_per_px) = match plan.choices.format {
+        Format::Avif => (0.11, 0.03),
+        Format::Png => (0.08, 1.0),
+        Format::Webp => (0.05, 0.04),
+        Format::Jpeg => (0.02, 0.1),
+    };
+    let ai = if !plan.ai() {
+        0.0
+    } else {
+        match (plan.ai_engine, plan.sharp()) {
+            (Some(AiEngine::Span(Provider::TensorRtRtx)), false) => 1.0 + 0.09 * src_mp,
+            (Some(AiEngine::Span(Provider::TensorRtRtx)), true) => 1.0 + 0.88 * src_mp,
+            (Some(AiEngine::Span(Provider::DirectMl)), false) => 1.0 + 0.12 * src_mp,
+            (Some(AiEngine::Span(Provider::DirectMl)), true) => 1.0 + 1.24 * src_mp,
+            // Real-ESRGAN's ncnn program, with its start and the PNG it reads.
+            _ => 2.5 + 1.6 * src_mp,
+        }
+    };
+    let seconds = 0.3 + ai + write_s * out_mp;
+    Estimate { bytes: (bytes_per_px * out_mp * 1e6) as u64, time: Duration::from_secs_f64(seconds) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_12_megapixel_photo_takes_seconds() {
+        let json = br#"{"streams":[{"codec_type":"video","codec_name":"mjpeg","width":4000,"height":3000,"pix_fmt":"yuvj420p"}],"format":{"format_name":"image2"}}"#;
+        let media = crate::media::Media::parse(json).unwrap();
+        let o = crate::picture::Offer::new(&media, Some(AiEngine::Span(Provider::TensorRtRtx))).unwrap();
+        let e = picture(&o.plan(&o.recommended, "x.jpg".into()).unwrap());
+        // Sharp, 2x to 8000 × 6000 JPEG: 13.0 s measured; about 5 MB.
+        assert!((10.0..15.0).contains(&e.time.as_secs_f64()), "{e:?}");
+        assert!((3_000_000..8_000_000).contains(&e.bytes), "{e:?}");
+    }
 
     #[test]
     fn the_4k_figures_come_back_for_4k_60fps() {

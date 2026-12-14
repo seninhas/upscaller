@@ -11,11 +11,12 @@ use upscaler::config::Config;
 use upscaler::job::{self, Cancel, Settings};
 use upscaler::media::Media;
 use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, UPSCALED_MARK};
+use upscaler::picture;
 use upscaler::tools::Tools;
 use upscaler::{fetch, gpu, units, watch};
 
 #[derive(Parser)]
-#[command(version, about = "GPU video upscaling for the RTX 5070 Ti (FFmpeg + NVENC, optional Real-ESRGAN)")]
+#[command(version, about = "GPU video and picture upscaling for the RTX 5070 Ti (FFmpeg + NVENC, AI models in ONNX Runtime)")]
 struct Cli {
     /// Settings file (default: UPSCALER_CONFIG, then upscaler.toml next to the app or here).
     #[arg(long, global = true)]
@@ -47,16 +48,25 @@ struct Picks {
     sharp: bool,
     #[arg(long)]
     natural: bool,
+    /// Pictures: times the original size, 2 to 4. Default: the recommendation.
+    #[arg(long, conflicts_with = "long")]
+    scale: Option<u32>,
+    /// Pictures: the long side of the output, 3840 (4K) or 7680 (8K).
+    #[arg(long)]
+    long: Option<u32>,
+    /// Pictures: the output format. Default: the original's (PNG for BMP, TIFF and GIF).
+    #[arg(long, value_enum)]
+    format: Option<picture::Format>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
     /// Show the graphics card and which encoders work.
     Check,
-    /// Describe a video and what the app would offer for it.
+    /// Describe a video or picture and what the app would offer for it.
     Info { input: PathBuf },
-    /// Upscale one video (the recommended settings unless told otherwise). A web link is
-    /// downloaded first (see `download`).
+    /// Upscale one video or picture (the recommended settings unless told otherwise). A web
+    /// link is downloaded first (see `download`).
     Run {
         input: PathBuf,
         /// Output file (default: next to the input).
@@ -65,12 +75,13 @@ enum Cmd {
         #[command(flatten)]
         picks: Picks,
     },
-    /// Download a video from a web link into the download folder: direct links to video files
-    /// and streams with FFmpeg, web pages (YouTube, Vimeo, ...) with yt-dlp.
+    /// Download a video or picture from a web link into the download folder: direct links to
+    /// video files, streams and pictures with FFmpeg, web pages (YouTube, Vimeo, ...) with yt-dlp.
     Download { url: String },
     /// Update yt-dlp to its latest release; sites change often, and an old yt-dlp stops working.
     UpdateYtdlp,
-    /// Upscale every video that settles in a folder, until stopped (settings from [watch]).
+    /// Upscale every video and picture that settles in a folder, until stopped (settings from
+    /// [watch]; pictures get the recommended size and keep their format).
     Watch {
         #[arg(long)]
         input: Option<PathBuf>,
@@ -135,6 +146,10 @@ fn run(cli: Cli) -> Result<()> {
             }
             let tools = Tools::find(&config)?;
             let media = Media::probe(&tools, &input)?;
+            if media.is_image() {
+                describe_picture(&picture::Offer::new(&media, tools.ai)?);
+                return Ok(());
+            }
             let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?;
             describe(&offer);
             Ok(())
@@ -153,8 +168,14 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Run { input, output, picks } => {
             let tools = Tools::find(&config)?;
             let input = if fetch::is_link(&input.to_string_lossy()) { download(&config, &tools, &input.to_string_lossy())? } else { input };
-            let g = gpu::detect(&tools);
             let media = Media::probe(&tools, &input)?;
+            if media.is_image() {
+                return run_picture(&config, &tools, &media, output, &picks);
+            }
+            if picks.scale.is_some() || picks.long.is_some() || picks.format.is_some() {
+                bail!("--scale, --long and --format are for pictures; this is a video");
+            }
+            let g = gpu::detect(&tools);
             let offer = Offer::new(&media, &g, tools.ai)?;
             let mut c = offer.recommended;
             c.resolution = picks.resolution.unwrap_or(c.resolution);
@@ -190,6 +211,76 @@ fn run(cli: Cli) -> Result<()> {
             watch_loop(&config, &input, &output)
         }
     }
+}
+
+fn describe_picture(o: &picture::Offer) {
+    let m = &o.media;
+    let v = &m.video;
+    println!("{}", m.path.display());
+    println!("  picture, {} × {}, {} {}-bit {}{}, {}", v.width, v.height, v.codec, v.bit_depth, v.pix_fmt, if v.alpha { " with transparency" } else { "" }, units::bytes(m.file_size));
+    for n in &o.notes {
+        println!("  note: {n}");
+    }
+    println!("Sizes on offer:");
+    for s in &o.sizes {
+        let (w, h) = s.of(v.width, v.height);
+        let star = if *s == o.recommended.size { "  (recommended)" } else { "" };
+        println!("  {} · {w} × {h}{star}", s.label());
+    }
+    let r = &o.recommended;
+    let style = if !o.styles { "" } else if r.sharp { " (Sharp style)" } else { " (Natural style)" };
+    let method = if r.method == Method::Ai { format!("{}{style}", r.method.label()) } else { r.method.label().to_string() };
+    println!("Recommended: {method}, {}", r.format.label());
+    if let Err(why) = &o.ai {
+        println!("AI method: {why}");
+    }
+}
+
+fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<PathBuf>, picks: &Picks) -> Result<()> {
+    if picks.resolution.is_some() || picks.codec.is_some() || picks.quality.is_some() || picks.container.is_some() || picks.smaller {
+        bail!("--resolution, --codec, --quality, --container and --smaller are for videos; pictures take --scale or --long, and --format");
+    }
+    let offer = picture::Offer::new(media, tools.ai)?;
+    let mut c = offer.recommended;
+    if let Some(k) = picks.scale {
+        c.size = picture::Size::Times(k);
+    }
+    if let Some(l) = picks.long {
+        c.size = picture::Size::Long(l);
+    }
+    c.method = picks.method.unwrap_or(c.method);
+    c.format = picks.format.unwrap_or(c.format);
+    if picks.sharp && !offer.styles {
+        bail!("--sharp needs the built-in AI engine (not ai_engine = \"realesrgan\") and a picture AI can take");
+    }
+    if picks.sharp || picks.natural {
+        c.sharp = picks.sharp;
+    }
+    if !offer.sizes.contains(&c.size) {
+        bail!("that size is not on offer for this picture; see `upscaler info`");
+    }
+    let (w, h) = c.size.of(media.video.width, media.video.height);
+    let output = output.unwrap_or_else(|| picture::default_output(&media.path, w, h, c.format));
+    upscale_picture(config, tools, &offer.plan(&c, output)?)
+}
+
+fn upscale_picture(config: &Config, tools: &Tools, plan: &picture::Plan) -> Result<()> {
+    let settings = Settings { tools, realesrgan_model: &config.realesrgan_model, work_dir: &config.work_dir };
+    let how = if plan.sharp() { "AI, Sharp" } else if plan.ai() { "AI" } else { "Fast" };
+    eprintln!("{} -> {} ({} × {}, {how})", plan.input.display(), plan.output.display(), plan.width, plan.height);
+    let mut last = String::new();
+    let out = job::run_picture(&settings, plan, &Cancel::default(), &mut |p| {
+        let line = match p.fraction {
+            Some(f) => format!("{}: {}%", p.stage, (f * 10.0) as i32 * 10),
+            None => p.stage.clone(),
+        };
+        if line != last {
+            eprintln!("{line}");
+            last = line;
+        }
+    })?;
+    eprintln!("done: {}", out.display());
+    Ok(())
 }
 
 fn describe(o: &Offer) {
@@ -285,6 +376,17 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
         for file in ready.into_iter().filter(|f| !already_done(f, output)) {
             let result = (|| -> Result<()> {
                 let media = Media::probe(&tools, &file)?;
+                if media.is_image() {
+                    let offer = picture::Offer::new(&media, tools.ai)?;
+                    let mut c = offer.recommended;
+                    if offer.ai.is_ok() {
+                        c.method = w.method;
+                    }
+                    let (pw, ph) = c.size.of(media.video.width, media.video.height);
+                    let name = picture::default_output(&file, pw, ph, c.format);
+                    let target = output.join(name.file_name().context("output name")?);
+                    return upscale_picture(config, &tools, &offer.plan(&c, target)?);
+                }
                 let offer = Offer::new(&media, &g, tools.ai)?;
                 // The configured size and codec when this file allows them, else the recommendation.
                 let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None };
