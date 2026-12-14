@@ -314,3 +314,19 @@ download joins the queue like any other video.
 
 **Still open.** Playlists (one queue item per video); videos that need a sign-in; shipping
 yt-dlp and Deno with releases (item 6), which would also need yt-dlp kept up to date.
+
+## 11. A Sharp AI style for soft video
+
+**Status: done.** `Choices::sharp`, `onnx::X4PLUS_MODEL`, `assets/onnx/realesrgan-x4plus.onnx`.
+
+**Why.** On a 480p clip at 430 kbit/s, SPAN looked almost the same as plain scaling: it is
+faithful, and the source has little detail left. Real-ESRGAN `x4plus`, trained on blurred and
+compressed images, gives crisp edges.
+
+**What was built.** The x4plus weights were converted to fp16 ONNX by hand (no PyTorch). They
+run on TensorRT-RTX at 4.2 fps for 480p (2.6x Real-ESRGAN's own ncnn program, at 1.6 fps), and
+about 2 fps on DirectML. The model outputs 4x frames and FFmpeg's `scale_cuda` resizes them,
+so one file serves both runtimes. Sharp is offered up to 720p and suggested up to 576p.
+
+**Still open.** A lighter sharp model (x4plus is about 15 TFLOP a frame at 480p); a strength
+setting that blends Natural and Sharp.

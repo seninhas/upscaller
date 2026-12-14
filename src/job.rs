@@ -337,7 +337,8 @@ fn join_segments(settings: &Settings, plan: &Plan, work: &Path, chunks: u64, out
 fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
     let base = scratch_dir(settings.work_dir);
     check_scratch_space(&base, estimate::ai_scratch_bytes(plan))?;
-    let name = format!("video-upscaler-{:016x}", job_key(plan, &format!("span4x-nomos/{}", provider.label())));
+    let model = if plan.sharp() { "realesrgan-x4plus" } else { "span4x-nomos" };
+    let name = format!("video-upscaler-{:016x}", job_key(plan, &format!("{model}/{}", provider.label())));
     remove_stale_work_dirs(&base, &name);
     let work = base.join(name);
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
@@ -356,7 +357,7 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
 
     report(estimate("Loading the AI model", 0, None, None, None));
     let size = (plan.media.video.width, plan.media.video.height);
-    let mut model = Upscaler::open(provider, settings.tools.tensorrt_rtx.as_deref(), size, (plan.width, plan.height))?;
+    let mut model = Upscaler::open(provider, plan.sharp(), settings.tools.tensorrt_rtx.as_deref(), size, plan.ai_out_size())?;
     tracing::info!(provider = provider.label(), "AI model loaded");
 
     let started = Instant::now();

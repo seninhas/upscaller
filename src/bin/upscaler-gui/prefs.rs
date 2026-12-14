@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use upscaler::fetch::Browser;
 use upscaler::options::Preferred;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -14,6 +15,8 @@ use upscaler::options::Preferred;
 pub struct Prefs {
     pub choices: Preferred,
     pub last_dir: Option<PathBuf>,
+    /// The browser whose sign-ins yt-dlp uses for videos from web pages; none: as a guest.
+    pub sign_in: Option<Browser>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -52,7 +55,7 @@ mod tests {
 
     #[test]
     fn prefs_round_trip_and_tolerate_missing_keys() {
-        let p = Prefs { choices: Preferred { resolution: Some(2160), codec: Some(Codec::Hevc), quality: Some(Quality::Maximum), container: None, smaller: Some(true) }, last_dir: Some("D:\\Videos".into()) };
+        let p = Prefs { choices: Preferred { resolution: Some(2160), codec: Some(Codec::Hevc), quality: Some(Quality::Maximum), container: None, smaller: Some(true) }, last_dir: Some("D:\\Videos".into()), sign_in: Some(Browser::Edge) };
         let back: Prefs = toml::from_str(&toml::to_string_pretty(&p).unwrap()).unwrap();
         assert_eq!(back, p);
         assert_eq!(toml::from_str::<Prefs>("").unwrap(), Prefs::default());

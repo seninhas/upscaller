@@ -104,7 +104,13 @@ and nothing touches the disk but the finished video:
 | 720p60, the old way (Real-ESRGAN `realesr-animevideov3`) | ncnn / Vulkan | 12 fps (74 s for 15 s) |
 
 SPAN keeps fine texture such as grass and gravel, where Real-ESRGAN's video model paints it
-flat. The comparison is in [docs/ai-spike-results.md](docs/ai-spike-results.md). The first
+flat. That is the AI method's **Natural** style.
+
+For soft, blurry or heavily compressed video (480p web video, old SD recordings), SPAN stays
+faithful to the blur. The **Sharp** style runs Real-ESRGAN `x4plus` instead, also on
+TensorRT-RTX. It gives crisp edges, but fine texture looks slightly painted, and it is much
+slower: about 4 fps for 480p to 4K (2 fps on DirectML), where SPAN runs at about 70.
+It is offered for video up to 720p, and suggested up to 576p. The comparison is in [docs/ai-spike-results.md](docs/ai-spike-results.md). The first
 job at a new size spends a few seconds preparing TensorRT for it; after that it is cached in
 `%LOCALAPPDATA%\Video Upscaler\tensorrt-cache`.
 
@@ -146,12 +152,18 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    queue like any other video. The app picks the best original copy: on YouTube, the
    highest resolution with the most bits, never YouTube's own AI-upscaled copies. Only
    download videos you have the right to: your own, Creative Commons or public domain.
+   Some videos are shown only to signed-in viewers (on X, posts marked sensitive). For
+   those, pick your browser under **Use my sign-in from**: yt-dlp then uses your sign-in
+   from that browser, sending it only to the site. Firefox works best; Edge and Chrome
+   must be closed completely, and newer versions may refuse.
 2. Each video goes into the queue on the left, with a thumbnail. Click one to see what the
    app found and to choose:
    - **Upscale to**: the standard sizes above your video (1080p, 1440p, 4K), with the
      scale factor shown.
-   - **Method**: **Fast** (GPU scaling) or **AI detail** (the SPAN neural network). The AI
-     method is recommended for 720p and below. It is not offered for HDR video.
+   - **Method**: **Fast** (GPU scaling) or **AI detail** (a neural network). The AI method is
+     recommended for 720p and below. It is not offered for HDR video. For video up to 720p,
+     **AI style** picks **Natural** (SPAN: faithful, fast) or **Sharp** (Real-ESRGAN x4plus:
+     crisp edges for soft video, much slower).
    - **Format**: AV1, HEVC or H.264.
    - **Quality**: Balanced, High or Maximum (see
      [How the quality presets were set](#how-the-quality-presets-were-set)).
@@ -183,9 +195,11 @@ upscaler info  movie.mkv            # what the app would show and recommend
 upscaler run   movie.mkv            # upscale with the recommended settings
 upscaler run   movie.mkv --resolution 2160 --codec hevc --quality maximum --container mp4
 upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
+upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft video (--natural for SPAN)
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
 upscaler download <link>            # only download, into the download folder
 upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
+# sign_in_browser = "firefox" in upscaler.toml: download with your sign-in from that browser
 upscaler watch --input D:\in --output D:\out   # upscale whatever lands in a folder
 ```
 

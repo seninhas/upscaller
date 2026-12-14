@@ -41,6 +41,12 @@ struct Picks {
     /// (needs an RTX 50 series card).
     #[arg(long)]
     smaller: bool,
+    /// AI method: the Sharp style (Real-ESRGAN x4plus) for soft or blurry video up to 720p,
+    /// about ten times slower than the default Natural style. --natural forces Natural.
+    #[arg(long, conflicts_with = "natural")]
+    sharp: bool,
+    #[arg(long)]
+    natural: bool,
 }
 
 #[derive(Subcommand)]
@@ -160,6 +166,12 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("--smaller needs AV1 on an RTX 50 series card (av1_nvenc with -tune uhq)");
             }
             c.smaller = picks.smaller;
+            if picks.sharp && !offer.sharp_ok {
+                bail!("--sharp needs the built-in AI engine (SPAN, not ai_engine = \"realesrgan\") and a video of at most 720p");
+            }
+            if picks.sharp || picks.natural {
+                c.sharp = picks.sharp;
+            }
             let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
             let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container));
             let plan = offer.plan(&c, output, &config.realesrgan_model)?;
@@ -203,7 +215,9 @@ fn describe(o: &Offer) {
         println!("  {}{star}", r.label());
     }
     let r = &o.recommended;
-    println!("Recommended: {}, {}, {} quality, {}", r.method.label(), r.codec.label(), r.quality.label(), r.container.ext());
+    let style = if !o.sharp_ok { "" } else if r.sharp { " (Sharp style)" } else { " (Natural style; --sharp for soft video)" };
+    let method = if r.method == Method::Ai { format!("{}{style}", r.method.label()) } else { r.method.label().to_string() };
+    println!("Recommended: {method}, {}, {} quality, {}", r.codec.label(), r.quality.label(), r.container.ext());
     if let Err(why) = &o.ai {
         println!("AI method: {why}");
     }
@@ -212,8 +226,12 @@ fn describe(o: &Offer) {
 /// Downloads `url` into the download folder, printing progress, and returns the file.
 fn download(config: &Config, tools: &Tools, url: &str) -> Result<PathBuf> {
     let dir = fetch::download_dir(config);
+    let sign_in = match config.sign_in_browser.trim() {
+        "" => None,
+        name => Some(fetch::Browser::parse(name).with_context(|| format!("sign_in_browser = \"{name}\" is not one of firefox, edge, chrome, brave"))?),
+    };
     let mut last = (String::new(), -1i32);
-    let file = fetch::download(tools, url, &dir, &Cancel::default(), &mut |p| {
+    let file = fetch::download(tools, url, &dir, sign_in, &Cancel::default(), &mut |p| {
         let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
         let what = p.stage.split(" · ").next().unwrap_or("").to_string();
         if what != last.0 || pct / 10 != last.1 / 10 {

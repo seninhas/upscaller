@@ -8,6 +8,7 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 
 use upscaler::config::Config;
+use upscaler::fetch::Browser;
 use upscaler::media::Dynamic;
 use upscaler::options::{AiEngine, Codec, Container, Engine, Method, Provider, Quality};
 use upscaler::units;
@@ -267,9 +268,10 @@ pub fn central(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
         };
         let item_count = app.items.iter().filter(|i| i.editable()).count();
         let config = app.config.clone();
+        let sign_in = (app.prefs.sign_in, app.browsers.clone());
         let item = &mut app.items[index];
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            detail(ui, item, &config, item_count, actions);
+            detail(ui, item, &config, &sign_in, item_count, actions);
         });
     });
 }
@@ -402,7 +404,10 @@ fn header(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
     });
 }
 
-fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable_items: usize, actions: &mut Vec<Action>) {
+/// The browser whose sign-ins downloads use, and the browsers on this PC.
+type SignIn = (Option<Browser>, Vec<Browser>);
+
+fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, sign_in: &SignIn, editable_items: usize, actions: &mut Vec<Action>) {
     header(ui, item, actions);
     ui.add_space(14.0);
     match &item.status {
@@ -417,6 +422,10 @@ fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable_items: u
                 ui.label(theme::strong("The download didn't work", 16.0).color(BAD));
                 let mut text = message;
                 ui.add(egui::TextEdit::multiline(&mut text).desired_rows(3).desired_width(f32::INFINITY));
+                if site {
+                    sign_in_picker(ui, sign_in, "try-again", actions);
+                    ui.add_space(4.0);
+                }
                 ui.horizontal(|ui| {
                     if theme::primary(ui, "Try again", true).clicked() {
                         actions.push(Action::RetryDownload(item.id));
@@ -445,7 +454,7 @@ fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable_items: u
             return;
         }
         Status::Working(_) => working_card(ui, item, actions),
-        Status::Done(_) => done_card(ui, item),
+        Status::Done(_) => done_card(ui, item, actions),
         Status::Failed(message) => {
             let message = message.clone();
             theme::card(ui, |ui| {
@@ -508,6 +517,32 @@ fn download_card(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
     });
 }
 
+/// "Use my sign-in from [browser]": for videos a site shows only to signed-in viewers.
+fn sign_in_picker(ui: &mut egui::Ui, (current, installed): &SignIn, salt: &str, actions: &mut Vec<Action>) {
+    let mut choices: Vec<Browser> = installed.clone();
+    if let Some(b) = current.filter(|b| !choices.contains(b)) {
+        choices.push(b);
+    }
+    let name = |b: Option<Browser>| b.map_or("Nobody (download as a guest)", |b| b.label());
+    let mut picked = *current;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Use my sign-in from").color(TEXT).size(12.5));
+        egui::ComboBox::from_id_salt(("sign-in", salt)).selected_text(name(picked)).width(210.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut picked, None, name(None));
+            for b in &choices {
+                ui.selectable_value(&mut picked, Some(*b), b.label());
+            }
+        });
+    })
+    .response
+    .on_hover_text(
+        "For videos a site shows only to signed-in viewers (on X, posts marked sensitive). yt-dlp reads that site's sign-in cookies from the browser and sends them only to the site; nothing is stored. Firefox works best: Edge and Chrome must be closed completely, and newer versions may refuse.",
+    );
+    if picked != *current {
+        actions.push(Action::SetSignIn(picked));
+    }
+}
+
 /// Opens or closes the "Add from link" box.
 fn toggle_link_box(ui: &egui::Ui) {
     let id = egui::Id::unique("link-box-open");
@@ -530,6 +565,18 @@ fn link_box(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
         ui.set_width(ui.available_width());
         ui.label(theme::strong("Add a video from the web", 13.5));
         let edit = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Paste a link: YouTube, Vimeo, or a video file").desired_width(f32::INFINITY));
+        // egui's text boxes have no menu of their own; this one pastes on right-click.
+        edit.context_menu(|ui| {
+            if ui.button("Paste").clicked() {
+                edit.request_focus();
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ui.close();
+            }
+            if ui.button("Clear").clicked() {
+                text.clear();
+                ui.close();
+            }
+        });
         let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let why = tools.and_then(|t| upscaler::fetch::why_not(t, text.trim())).filter(|_| !text.trim().is_empty());
         if let Some(why) = &why {
@@ -546,6 +593,9 @@ fn link_box(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                 close = true;
             }
         });
+        if tools.is_some_and(|t| t.ytdlp.is_some()) {
+            sign_in_picker(ui, &(app.prefs.sign_in, app.browsers.clone()), "link-box", actions);
+        }
         let saved_to = upscaler::fetch::download_dir(&app.config);
         ui.label(RichText::new(format!("Saved to {}. Only download videos you have the right to: your own, Creative Commons or public domain.", saved_to.display())).color(WEAK).size(11.5));
         if tools.is_some_and(|t| t.ytdlp.is_none()) {
@@ -611,7 +661,7 @@ fn working_card(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
     ui.add_space(12.0);
 }
 
-fn done_card(ui: &mut egui::Ui, item: &Item) {
+fn done_card(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
     let Status::Done(d) = &item.status else { return };
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -637,8 +687,72 @@ fn done_card(ui: &mut egui::Ui, item: &Item) {
             }
         }
         ui.label(RichText::new(facts.join("   ·   ")).color(TEXT));
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        let busy = d.deleting;
+        ui.horizontal_wrapped(|ui| {
+            if !d.original_gone
+                && ui
+                    .add_enabled(!busy, egui::Button::new("↻  Redo with other options").corner_radius(8))
+                    .on_hover_text("Not what you hoped for? Opens the options again; starting replaces this upscaled video.")
+                    .clicked()
+            {
+                actions.push(Action::Redo(item.id));
+            }
+            if !d.original_gone
+                && ui
+                    .add_enabled(!busy && d.output.is_file(), egui::Button::new("Delete original…").corner_radius(8))
+                    .on_hover_text("Keeps only the upscaled video. The original goes to the Recycle Bin.")
+                    .clicked()
+            {
+                actions.push(Action::AskDeleteOriginal(item.id));
+            }
+        });
+        if busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(theme::weak("Moving to the Recycle Bin…"));
+            });
+        }
+        if d.original_gone {
+            ui.label(theme::weak("The original is in the Recycle Bin; restore it from there to do this video again."));
+        }
+        if let Some(e) = &d.delete_error {
+            ui.label(RichText::new(e).color(BAD).size(12.5));
+        }
     });
     ui.add_space(12.0);
+}
+
+/// "Delete the original?" over the window, waiting for the user's yes.
+pub fn confirm_delete(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    let Some(id) = app.confirm else { return };
+    let Some(item) = app.items.iter().find(|i| i.id == id) else { return };
+    if !matches!(item.status, Status::Done(_)) {
+        return;
+    }
+    let (title, path, after) = ("Delete the original video?", &item.path, "Only the upscaled video will be left.");
+    let modal = egui::Modal::new(egui::Id::unique("confirm-delete")).show(ui.ctx(), |ui| {
+        ui.set_width(460.0);
+        ui.label(theme::strong(title, 16.0));
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(RichText::new(path.display().to_string()).color(TEXT)).wrap());
+        ui.add_space(4.0);
+        ui.label(theme::weak(format!("It goes to the Recycle Bin, where you can restore it. {after}")));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new(RichText::new("Move to Recycle Bin").color(egui::Color32::WHITE)).fill(BAD).corner_radius(8)).clicked() {
+                actions.push(Action::DeleteOriginal(id));
+            }
+            if ui.add(egui::Button::new("Cancel").corner_radius(8)).clicked() {
+                actions.push(Action::CancelDelete);
+            }
+        });
+    });
+    if modal.should_close() {
+        actions.push(Action::CancelDelete);
+    }
 }
 
 fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable: bool, editable_items: usize, actions: &mut Vec<Action>) {
@@ -693,6 +807,31 @@ fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable:
                     changed = true;
                 }
             });
+            if item.choices.method == Method::Ai && offer.sharp_ok {
+                theme::section(ui, "AI style");
+                let segments = [
+                    theme::Segment {
+                        value: false,
+                        label: "Natural".into(),
+                        enabled: Ok(()),
+                        hover: "SPAN: true to the source, never invents texture. Fast. Best for video that is already fairly clean.".into(),
+                        recommended: !rec.sharp,
+                    },
+                    theme::Segment {
+                        value: true,
+                        label: "Sharp".into(),
+                        enabled: Ok(()),
+                        hover: "Real-ESRGAN x4plus: crisp edges on soft, blurry or heavily compressed video, with a slightly painted look on fine texture. About ten times slower.".into(),
+                        recommended: rec.sharp,
+                    },
+                ];
+                changed |= theme::segmented(ui, &mut item.choices.sharp, &segments);
+                ui.label(theme::weak(if item.choices.sharp {
+                    "Crisp edges for soft or blurry video. Slow: about 4 frames a second for 480p."
+                } else {
+                    "Faithful detail, nothing invented. For soft or blurry video, try Sharp."
+                }));
+            }
 
             theme::section(ui, "Format");
             let res = offer.resolution(item.choices.resolution).cloned();

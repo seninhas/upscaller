@@ -46,6 +46,10 @@ const ESRGAN_PX_PER_S: f64 = 14.3 * PX_4K;
 /// 40 fps on TensorRT-RTX and 20 fps on DirectML (RTX 5070 Ti, AV1 High).
 const SPAN_TENSORRT_SRC_PX_PER_S: f64 = 40.2 * 1280.0 * 720.0;
 const SPAN_DIRECTML_SRC_PX_PER_S: f64 = 20.4 * 1280.0 * 720.0;
+/// The Sharp style (Real-ESRGAN x4plus): 4.2 fps for 854 × 480 on TensorRT-RTX.
+const SHARP_TENSORRT_SRC_PX_PER_S: f64 = 4.2 * 854.0 * 480.0;
+/// Sharp on DirectML: assumed half of TensorRT, as for SPAN (not measured).
+const SHARP_DIRECTML_SRC_PX_PER_S: f64 = SHARP_TENSORRT_SRC_PX_PER_S / 2.0;
 
 /// When the CPU decodes (ProRes, 4:2:2), it decoded 1080p at about 90 fps.
 const CPU_DECODE_1080P_FPS: f64 = 90.0;
@@ -87,6 +91,10 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
     let rate = match plan.choices.method {
         Method::Fast if !plan.gpu_decode => encode_fps.min(CPU_DECODE_1080P_FPS * 1920.0 * 1080.0 / src_px),
         Method::Fast => encode_fps,
+        Method::Ai if plan.sharp() => match plan.ai_engine {
+            Some(AiEngine::Span(Provider::DirectMl)) => (SHARP_DIRECTML_SRC_PX_PER_S / src_px).min(encode_fps),
+            _ => (SHARP_TENSORRT_SRC_PX_PER_S / src_px).min(encode_fps),
+        },
         Method::Ai => match plan.ai_engine {
             Some(AiEngine::Span(Provider::TensorRtRtx)) => (SPAN_TENSORRT_SRC_PX_PER_S / src_px).min(encode_fps),
             Some(AiEngine::Span(Provider::DirectMl)) => (SPAN_DIRECTML_SRC_PX_PER_S / src_px).min(encode_fps),
