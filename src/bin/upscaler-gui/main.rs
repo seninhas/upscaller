@@ -9,6 +9,8 @@
 //!   apart).
 //! - **Preview** a frame before and after, with the method and size chosen. For a picture
 //!   the preview is the finished result, and Start saves it without doing the work again.
+//! - **Edit with AI** changes a picture from a text prompt, with Qwen-Image-2.1 in the user's
+//!   ComfyUI (`upscaler::edit`). A kept edit joins the queue, ready to upscale.
 //! - **Start** runs every ready item one after the other. An item's options can still be
 //!   changed until its turn comes. Cancel stops the current one; Stop all also unqueues the
 //!   rest.
@@ -34,6 +36,7 @@ use upscaler::estimate::{self, Estimate};
 use upscaler::fetch;
 use upscaler::gpu::{self, Gpu};
 use upscaler::job::{self, Cancel, Cancelled, Progress, Settings};
+use upscaler::edit;
 use upscaler::media::{self, IMAGE_EXTENSIONS, Media, VIDEO_EXTENSIONS};
 use upscaler::options::{self, Choices, Method, Offer, Plan, Preferred};
 use upscaler::picture;
@@ -71,6 +74,47 @@ pub enum Msg {
     YtdlpUpdated(Result<String, String>),
     /// The original of a finished item went to the Recycle Bin (or didn't).
     OriginalRecycled(u64, Result<(), String>),
+    EditProgress(u64, Progress),
+    Edited(u64, Result<EditDone, String>),
+}
+
+/// A finished AI edit: ComfyUI's file, what it was made with, and before/after to show.
+pub struct EditDone {
+    pub made: PathBuf,
+    pub choices: edit::Choices,
+    pub before: Picture,
+    pub after: Picture,
+    pub size: (u32, u32),
+}
+
+/// The AI edit of a picture: the request, and the edit running or made.
+#[derive(Default)]
+pub struct EditState {
+    pub choices: edit::Choices,
+    pub running: Option<(Cancel, Progress)>,
+    pub result: Option<EditResult>,
+    pub error: Option<String>,
+    pub view: compare::View,
+}
+
+pub struct EditResult {
+    pub made: PathBuf,
+    pub choices: edit::Choices,
+    pub before: egui::TextureHandle,
+    pub after: egui::TextureHandle,
+    pub size: (u32, u32),
+}
+
+impl EditState {
+    /// Stops a running edit and forgets the made one, removing its file.
+    fn drop_result(&mut self) {
+        if let Some((cancel, _)) = &self.running {
+            cancel.cancel();
+        }
+        if let Some(r) = self.result.take() {
+            let _ = std::fs::remove_file(r.made);
+        }
+    }
 }
 
 /// What reading a file found: a video or a picture, and what is on offer for it.
@@ -106,14 +150,16 @@ pub struct PictureItem {
     /// The preview's finished file, and the choices it was made with: Start saves it when the
     /// choices are still the same.
     pub made: Option<(picture::Choices, PathBuf)>,
+    pub edit: EditState,
 }
 
 impl PictureItem {
-    /// Forgets the preview's file, removing it.
+    /// Forgets the preview's file and any AI edit, removing their files.
     fn drop_made(&mut self) {
         if let Some((_, f)) = self.made.take() {
             let _ = std::fs::remove_file(f);
         }
+        self.edit.drop_result();
     }
 }
 
@@ -328,6 +374,12 @@ pub enum Action {
     AskDeleteOriginal(u64),
     CancelDelete,
     DeleteOriginal(u64),
+    /// Runs the AI edit of a picture with its prompt.
+    Edit(u64),
+    CancelEdit(u64),
+    /// Saves the edit as "name (edited).png" and adds it to the queue.
+    KeepEdit(u64),
+    DiscardEdit(u64),
 }
 
 pub struct App {
@@ -347,6 +399,8 @@ pub struct App {
     pub confirm: Option<u64>,
     /// Links given before the start-up check finished; they start once it has.
     pending_links: Vec<String>,
+    /// The ComfyUI that runs AI edits, or why there is none.
+    pub comfy: Result<edit::Comfy, String>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: egui::Context,
@@ -361,6 +415,7 @@ impl App {
             Config::default()
         });
         let scratch = job::scratch_dir(&config.work_dir);
+        let config_for_comfy = config.clone();
         let _ = std::thread::Builder::new().name("upscaler-sweep".into()).spawn(move || sweep_previews(&scratch));
         let mut app = Self {
             config,
@@ -374,6 +429,7 @@ impl App {
             ytdlp_update: None,
             confirm: None,
             pending_links: Vec::new(),
+            comfy: comfy_for(&config_for_comfy),
             tx,
             rx,
             ctx: ctx.clone(),
@@ -669,7 +725,7 @@ impl App {
                                     item.offer = Some(offer);
                                 }
                                 Analysis::Picture(offer) => {
-                                    item.pic = Some(PictureItem { choices: offer.choices_for(&preferred_picture), offer, made: None });
+                                    item.pic = Some(PictureItem { choices: offer.choices_for(&preferred_picture), offer, made: None, edit: EditState::default() });
                                 }
                             }
                             item.thumb = thumb;
@@ -701,6 +757,33 @@ impl App {
                         };
                     }
                     self.start_next();
+                }
+                Msg::EditProgress(id, p) => {
+                    if let Some((_, progress)) = self.item_mut(id).and_then(|i| i.pic.as_mut()).and_then(|p| p.edit.running.as_mut()) {
+                        *progress = p;
+                    }
+                }
+                Msg::Edited(id, result) => {
+                    let textures = result.as_ref().ok().map(|d| (self.texture(format!("edit-before-{id}"), &d.before), self.texture(format!("edit-after-{id}"), &d.after)));
+                    let Some(e) = self.item_mut(id).and_then(|i| i.pic.as_mut()).map(|p| &mut p.edit) else {
+                        if let Ok(d) = result {
+                            let _ = std::fs::remove_file(d.made);
+                        }
+                        continue;
+                    };
+                    e.running = None;
+                    match (result, textures) {
+                        (Ok(d), Some((before, after))) => {
+                            if let Some(old) = e.result.take() {
+                                let _ = std::fs::remove_file(old.made);
+                            }
+                            e.result = Some(EditResult { made: d.made, choices: d.choices, before, after, size: d.size });
+                            e.error = None;
+                            e.view = compare::View::default();
+                        }
+                        (Err(why), _) => e.error = (why != CANCELLED).then_some(why),
+                        (Ok(_), None) => {}
+                    }
                 }
                 Msg::Preview(id, key, result) => {
                     let textures = result.as_ref().ok().map(|d| (self.texture(format!("before-{id}"), &d.before), self.texture(format!("after-{id}"), &d.after)));
@@ -866,6 +949,72 @@ impl App {
         });
     }
 
+    /// Runs the AI edit of the picture `id` on a thread, with the kept ComfyUI server.
+    fn start_edit(&mut self, id: u64) {
+        let Some(tools) = self.tools().cloned() else { return };
+        if self.comfy.is_err() {
+            self.comfy = comfy_for(&self.config);
+        }
+        let comfy = match &self.comfy {
+            Ok(c) => c.clone(),
+            Err(e) => {
+                let e = e.clone();
+                if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
+                    p.edit.error = Some(e);
+                }
+                return;
+            }
+        };
+        let scratch = job::scratch_dir(&self.config.work_dir);
+        let Some(item) = self.item_mut(id) else { return };
+        let original = item.path.clone();
+        let Some(p) = item.pic.as_mut() else { return };
+        if p.edit.running.is_some() {
+            return;
+        }
+        let cancel = Cancel::default();
+        let choices = p.edit.choices.clone();
+        p.edit.running = Some((cancel.clone(), Progress { stage: "Starting".into(), ..Progress::default() }));
+        p.edit.error = None;
+        self.spawn("upscaler-edit", move |tx| {
+            let progress_tx = tx.clone();
+            let result = edit::run(&tools, &comfy, &scratch, &original, &choices, &cancel, &mut |p| {
+                let _ = progress_tx.send(Msg::EditProgress(id, p));
+            })
+            .and_then(|made| {
+                let m = Media::probe(&tools, &made)?;
+                let size = (m.video.width, m.video.height);
+                let (before, after) = preview::picture_pair(&tools, &original, &made, size)?;
+                Ok(EditDone { made, choices, before, after, size })
+            });
+            let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::Edited(id, result));
+        });
+    }
+
+    /// Saves the made edit next to the original and adds it to the queue, selected.
+    fn keep_edit(&mut self, id: u64) {
+        let Some(item) = self.item_mut(id) else { return };
+        let original = item.path.clone();
+        let Some(r) = item.pic.as_mut().and_then(|p| p.edit.result.take()) else { return };
+        let target = edit::default_output(&original, Path::exists);
+        match edit::save(&r.made, &target) {
+            Ok(()) => {
+                let next = self.next_id;
+                self.add(vec![target]);
+                if self.item(next).is_some() {
+                    self.selected = Some(next);
+                }
+            }
+            Err(e) => {
+                if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
+                    p.edit.error = Some(format!("{e:#}"));
+                    p.edit.result = Some(r);
+                }
+            }
+        }
+    }
+
     fn handle(&mut self, action: Action) {
         match action {
             Action::Pick => {
@@ -1007,6 +1156,18 @@ impl App {
                     self.selected = Some(id);
                 }
             }
+            Action::Edit(id) => self.start_edit(id),
+            Action::CancelEdit(id) => {
+                if let Some((cancel, _)) = self.item_mut(id).and_then(|i| i.pic.as_mut()).and_then(|p| p.edit.running.as_ref()) {
+                    cancel.cancel();
+                }
+            }
+            Action::KeepEdit(id) => self.keep_edit(id),
+            Action::DiscardEdit(id) => {
+                if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
+                    p.edit.drop_result();
+                }
+            }
             Action::AskDeleteOriginal(id) => self.confirm = Some(id),
             Action::CancelDelete => self.confirm = None,
             Action::DeleteOriginal(id) => {
@@ -1036,6 +1197,17 @@ impl App {
 }
 
 pub const CANCELLED: &str = "cancelled";
+
+/// The ComfyUI for AI edits, with Qwen-Image-2.1's files, or why it can't edit.
+fn comfy_for(config: &Config) -> Result<edit::Comfy, String> {
+    let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models).map_err(|e| format!("{e:#}"))?;
+    let missing = comfy.missing();
+    if missing.is_empty() {
+        Ok(comfy)
+    } else {
+        Err(format!("ComfyUI is missing Qwen-Image-2.1's files in {}: {}.", comfy.models.display(), missing.join(", ")))
+    }
+}
 
 /// Removes picture previews an earlier run left behind (one that was closed by force), once
 /// they are an hour old so that another window's are left alone.
@@ -1111,6 +1283,8 @@ impl eframe::App for App {
                 p.drop_made();
             }
         }
+        // Edits stop at their next check; then ComfyUI is stopped, freeing the graphics card.
+        edit::stop_server();
         // Stop the running job and downloads, so FFmpeg, Real-ESRGAN and yt-dlp don't carry on
         // without the app. yt-dlp keeps what it has and carries on from there next time.
         let mut waiting = 0;

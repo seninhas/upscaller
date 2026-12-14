@@ -13,7 +13,7 @@ use upscaler::media::Media;
 use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, UPSCALED_MARK};
 use upscaler::picture;
 use upscaler::tools::Tools;
-use upscaler::{fetch, gpu, units, watch};
+use upscaler::{edit, fetch, gpu, units, watch};
 
 #[derive(Parser)]
 #[command(version, about = "GPU video and picture upscaling for the RTX 5070 Ti (FFmpeg + NVENC, AI models in ONNX Runtime)")]
@@ -80,6 +80,25 @@ enum Cmd {
     Download { url: String },
     /// Update yt-dlp to its latest release; sites change often, and an old yt-dlp stops working.
     UpdateYtdlp,
+    /// Edit a picture by text prompt with Qwen-Image-2.1 in your ComfyUI, e.g.
+    /// `upscaler edit photo.jpg "make the sky stormy"`. Saves "name (edited).png".
+    Edit {
+        input: PathBuf,
+        /// What to change, in plain words.
+        prompt: String,
+        /// Output file (default: "name (edited).png" next to the input).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Fast (8 steps, a few seconds) or best (40 steps, about 40 s).
+        #[arg(long, value_enum, default_value_t = edit::Quality::Fast)]
+        quality: edit::Quality,
+        /// The size the edit is made at: about this many pixels square (1024, 1536 or 2048).
+        #[arg(long, default_value_t = 1024)]
+        size: u32,
+        /// Another seed gives another take on the same edit.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
     /// Upscale every video and picture that settles in a folder, until stopped (settings from
     /// [watch]; pictures get the recommended size and keep their format).
     Watch {
@@ -130,6 +149,7 @@ fn run(cli: Cli) -> Result<()> {
                 "yt-dlp:      {}",
                 fetch::ytdlp_version(&tools).map_or_else(|| "not installed (only direct links to video files can be downloaded)".to_string(), |v| format!("{v}, Deno {}", if tools.deno.is_some() { "found" } else { "not found (needed for YouTube)" }))
             );
+            println!("AI editing:  {}", edit::Comfy::find(&config.comfyui, &config.comfyui_models).map_or_else(|e| format!("unavailable ({e:#})"), |c| c.describe()));
             let g = gpu::detect(&tools);
             println!("Card:        {}", g.summary());
             if g.has_nvenc() {
@@ -158,6 +178,28 @@ fn run(cli: Cli) -> Result<()> {
             let tools = Tools::find(&config)?;
             let file = download(&config, &tools, &url)?;
             println!("{}", file.display());
+            Ok(())
+        }
+        Cmd::Edit { input, prompt, output, quality, size, seed } => {
+            if !edit::SIZES.contains(&size) {
+                bail!("--size must be one of {:?}", edit::SIZES);
+            }
+            let tools = Tools::find(&config)?;
+            let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models)?;
+            let output = output.unwrap_or_else(|| edit::default_output(&input, Path::exists));
+            let choices = edit::Choices { prompt, quality, side: size, seed };
+            eprintln!("{} -> {} ({})", input.display(), output.display(), quality.label());
+            let mut last = String::new();
+            let made = edit::run(&tools, &comfy, &job::scratch_dir(&config.work_dir), &input, &choices, &Cancel::default(), &mut |p| {
+                if p.stage != last {
+                    eprintln!("{}", p.stage);
+                    last = p.stage;
+                }
+            });
+            let saved = made.and_then(|m| edit::save(&m, &output));
+            edit::stop_server();
+            saved?;
+            eprintln!("done: {}", output.display());
             Ok(())
         }
         Cmd::UpdateYtdlp => {

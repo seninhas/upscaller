@@ -42,6 +42,12 @@ pub struct Config {
     /// "firefox", "edge", "chrome" or "brave". Empty: download as a guest. The window app
     /// has its own setting.
     pub sign_in_browser: String,
+    /// ComfyUI's folder (the one with `main.py`), for AI editing of pictures. Empty: the one
+    /// Comfy Desktop installed.
+    pub comfyui: PathBuf,
+    /// ComfyUI's models folder, with Qwen-Image-2.1 in it. Empty: Comfy Desktop's shared
+    /// models folder, else `models` in the ComfyUI folder.
+    pub comfyui_models: PathBuf,
     pub watch: Watch,
 }
 
@@ -84,6 +90,8 @@ impl Default for Config {
             deno: PathBuf::new(),
             download_dir: PathBuf::new(),
             sign_in_browser: String::new(),
+            comfyui: PathBuf::new(),
+            comfyui_models: PathBuf::new(),
             watch: Watch::default(),
         }
     }

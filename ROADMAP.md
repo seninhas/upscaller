@@ -356,25 +356,26 @@ more picture models; HEIC and JPEG XR, which FFmpeg can't read.
 
 ## 13. AI editing of pictures by text prompt
 
-**Status: to research.** A write-up first, `docs/ai-editing.md`, like the AI spike.
+**Status: built.** The findings and how it runs are in [docs/ai-editing.md](docs/ai-editing.md).
 
 **Why.** After upscaling, the next thing to want is changing a picture: "make the sky
 stormy", "remove the car". Locally, with no service in between.
 
-**What to find out.**
-- **The edit model.** The Qwen 4B models on this PC are text models: they can plan an edit
-  but not change pixels. That needs an image-editing diffusion model. Compare
-  Qwen-Image-Edit (the Qwen-Image weights are already in the Hugging Face cache), FLUX.1
-  Kontext and smaller ones, for quality, seconds per edit at 1 MP, memory on 16 GB, licence,
-  and any filter built into the model.
-- **How to run it**, keeping the app's shape of a tool found next to it, like FFmpeg:
-  `stable-diffusion.cpp` (one exe, CUDA, quantised GGUF; the leading candidate), a ComfyUI
-  server, or a small Python sidecar.
-- **Whether a prompt helper helps**: the local Qwen 4B rewriting a casual request into the
-  edit model's prompt style, kept only if it measurably improves results.
+**What was found.** Qwen-Image-2.1, an open-weight 7B model that edits from an instruction,
+is already on this PC in ComfyUI (Comfy Desktop), with its Qwen3-VL-8B encoder and an
+official 9B prompt rewriter. Run headless, an edit at about 1 MP took 5–9 s at 8 steps and
+39 s at 40 steps, and both test edits were clean. Its licence is for research and personal
+use, so the app uses the user's copy and never ships it. stable-diffusion.cpp (one exe)
+generates with 2.1 but doesn't edit with it yet.
 
-**Then build.** "Edit…" on a picture: a prompt, the edit on a thread with progress and cancel,
-the result in the before/after viewer, saved as `name (edited).ext`, and chainable with
-upscaling. The tool works on your own pictures, locally, with no filter added by the app; it
-won't have features aimed at sexual edits of real, identifiable people or anything involving
-minors.
+**What was built.** "Edit with AI" on a picture, and `upscaler edit`: a prompt, Fast (8 steps)
+or Best (40), a size, and the edit run through ComfyUI's local HTTP API on a thread with
+progress and Cancel. ComfyUI is started on a free port with its folders in the scratch folder,
+kept running between edits so the model stays loaded, and stopped when the app closes. The
+result is shown in the before/after viewer and kept as `name (edited).png`, added to the queue
+ready to upscale. The workflow is built in one tested function (`edit::workflow`), so the
+runtime can change to stable-diffusion.cpp later. No filter is added by the app; it has no
+features aimed at sexual edits of real, identifiable people or anything involving minors.
+
+**Still open.** Whether the prompt rewriter helps; a mask brush; stable-diffusion.cpp once it
+edits with 2.1.

@@ -297,9 +297,10 @@ pub fn central(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
         let item_count = app.items.iter().filter(|i| i.editable()).count();
         let config = app.config.clone();
         let sign_in = (app.prefs.sign_in, app.browsers.clone());
+        let comfy = app.comfy.clone();
         let item = &mut app.items[index];
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            detail(ui, item, &config, &sign_in, item_count, actions);
+            detail(ui, item, &config, &sign_in, &comfy, item_count, actions);
         });
     });
 }
@@ -451,7 +452,7 @@ fn header(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
 /// The browser whose sign-ins downloads use, and the browsers on this PC.
 type SignIn = (Option<Browser>, Vec<Browser>);
 
-fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, sign_in: &SignIn, editable_items: usize, actions: &mut Vec<Action>) {
+fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, sign_in: &SignIn, comfy: &Result<upscaler::edit::Comfy, String>, editable_items: usize, actions: &mut Vec<Action>) {
     header(ui, item, actions);
     ui.add_space(14.0);
     match &item.status {
@@ -522,11 +523,15 @@ fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, sign_in: &SignIn,
                 cols[0].set_max_width(cols[0].available_width());
                 picture_options(&mut cols[0], item, config, editable, editable_items, actions);
                 picture_preview(&mut cols[1], item, actions);
+                cols[1].add_space(12.0);
+                edit_card(&mut cols[1], item, comfy, actions);
             });
         } else {
             picture_options(ui, item, config, editable, editable_items, actions);
             ui.add_space(12.0);
             picture_preview(ui, item, actions);
+            ui.add_space(12.0);
+            edit_card(ui, item, comfy, actions);
         }
         return;
     }
@@ -1266,5 +1271,88 @@ fn picture_preview(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>
             "This is the finished picture; Start saves it without redoing the work.".to_string()
         };
         ui.label(RichText::new(note).color(WEAK).size(11.5));
+    });
+}
+
+/// "Edit with AI": a prompt for Qwen-Image-2.1 in ComfyUI, and the edit's before/after.
+fn edit_card(ui: &mut egui::Ui, item: &mut Item, comfy: &Result<upscaler::edit::Comfy, String>, actions: &mut Vec<Action>) {
+    use upscaler::edit::{Quality as EditQuality, SIZES};
+    let id = item.id;
+    let busy = matches!(item.status, Status::Working(_));
+    let Some(p) = item.pic.as_mut() else { return };
+    let e = &mut p.edit;
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(theme::strong("Edit with AI", 16.0));
+            ui.label(theme::weak("Qwen-Image-2.1 in ComfyUI"));
+        });
+        if let Err(why) = comfy {
+            ui.label(RichText::new(why).color(WEAK).size(12.5));
+            ui.label(RichText::new("Install Comfy Desktop and its Qwen Image 2.1 edit template's models, or set comfyui in upscaler.toml; then press Edit to check again.").color(WEAK).size(12.0));
+        }
+        let running = e.running.is_some();
+        ui.add_enabled_ui(!running, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut e.choices.prompt).hint_text("What to change, e.g. \"make the sky stormy\" or \"remove the car on the left\"").desired_rows(2).desired_width(f32::INFINITY));
+            ui.horizontal_wrapped(|ui| {
+                let segments: Vec<theme::Segment<EditQuality>> = [EditQuality::Fast, EditQuality::Best]
+                    .into_iter()
+                    .map(|q| theme::Segment { value: q, label: q.label().into(), enabled: Ok(()), hover: q.blurb().into(), recommended: q == EditQuality::Fast })
+                    .collect();
+                theme::segmented(ui, &mut e.choices.quality, &segments);
+                ui.add_space(6.0);
+                let segments: Vec<theme::Segment<u32>> = SIZES
+                    .into_iter()
+                    .map(|s| theme::Segment {
+                        value: s,
+                        label: format!("{:.1} MP", f64::from(s) * f64::from(s) / 1e6),
+                        enabled: Ok(()),
+                        hover: format!("The edit is made at about {s} × {s} pixels, keeping the picture's shape; bigger is slower. Upscale the result afterwards."),
+                        recommended: s == 1024,
+                    })
+                    .collect();
+                theme::segmented(ui, &mut e.choices.side, &segments);
+            });
+        });
+        ui.horizontal(|ui| {
+            if let Some((_, progress)) = &e.running {
+                if theme::secondary(ui, "Cancel").clicked() {
+                    actions.push(Action::CancelEdit(id));
+                }
+                ui.spinner();
+                let eta = progress.eta.map(|t| format!(" · {} left", units::duration(t.as_secs_f64()))).unwrap_or_default();
+                ui.label(theme::weak(format!("{}{eta}", progress.stage)));
+            } else {
+                let ready = !e.choices.prompt.trim().is_empty() && !busy;
+                if theme::primary(ui, if e.result.is_some() { "Edit again" } else { "Edit" }, ready).on_hover_text("The first edit starts ComfyUI and loads the model, which takes a little longer.").clicked() {
+                    actions.push(Action::Edit(id));
+                }
+                if e.result.is_some() && ui.add(egui::Button::new("Try another").corner_radius(8)).on_hover_text("The same request with another seed, for a different take").clicked() {
+                    e.choices.seed = e.choices.seed.wrapping_add(1);
+                    actions.push(Action::Edit(id));
+                }
+            }
+        });
+        if let Some(running) = &e.running {
+            theme::progress(ui, running.1.fraction, 5.0);
+        }
+        if let Some(why) = &e.error {
+            ui.label(RichText::new(why).color(BAD).size(12.5));
+        }
+        if let Some(r) = &e.result {
+            ui.add_space(6.0);
+            let aspect = r.size.0 as f32 / r.size.1.max(1) as f32;
+            let label = format!("Edited · {} × {}", r.size.0, r.size.1);
+            let pair = compare::Pair { before: r.before.id(), after: r.after.id(), aspect, after_px: r.after.size()[0] as u32, labels: ("Original", &label) };
+            compare::show(ui, &mut e.view, &pair, 480.0);
+            ui.label(RichText::new(format!("\u{201c}{}\u{201d} · {}", r.choices.prompt.trim(), r.choices.quality.label())).color(WEAK).size(12.0));
+            ui.horizontal(|ui| {
+                if theme::primary(ui, "Keep", true).on_hover_text("Saves it as \"name (edited).png\" next to the original and adds it to the queue, ready to upscale").clicked() {
+                    actions.push(Action::KeepEdit(id));
+                }
+                if theme::secondary(ui, "Discard").clicked() {
+                    actions.push(Action::DiscardEdit(id));
+                }
+            });
+        }
     });
 }

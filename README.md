@@ -211,6 +211,31 @@ keep the colour profile; WebP and AVIF are written as sRGB.
 
 How it works, and what was measured, is in [docs/image-upscaling.md](docs/image-upscaling.md).
 
+### Editing pictures with AI
+
+**Edit with AI**, under a picture's preview, changes it from a sentence: "make the sky
+stormy", "remove the tent", "make it a snowy winter day". It uses Qwen-Image-2.1 in your own
+ComfyUI ([Comfy Desktop](https://www.comfy.org/download)): the app finds it, starts it in the
+background on a free local port, and stops it when the app closes. Nothing leaves the PC.
+The model isn't part of the app (its licence is for research and personal use); download it
+in ComfyUI from the Qwen Image 2.1 edit template. `upscaler check` says whether it is ready.
+
+- **Fast** (8 steps) or **Best** (40 steps, the model's defaults: a little more contrast).
+- **Size**: the edit is made at about 1, 2.4 or 4.2 megapixels, keeping the picture's shape.
+- **Try another** gives another take on the same request. **Keep** saves it as
+  `name (edited).png` next to the original (which is never changed) and adds it to the queue,
+  ready to upscale. **Discard** throws it away.
+
+| 1600 × 900 photo, edited at about 1 MP | Time |
+|---|---|
+| First edit (starts ComfyUI, loads the model) | 21–24 s |
+| Next edits, Fast | 5–9 s |
+| Best | 39 s |
+
+The app adds no content filter: it works on your own pictures, locally. It has no features
+aimed at sexual edits of real, identifiable people, or anything involving minors. How it
+works is in [docs/ai-editing.md](docs/ai-editing.md).
+
 The output is written as `….partial.mkv` and renamed only when it is complete, so a file
 with the finished name is always a complete file.
 
@@ -226,6 +251,8 @@ upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft vide
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
 upscaler run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale or --long, --format
 upscaler run   https://example.com/photo.png   # a direct link to a picture works too
+upscaler edit  photo.jpg "make the sky stormy"   # AI edit in your ComfyUI: "photo (edited).png"
+upscaler edit  photo.jpg "remove the tent" --quality best --size 1536 --seed 7
 upscaler download <link>            # only download, into the download folder
 upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
 # sign_in_browser = "firefox" in upscaler.toml: download with your sign-in from that browser
@@ -256,6 +283,7 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/preview.rs` | thumbnails and the before/after frames |
 | `src/estimate.rs` | output size and time, from the measurements above |
 | `src/tools.rs` | finding FFmpeg, yt-dlp, and what runs the AI method |
+| `src/edit.rs` | AI editing: finding ComfyUI, starting it, the Qwen-Image-2.1 workflow, its progress |
 | `src/fetch.rs` | downloading from a link (FFmpeg for direct links to videos and pictures, yt-dlp for web pages) |
 | `src/watch.rs` | detecting when a file in the watched folder has finished copying |
 

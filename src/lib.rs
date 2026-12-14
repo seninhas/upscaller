@@ -13,6 +13,7 @@
 pub const APP_NAME: &str = "Upscaler";
 
 pub mod config;
+pub mod edit;
 pub mod estimate;
 pub mod fetch;
 pub mod gpu;
