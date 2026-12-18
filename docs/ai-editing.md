@@ -108,6 +108,16 @@ build added or changed from the plan:
   the model's alpha.
 - **Settings**: `comfyui` and `comfyui_models` in `upscaler.toml`; empty means Comfy Desktop's
   install (`installations.json`) and shared models folder (`settings.json`).
+- **LoRAs**: a `LoraLoaderModelOnly` node between the model and the sampler, from ComfyUI's
+  `loras` folder (added to the model paths it is given). The app checks each LoRA by its
+  `.safetensors` header: a layer fits when the model has a `<layer>.weight` of the shape
+  `lora_B` × `lora_A` give. Qwen-Image-2.1 fuses the MLP's `gate_layer` and `proj` into one
+  `gate_up` at load, and LoRAs trained on the diffusers layout address the halves; ComfyUI
+  splits them, so the check counts each half against half of `gate_up`. On this PC five
+  LoRAs fit fully and one (for another model) fits none and is refused. ComfyUI's own
+  `lora key not loaded` lines are counted during an edit and shown as a warning.
+  Measured with a fully fitting LoRA on the int8 model: strength 1 changed the result
+  (PSNR 27.8 dB against no LoRA, same seed), strength 0 gave the same picture as no LoRA.
 - **No HTTP crate**: the client is about 40 lines over `TcpStream`, since it only ever talks to
   `127.0.0.1`.
 
@@ -138,7 +148,7 @@ The plan, as written before the build:
    with what is installed. Keep the workflow in one function so the runtime can change.
    (Done.)
 2. Watch stable-diffusion.cpp: when it edits with Qwen-Image-2.1, try it as a one-exe runtime.
-3. Measure the prompt rewriter and a mask brush before adding either.
+3. Measure the prompt rewriter and a mask brush before adding either. (LoRAs: done.)
 
 ## Sources
 

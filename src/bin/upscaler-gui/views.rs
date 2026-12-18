@@ -298,9 +298,10 @@ pub fn central(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
         let config = app.config.clone();
         let sign_in = (app.prefs.sign_in, app.browsers.clone());
         let comfy = app.comfy.clone();
+        let loras = app.loras.clone();
         let item = &mut app.items[index];
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            detail(ui, item, &config, &sign_in, &comfy, item_count, actions);
+            detail(ui, item, &config, &sign_in, (&comfy, &loras), item_count, actions);
         });
     });
 }
@@ -452,7 +453,7 @@ fn header(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
 /// The browser whose sign-ins downloads use, and the browsers on this PC.
 type SignIn = (Option<Browser>, Vec<Browser>);
 
-fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, sign_in: &SignIn, comfy: &Result<upscaler::edit::Comfy, String>, editable_items: usize, actions: &mut Vec<Action>) {
+fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, sign_in: &SignIn, comfy: Ai<'_>, editable_items: usize, actions: &mut Vec<Action>) {
     header(ui, item, actions);
     ui.add_space(14.0);
     match &item.status {
@@ -1275,7 +1276,57 @@ fn picture_preview(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>
 }
 
 /// "Edit with AI": a prompt for Qwen-Image-2.1 in ComfyUI, and the edit's before/after.
-fn edit_card(ui: &mut egui::Ui, item: &mut Item, comfy: &Result<upscaler::edit::Comfy, String>, actions: &mut Vec<Action>) {
+/// ComfyUI (or why there is none) and the LoRAs in it, for the Edit with AI card.
+type Ai<'a> = (&'a Result<upscaler::edit::Comfy, String>, &'a [upscaler::edit::LoraFile]);
+
+/// The LoRA picker: none or one from ComfyUI's loras folder, and its strength.
+fn lora_picker(ui: &mut egui::Ui, id: u64, lora: &mut Option<upscaler::edit::Lora>, loras: &[upscaler::edit::LoraFile], actions: &mut Vec<Action>) {
+    use upscaler::edit::{LORA_STRENGTH, Lora};
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::weak("LoRA"));
+        let shown = lora.as_ref().map_or_else(|| "None".to_string(), |l| loras.iter().find(|f| f.name == l.name).map_or_else(|| l.name.clone(), |f| f.label()));
+        let before = lora.clone();
+        egui::ComboBox::from_id_salt(("edit-lora", id)).selected_text(shown).width(220.0).show_ui(ui, |ui| {
+            if ui.selectable_label(lora.is_none(), "None").clicked() {
+                *lora = None;
+            }
+            for f in loras {
+                let picked = lora.as_ref().is_some_and(|l| l.name == f.name);
+                let mut text = RichText::new(f.label());
+                if f.fit.note().is_some() && f.fit.usable() {
+                    text = text.color(WARN);
+                }
+                let r = ui.add_enabled(f.fit.usable(), egui::Button::selectable(picked, text));
+                let r = match f.fit.note() {
+                    Some(n) => r.on_hover_text(n).on_disabled_hover_text(f.fit.note().unwrap_or_default()),
+                    None => r.on_hover_text(&f.name),
+                };
+                if r.clicked() {
+                    let strength = lora.as_ref().map_or(1.0, |l| l.strength);
+                    *lora = Some(Lora { name: f.name.clone(), strength });
+                }
+            }
+        });
+        if ui.small_button("\u{21bb}").on_hover_text("Look in ComfyUI's loras folder again").clicked() {
+            actions.push(Action::RefreshLoras);
+        }
+        let mut released = false;
+        if let Some(l) = lora.as_mut() {
+            let r = ui.add(egui::Slider::new(&mut l.strength, LORA_STRENGTH).step_by(0.05).text("strength")).on_hover_text("1 applies the LoRA as it was trained; less tones it down, 0 turns it off.");
+            released = r.drag_stopped() || (r.changed() && !r.dragged());
+        }
+        // Remembered when another LoRA is picked, and once a strength drag ends.
+        let renamed = before.as_ref().map(|b| &b.name) != lora.as_ref().map(|l| &l.name);
+        if renamed || released {
+            actions.push(Action::EditLoraChanged(id));
+        }
+    });
+    if loras.is_empty() {
+        ui.label(RichText::new("No LoRAs in ComfyUI's loras folder. Put .safetensors LoRAs made for Qwen-Image-2.1 there and press \u{21bb}.").color(WEAK).size(12.0));
+    }
+}
+
+fn edit_card(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai<'_>, actions: &mut Vec<Action>) {
     use upscaler::edit::{Quality as EditQuality, SIZES};
     let id = item.id;
     let busy = matches!(item.status, Status::Working(_));
@@ -1312,6 +1363,9 @@ fn edit_card(ui: &mut egui::Ui, item: &mut Item, comfy: &Result<upscaler::edit::
                     .collect();
                 theme::segmented(ui, &mut e.choices.side, &segments);
             });
+            if comfy.is_ok() {
+                lora_picker(ui, id, &mut e.choices.lora, loras, actions);
+            }
         });
         ui.horizontal(|ui| {
             if let Some((_, progress)) = &e.running {
@@ -1344,7 +1398,11 @@ fn edit_card(ui: &mut egui::Ui, item: &mut Item, comfy: &Result<upscaler::edit::
             let label = format!("Edited · {} × {}", r.size.0, r.size.1);
             let pair = compare::Pair { before: r.before.id(), after: r.after.id(), aspect, after_px: r.after.size()[0] as u32, labels: ("Original", &label) };
             compare::show(ui, &mut e.view, &pair, 480.0);
-            ui.label(RichText::new(format!("\u{201c}{}\u{201d} · {}", r.choices.prompt.trim(), r.choices.quality.label())).color(WEAK).size(12.0));
+            let lora = r.choices.lora.as_ref().map(|l| format!(" · LoRA {} at {:.2}", std::path::Path::new(&l.name).file_stem().unwrap_or_default().to_string_lossy(), l.strength)).unwrap_or_default();
+            ui.label(RichText::new(format!("\u{201c}{}\u{201d} · {}{lora}", r.choices.prompt.trim(), r.choices.quality.label())).color(WEAK).size(12.0));
+            if let Some(w) = &r.warning {
+                ui.label(RichText::new(w).color(WARN).size(12.5));
+            }
             ui.horizontal(|ui| {
                 if theme::primary(ui, "Keep", true).on_hover_text("Saves it as \"name (edited).png\" next to the original and adds it to the queue, ready to upscale").clicked() {
                     actions.push(Action::KeepEdit(id));

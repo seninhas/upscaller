@@ -222,6 +222,10 @@ in ComfyUI from the Qwen Image 2.1 edit template. `upscaler check` says whether 
 
 - **Fast** (8 steps) or **Best** (40 steps, the model's defaults: a little more contrast).
 - **Size**: the edit is made at about 1, 2.4 or 4.2 megapixels, keeping the picture's shape.
+- **LoRA**: any LoRA made for Qwen-Image-2.1 in ComfyUI's `loras` folder, at a strength from
+  0 to 2, to add a style, a subject or a kind of content the base model doesn't do well. The
+  app reads each file's header and greys out LoRAs made for other models; if ComfyUI still
+  can't use some of a LoRA's layers, the edit says so. The last LoRA used is remembered.
 - **Try another** gives another take on the same request. **Keep** saves it as
   `name (edited).png` next to the original (which is never changed) and adds it to the queue,
   ready to upscale. **Discard** throws it away.
@@ -253,6 +257,8 @@ upscaler run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale o
 upscaler run   https://example.com/photo.png   # a direct link to a picture works too
 upscaler edit  photo.jpg "make the sky stormy"   # AI edit in your ComfyUI: "photo (edited).png"
 upscaler edit  photo.jpg "remove the tent" --quality best --size 1536 --seed 7
+upscaler edit  photo.jpg "..." --lora my-style --lora-strength 0.8   # a LoRA from ComfyUI's loras folder
+upscaler loras                      # the LoRAs there, and whether each fits Qwen-Image-2.1
 upscaler download <link>            # only download, into the download folder
 upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
 # sign_in_browser = "firefox" in upscaler.toml: download with your sign-in from that browser

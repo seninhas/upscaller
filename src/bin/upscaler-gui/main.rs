@@ -81,6 +81,8 @@ pub enum Msg {
 /// A finished AI edit: ComfyUI's file, what it was made with, and before/after to show.
 pub struct EditDone {
     pub made: PathBuf,
+    /// Something to know about how it went, e.g. a LoRA that didn't fully apply.
+    pub warning: Option<String>,
     pub choices: edit::Choices,
     pub before: Picture,
     pub after: Picture,
@@ -99,6 +101,7 @@ pub struct EditState {
 
 pub struct EditResult {
     pub made: PathBuf,
+    pub warning: Option<String>,
     pub choices: edit::Choices,
     pub before: egui::TextureHandle,
     pub after: egui::TextureHandle,
@@ -380,6 +383,10 @@ pub enum Action {
     /// Saves the edit as "name (edited).png" and adds it to the queue.
     KeepEdit(u64),
     DiscardEdit(u64),
+    /// The LoRA or its strength changed: remember it for next time.
+    EditLoraChanged(u64),
+    /// Looks in ComfyUI's loras folder again.
+    RefreshLoras,
 }
 
 pub struct App {
@@ -401,6 +408,8 @@ pub struct App {
     pending_links: Vec<String>,
     /// The ComfyUI that runs AI edits, or why there is none.
     pub comfy: Result<edit::Comfy, String>,
+    /// The LoRAs in ComfyUI's loras folder, with how each fits the model.
+    pub loras: Vec<edit::LoraFile>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: egui::Context,
@@ -430,11 +439,13 @@ impl App {
             confirm: None,
             pending_links: Vec::new(),
             comfy: comfy_for(&config_for_comfy),
+            loras: Vec::new(),
             tx,
             rx,
             ctx: ctx.clone(),
             title: String::new(),
         };
+        app.refresh_loras();
         app.check_setup();
         // Videos dropped on the .exe, or opened with "Open with", arrive as arguments.
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -710,6 +721,7 @@ impl App {
                 Msg::OriginalRecycled(id, result) => self.original_recycled(id, result),
                 Msg::Analysed(id, result) => {
                     let (preferred, preferred_picture) = (self.prefs.choices, self.prefs.picture);
+                    let edit_state = self.edit_start();
                     let config = self.config.clone();
                     let running = self.running;
                     let thumb = match &result {
@@ -725,7 +737,7 @@ impl App {
                                     item.offer = Some(offer);
                                 }
                                 Analysis::Picture(offer) => {
-                                    item.pic = Some(PictureItem { choices: offer.choices_for(&preferred_picture), offer, made: None, edit: EditState::default() });
+                                    item.pic = Some(PictureItem { choices: offer.choices_for(&preferred_picture), offer, made: None, edit: edit_state });
                                 }
                             }
                             item.thumb = thumb;
@@ -777,7 +789,7 @@ impl App {
                             if let Some(old) = e.result.take() {
                                 let _ = std::fs::remove_file(old.made);
                             }
-                            e.result = Some(EditResult { made: d.made, choices: d.choices, before, after, size: d.size });
+                            e.result = Some(EditResult { made: d.made, warning: d.warning, choices: d.choices, before, after, size: d.size });
                             e.error = None;
                             e.view = compare::View::default();
                         }
@@ -954,6 +966,7 @@ impl App {
         let Some(tools) = self.tools().cloned() else { return };
         if self.comfy.is_err() {
             self.comfy = comfy_for(&self.config);
+            self.refresh_loras();
         }
         let comfy = match &self.comfy {
             Ok(c) => c.clone(),
@@ -982,14 +995,27 @@ impl App {
                 let _ = progress_tx.send(Msg::EditProgress(id, p));
             })
             .and_then(|made| {
+                let edit::Edited { path: made, warning } = made;
                 let m = Media::probe(&tools, &made)?;
                 let size = (m.video.width, m.video.height);
                 let (before, after) = preview::picture_pair(&tools, &original, &made, size)?;
-                Ok(EditDone { made, choices, before, after, size })
+                Ok(EditDone { made, warning, choices, before, after, size })
             });
             let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
             let _ = tx.send(Msg::Edited(id, result));
         });
+    }
+
+    /// Lists ComfyUI's LoRAs again (reading each file's header, which is quick).
+    fn refresh_loras(&mut self) {
+        self.loras = self.comfy.as_ref().map(|c| c.loras()).unwrap_or_default();
+    }
+
+    /// The edit choices a new picture starts with: the remembered LoRA, if it is still there.
+    fn edit_start(&self) -> EditState {
+        let lora = self.prefs.edit_lora.as_ref().filter(|name| self.loras.iter().any(|f| &f.name == *name && f.fit.usable()));
+        let lora = lora.map(|name| edit::Lora { name: name.clone(), strength: self.prefs.edit_lora_strength.unwrap_or(1.0) });
+        EditState { choices: edit::Choices { lora, ..edit::Choices::default() }, ..EditState::default() }
     }
 
     /// Saves the made edit next to the original and adds it to the queue, selected.
@@ -1163,6 +1189,17 @@ impl App {
                 }
             }
             Action::KeepEdit(id) => self.keep_edit(id),
+            Action::EditLoraChanged(id) => {
+                let lora = self.item(id).and_then(|i| i.pic.as_ref()).map(|p| p.edit.choices.lora.clone());
+                if let Some(lora) = lora {
+                    self.prefs.edit_lora = lora.as_ref().map(|l| l.name.clone());
+                    if let Some(l) = lora {
+                        self.prefs.edit_lora_strength = Some(l.strength);
+                    }
+                    self.prefs.save();
+                }
+            }
+            Action::RefreshLoras => self.refresh_loras(),
             Action::DiscardEdit(id) => {
                 if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
                     p.edit.drop_result();

@@ -21,6 +21,9 @@ pub struct Prefs {
     pub last_dir: Option<PathBuf>,
     /// The browser whose sign-ins yt-dlp uses for videos from web pages; none: as a guest.
     pub sign_in: Option<Browser>,
+    /// The LoRA last used for AI edits, and its strength.
+    pub edit_lora: Option<String>,
+    pub edit_lora_strength: Option<f32>,
 }
 
 fn path_in(folder: &str) -> Option<PathBuf> {
@@ -66,7 +69,7 @@ mod tests {
 
     #[test]
     fn prefs_round_trip_and_tolerate_missing_keys() {
-        let p = Prefs { choices: Preferred { resolution: Some(2160), codec: Some(Codec::Hevc), quality: Some(Quality::Maximum), container: None, smaller: Some(true) }, last_dir: Some("D:\\Videos".into()), sign_in: Some(Browser::Edge), picture: picture::Preferred { size: Some(picture::Size::Times(3)), format: None } };
+        let p = Prefs { choices: Preferred { resolution: Some(2160), codec: Some(Codec::Hevc), quality: Some(Quality::Maximum), container: None, smaller: Some(true) }, last_dir: Some("D:\\Videos".into()), sign_in: Some(Browser::Edge), picture: picture::Preferred { size: Some(picture::Size::Times(3)), format: None }, edit_lora: Some("styles\\film.safetensors".into()), edit_lora_strength: Some(0.8) };
         let back: Prefs = toml::from_str(&toml::to_string_pretty(&p).unwrap()).unwrap();
         assert_eq!(back, p);
         assert_eq!(toml::from_str::<Prefs>("").unwrap(), Prefs::default());

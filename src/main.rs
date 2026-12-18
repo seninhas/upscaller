@@ -98,7 +98,15 @@ enum Cmd {
         /// Another seed gives another take on the same edit.
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// A LoRA from ComfyUI's loras folder, by file name (see `upscaler loras`).
+        #[arg(long)]
+        lora: Option<String>,
+        /// How strongly the LoRA applies: 1 as trained, 0 to 2.
+        #[arg(long, default_value_t = 1.0)]
+        lora_strength: f32,
     },
+    /// List the LoRAs in ComfyUI's loras folder, and whether each fits Qwen-Image-2.1.
+    Loras,
     /// Upscale every video and picture that settles in a folder, until stopped (settings from
     /// [watch]; pictures get the recommended size and keep their format).
     Watch {
@@ -180,15 +188,33 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", file.display());
             Ok(())
         }
-        Cmd::Edit { input, prompt, output, quality, size, seed } => {
+        Cmd::Edit { input, prompt, output, quality, size, seed, lora, lora_strength } => {
             if !edit::SIZES.contains(&size) {
                 bail!("--size must be one of {:?}", edit::SIZES);
             }
+            if !edit::LORA_STRENGTH.contains(&lora_strength) {
+                bail!("--lora-strength must be from {} to {}", edit::LORA_STRENGTH.start(), edit::LORA_STRENGTH.end());
+            }
             let tools = Tools::find(&config)?;
             let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models)?;
+            let lora = match lora {
+                Some(wanted) => {
+                    let all = comfy.loras();
+                    let found = all.iter().find(|f| f.name.eq_ignore_ascii_case(&wanted) || f.label().eq_ignore_ascii_case(&wanted));
+                    let Some(found) = found else {
+                        bail!("no LoRA called {wanted} in {}; `upscaler loras` lists them", comfy.models.join("loras").display());
+                    };
+                    if !found.fit.usable() {
+                        bail!("{}: {}", found.name, found.fit.note().unwrap_or_default());
+                    }
+                    Some(edit::Lora { name: found.name.clone(), strength: lora_strength })
+                }
+                None => None,
+            };
             let output = output.unwrap_or_else(|| edit::default_output(&input, Path::exists));
-            let choices = edit::Choices { prompt, quality, side: size, seed };
-            eprintln!("{} -> {} ({})", input.display(), output.display(), quality.label());
+            let with = lora.as_ref().map(|l| format!(", LoRA {} at {}", l.name, l.strength)).unwrap_or_default();
+            let choices = edit::Choices { prompt, quality, side: size, seed, lora };
+            eprintln!("{} -> {} ({}{with})", input.display(), output.display(), quality.label());
             let mut last = String::new();
             let made = edit::run(&tools, &comfy, &job::scratch_dir(&config.work_dir), &input, &choices, &Cancel::default(), &mut |p| {
                 if p.stage != last {
@@ -196,10 +222,31 @@ fn run(cli: Cli) -> Result<()> {
                     last = p.stage;
                 }
             });
-            let saved = made.and_then(|m| edit::save(&m, &output));
+            let saved = made.and_then(|m| {
+                if let Some(w) = &m.warning {
+                    eprintln!("warning: {w}");
+                }
+                edit::save(&m.path, &output)
+            });
             edit::stop_server();
             saved?;
             eprintln!("done: {}", output.display());
+            Ok(())
+        }
+        Cmd::Loras => {
+            let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models)?;
+            let all = comfy.loras();
+            if all.is_empty() {
+                println!("no LoRAs in {}", comfy.models.join("loras").display());
+            }
+            for f in all {
+                let how = match f.fit.note() {
+                    None => "fits".to_string(),
+                    Some(_) if f.fit.usable() => format!("{} of {} layers fit", f.fit.fits, f.fit.layers),
+                    Some(_) => "made for another model".to_string(),
+                };
+                println!("{}  ({how})", f.name);
+            }
             Ok(())
         }
         Cmd::UpdateYtdlp => {

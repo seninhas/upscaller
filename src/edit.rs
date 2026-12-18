@@ -80,22 +80,123 @@ pub struct Choices {
     pub quality: Quality,
     pub side: u32,
     pub seed: u64,
+    /// A LoRA from ComfyUI's `loras` folder, applied to the model.
+    pub lora: Option<Lora>,
 }
 
 impl Default for Choices {
     fn default() -> Self {
-        Self { prompt: String::new(), quality: Quality::Fast, side: 1024, seed: 42 }
+        Self { prompt: String::new(), quality: Quality::Fast, side: 1024, seed: 42, lora: None }
+    }
+}
+
+/// A LoRA and how strongly it applies (1 as trained; 0 turns it off).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lora {
+    /// Its path inside the `loras` folder, as ComfyUI names it.
+    pub name: String,
+    pub strength: f32,
+}
+
+/// The strengths offered: 0 to 2.
+pub const LORA_STRENGTH: std::ops::RangeInclusive<f32> = 0.0..=2.0;
+
+/// A LoRA file found in the `loras` folder, and how many of its layers fit the model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoraFile {
+    pub name: String,
+    pub fit: Fit,
+}
+
+impl LoraFile {
+    /// The name without folder or extension, for showing.
+    pub fn label(&self) -> String {
+        Path::new(&self.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| self.name.clone())
+    }
+}
+
+/// How a LoRA's layers match the model's: `fits` of `layers` have a layer of the right shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Fit {
+    pub fits: usize,
+    pub layers: usize,
+}
+
+impl Fit {
+    pub fn usable(self) -> bool {
+        self.fits > 0
+    }
+
+    /// Why a LoRA can't be used or may not work fully, if so.
+    pub fn note(self) -> Option<String> {
+        if self.layers == 0 {
+            Some("No LoRA layers were found in this file.".into())
+        } else if self.fits == 0 {
+            Some("Made for another model: none of its layers fit Qwen-Image-2.1.".into())
+        } else if self.fits < self.layers {
+            Some(format!("Only {} of its {} layers fit Qwen-Image-2.1; ComfyUI says after the edit if it couldn't use the rest.", self.fits, self.layers))
+        } else {
+            None
+        }
+    }
+}
+
+/// Matches a LoRA's layers (`<layer>.lora_A.weight` [rank, in] and `lora_B` [out, rank],
+/// under a `diffusion_model.` or `transformer.` prefix, or kohya's `lora_down`/`lora_up`) to
+/// the model's `<layer>.weight` [out, in], from the two files' headers.
+pub fn lora_fit(model: &serde_json::Map<String, Value>, lora: &serde_json::Map<String, Value>) -> Fit {
+    let shape = |m: &serde_json::Map<String, Value>, k: &str| -> Option<Vec<u64>> { m.get(k)?.get("shape")?.as_array()?.iter().map(Value::as_u64).collect() };
+    let mut fit = Fit::default();
+    for key in lora.keys() {
+        let Some((layer, a, b)) = [(".lora_A.weight", ".lora_B.weight"), (".lora_down.weight", ".lora_up.weight")].into_iter().find_map(|(a, b)| key.strip_suffix(a).map(|l| (l, a, b))) else { continue };
+        fit.layers += 1;
+        let bare = ["diffusion_model.", "transformer.", "model.diffusion_model.", "model."].into_iter().find_map(|p| layer.strip_prefix(p)).unwrap_or(layer);
+        // Qwen-Image-2.1 fuses the MLP's gate_layer and proj into one gate_up layer when it
+        // loads; LoRAs address the halves, and ComfyUI splits them the same way.
+        let (target, half) = match ["gate_layer", "proj"].into_iter().find_map(|h| bare.strip_suffix(h).filter(|b| b.ends_with(".img_mlp."))) {
+            Some(mlp) => (format!("{mlp}gate_up.weight"), true),
+            None => (format!("{bare}.weight"), false),
+        };
+        let (Some(down), Some(up), Some(mut weight)) = (shape(lora, &format!("{layer}{a}")), shape(lora, &format!("{layer}{b}")), shape(model, &target)) else { continue };
+        if half && let Some(out) = weight.first_mut() {
+            *out /= 2;
+        }
+        if weight.len() >= 2 && down.len() >= 2 && up.len() >= 2 && weight[0] == up[0] && weight[1] == down[1] {
+            fit.fits += 1;
+        }
+    }
+    fit
+}
+
+/// The JSON header of a `.safetensors` file: each tensor's name, type and shape.
+fn safetensors_header(path: &Path) -> Result<serde_json::Map<String, Value>> {
+    let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut len = [0u8; 8];
+    f.read_exact(&mut len)?;
+    let len = u64::from_le_bytes(len);
+    if len > 100_000_000 {
+        bail!("{} isn't a safetensors file", path.display());
+    }
+    let mut header = vec![0u8; len as usize];
+    f.read_exact(&mut header)?;
+    match serde_json::from_slice(&header)? {
+        Value::Object(mut m) => {
+            m.remove("__metadata__");
+            Ok(m)
+        }
+        _ => bail!("{} has no tensor list", path.display()),
     }
 }
 
 /// The ComfyUI workflow (in its API form) for one edit of the picture `input`, a file name
 /// in ComfyUI's input folder. The output is saved under `prefix` in its output folder.
 pub fn workflow(input: &str, c: &Choices, prefix: &str) -> Value {
-    json!({
+    let w = json!({
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": DIFFUSION_MODEL, "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": TEXT_ENCODER, "type": "qwen_image"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": VAE}},
         "4": {"class_type": "LoadImage", "inputs": {"image": input}},
+        "9": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": "", "strength_model": 1.0}},
         "5": {"class_type": "TextEncodeQwenImage21", "inputs": {
             "clip": ["2", 0], "prompt": c.prompt, "negative_prompt": "", "vae": ["3", 0],
             "resolution": c.side, "images.image_1": ["4", 0]}},
@@ -105,7 +206,19 @@ pub fn workflow(input: &str, c: &Choices, prefix: &str) -> Value {
             "positive": ["5", 0], "negative": ["5", 1], "latent_image": ["5", 2], "denoise": 1.0}},
         "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["3", 0]}},
         "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": prefix}},
-    })
+    });
+    let mut w = w;
+    match &c.lora {
+        Some(lora) => {
+            w["9"]["inputs"]["lora_name"] = json!(lora.name);
+            w["9"]["inputs"]["strength_model"] = json!(lora.strength);
+            w["6"]["inputs"]["model"] = json!(["9", 0]);
+        }
+        None => {
+            w.as_object_mut().map(|o| o.remove("9"));
+        }
+    }
+    w
 }
 
 /// `holiday.jpg` → `holiday (edited).png`, or `holiday (edited 2).png` and so on when taken.
@@ -188,6 +301,28 @@ impl Comfy {
             .collect()
     }
 
+    /// The LoRAs in the `loras` folder (and folders in it), by name, with how each fits.
+    pub fn loras(&self) -> Vec<LoraFile> {
+        let dir = self.models.join("loras");
+        let model = safetensors_header(&self.models.join("diffusion_models").join(DIFFUSION_MODEL)).unwrap_or_default();
+        let mut files = Vec::new();
+        let mut folders = vec![dir.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("safetensors")) {
+                    let Ok(name) = path.strip_prefix(&dir) else { continue };
+                    let fit = safetensors_header(&path).map(|h| lora_fit(&model, &h)).unwrap_or_default();
+                    files.push(LoraFile { name: name.to_string_lossy().into_owned(), fit });
+                }
+            }
+        }
+        files.sort_by_key(|f| f.name.to_lowercase());
+        files
+    }
+
     /// A short "ready" or "what is missing" for `upscaler check`.
     pub fn describe(&self) -> String {
         let missing = self.missing();
@@ -255,6 +390,8 @@ pub struct Server {
 struct Console {
     step: Option<(u32, u32)>,
     tail: Vec<String>,
+    /// "lora key not loaded" lines since the edit started: layers of the LoRA ComfyUI couldn't use.
+    lora_misses: usize,
 }
 
 impl Console {
@@ -265,6 +402,10 @@ impl Console {
         }
         if let Some(s) = parse_step(line) {
             self.step = Some(s);
+            return;
+        }
+        if line.contains("lora key not loaded") {
+            self.lora_misses += 1;
             return;
         }
         self.tail.push(line.to_string());
@@ -315,7 +456,7 @@ impl Server {
         }
         let paths = dir.join("models.yaml");
         let models = comfy.models.to_string_lossy().replace('\\', "/");
-        std::fs::write(&paths, format!("upscaler:\n  base_path: \"{models}\"\n  diffusion_models: diffusion_models\n  text_encoders: text_encoders\n  vae: vae\n"))?;
+        std::fs::write(&paths, format!("upscaler:\n  base_path: \"{models}\"\n  diffusion_models: diffusion_models\n  text_encoders: text_encoders\n  vae: vae\n  loras: loras\n"))?;
         let mut cmd = tools::command(&comfy.python);
         cmd.current_dir(&comfy.root)
             .args(["-s", "main.py", "--listen", "127.0.0.1", "--port", &port.to_string(), "--disable-auto-launch", "--extra-model-paths-config"])
@@ -369,7 +510,7 @@ impl Server {
 
     /// Edits `picture` (any format FFmpeg reads; turned upright) and returns the PNG ComfyUI
     /// made, in this server's output folder.
-    pub fn edit(&mut self, tools: &Tools, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    pub fn edit(&mut self, tools: &Tools, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
         if choices.prompt.trim().is_empty() {
             bail!("Say what to change first.");
         }
@@ -384,6 +525,7 @@ impl Server {
         let prefix = format!("edited-{stamp}");
         if let Ok(mut c) = self.console.lock() {
             c.step = None;
+            c.lora_misses = 0;
         }
         let reply = json_call(self.port, "POST", "/prompt", Some(&json!({ "prompt": workflow(&name, choices, &prefix) })))?;
         let id = reply.get("prompt_id").and_then(Value::as_str).context("ComfyUI didn't take the edit")?.to_string();
@@ -399,7 +541,8 @@ impl Server {
             }
             let history = json_call(self.port, "GET", &format!("/history/{id}"), None)?;
             if let Some(entry) = history.get(&id) {
-                break finished(entry, &self.dir.join("out"), &self.tail());
+                let misses = self.console.lock().map(|c| c.lora_misses).unwrap_or(0);
+                break finished(entry, &self.dir.join("out"), &self.tail()).map(|path| Edited { path, warning: lora_warning(choices, misses) });
             }
             let step = self.console.lock().ok().and_then(|c| c.step);
             let (stage, fraction) = match step {
@@ -413,6 +556,19 @@ impl Server {
         let _ = std::fs::remove_file(&input);
         result
     }
+}
+
+/// A finished edit: ComfyUI's PNG, and anything the user should know about how it went.
+#[derive(Debug, Clone)]
+pub struct Edited {
+    pub path: PathBuf,
+    pub warning: Option<String>,
+}
+
+/// What to say when ComfyUI couldn't apply some of a LoRA's layers.
+fn lora_warning(choices: &Choices, misses: usize) -> Option<String> {
+    let lora = choices.lora.as_ref()?;
+    (misses > 0).then(|| format!("ComfyUI couldn't use {misses} layers of the LoRA {}: it may be made for another model, so it may have had little or no effect.", lora.name))
 }
 
 /// The picture a finished prompt saved, or why it failed.
@@ -465,15 +621,20 @@ pub fn server_running() -> bool {
 
 /// Edits `picture` with the kept server: the whole job, for the window and the command line.
 /// Returns ComfyUI's PNG in its output folder; the caller moves it where it belongs.
-pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
     let missing = comfy.missing();
     if !missing.is_empty() {
         bail!("ComfyUI is missing Qwen-Image-2.1's files in {}: {}. Download them in ComfyUI (the Qwen Image 2.1 edit template lists them).", comfy.models.display(), missing.join(", "));
     }
     let alpha = crate::media::Media::probe(tools, picture)?.video.alpha;
-    let made = with_server(comfy, scratch, cancel, report, |server, report| server.edit(tools, picture, choices, cancel, report))?;
+    if let Some(lora) = &choices.lora
+        && !comfy.models.join("loras").join(&lora.name).is_file()
+    {
+        bail!("The LoRA {} isn't in {}.", lora.name, comfy.models.join("loras").display());
+    }
+    let Edited { path: made, warning } = with_server(comfy, scratch, cancel, report, |server, report| server.edit(tools, picture, choices, cancel, report))?;
     if alpha {
-        return Ok(made);
+        return Ok(Edited { path: made, warning });
     }
     // Qwen-Image saves RGBA, and its alpha isn't quite opaque (243–255 measured on a JPEG), so
     // an edit of an opaque picture would come out a little see-through: drop the alpha.
@@ -483,7 +644,7 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices
     if !out.status.success() {
         bail!("FFmpeg could not save the edit: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(opaque)
+    Ok(Edited { path: opaque, warning })
 }
 
 /// Moves a finished edit to `output`, across drives if needed, through a partial file.
@@ -516,8 +677,10 @@ mod tests {
 
     #[test]
     fn the_workflow_wires_the_picture_into_the_edit() {
-        let c = Choices { prompt: "make the sky stormy".into(), quality: Quality::Best, side: 1536, seed: 7 };
+        let c = Choices { prompt: "make the sky stormy".into(), quality: Quality::Best, side: 1536, seed: 7, lora: None };
         let w = workflow("in.png", &c, "edited-1");
+        assert!(w.get("9").is_none(), "no LoRA node without a LoRA");
+        assert_eq!(w["6"]["inputs"]["model"], json!(["1", 0]));
         assert_eq!(w["4"]["inputs"]["image"], "in.png");
         assert_eq!(w["5"]["inputs"]["prompt"], "make the sky stormy");
         assert_eq!(w["5"]["inputs"]["resolution"], 1536);
@@ -529,6 +692,64 @@ mod tests {
         assert_eq!(w["8"]["inputs"]["filename_prefix"], "edited-1");
         let fast = workflow("in.png", &Choices::default(), "p");
         assert_eq!((fast["6"]["inputs"]["steps"].as_u64(), fast["6"]["inputs"]["cfg"].as_f64()), (Some(8), Some(1.0)));
+    }
+
+    #[test]
+    fn a_lora_goes_between_the_model_and_the_sampler() {
+        let c = Choices { prompt: "x".into(), lora: Some(Lora { name: "styles\\film.safetensors".into(), strength: 0.75 }), ..Choices::default() };
+        let w = workflow("in.png", &c, "p");
+        assert_eq!(w["9"]["class_type"], "LoraLoaderModelOnly");
+        assert_eq!(w["9"]["inputs"]["model"], json!(["1", 0]));
+        assert_eq!(w["9"]["inputs"]["lora_name"], "styles\\film.safetensors");
+        assert_eq!(w["9"]["inputs"]["strength_model"], 0.75);
+        assert_eq!(w["6"]["inputs"]["model"], json!(["9", 0]));
+    }
+
+    #[test]
+    fn lora_layers_are_matched_to_the_model_by_name_and_shape() {
+        let model = json!({
+            "transformer_blocks.0.attn.to_k.weight": {"dtype": "I8", "shape": [4096, 4096]},
+            "transformer_blocks.0.img_mlp.out.weight": {"dtype": "I8", "shape": [4096, 12288]},
+            "transformer_blocks.0.img_mlp.gate_up.weight": {"dtype": "I8", "shape": [24576, 4096]},
+        });
+        let model = model.as_object().unwrap();
+        let fits = json!({
+            "diffusion_model.transformer_blocks.0.attn.to_k.lora_A.weight": {"shape": [16, 4096]},
+            "diffusion_model.transformer_blocks.0.attn.to_k.lora_B.weight": {"shape": [4096, 16]},
+            "transformer.transformer_blocks.0.img_mlp.out.lora_down.weight": {"shape": [16, 12288]},
+            "transformer.transformer_blocks.0.img_mlp.out.lora_up.weight": {"shape": [4096, 16]},
+            "transformer.transformer_blocks.0.img_mlp.proj.lora_A.weight": {"shape": [16, 4096]},
+            "transformer.transformer_blocks.0.img_mlp.proj.lora_B.weight": {"shape": [12288, 16]},
+            "transformer.transformer_blocks.0.img_mlp.gate_layer.lora_A.weight": {"shape": [16, 4096]},
+            "transformer.transformer_blocks.0.img_mlp.gate_layer.lora_B.weight": {"shape": [12288, 16]},
+            "transformer.transformer_blocks.0.attn.add_k_proj.lora_A.weight": {"shape": [16, 4096]},
+            "transformer.transformer_blocks.0.attn.add_k_proj.lora_B.weight": {"shape": [4096, 16]},
+        });
+        // gate_layer and proj are the two halves of the fused gate_up; add_k_proj isn't there.
+        let fit = lora_fit(model, fits.as_object().unwrap());
+        assert_eq!(fit, Fit { fits: 4, layers: 5 });
+        assert!(fit.usable() && fit.note().unwrap().contains("4 of its 5"));
+        let other = json!({
+            "diffusion_model.blocks.0.attn.wk.lora_A.weight": {"shape": [256, 6144]},
+            "diffusion_model.blocks.0.attn.wk.lora_B.weight": {"shape": [6144, 256]},
+            "diffusion_model.transformer_blocks.0.attn.to_k.lora_A.weight": {"shape": [16, 3072]},
+            "diffusion_model.transformer_blocks.0.attn.to_k.lora_B.weight": {"shape": [3072, 16]},
+        });
+        let fit = lora_fit(model, other.as_object().unwrap());
+        assert_eq!(fit, Fit { fits: 0, layers: 2 });
+        assert!(!fit.usable() && fit.note().unwrap().contains("another model"));
+        assert_eq!(Fit { fits: 4, layers: 4 }.note(), None);
+    }
+
+    #[test]
+    fn unused_lora_layers_are_reported() {
+        let mut c = Console::default();
+        feed(&mut c, "lora key not loaded: a\nlora key not loaded: b\ngot prompt\n");
+        assert_eq!(c.lora_misses, 2);
+        let with = Choices { lora: Some(Lora { name: "x.safetensors".into(), strength: 1.0 }), ..Choices::default() };
+        assert!(lora_warning(&with, 2).unwrap().contains("2 layers"));
+        assert_eq!(lora_warning(&with, 0), None);
+        assert_eq!(lora_warning(&Choices::default(), 2), None);
     }
 
     #[test]
@@ -578,7 +799,7 @@ mod tests {
         let choices = Choices { prompt: "Make the sky dark and stormy. Keep everything else the same.".into(), ..Choices::default() };
         for round in 0..2 {
             let t = Instant::now();
-            let made = run(&tools, &comfy, &scratch, &image, &choices, &Cancel::default(), &mut |p| eprint!("\r{:40}", p.stage)).expect("edit");
+            let made = run(&tools, &comfy, &scratch, &image, &choices, &Cancel::default(), &mut |p| eprint!("\r{:40}", p.stage)).expect("edit").path;
             eprintln!("\nround {round}: {:.1} s, {}", t.elapsed().as_secs_f64(), made.display());
             assert!(made.is_file());
         }
@@ -596,7 +817,7 @@ mod tests {
         eprintln!("cancelled after {:.1} s", t.elapsed().as_secs_f64());
         assert!(t.elapsed() < Duration::from_secs(15));
         let again = Choices { seed: 9, ..choices };
-        let made = run(&tools, &comfy, &scratch, &image, &again, &Cancel::default(), &mut |_| {}).expect("edit after cancel");
+        let made = run(&tools, &comfy, &scratch, &image, &again, &Cancel::default(), &mut |_| {}).expect("edit after cancel").path;
         assert!(made.is_file());
         stop_server();
     }

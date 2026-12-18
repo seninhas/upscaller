@@ -374,7 +374,8 @@ progress and Cancel. ComfyUI is started on a free port with its folders in the s
 kept running between edits so the model stays loaded, and stopped when the app closes. The
 result is shown in the before/after viewer and kept as `name (edited).png`, added to the queue
 ready to upscale. The workflow is built in one tested function (`edit::workflow`), so the
-runtime can change to stable-diffusion.cpp later. No filter is added by the app; it has no
+runtime can change to stable-diffusion.cpp later. LoRAs from ComfyUI's loras folder can be
+applied at a chosen strength; ones made for other models are recognised from their headers. No filter is added by the app; it has no
 features aimed at sexual edits of real, identifiable people or anything involving minors.
 
 **Still open.** Whether the prompt rewriter helps; a mask brush; stable-diffusion.cpp once it
