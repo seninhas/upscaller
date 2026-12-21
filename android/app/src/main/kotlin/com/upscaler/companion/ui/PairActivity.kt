@@ -13,14 +13,19 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -29,7 +34,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -48,13 +53,13 @@ import java.util.concurrent.Executors
  */
 class PairActivity : ComponentActivity() {
     private var hasPermission by mutableStateOf(false)
-    private var statusText by mutableStateOf("Point at the QR code in Upscaler on your PC")
+    private var statusText by mutableStateOf("ALIGN WITH PC PAIRING QR CODE")
     private val executor = Executors.newSingleThreadExecutor()
     private var scanned = false
 
     private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasPermission = granted
-        if (!granted) statusText = "Camera permission is required to scan the pairing QR code."
+        if (!granted) statusText = "CAMERA PERMISSION REQUIRED"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -81,20 +86,65 @@ class PairActivity : ComponentActivity() {
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .background(Color(0xCC0E1015))
-                            .padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                            .background(UpscalerColors.Panel),
                     ) {
-                        Text("Pair with Upscaler PC", color = UpscalerColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
-                        Text(statusText, color = UpscalerColors.Weak, fontSize = 13.sp)
-                        if (!hasPermission) {
-                            Button(onClick = { askCamera.launch(Manifest.permission.CAMERA) }) {
-                                Text("Grant camera permission")
+                        HorizontalDivider(thickness = 1.dp, color = UpscalerColors.Border)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = "PAIR WITH PC",
+                                color = UpscalerColors.Text,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                letterSpacing = 0.8.sp,
+                            )
+                            Text(
+                                text = statusText,
+                                color = UpscalerColors.Weak,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                            )
+                            if (!hasPermission) {
+                                Button(
+                                    modifier = Modifier.fillMaxWidth().height(40.dp),
+                                    shape = UpscalerRadii.Sharp,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = UpscalerColors.Accent,
+                                        contentColor = UpscalerColors.OnAccent,
+                                    ),
+                                    onClick = { askCamera.launch(Manifest.permission.CAMERA) },
+                                ) {
+                                    Text(
+                                        text = "GRANT CAMERA",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
                             }
-                        }
-                        OutlinedButton(onClick = { finish() }) {
-                            Text("Cancel")
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth().height(40.dp),
+                                shape = UpscalerRadii.Sharp,
+                                border = BorderStroke(1.dp, UpscalerColors.Border),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = UpscalerColors.SurfaceAlt,
+                                    contentColor = UpscalerColors.Text,
+                                ),
+                                onClick = { finish() },
+                            ) {
+                                Text(
+                                    text = "CANCEL",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
                 }
