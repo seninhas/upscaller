@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,11 +18,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -33,6 +42,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -46,13 +57,8 @@ import com.upscaler.companion.work.IngestWorker
 import kotlinx.coroutines.launch
 
 /**
- * Lightweight translucent bottom-sheet Activity invoked from Android's Share Sheet
+ * Translucent Material 3 bottom-sheet proxy invoked from Android's Share Sheet
  * (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`).
- *
- * Supports both web URLs (YouTube, X, Vimeo, direct file links) and local images/videos.
- * If the Windows PC is reachable on Wi-Fi right now, it triggers immediate ingestion; if the
- * phone is away from home Wi-Fi or the PC is asleep, it stages the bytes/URL safely into the
- * dual Room offline queue so [IngestWorker] flushes it automatically on Wi-Fi reconnect.
  */
 class ShareActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -90,83 +96,131 @@ class ShareActivity : ComponentActivity() {
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable(enabled = false) {},
-                        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
                         color = UpscalerColors.Surface,
+                        border = BorderStroke(1.dp, UpscalerColors.Border),
                     ) {
                         Column(
-                            modifier = Modifier.padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 20.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
+                            // Drag handle
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterHorizontally)
+                                    .width(38.dp)
+                                    .height(4.dp)
+                                    .clip(CircleShape)
+                                    .background(UpscalerColors.Border)
+                            )
+
+                            // Header
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("Send to Upscaler PC", color = UpscalerColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    BrandMark()
+                                    Text(
+                                        "Send to Upscaler PC",
+                                        color = UpscalerColors.Text,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 18.sp,
+                                    )
+                                }
                                 val (badgeText, badgeColor) = when {
                                     !cfg.isPaired -> "Not paired" to UpscalerColors.Warn
                                     pcOnline == true -> "PC on Wi-Fi" to UpscalerColors.Good
-                                    pcOnline == false -> "Offline · will queue" to UpscalerColors.Warn
-                                    else -> "Checking Wi-Fi…" to UpscalerColors.Weak
+                                    pcOnline == false -> "Offline · queues" to UpscalerColors.Warn
+                                    else -> "Checking…" to UpscalerColors.Weak
                                 }
-                                Text(badgeText, color = badgeColor, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                StatusPill(text = badgeText, color = badgeColor, dot = true)
                             }
 
                             if (sharedUrls.isNotEmpty()) {
-                                Column(
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .background(UpscalerColors.Raised, RoundedCornerShape(10.dp))
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(UpscalerColors.Raised)
                                         .padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(
-                                        if (sharedUrls.size == 1) "Web link" else "${sharedUrls.size} web links",
-                                        color = UpscalerColors.Weak,
-                                        fontSize = 12.sp
-                                    )
-                                    Text(
-                                        sharedUrls.first(),
-                                        color = UpscalerColors.Text,
-                                        fontSize = 13.sp,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(UpscalerColors.Accent.copy(alpha = 0.16f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(Icons.Default.Link, contentDescription = null, tint = UpscalerColors.AccentHi, modifier = Modifier.size(20.dp))
+                                    }
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            if (sharedUrls.size == 1) "Web link" else "${sharedUrls.size} web links",
+                                            color = UpscalerColors.Weak,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        Text(
+                                            sharedUrls.first(),
+                                            color = UpscalerColors.Text,
+                                            fontSize = 13.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
 
                             if (sharedUris.isNotEmpty()) {
-                                Column(
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .background(UpscalerColors.Raised, RoundedCornerShape(10.dp))
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(UpscalerColors.Raised)
                                         .padding(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(
-                                        if (sharedUris.size == 1) "1 local image/video" else "${sharedUris.size} local images/videos",
-                                        color = UpscalerColors.Text,
-                                        fontWeight = FontWeight.Medium,
-                                        fontSize = 14.sp,
-                                    )
-                                    Text(
-                                        "Staged safely on-device if away from Wi-Fi so it syncs automatically at home.",
-                                        color = UpscalerColors.Weak,
-                                        fontSize = 12.sp,
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(UpscalerColors.Accent.copy(alpha = 0.16f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(Icons.Default.PhotoLibrary, contentDescription = null, tint = UpscalerColors.AccentHi, modifier = Modifier.size(20.dp))
+                                    }
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            if (sharedUris.size == 1) "1 photo or video" else "${sharedUris.size} photos / videos",
+                                            color = UpscalerColors.Text,
+                                            fontWeight = FontWeight.Medium,
+                                            fontSize = 14.sp,
+                                        )
+                                        Text(
+                                            if (pcOnline == true) "Streams original quality over Wi-Fi." else "Staged safely on-device until you return to Wi-Fi.",
+                                            color = UpscalerColors.Weak,
+                                            fontSize = 12.sp,
+                                        )
+                                    }
                                 }
                             }
 
-                            Text("Action on PC", color = UpscalerColors.Weak, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                IngestMode.entries.forEach { m ->
-                                    FilterChip(
-                                        selected = mode == m,
-                                        onClick = { mode = m },
-                                        label = { Text(m.label, fontSize = 13.sp) },
-                                    )
-                                }
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                SectionLabel("Action on PC")
+                                SegmentedModeBar(selected = mode, onSelect = { mode = it })
+                                Text(mode.blurb, color = UpscalerColors.Weak, fontSize = 12.sp)
                             }
-                            Text(mode.blurb, color = UpscalerColors.Weak, fontSize = 12.sp)
 
                             error?.let {
                                 Text(it, color = UpscalerColors.Bad, fontSize = 12.sp)
@@ -177,14 +231,18 @@ class ShareActivity : ComponentActivity() {
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 OutlinedButton(
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.weight(1f).height(46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, UpscalerColors.Border),
                                     enabled = !busy,
                                     onClick = { finish() },
                                 ) {
-                                    Text("Cancel")
+                                    Text("Cancel", color = UpscalerColors.Text)
                                 }
                                 Button(
-                                    modifier = Modifier.weight(2f),
+                                    modifier = Modifier.weight(2f).height(46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = UpscalerColors.Accent),
                                     enabled = !busy,
                                     onClick = {
                                         busy = true
@@ -226,13 +284,17 @@ class ShareActivity : ComponentActivity() {
                                     },
                                 ) {
                                     if (busy) {
-                                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.height(18.dp))
+                                        CircularProgressIndicator(strokeWidth = 2.dp, color = Color.White, modifier = Modifier.size(18.dp))
                                     } else {
-                                        Text(if (pcOnline == true) "Send now" else "Queue for Wi-Fi")
+                                        Text(
+                                            if (pcOnline == true) "Send now" else "Queue for Wi-Fi",
+                                            color = Color.White,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
                                     }
                                 }
                             }
-                            Spacer(Modifier.height(6.dp))
+                            Spacer(Modifier.height(4.dp))
                         }
                     }
                 }
