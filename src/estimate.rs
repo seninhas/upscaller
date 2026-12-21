@@ -46,6 +46,8 @@ const ESRGAN_PX_PER_S: f64 = 14.3 * PX_4K;
 /// 40 fps on TensorRT-RTX and 20 fps on DirectML (RTX 5070 Ti, AV1 High).
 const SPAN_TENSORRT_SRC_PX_PER_S: f64 = 40.2 * 1280.0 * 720.0;
 const SPAN_DIRECTML_SRC_PX_PER_S: f64 = 20.4 * 1280.0 * 720.0;
+/// Native 2× SPAN processes about 2.8× as many source pixels per second as 4× SPAN.
+const SPAN2X_SPEEDUP: f64 = 2.8;
 /// The Sharp style (Real-ESRGAN x4plus): 4.2 fps for 854 × 480 on TensorRT-RTX.
 const SHARP_TENSORRT_SRC_PX_PER_S: f64 = 4.2 * 854.0 * 480.0;
 /// Sharp on DirectML: assumed half of TensorRT, as for SPAN (not measured).
@@ -63,7 +65,7 @@ pub struct Estimate {
 /// Size and time for `plan`, or `None` when the length of the video is unknown.
 pub fn estimate(plan: &Plan) -> Option<Estimate> {
     let v = &plan.media.video;
-    let seconds = plan.media.duration.filter(|d| *d > 0.0)?;
+    let seconds = plan.trimmed_duration().filter(|d| *d > 0.0)?;
     let src_fps = if v.fps > 0.0 { v.fps } else { 30.0 };
     // Deinterlacing makes a frame of each field, so twice as many frames to encode.
     let fps = if plan.choices.deinterlace { src_fps * 2.0 } else { src_fps };
@@ -96,8 +98,14 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
             _ => (SHARP_TENSORRT_SRC_PX_PER_S / src_px).min(encode_fps),
         },
         Method::Ai => match plan.ai_engine {
-            Some(AiEngine::Span(Provider::TensorRtRtx)) => (SPAN_TENSORRT_SRC_PX_PER_S / src_px).min(encode_fps),
-            Some(AiEngine::Span(Provider::DirectMl)) => (SPAN_DIRECTML_SRC_PX_PER_S / src_px).min(encode_fps),
+            Some(AiEngine::Span(provider)) => {
+                let base = match provider {
+                    Provider::TensorRtRtx => SPAN_TENSORRT_SRC_PX_PER_S,
+                    Provider::DirectMl => SPAN_DIRECTML_SRC_PX_PER_S,
+                };
+                let px_per_s = if plan.use_span2x() { base * SPAN2X_SPEEDUP } else { base };
+                (px_per_s / src_px).min(encode_fps)
+            }
             _ => {
                 // Real-ESRGAN sets the pace; reading frames and encoding run alongside it.
                 let esrgan_px = src_px * f64::from(plan.esrgan_factor).powi(2);
@@ -206,5 +214,35 @@ mod tests {
         // 1 hour of 4K60 at 28 Mbit/s is about 12.6 GB.
         let gb = mbps * 1e6 / 8.0 * 3600.0 / 1e9;
         assert!((gb - 12.6).abs() < 0.1, "{gb}");
+    }
+
+    #[test]
+    fn span2x_estimates_about_2_8x_faster_than_span4x() {
+        use crate::options::tests::{media, rtx};
+        use crate::options::{Choices, Offer};
+        for provider in [Provider::TensorRtRtx, Provider::DirectMl] {
+            let engine = Some(AiEngine::Span(provider));
+            let o4 = Offer::new(&media(1920, 1080), &rtx(), engine).unwrap().with_span2x_model(false);
+            let o2 = Offer::new(&media(1920, 1080), &rtx(), engine).unwrap().with_span2x_model(true);
+            let c = Choices { method: Method::Ai, resolution: 2160, sharp: false, ..o4.recommended };
+            let t4 = estimate(&o4.plan(&c, "o.mkv".into(), "").unwrap()).unwrap().time.as_secs_f64();
+            let t2 = estimate(&o2.plan(&c, "o.mkv".into(), "").unwrap()).unwrap().time.as_secs_f64();
+            let ratio = t4 / t2;
+            assert!((ratio - SPAN2X_SPEEDUP).abs() < 0.05, "{provider:?}: t4={t4:.3}s, t2={t2:.3}s, ratio={ratio:.3}");
+        }
+    }
+
+    #[test]
+    fn trimmed_plan_scales_size_and_time_estimates() {
+        use crate::options::tests::{media, rtx};
+        use crate::options::{Choices, Offer};
+        let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
+        let full = estimate(&o.plan(&o.recommended, "o.mkv".into(), "").unwrap()).unwrap();
+        let half_choices = Choices { trim_start: Some(2.5), trim_end: Some(7.5), ..o.recommended };
+        let half = estimate(&o.plan(&half_choices, "o.mkv".into(), "").unwrap()).unwrap();
+        let size_ratio = half.bytes as f64 / full.bytes as f64;
+        let time_ratio = half.time.as_secs_f64() / full.time.as_secs_f64();
+        assert!((size_ratio - 0.5).abs() < 0.02, "size_ratio={size_ratio:.3}");
+        assert!((time_ratio - 0.5).abs() < 0.02, "time_ratio={time_ratio:.3}");
     }
 }

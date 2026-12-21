@@ -186,7 +186,7 @@ pub fn fit(width: u32, height: u32, short: u32) -> (u32, u32) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Choices {
     /// Short side of the output.
     pub resolution: u32,
@@ -200,6 +200,10 @@ pub struct Choices {
     /// AI method, SPAN engine only: the Sharp style (Real-ESRGAN x4plus) instead of Natural
     /// (SPAN). Much slower; for soft, low-resolution video.
     pub sharp: bool,
+    /// Optional trim start time (seconds from the beginning of the video).
+    pub trim_start: Option<f64>,
+    /// Optional trim end time (seconds from the beginning of the video).
+    pub trim_end: Option<f64>,
 }
 
 /// Choices someone made before, carried over to the next file where they fit it: the window
@@ -281,6 +285,9 @@ pub struct Offer {
     /// `Err(reason)` when the Sharp style's model file isn't on this PC (see
     /// [`Offer::with_sharp_model`]).
     pub sharp_model: Result<(), String>,
+    /// Whether the optional native 2× SPAN model for the active provider was found (see
+    /// [`Offer::with_span2x_model`]).
+    pub span2x_model: bool,
     pub recommended: Choices,
     /// Things worth telling the user about this file, in plain words.
     pub notes: Vec<String>,
@@ -379,6 +386,7 @@ impl Offer {
             split_encode: gpu.split_encode.clone(),
             sharp_ok,
             sharp_model: Ok(()),
+            span2x_model: false,
             recommended: Choices {
                 resolution,
                 method,
@@ -388,6 +396,8 @@ impl Offer {
                 deinterlace: media.video.interlaced,
                 smaller: false,
                 sharp: sharp_ok && media.short_side() <= SHARP_RECOMMENDED_MAX,
+                trim_start: None,
+                trim_end: None,
             },
             notes,
         })
@@ -400,6 +410,13 @@ impl Offer {
             self.sharp_model = Err(crate::onnx::x4plus_missing());
             self.recommended.sharp = false;
         }
+        self
+    }
+
+    /// Says whether the optional 2× SPAN model file for the active provider was found
+    /// ([`crate::tools::Tools::span2x`]): when present, upscales of at most 2× use it.
+    pub fn with_span2x_model(mut self, found: bool) -> Self {
+        self.span2x_model = found;
         self
     }
 
@@ -480,6 +497,25 @@ impl Offer {
         {
             bail!("{why}");
         }
+        if let Some(start) = choices.trim_start
+            && (!start.is_finite() || start < 0.0)
+        {
+            bail!("trim start must be 0 or later");
+        }
+        if let Some(end) = choices.trim_end {
+            if !end.is_finite() || end < 0.0 {
+                bail!("trim end must be 0 or later");
+            }
+            let start = choices.trim_start.unwrap_or(0.0);
+            if end <= start {
+                bail!("trim end must be after trim start");
+            }
+        }
+        let use_span2x = choices.method == Method::Ai
+            && !choices.sharp
+            && matches!(self.ai_engine, Some(AiEngine::Span(_)))
+            && self.span2x_model
+            && choices.resolution <= self.media.short_side().saturating_mul(2);
         Ok(Plan {
             input: self.media.path.clone(),
             output,
@@ -490,11 +526,13 @@ impl Offer {
             engine: self.engine,
             gpu_decode: self.gpu_decode,
             esrgan_factor: match self.ai_engine {
+                Some(AiEngine::Span(_)) if use_span2x => 2,
                 Some(AiEngine::Span(_)) => 4,
                 _ => esrgan_factor(realesrgan_model, self.media.short_side(), res.short),
             },
             ai_engine: self.ai_engine,
             split_encode: self.engine == Engine::Nvidia && self.split_encode.contains(&choices.codec),
+            span2x_model: self.span2x_model,
         })
     }
 }
@@ -587,6 +625,8 @@ pub struct Plan {
     pub ai_engine: Option<AiEngine>,
     /// NVENC splits each frame across the card's two encoders (`-split_encode_mode 2`).
     pub split_encode: bool,
+    /// Optional 2× SPAN model is available for the active provider.
+    pub span2x_model: bool,
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -597,6 +637,16 @@ impl Plan {
     /// The Sharp AI style is on and applies (see [`Choices::sharp`]).
     pub fn sharp(&self) -> bool {
         self.choices.method == Method::Ai && self.choices.sharp && matches!(self.ai_engine, Some(AiEngine::Span(_)))
+    }
+
+    /// Whether this plan runs the faster native 2× SPAN model instead of 4× SPAN: true for
+    /// Natural AI on SPAN when the 2× model is available and the output is at most 2× the source.
+    pub fn use_span2x(&self) -> bool {
+        self.choices.method == Method::Ai
+            && matches!(self.ai_engine, Some(AiEngine::Span(_)))
+            && !self.sharp()
+            && self.span2x_model
+            && self.choices.resolution <= self.media.short_side().saturating_mul(2)
     }
 
     /// What the ONNX model gives per frame: the output size for SPAN (resized inside the
@@ -807,6 +857,17 @@ impl Plan {
         s(&["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats"])
     }
 
+    /// Duration of the output in seconds, accounting for optional trim in/out points.
+    pub fn trimmed_duration(&self) -> Option<f64> {
+        let start = self.choices.trim_start.unwrap_or(0.0).max(0.0);
+        match (self.media.duration.filter(|d| *d > 0.0), self.choices.trim_end) {
+            (Some(total), Some(end)) => Some((end.min(total) - start).max(0.0)),
+            (Some(total), None) => Some((total - start).max(0.0)),
+            (None, Some(end)) => Some((end - start).max(0.0)),
+            (None, None) => None,
+        }
+    }
+
     /// The single FFmpeg run of the fast method, writing to `output`.
     pub fn fast_args(&self, output: &Path) -> Vec<String> {
         let mut a = Self::common();
@@ -816,6 +877,14 @@ impl Plan {
             } else {
                 a.extend(s(&["-init_hw_device", "cuda=gpu", "-filter_hw_device", "gpu"]));
             }
+        }
+        if let Some(start) = self.choices.trim_start.filter(|&s| s > 0.0) {
+            a.push("-ss".into());
+            a.push(format!("{start:.3}"));
+        }
+        if let Some(end) = self.choices.trim_end {
+            a.push("-to".into());
+            a.push(format!("{end:.3}"));
         }
         a.push("-i".into());
         a.push(self.input.display().to_string());
@@ -862,8 +931,14 @@ impl Plan {
         }
     }
 
-    /// Frames in the output, when the source says how many it has.
+    /// Frames in the output, when the source says how many it has (or from the trimmed length).
     pub fn out_frames(&self) -> Option<u64> {
+        if self.choices.trim_start.is_some() || self.choices.trim_end.is_some() {
+            let seconds = self.trimmed_duration()?;
+            let src_fps = if self.media.video.fps > 0.0 { self.media.video.fps } else { 30.0 };
+            let fps = if self.choices.deinterlace { src_fps * 2.0 } else { src_fps };
+            return Some((seconds * fps).round().max(1.0) as u64);
+        }
         self.media.video.frames.map(|f| if self.choices.deinterlace { f * 2 } else { f })
     }
 
@@ -885,7 +960,7 @@ impl Plan {
 
     /// Frame slots in the video at the AI method's constant rate, by its length.
     pub fn ai_frame_slots(&self) -> u64 {
-        let seconds = self.media.duration.or_else(|| self.out_frames().map(|f| f as f64 / self.ai_rate())).unwrap_or(0.0);
+        let seconds = self.trimmed_duration().or_else(|| self.out_frames().map(|f| f as f64 / self.ai_rate())).unwrap_or(0.0);
         (seconds * self.ai_rate()).ceil() as u64 + 1
     }
 
@@ -921,11 +996,13 @@ impl Plan {
     /// (not including) the output.
     fn frame_grid_args(&self, first: u64, count: u64) -> Vec<String> {
         let rate = self.ai_rate();
-        // Slot 0 is where the file starts, so a video stream that starts after the audio
+        let trim_start = self.choices.trim_start.unwrap_or(0.0).max(0.0);
+        let base_time = self.media.start_time + trim_start;
+        // Slot 0 is where the file (or trim) starts, so a video stream that starts after the audio
         // gets its first frame repeated to fill the gap, and stays in step.
-        let origin = (self.media.start_time * rate).round();
+        let origin = (base_time * rate).round();
         let mut a = Self::common();
-        if first > 0 {
+        if first > 0 || trim_start > 0.0 {
             // Seek to a second before the chunk; the decoder starts at the keyframe before that.
             a.extend(["-ss".to_string(), format!("{:.6}", ((origin + first as f64) / rate - 1.0).max(0.0))]);
         }
@@ -933,9 +1010,13 @@ impl Plan {
         a.push(self.input.display().to_string());
         a.extend(s(&["-map", "0:v:0", "-vf"]));
         let deint = if self.choices.deinterlace { "bwdif=mode=send_field," } else { "" };
-        let (from, to) = ((origin + first as f64 - 0.5) / rate, (origin + (first + count) as f64 - 0.5) / rate);
+        let from = (origin + first as f64 - 0.5) / rate;
+        let mut to = (origin + (first + count) as f64 - 0.5) / rate;
+        if let Some(end) = self.choices.trim_end {
+            to = to.min(self.media.start_time + end);
+        }
         // Only the first chunk pads from the start of the file; later ones start mid-stream.
-        let start = if first == 0 { format!(":start_time={:.6}", self.media.start_time) } else { String::new() };
+        let start = if first == 0 { format!(":start_time={base_time:.6}") } else { String::new() };
         a.push(format!(
             "{deint}fps={}{start},select='gte(t,{from:.6})*lt(t,{to:.6})',scale=in_color_matrix={}:out_range=full,format=rgb24",
             self.out_frame_rate(),
@@ -1022,6 +1103,14 @@ impl Plan {
         let mut a = Self::common();
         a.extend(s(&["-f", "concat", "-safe", "0", "-i"]));
         a.push(list.display().to_string());
+        if let Some(start) = self.choices.trim_start.filter(|&s| s > 0.0) {
+            a.push("-ss".into());
+            a.push(format!("{start:.3}"));
+        }
+        if let Some(end) = self.choices.trim_end {
+            a.push("-to".into());
+            a.push(format!("{end:.3}"));
+        }
         a.push("-i".into());
         a.push(self.input.display().to_string());
         a.extend(self.stream_args(1));
@@ -1412,5 +1501,77 @@ pub(crate) mod tests {
     #[test]
     fn outputs_sit_next_to_the_source() {
         assert_eq!(default_output(Path::new("v/clip.mp4"), 3840, 2160, Container::Mkv), Path::new("v").join("clip (upscaled 3840x2160).mkv"));
+    }
+
+    #[test]
+    fn span2x_is_used_for_natural_span_up_to_2x_when_available() {
+        let span = Some(AiEngine::Span(Provider::TensorRtRtx));
+        // 1080p -> 4K (2.0x) and 1440p (1.33x): uses span2x when model is present.
+        let o = Offer::new(&media(1920, 1080), &rtx(), span).unwrap().with_span2x_model(true);
+        let mut c = Choices { method: Method::Ai, resolution: 2160, sharp: false, ..o.recommended };
+        let plan_4k = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap();
+        assert!(plan_4k.use_span2x());
+        assert_eq!(plan_4k.esrgan_factor, 2);
+        c.resolution = 1440;
+        assert!(o.plan(&c, PathBuf::from("o.mkv"), "").unwrap().use_span2x());
+        // Fast method never uses span2x.
+        let fast = Choices { method: Method::Fast, ..c };
+        assert!(!o.plan(&fast, PathBuf::from("o.mkv"), "").unwrap().use_span2x());
+        // Without the model file, span2x stays off.
+        let no_model = Offer::new(&media(1920, 1080), &rtx(), span).unwrap().with_span2x_model(false);
+        assert!(!no_model.plan(&c, PathBuf::from("o.mkv"), "").unwrap().use_span2x());
+        // 720p -> 1440p (2.0x) uses span2x, but 720p -> 4K (3.0x) falls back to 4x SPAN.
+        let o720 = Offer::new(&media(1280, 720), &rtx(), span).unwrap().with_span2x_model(true);
+        let p1440 = o720.plan(&Choices { method: Method::Ai, resolution: 1440, sharp: false, ..o720.recommended }, PathBuf::from("o.mkv"), "").unwrap();
+        let p4k = o720.plan(&Choices { method: Method::Ai, resolution: 2160, sharp: false, ..o720.recommended }, PathBuf::from("o.mkv"), "").unwrap();
+        assert!(p1440.use_span2x());
+        assert!(!p4k.use_span2x());
+        // Sharp never uses span2x.
+        let p_sharp = o720.plan(&Choices { method: Method::Ai, resolution: 1440, sharp: true, ..o720.recommended }, PathBuf::from("o.mkv"), "").unwrap();
+        assert!(!p_sharp.use_span2x());
+        // Real-ESRGAN engine never uses span2x.
+        let o_esrgan = Offer::new(&media(1280, 720), &rtx(), Some(AiEngine::RealEsrgan)).unwrap().with_span2x_model(true);
+        let p_esrgan = o_esrgan.plan(&Choices { method: Method::Ai, resolution: 1440, sharp: false, ..o_esrgan.recommended }, PathBuf::from("o.mkv"), "realesr-animevideov3").unwrap();
+        assert!(!p_esrgan.use_span2x());
+    }
+
+    #[test]
+    fn trim_validates_bounds_and_applies_ffmpeg_flags() {
+        let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
+        // Default: no trim flags and full duration.
+        let base = o.plan(&o.recommended, PathBuf::from("o.mkv"), "").unwrap();
+        assert_eq!(base.trimmed_duration(), Some(10.0));
+        let base_args = base.fast_args(Path::new("o.mkv")).join(" ");
+        assert!(!base_args.contains("-ss") && !base_args.contains("-to"), "{base_args}");
+
+        // Valid start + end.
+        let c = Choices { trim_start: Some(2.0), trim_end: Some(7.5), ..o.recommended };
+        let plan = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap();
+        assert_eq!(plan.trimmed_duration(), Some(5.5));
+        let args = plan.fast_args(Path::new("o.mkv")).join(" ");
+        assert!(args.contains("-ss 2.000 -to 7.500 -i in/clip.mkv"), "{args}");
+
+        // End clamped to source duration.
+        let clamped = o.plan(&Choices { trim_start: Some(3.0), trim_end: Some(25.0), ..o.recommended }, PathBuf::from("o.mkv"), "").unwrap();
+        assert_eq!(clamped.trimmed_duration(), Some(7.0));
+
+        // Start only.
+        let start_only = o.plan(&Choices { trim_start: Some(4.0), trim_end: None, ..o.recommended }, PathBuf::from("o.mkv"), "").unwrap();
+        assert_eq!(start_only.trimmed_duration(), Some(6.0));
+        let so_args = start_only.fast_args(Path::new("o.mkv")).join(" ");
+        assert!(so_args.contains("-ss 4.000 -i") && !so_args.contains("-to"), "{so_args}");
+
+        // End only.
+        let end_only = o.plan(&Choices { trim_start: None, trim_end: Some(4.0), ..o.recommended }, PathBuf::from("o.mkv"), "").unwrap();
+        assert_eq!(end_only.trimmed_duration(), Some(4.0));
+        let eo_args = end_only.fast_args(Path::new("o.mkv")).join(" ");
+        assert!(!eo_args.contains("-ss") && eo_args.contains("-to 4.000 -i"), "{eo_args}");
+
+        // Invalid ranges rejected.
+        assert!(o.plan(&Choices { trim_start: Some(-1.0), ..o.recommended }, PathBuf::from("o.mkv"), "").is_err());
+        assert!(o.plan(&Choices { trim_end: Some(-0.5), ..o.recommended }, PathBuf::from("o.mkv"), "").is_err());
+        assert!(o.plan(&Choices { trim_end: Some(0.0), ..o.recommended }, PathBuf::from("o.mkv"), "").is_err());
+        assert!(o.plan(&Choices { trim_start: Some(5.0), trim_end: Some(5.0), ..o.recommended }, PathBuf::from("o.mkv"), "").is_err());
+        assert!(o.plan(&Choices { trim_start: Some(6.0), trim_end: Some(3.0), ..o.recommended }, PathBuf::from("o.mkv"), "").is_err());
     }
 }

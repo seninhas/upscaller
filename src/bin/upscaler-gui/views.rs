@@ -1044,6 +1044,77 @@ fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable:
                         .on_hover_text("About 15–20% smaller at the same quality, but about 3× slower to encode. Uses NVENC's ultra-high-quality AV1 mode on RTX 50 series cards.")
                         .changed();
                 }
+                theme::section(ui, "Trim");
+                let start_id = egui::Id::unique(("trim-start", item.id));
+                let end_id = egui::Id::unique(("trim-end", item.id));
+                let mut start_text: String = ui.ctx().data(|d| {
+                    d.get_temp(start_id).unwrap_or_else(|| item.choices.trim_start.map(units::duration).unwrap_or_default())
+                });
+                let mut end_text: String = ui.ctx().data(|d| {
+                    d.get_temp(end_id).unwrap_or_else(|| item.choices.trim_end.map(units::duration).unwrap_or_default())
+                });
+                let mut trim_edited = false;
+                ui.horizontal(|ui| {
+                    ui.label(theme::weak("Start"));
+                    let r1 = ui
+                        .add(egui::TextEdit::singleline(&mut start_text).hint_text("0:00").desired_width(78.0))
+                        .on_hover_text("Optional in-point (SS, MM:SS, or HH:MM:SS)");
+                    ui.add_space(6.0);
+                    ui.label(theme::weak("End"));
+                    let end_hint = offer.media.duration.map(units::duration).unwrap_or_else(|| "end".into());
+                    let r2 = ui
+                        .add(egui::TextEdit::singleline(&mut end_text).hint_text(end_hint).desired_width(78.0))
+                        .on_hover_text("Optional out-point (SS, MM:SS, or HH:MM:SS)");
+                    if r1.changed() || r2.changed() {
+                        trim_edited = true;
+                    }
+                    if (!start_text.is_empty() || !end_text.is_empty()) && ui.small_button("Clear").clicked() {
+                        start_text.clear();
+                        end_text.clear();
+                        trim_edited = true;
+                    }
+                });
+                let parsed_start = if start_text.trim().is_empty() { Ok(None) } else { units::parse_timestamp(&start_text).map(Some) };
+                let parsed_end = if end_text.trim().is_empty() { Ok(None) } else { units::parse_timestamp(&end_text).map(Some) };
+                if trim_edited {
+                    if let Ok(s) = parsed_start
+                        && item.choices.trim_start != s
+                    {
+                        item.choices.trim_start = s;
+                        changed = true;
+                    }
+                    if let Ok(e) = parsed_end
+                        && item.choices.trim_end != e
+                    {
+                        item.choices.trim_end = e;
+                        changed = true;
+                    }
+                }
+                let start_err = parsed_start.as_ref().err().map(|e| format!("Start: {e}"));
+                let end_err = parsed_end.as_ref().err().map(|e| format!("End: {e}"));
+                let range_err = match (item.choices.trim_start, item.choices.trim_end) {
+                    (Some(s), Some(e)) if e <= s => Some("End must be after start.".to_string()),
+                    (None, Some(e)) if e <= 0.0 => Some("End must be after 0:00.".to_string()),
+                    _ => None,
+                };
+                if let Some(err) = start_err.or(end_err).or(range_err) {
+                    ui.label(RichText::new(err).color(BAD).size(12.0));
+                } else if item.choices.trim_start.is_some() || item.choices.trim_end.is_some() {
+                    let s = item.choices.trim_start.unwrap_or(0.0);
+                    let e = match (offer.media.duration, item.choices.trim_end) {
+                        (Some(total), Some(end)) => Some(end.min(total)),
+                        (Some(total), None) => Some(total),
+                        (None, Some(end)) => Some(end),
+                        (None, None) => None,
+                    };
+                    if let Some(e) = e {
+                        ui.label(theme::weak(format!("Trimmed length: {}", units::duration((e - s).max(0.0)))));
+                    }
+                }
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(start_id, start_text);
+                    d.insert_temp(end_id, end_text);
+                });
                 theme::section(ui, "Save as");
                 ui.horizontal(|ui| {
                     ui.add(egui::Label::new(RichText::new(item.output.display().to_string()).size(12.5)).truncate());
@@ -1319,13 +1390,22 @@ fn picture_preview(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>
     let Some(p) = &item.pic else { return };
     let ai = p.choices.method == Method::Ai;
     let styles = p.offer.styles;
+    let (sw, sh) = (p.offer.media.video.width, p.offer.media.video.height);
+    let large = upscaler::preview::is_large_picture(sw, sh);
+    let quick_crop = item.preview.quick_crop;
     let (w, h) = item.out_size().unwrap_or((1, 1));
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(theme::strong("Preview", 16.0));
             if item.preview.pending.is_some() {
                 ui.spinner();
-                ui.label(theme::weak(if ai { "Running the AI on the picture…" } else { "Scaling the picture…" }));
+                let what = match (quick_crop, ai) {
+                    (true, true) => "Running the AI on a 1:1 center crop…",
+                    (true, false) => "Scaling a 1:1 center crop…",
+                    (false, true) => "Running the AI on the picture…",
+                    (false, false) => "Scaling the picture…",
+                };
+                ui.label(theme::weak(what));
             }
         });
         ui.add_space(4.0);
@@ -1338,7 +1418,11 @@ fn picture_preview(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>
                     (Method::Ai, true) => "AI Sharp",
                     (Method::Ai, false) => "AI",
                 };
-                let after_label = format!("After · {method} · {} px wide", key.resolution);
+                let after_label = if key.quick_crop {
+                    format!("After · {method} · 1:1 crop")
+                } else {
+                    format!("After · {method} · {} px wide", key.resolution)
+                };
                 let pair = compare::Pair { before: before.id(), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("Before", &after_label) };
                 compare::show(ui, &mut item.preview.view, &pair, 520.0);
                 if *key != wanted && item.preview.pending.is_none() {
@@ -1346,7 +1430,8 @@ fn picture_preview(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>
                 }
             }
             None => {
-                let height = (ui.available_width() * h as f32 / w.max(1) as f32).min(400.0);
+                let (pw, ph) = if quick_crop { (sw.min(768), sh.min(768)) } else { (w, h) };
+                let height = (ui.available_width() * ph as f32 / pw.max(1) as f32).min(400.0);
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 10, Color32::BLACK);
                 let text = if item.preview.error.is_some() { "No preview" } else { "Making a preview…" };
@@ -1370,8 +1455,24 @@ fn picture_preview(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>
         if gpu_paused && item.preview.shown.as_ref().is_none_or(|(k, _, _)| *k != wanted) {
             ui.label(RichText::new("AI preview paused while the graphics card is busy with another job.").color(WEAK).size(11.5));
         }
+        if large {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let label = if quick_crop { "Full picture preview" } else { "Quick 1:1 crop" };
+                let tip = if quick_crop {
+                    "Render the entire picture for preview (slower, but Start saves it without redoing the work)."
+                } else {
+                    "Preview a single 768 × 768 center crop at 1:1 in under a second."
+                };
+                if ui.add(egui::Button::new(label).corner_radius(8)).on_hover_text(tip).clicked() {
+                    actions.push(Action::ToggleQuickCrop(item.id));
+                }
+            });
+        }
         let max = upscaler::preview::PICTURE_PREVIEW_MAX;
-        let note = if w.max(h) > max {
+        let note = if quick_crop {
+            "1:1 center-crop preview (1 tile) for speed; Start upscales the full picture.".to_string()
+        } else if w.max(h) > max {
             format!("This is the finished picture, shown at up to {max} pixels across; Start saves it without redoing the work.")
         } else {
             "This is the finished picture; Start saves it without redoing the work.".to_string()
@@ -1471,6 +1572,32 @@ fn edit_card(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai<'_>, actions
             if comfy.is_ok() {
                 lora_picker(ui, id, &mut e.choices.lora, loras, actions);
             }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::weak("Mask"));
+                if ui
+                    .button("Mask image…")
+                    .on_hover_text("Optional grayscale mask (white = edited region, black = keep original pixels 100% unchanged)")
+                    .clicked()
+                {
+                    let mut dialog = rfd::FileDialog::new()
+                        .set_title("Choose a mask image (white = edit, black = keep original)")
+                        .add_filter("Pictures", upscaler::media::IMAGE_EXTENSIONS)
+                        .add_filter("All files", &["*"]);
+                    if let Some(dir) = item.path.parent() {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(path) = dialog.pick_file() {
+                        e.choices.mask = Some(path);
+                    }
+                }
+                if let Some(mask) = &e.choices.mask {
+                    let name = mask.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| mask.display().to_string());
+                    ui.label(RichText::new(name).color(TEXT).size(12.5)).on_hover_text(mask.display().to_string());
+                    if ui.small_button("Clear").on_hover_text("Remove the mask and edit the whole picture").clicked() {
+                        e.choices.mask = None;
+                    }
+                }
+            });
         });
         ui.horizontal(|ui| {
             if let Some((_, progress)) = &e.running {
@@ -1504,7 +1631,8 @@ fn edit_card(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai<'_>, actions
             let pair = compare::Pair { before: r.before.id(), after: r.after.id(), aspect, after_px: r.after.size()[0] as u32, labels: ("Original", &label) };
             compare::show(ui, &mut e.view, &pair, 480.0);
             let lora = r.choices.lora.as_ref().map(|l| format!(" · LoRA {} at {:.2}", std::path::Path::new(&l.name).file_stem().unwrap_or_default().to_string_lossy(), l.strength)).unwrap_or_default();
-            ui.label(RichText::new(format!("\u{201c}{}\u{201d} · {}{lora}", r.choices.prompt.trim(), r.choices.quality.label())).color(WEAK).size(12.0));
+            let mask = r.choices.mask.as_ref().map(|m| format!(" · mask {}", m.file_name().unwrap_or_default().to_string_lossy())).unwrap_or_default();
+            ui.label(RichText::new(format!("\u{201c}{}\u{201d} · {}{lora}{mask}", r.choices.prompt.trim(), r.choices.quality.label())).color(WEAK).size(12.0));
             if let Some(w) = &r.warning {
                 ui.label(RichText::new(w).color(WARN).size(12.5));
             }

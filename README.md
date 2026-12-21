@@ -260,18 +260,31 @@ upscaler run   movie.mkv            # upscale with the recommended settings
 upscaler run   movie.mkv --resolution 2160 --codec hevc --quality maximum --container mp4
 upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
 upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft video (--natural for SPAN)
+upscaler run   movie.mkv --start 0:15 --end 1:30  # upscale only a trimmed clip
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
+upscaler run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
 upscaler run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale or --long, --format
 upscaler run   https://example.com/photo.png   # a direct link to a picture works too
 upscaler edit  photo.jpg "make the sky stormy"   # AI edit in your ComfyUI: "photo (edited).png"
-upscaler edit  photo.jpg "remove the tent" --quality best --size 1536 --seed 7
+upscaler edit  photo.jpg "remove the tent" --quality best --size 1536 --seed 7 --mask mask.png
 upscaler edit  photo.jpg "..." --lora my-style --lora-strength 0.8   # a LoRA from ComfyUI's loras folder
 upscaler loras                      # the LoRAs there, and whether each fits Qwen-Image-2.1
 upscaler download <link>            # only download, into the download folder
 upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
+upscaler serve                      # run the Wi-Fi LAN companion server + print QR pairing code
+upscaler serve --install-startup    # start the windowless background daemon (upscaler-daemon.exe) on login
 # sign_in_browser = "firefox" (or a cookies.txt path) in upscaler.toml: download signed in
 upscaler watch --input D:\in --output D:\out   # upscale videos and pictures that land in a folder
 ```
+
+### Companion Android app (Wi-Fi LAN proxy)
+
+The `android/` folder contains a native Kotlin + Jetpack Compose companion app (**Upscaler Companion**) that pairs with your Windows PC over home Wi-Fi via QR code (`Phone` button in the top bar or `upscaler serve`):
+
+- **Share Sheet proxy:** Share links (YouTube, X, Vimeo, direct video/image URLs) or local phone photos/videos straight to **Send to Upscaler PC** in *Queue*, *Auto-upscale*, or *Download only* mode.
+- **Dual offline queue:** When you are away from home Wi-Fi or the PC is asleep, shared URLs and staged copies of local images/videos queue safely on-device in Room and flush automatically over Wi-Fi via `WorkManager` as soon as the PC (or its low-energy background `upscaler-daemon.exe`) is reachable.
+- **Live progress & Gallery round-trip:** Streams live progress over Server-Sent Events (SSE) and saves finished upscaled files straight into Android Gallery (`Pictures/Upscaler` or `Movies/Upscaler`).
+- **Build:** `cd android && .\gradlew.bat testDebugUnitTest lintDebug assembleDebug` (also built automatically by `.github/workflows/android.yml`).
 
 Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 `upscaler.toml` next to the app (see `upscaler.example.toml`). The window app works without one.
@@ -281,11 +294,17 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | File | Role |
 |---|---|
 | `src/bin/upscaler-gui/main.rs` | the window app (egui): the queue, background work, messages |
+| `src/bin/upscaler-gui/companion.rs` | Phone Companion bridge and QR pairing state for the window app |
+| `src/bin/upscaler-daemon.rs` | low-energy, windowless Windows background companion daemon |
 | `src/bin/upscaler-gui/views.rs` | the window's screens and panels |
 | `src/bin/upscaler-gui/compare.rs` | the before/after viewer (divider, zoom, pan) |
 | `src/bin/upscaler-gui/theme.rs` | colours, fonts and the shared widgets |
-| `src/bin/upscaler-gui/prefs.rs` | remembered choices |
-| `src/main.rs` | the command line |
+| `src/bin/upscaler-gui/prefs.rs` | remembered choices and unfinished queue persistence |
+| `src/main.rs` | the command line (`check`, `info`, `run`, `edit`, `serve`, `watch`, …) |
+| `src/queue.rs` | shared headless ingestion, download and upscaling queue |
+| `src/server.rs` | Wi-Fi LAN HTTP/1.1 + SSE + Range companion server, QR pairing, mDNS |
+| `src/vram.rs` | GPU/VRAM handoff coordinator between ONNX/NVENC and ComfyUI |
+| `android/` | native Kotlin + Jetpack Compose Android Companion proxy app |
 | `src/media.rs` | reading a file with ffprobe |
 | `src/gpu.rs` | naming the card (`nvidia-smi`) and testing each NVENC encoder |
 | `src/options.rs` | what to offer and recommend for a video, and the exact FFmpeg arguments |

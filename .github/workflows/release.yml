@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      # The version pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --locked
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $stage = "release-stage"
+          New-Item -ItemType Directory -Force -Path "$stage/assets/onnx" | Out-Null
+          Copy-Item "target/release/upscaler-gui.exe" "$stage/"
+          Copy-Item "target/release/upscaler.exe" "$stage/"
+          Copy-Item "target/release/upscaler-daemon.exe" "$stage/"
+          if (Test-Path "target/release/DirectML.dll") {
+            Copy-Item "target/release/DirectML.dll" "$stage/"
+          }
+          if (Test-Path "target/release/onnxruntime.dll") {
+            Copy-Item "target/release/onnxruntime.dll" "$stage/"
+          }
+          Copy-Item "README.md" "$stage/"
+          Copy-Item "upscaler.example.toml" "$stage/"
+          Copy-Item "assets/onnx/README.md" "$stage/assets/onnx/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "upscaler-$tag-win64.zip" -Force
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: upscaler-${{ github.ref_name }}-win64.zip
+          generate_release_notes: true

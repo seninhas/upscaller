@@ -146,6 +146,8 @@ pub struct PreviewKey {
     pub sharp: bool,
     /// A picture's format: its preview is the finished file, so that Start can save it.
     pub format: Option<picture::Format>,
+    /// Picture only: fast single-tile 1:1 center-crop preview instead of full-picture preview.
+    pub quick_crop: bool,
     pub at_ms: u64,
 }
 
@@ -160,11 +162,16 @@ pub struct PictureItem {
 }
 
 impl PictureItem {
-    /// Forgets the preview's file and any AI edit, removing their files.
-    fn drop_made(&mut self) {
+    /// Forgets the preview's rendered file, removing it from scratch.
+    fn drop_preview_made(&mut self) {
         if let Some((_, f)) = self.made.take() {
             let _ = std::fs::remove_file(f);
         }
+    }
+
+    /// Forgets the preview's file and any AI edit, removing their files.
+    fn drop_made(&mut self) {
+        self.drop_preview_made();
         self.edit.drop_result();
     }
 }
@@ -220,6 +227,9 @@ pub struct Done {
 pub struct PreviewState {
     /// Where in the video, 0 to 1.
     pub at: f32,
+    /// Large pictures (> 4 MP): preview a single 768×768 center crop at 1:1 instead of
+    /// upscaling the whole picture up front.
+    pub quick_crop: bool,
     pub shown: Option<(PreviewKey, egui::TextureHandle, egui::TextureHandle)>,
     pub pending: Option<PreviewKey>,
     pub cancel: Option<Cancel>,
@@ -369,10 +379,19 @@ impl Item {
     pub fn preview_key(&self) -> PreviewKey {
         if let Some(p) = &self.pic {
             let (w, _) = self.out_size().unwrap_or_default();
-            return PreviewKey { method: p.choices.method, resolution: w, deinterlace: false, sharp: p.choices.sharp, format: Some(p.choices.format), at_ms: 0 };
+            let quick_crop = self.preview.quick_crop;
+            return PreviewKey {
+                method: p.choices.method,
+                resolution: w,
+                deinterlace: false,
+                sharp: p.choices.sharp,
+                format: if quick_crop { None } else { Some(p.choices.format) },
+                quick_crop,
+                at_ms: 0,
+            };
         }
         let at = self.offer.as_ref().map_or(0.0, |o| preview::moment(&o.media, f64::from(self.preview.at)));
-        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, format: None, at_ms: (at * 1000.0) as u64 }
+        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64 }
     }
 
     /// Why this item can't start as it is, if it can't.
@@ -381,12 +400,16 @@ impl Item {
             return Some("The output can't replace the original. Choose another name under More options.".into());
         }
         // The AI's scratch space is a video matter: pictures need none.
-        if self.offer.is_some()
-            && self.choices.method == Method::Ai
-            && let (Some(need), Some(free)) = (self.ai_scratch(config), self.free_scratch)
-            && !job::scratch_fits(need, free)
-        {
-            return Some("Not enough free disk space for the AI method's frames.".into());
+        if let Some(offer) = &self.offer {
+            if let Err(e) = offer.plan(&self.choices, self.output.clone(), &config.realesrgan_model) {
+                return Some(format!("{e:#}"));
+            }
+            if self.choices.method == Method::Ai
+                && let (Some(need), Some(free)) = (self.ai_scratch(config), self.free_scratch)
+                && !job::scratch_fits(need, free)
+            {
+                return Some("Not enough free disk space for the AI method's frames.".into());
+            }
         }
         None
     }
@@ -413,6 +436,8 @@ pub enum Action {
     ApplyToAll(u64),
     Retry(u64),
     Preview(u64),
+    /// Switches a picture between the fast 1:1 center-crop preview and full-picture preview.
+    ToggleQuickCrop(u64),
     RetrySetup,
     /// A finished video back to Ready, with its options open, to be done again.
     Redo(u64),
@@ -615,6 +640,8 @@ impl App {
                     deinterlace: false,
                     smaller: false,
                     sharp: false,
+                    trim_start: None,
+                    trim_end: None,
                 },
                 pic: None,
                 output: PathBuf::new(),
@@ -654,7 +681,9 @@ impl App {
                         if m.is_image() {
                             picture::Offer::new(&m, tools.ai).map(|o| Analysis::Picture(Box::new(o.with_sharp_model(tools.x4plus.is_some()))))
                         } else {
-                            Offer::new(&m, &gpu, tools.ai).map(|o| Analysis::Video(Box::new(o.with_sharp_model(tools.x4plus.is_some()))))
+                            Offer::new(&m, &gpu, tools.ai).map(|o| {
+                                Analysis::Video(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_span2x_model(tools.span2x.is_some())))
+                            })
                         }
                     })
                     .map(|analysis| {
@@ -693,6 +722,8 @@ impl App {
                 deinterlace: false,
                 smaller: false,
                 sharp: false,
+                trim_start: None,
+                trim_end: None,
             },
             pic: None,
             output: PathBuf::new(),
@@ -841,6 +872,8 @@ impl App {
                                     item.offer = Some(offer);
                                 }
                                 Analysis::Picture(offer) => {
+                                    let v = &offer.media.video;
+                                    item.preview.quick_crop = preview::is_large_picture(v.width, v.height);
                                     item.pic = Some(PictureItem { choices: offer.choices_for(&preferred_picture), offer, made: None, edit: edit_state });
                                 }
                             }
@@ -946,7 +979,7 @@ impl App {
                             item.preview.shown = Some((key, b, a));
                             item.preview.error = None;
                             if let (Some(p), Some(made)) = (&mut item.pic, done.made) {
-                                p.drop_made();
+                                p.drop_preview_made();
                                 p.made = Some(made);
                             }
                         }
@@ -1074,12 +1107,13 @@ impl App {
             }
         };
         let id = item.id;
+        let use_made = !item.preview.quick_crop;
         let made = item.pic.as_mut().and_then(|p| {
-            let fits = p.made.as_ref().is_some_and(|(c, f)| *c == p.choices && f.is_file());
+            let fits = use_made && p.made.as_ref().is_some_and(|(c, f)| *c == p.choices && f.is_file());
             if fits {
                 p.made.take().map(|(_, f)| f)
             } else {
-                p.drop_made();
+                p.drop_preview_made();
                 None
             }
         });
@@ -1145,6 +1179,16 @@ impl App {
         item.preview.cancel = Some(cancel.clone());
         item.preview.debounce_until = None;
         item.preview.error = None;
+        if key.quick_crop {
+            let scratch = job::scratch_dir(&config.work_dir);
+            self.spawn("upscaler-preview", move |tx| {
+                let result = preview::picture_crop_pair(&tools, &plan, &scratch, &cancel)
+                    .map(|(before, after)| PreviewDone { before, after, made: None });
+                let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+                let _ = tx.send(Msg::Preview(id, key, result));
+            });
+            return;
+        }
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         plan.output = job::scratch_dir(&config.work_dir).join(format!("upscaler-preview-{}-{id}-{stamp}.{}", std::process::id(), choices.format.ext()));
         self.spawn("upscaler-preview", move |tx| {
@@ -1378,6 +1422,8 @@ impl App {
                         let mut c = offer.choices_for(&preferred);
                         c.method = if offer.ai.is_ok() { method } else { Method::Fast };
                         c.deinterlace = i.choices.deinterlace;
+                        c.trim_start = i.choices.trim_start;
+                        c.trim_end = i.choices.trim_end;
                         i.choices = c;
                         i.refresh(&config);
                     }
@@ -1389,6 +1435,20 @@ impl App {
                 }
             }
             Action::Preview(id) => self.request_preview(id),
+            Action::ToggleQuickCrop(id) => {
+                if let Some(item) = self.item_mut(id) {
+                    item.preview.quick_crop = !item.preview.quick_crop;
+                    item.preview.cancel_pending();
+                    item.preview.debounce_until = None;
+                    item.preview.error = None;
+                    item.preview.view = compare::View::default();
+                    if item.preview.quick_crop
+                        && let Some(p) = &mut item.pic
+                    {
+                        p.drop_preview_made();
+                    }
+                }
+            }
             Action::Redo(id) => {
                 if let Some(i) = self.item_mut(id)
                     && let Status::Done(d) = &i.status

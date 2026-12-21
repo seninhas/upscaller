@@ -82,11 +82,13 @@ pub struct Choices {
     pub seed: u64,
     /// A LoRA from ComfyUI's `loras` folder, applied to the model.
     pub lora: Option<Lora>,
+    /// Optional grayscale mask image (white = edited area, black = keep original pixels).
+    pub mask: Option<PathBuf>,
 }
 
 impl Default for Choices {
     fn default() -> Self {
-        Self { prompt: String::new(), quality: Quality::Fast, side: 1024, seed: 42, lora: None }
+        Self { prompt: String::new(), quality: Quality::Fast, side: 1024, seed: 42, lora: None, mask: None }
     }
 }
 
@@ -643,6 +645,41 @@ pub fn server_running() -> bool {
     SERVER.try_lock().is_ok_and(|s| s.is_some())
 }
 
+/// FFmpeg arguments that composite `edited` over `original` through grayscale `mask`
+/// (white = edited region, black = original pixels), with a slight soft feather
+/// (`gblur=sigma=2`), so unmasked pixels remain 100% original.
+pub fn mask_composite_args(original: &Path, edited: &Path, mask: &Path, out: &Path) -> Vec<String> {
+    let filter = "[1:v][0:v]scale2ref=flags=lanczos[ed][orig1];\
+                  [2:v][orig1]scale2ref=flags=bilinear[ms][orig];\
+                  [ed]format=rgba[ed_rgba];\
+                  [ms]format=gray,gblur=sigma=2[mask];\
+                  [ed_rgba][mask]alphamerge[fg];\
+                  [orig]format=rgba[bg];\
+                  [bg][fg]overlay=0:0:format=rgb[out]";
+    vec![
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+        "-i".into(),
+        original.display().to_string(),
+        "-i".into(),
+        edited.display().to_string(),
+        "-i".into(),
+        mask.display().to_string(),
+        "-filter_complex".into(),
+        filter.into(),
+        "-map".into(),
+        "[out]".into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-update".into(),
+        "1".into(),
+        out.display().to_string(),
+    ]
+}
+
 /// Edits `picture` with the kept server: the whole job, for the window and the command line.
 /// Returns ComfyUI's PNG in its output folder; the caller moves it where it belongs.
 pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
@@ -657,7 +694,29 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices
     {
         bail!("The LoRA {} isn't in {}.", lora.name, comfy.models.join("loras").display());
     }
-    let Edited { path: made, warning } = with_server(comfy, scratch, cancel, report, |server, report| server.edit(tools, picture, choices, cancel, report))?;
+    if let Some(mask) = &choices.mask
+        && !mask.is_file()
+    {
+        bail!("The mask image {} isn't there.", mask.display());
+    }
+    let Edited { path: mut made, warning } = with_server(comfy, scratch, cancel, report, |server, report| server.edit(tools, picture, choices, cancel, report))?;
+    if let Some(mask) = &choices.mask {
+        report(Progress { stage: "Compositing mask".into(), fraction: Some(1.0), ..Progress::default() });
+        let composited = made.with_extension("masked.png");
+        let out = tools
+            .ffmpeg()
+            .args(mask_composite_args(picture, &made, mask, &composited))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .context("starting FFmpeg")?;
+        let _ = std::fs::remove_file(&made);
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&composited);
+            bail!("FFmpeg could not composite the mask: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        made = composited;
+    }
     if alpha {
         return Ok(Edited { path: made, warning });
     }
@@ -702,7 +761,7 @@ mod tests {
 
     #[test]
     fn the_workflow_wires_the_picture_into_the_edit() {
-        let c = Choices { prompt: "make the sky stormy".into(), quality: Quality::Best, side: 1536, seed: 7, lora: None };
+        let c = Choices { prompt: "make the sky stormy".into(), quality: Quality::Best, side: 1536, seed: 7, lora: None, mask: None };
         let w = workflow("in.png", &c, "edited-1");
         assert!(w.get("9").is_none(), "no LoRA node without a LoRA");
         assert_eq!(w["6"]["inputs"]["model"], json!(["1", 0]));
@@ -809,6 +868,19 @@ mod tests {
         assert!(e.contains("out of memory in KSampler"), "{e}");
         let ok = json!({"status": {"status_str": "success"}, "outputs": {"8": {"images": [{"filename": "edited-1_00001_.png", "subfolder": "", "type": "output"}]}}});
         assert_eq!(finished(&ok, Path::new("out"), "").unwrap(), Path::new("out").join("").join("edited-1_00001_.png"));
+    }
+
+    #[test]
+    fn mask_composite_builds_feathered_alphamerge_overlay() {
+        let args = mask_composite_args(Path::new("orig.jpg"), Path::new("ed.png"), Path::new("mask.png"), Path::new("out.png"));
+        let joined = args.join(" ");
+        assert!(joined.contains("-i orig.jpg -i ed.png -i mask.png"), "{joined}");
+        assert!(joined.contains("-filter_complex"), "{joined}");
+        assert!(joined.contains("scale2ref"), "{joined}");
+        assert!(joined.contains("gblur=sigma=2"), "{joined}");
+        assert!(joined.contains("alphamerge"), "{joined}");
+        assert!(joined.contains("overlay=0:0:format=rgb"), "{joined}");
+        assert_eq!(args.last().map(String::as_str), Some("out.png"));
     }
 
     /// Runs a real edit in the ComfyUI on this PC, so not by default:

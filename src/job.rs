@@ -460,7 +460,13 @@ fn join_segments(settings: &Settings, plan: &Plan, work: &Path, chunks: u64, out
 fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
     let base = ai_work_base(settings.work_dir, plan);
     check_scratch_space(&base, ai_space_needed(&base, plan))?;
-    let model = if plan.sharp() { "realesrgan-x4plus" } else { "span4x-nomos" };
+    let model = if plan.sharp() {
+        "realesrgan-x4plus"
+    } else if plan.use_span2x() {
+        "span2x-nomos"
+    } else {
+        "span4x-nomos"
+    };
     let name = format!("{SEGMENTS_PREFIX}{:016x}", job_key(plan, &format!("{model}/{}", provider.label())));
     remove_stale_work_dirs(&base, &name);
     let work = base.join(name);
@@ -483,8 +489,9 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
 
     report(estimate("Loading the AI model", 0, None, None, None));
     let size = (plan.media.video.width, plan.media.video.height);
-    let mut model = Upscaler::open(provider, plan.sharp(), onnx::Output::Yuv, onnx::Files::of(settings.tools), size, plan.ai_out_size())?;
-    tracing::info!(provider = provider.label(), "AI model loaded");
+    let scale = if plan.use_span2x() { onnx::SpanScale::X2 } else { onnx::SpanScale::X4 };
+    let mut model = Upscaler::open(provider, plan.sharp(), scale, onnx::Output::Yuv, onnx::Files::of(settings.tools), size, plan.ai_out_size())?;
+    tracing::info!(provider = provider.label(), scale = ?scale, "AI model loaded");
 
     let started = Instant::now();
     let mut upscaled = 0u64; // in this run
@@ -529,13 +536,18 @@ fn span_chunk(tools: &Tools, plan: &Plan, model: &mut Upscaler, first: u64, coun
     let result = std::thread::scope(|scope| -> Result<u64> {
         let dec_err = scope.spawn(move || dec_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
         let enc_err = scope.spawn(move || enc_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
-        // A few frames buffered each way, so decoding and encoding run alongside the model.
-        let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+        // Preallocate a small pool of frame buffers and recycle them back to the decoder thread
+        // once inference finishes, avoiding ~1 GB/s of repeated heap allocation and zeroing.
+        const FRAME_POOL: usize = 4;
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_POOL);
+        for _ in 0..FRAME_POOL {
+            let _ = free_tx.send(vec![0u8; frame_len]);
+        }
+        let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_POOL);
         let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
         scope.spawn(move || {
             let Some(mut r) = dec_out else { return };
-            loop {
-                let mut buf = vec![0u8; frame_len];
+            while let Ok(mut buf) = free_rx.recv() {
                 if r.read_exact(&mut buf).is_err() || in_tx.send(buf).is_err() {
                     return;
                 }
@@ -555,22 +567,25 @@ fn span_chunk(tools: &Tools, plan: &Plan, model: &mut Upscaler, first: u64, coun
                 failed = Some(Cancelled.into());
                 break;
             }
-            match model.run(frame) {
+            let out = match model.run_ref(&frame) {
                 Ok(out) => {
-                    if out_tx.send(out).is_err() {
-                        break; // the encoder stopped; its error is reported below
-                    }
+                    let _ = free_tx.send(frame);
+                    out
                 }
                 Err(e) => {
                     failed = Some(e);
                     break;
                 }
+            };
+            if out_tx.send(out).is_err() {
+                break; // the encoder stopped; its error is reported below
             }
             n += 1;
             if n.is_multiple_of(15) {
                 tick(n);
             }
         }
+        drop(free_tx);
         drop(out_tx);
         if failed.is_some() {
             kill(&mut dec);

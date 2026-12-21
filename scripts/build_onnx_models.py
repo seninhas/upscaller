@@ -2,6 +2,7 @@
 
     python -m venv .venv && .venv\\Scripts\\pip install onnx numpy
     .venv\\Scripts\\python scripts\\build_onnx_models.py <4xNomosUni_span_multijpg_fp16_opset17.onnx>
+    .venv\\Scripts\\python scripts\\build_onnx_models.py span2x <2x_span.onnx> [out_dir]
     .venv\\Scripts\\python scripts\\build_onnx_models.py x4plus <RealESRGAN_x4plus.pth> assets\\onnx\\realesrgan-x4plus.onnx
 
 The second makes the Sharp style's model from Real-ESRGAN's x4plus weights (BSD-3,
@@ -235,6 +236,22 @@ def main():
         onnx.checker.check_model(model)
         Path(sys.argv[3]).write_bytes(model.SerializeToString())
         print(sys.argv[3], Path(sys.argv[3]).stat().st_size)
+        return
+    if sys.argv[1] == "span2x":
+        # Optional native 2x SPAN models for <=2x upscales (placed in models/ next to x4plus).
+        span = Path(sys.argv[2])
+        out_dir = Path(sys.argv[3]) if len(sys.argv) > 3 else OUT
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for name, resize in [
+            ("span2x-tensorrt.onnx", dict(mode="cubic", cubic_coeff_a=-0.5)),
+            ("span2x-directml.onnx", dict(mode="linear", antialias=1)),
+        ]:
+            model = pipeline(onnx.load(span), resize)
+            raw = model.SerializeToString()
+            sentinel = np.array([1, 3, SENTINEL_H, SENTINEL_W], "<i8").tobytes()
+            assert raw.count(sentinel) == 1, "the output-size placeholder must appear exactly once"
+            (out_dir / name).write_bytes(raw)
+            print(out_dir / name, len(raw))
         return
     span = Path(sys.argv[1])
     OUT.mkdir(parents=True, exist_ok=True)

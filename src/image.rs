@@ -99,6 +99,27 @@ pub fn ramp(pos: u32, band: u32) -> f32 {
     if band == 0 || pos >= band { 1.0 } else { (pos as f32 + 0.5) / band as f32 }
 }
 
+/// Returns a centered crop of `img` at most `max_side` × `max_side`, along with its `(x0, y0)`
+/// origin in `img`. Sides already at most `max_side` are kept whole.
+pub fn crop_center(img: &Rgb, max_side: u32) -> (Rgb, u32, u32) {
+    let cw = img.width.min(max_side);
+    let ch = img.height.min(max_side);
+    let x0 = (img.width - cw) / 2;
+    let y0 = (img.height - ch) / 2;
+    if cw == img.width && ch == img.height {
+        return (img.clone(), 0, 0);
+    }
+    let mut data = Vec::with_capacity(cw as usize * ch as usize * 3);
+    let row_bytes = img.width as usize * 3;
+    let x_off = x0 as usize * 3;
+    let copy_bytes = cw as usize * 3;
+    for y in y0..y0 + ch {
+        let start = y as usize * row_bytes + x_off;
+        data.extend_from_slice(&img.data[start..start + copy_bytes]);
+    }
+    (Rgb { width: cw, height: ch, data }, x0, y0)
+}
+
 /// Runs `model` over `img` in tiles and returns the picture `model.scale()` times as big.
 /// `progress` gets the fraction done after each tile.
 pub fn upscale(model: &mut dyn TileModel, img: &Rgb, cancel: &Cancel, progress: &mut dyn FnMut(f64)) -> Result<Rgb> {
@@ -262,5 +283,35 @@ mod tests {
         cancel.cancel();
         let err = upscale(&mut Nearest { tile: 32, runs: 0 }, &picture(10, 10), &cancel, &mut |_| {}).unwrap_err();
         assert!(err.is::<Cancelled>());
+    }
+
+    #[test]
+    fn center_crop_extracts_exact_middle_and_clamps_small_images() {
+        let small = picture(100, 60);
+        let (c, x0, y0) = crop_center(&small, 768);
+        assert_eq!((c.width, c.height, x0, y0), (100, 60, 0, 0));
+        assert_eq!(c, small);
+
+        let wide = picture(200, 40);
+        let (c, x0, y0) = crop_center(&wide, 64);
+        assert_eq!((c.width, c.height, x0, y0), (64, 40, 68, 0));
+        for y in 0..c.height as usize {
+            for x in 0..c.width as usize {
+                let dst = &c.data[(y * c.width as usize + x) * 3..][..3];
+                let src = &wide.data[((y + y0 as usize) * wide.width as usize + (x + x0 as usize)) * 3..][..3];
+                assert_eq!(dst, src);
+            }
+        }
+
+        let big = picture(101, 81);
+        let (c, x0, y0) = crop_center(&big, 31);
+        assert_eq!((c.width, c.height, x0, y0), (31, 31, 35, 25));
+        for y in 0..c.height as usize {
+            for x in 0..c.width as usize {
+                let dst = &c.data[(y * c.width as usize + x) * 3..][..3];
+                let src = &big.data[((y + y0 as usize) * big.width as usize + (x + x0 as usize)) * 3..][..3];
+                assert_eq!(dst, src);
+            }
+        }
     }
 }

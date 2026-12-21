@@ -73,12 +73,26 @@ enum Cmd {
         /// Output file (default: next to the input).
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Video: trim start time (SS, MM:SS, or HH:MM:SS, with optional fractional seconds).
+        #[arg(long, value_name = "TIME")]
+        start: Option<String>,
+        /// Video: trim end time (SS, MM:SS, or HH:MM:SS, with optional fractional seconds).
+        #[arg(long, value_name = "TIME")]
+        end: Option<String>,
+        /// Expand a playlist link (up to 50 videos) instead of downloading just one video.
+        #[arg(long)]
+        playlist: bool,
         #[command(flatten)]
         picks: Picks,
     },
     /// Download a video or picture from a web link into the download folder: direct links to
     /// video files, streams and pictures with FFmpeg, web pages (YouTube, Vimeo, ...) with yt-dlp.
-    Download { url: String },
+    Download {
+        url: String,
+        /// Expand a playlist link (up to 50 videos) instead of downloading just one video.
+        #[arg(long)]
+        playlist: bool,
+    },
     /// Update yt-dlp to its latest release; sites change often, and an old yt-dlp stops working.
     UpdateYtdlp,
     /// Edit a picture by text prompt with Qwen-Image-2.1 in your ComfyUI, e.g.
@@ -105,6 +119,9 @@ enum Cmd {
         /// How strongly the LoRA applies: 1 as trained, 0 to 2.
         #[arg(long, default_value_t = 1.0)]
         lora_strength: f32,
+        /// Optional grayscale mask image (white = edited area, black = keep original pixels).
+        #[arg(long, value_name = "FILE")]
+        mask: Option<PathBuf>,
     },
     /// List the LoRAs in ComfyUI's loras folder, and whether each fits Qwen-Image-2.1.
     Loras,
@@ -253,17 +270,42 @@ fn run(cli: Cli) -> Result<()> {
                 describe_picture(&picture::Offer::new(&media, tools.ai)?.with_sharp_model(tools.x4plus.is_some()));
                 return Ok(());
             }
-            let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?.with_sharp_model(tools.x4plus.is_some());
+            let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?
+                .with_sharp_model(tools.x4plus.is_some())
+                .with_span2x_model(tools.span2x.is_some());
             describe(&offer);
             Ok(())
         }
-        Cmd::Download { url } => {
+        Cmd::Download { url, playlist } => {
             let tools = Tools::find(&config)?;
+            if playlist {
+                let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
+                let urls = fetch::expand_playlist(&tools, &url, sign_in.as_ref(), fetch::MAX_PLAYLIST_ENTRIES)?;
+                if urls.is_empty() {
+                    bail!("no videos were found in that playlist");
+                }
+                eprintln!("playlist: {} video(s)", urls.len());
+                let mut failures = 0usize;
+                for (i, entry_url) in urls.iter().enumerate() {
+                    eprintln!("[{}/{}] {entry_url}", i + 1, urls.len());
+                    match download(&config, &tools, entry_url) {
+                        Ok(file) => println!("{}", file.display()),
+                        Err(e) => {
+                            eprintln!("error ({}/{}): {e:#}", i + 1, urls.len());
+                            failures += 1;
+                        }
+                    }
+                }
+                if failures > 0 {
+                    bail!("{failures} of {} playlist downloads failed", urls.len());
+                }
+                return Ok(());
+            }
             let file = download(&config, &tools, &url)?;
             println!("{}", file.display());
             Ok(())
         }
-        Cmd::Edit { input, prompt, output, quality, size, seed, lora, lora_strength } => {
+        Cmd::Edit { input, prompt, output, quality, size, seed, lora, lora_strength, mask } => {
             if !edit::SIZES.contains(&size) {
                 bail!("--size must be one of {:?}", edit::SIZES);
             }
@@ -288,8 +330,9 @@ fn run(cli: Cli) -> Result<()> {
             };
             let output = output.unwrap_or_else(|| edit::default_output(&input, Path::exists));
             let with = lora.as_ref().map(|l| format!(", LoRA {} at {}", l.name, l.strength)).unwrap_or_default();
-            let choices = edit::Choices { prompt, quality, side: size, seed, lora };
-            eprintln!("{} -> {} ({}{with})", input.display(), output.display(), quality.label());
+            let with_mask = mask.as_ref().map(|m| format!(", mask {}", m.display())).unwrap_or_default();
+            let choices = edit::Choices { prompt, quality, side: size, seed, lora, mask };
+            eprintln!("{} -> {} ({}{with}{with_mask})", input.display(), output.display(), quality.label());
             let mut last = String::new();
             let made = edit::run(&tools, &comfy, &job::scratch_dir(&config.work_dir), &input, &choices, &Cancel::default(), &mut |p| {
                 if p.stage != last {
@@ -329,43 +372,43 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", fetch::update_ytdlp(&tools)?);
             Ok(())
         }
-        Cmd::Run { input, output, picks } => {
+        Cmd::Run { input, output, start, end, playlist, picks } => {
+            let trim_start = start.as_deref().map(units::parse_timestamp).transpose().context("invalid --start time")?;
+            let trim_end = end.as_deref().map(units::parse_timestamp).transpose().context("invalid --end time")?;
             let tools = Tools::find(&config)?;
-            let input = if fetch::is_link(&input.to_string_lossy()) { download(&config, &tools, &input.to_string_lossy())? } else { input };
-            let media = Media::probe(&tools, &input)?;
-            if media.is_image() {
-                return run_picture(&config, &tools, &media, output, &picks);
+            let raw = input.to_string_lossy().into_owned();
+            if playlist {
+                if !fetch::is_link(&raw) {
+                    bail!("--playlist requires a web link");
+                }
+                if output.is_some() {
+                    bail!("--output can't be used with --playlist");
+                }
+                let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
+                let urls = fetch::expand_playlist(&tools, &raw, sign_in.as_ref(), fetch::MAX_PLAYLIST_ENTRIES)?;
+                if urls.is_empty() {
+                    bail!("no videos were found in that playlist");
+                }
+                eprintln!("playlist: {} video(s)", urls.len());
+                let g = gpu::detect(&tools);
+                let mut failures = 0usize;
+                for (i, entry_url) in urls.iter().enumerate() {
+                    eprintln!("[{}/{}] {entry_url}", i + 1, urls.len());
+                    let step = download(&config, &tools, entry_url)
+                        .and_then(|file| run_one_file(&config, &tools, &g, file, None, trim_start, trim_end, &picks));
+                    if let Err(e) = step {
+                        eprintln!("error ({}/{}): {e:#}", i + 1, urls.len());
+                        failures += 1;
+                    }
+                }
+                if failures > 0 {
+                    bail!("{failures} of {} playlist items failed", urls.len());
+                }
+                return Ok(());
             }
-            if picks.scale.is_some() || picks.long.is_some() || picks.format.is_some() {
-                bail!("--scale, --long and --format are for pictures; this is a video");
-            }
+            let input = if fetch::is_link(&raw) { download(&config, &tools, &raw)? } else { input };
             let g = gpu::detect(&tools);
-            let offer = Offer::new(&media, &g, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
-            let mut c = offer.recommended;
-            c.resolution = picks.resolution.unwrap_or(c.resolution);
-            c.method = picks.method.unwrap_or(c.method);
-            c.codec = picks.codec.unwrap_or(c.codec);
-            c.quality = picks.quality.unwrap_or(c.quality);
-            c.container = picks.container.unwrap_or(c.container);
-            if picks.smaller && (!offer.smaller_ok || c.codec != options::Codec::Av1) {
-                bail!("--smaller needs AV1 on an RTX 50 series card (av1_nvenc with -tune uhq)");
-            }
-            c.smaller = picks.smaller;
-            if picks.sharp && !offer.sharp_ok {
-                bail!("--sharp needs the built-in AI engine (SPAN, not ai_engine = \"realesrgan\") and a video of at most 720p");
-            }
-            if picks.sharp
-                && let Err(why) = &offer.sharp_model
-            {
-                bail!("{why}");
-            }
-            if picks.sharp || picks.natural {
-                c.sharp = picks.sharp;
-            }
-            let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
-            let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container));
-            let plan = offer.plan(&c, output, &config.realesrgan_model)?;
-            upscale(&config, &tools, &plan)
+            run_one_file(&config, &tools, &g, input, output, trim_start, trim_end, &picks)
         }
         Cmd::Watch { input, output } => {
             let input = input.unwrap_or_else(|| config.watch.input.clone());
@@ -380,6 +423,59 @@ fn run(cli: Cli) -> Result<()> {
             watch_loop(&config, &input, &output)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one_file(
+    config: &Config,
+    tools: &Tools,
+    g: &gpu::Gpu,
+    input: PathBuf,
+    output: Option<PathBuf>,
+    trim_start: Option<f64>,
+    trim_end: Option<f64>,
+    picks: &Picks,
+) -> Result<()> {
+    let media = Media::probe(tools, &input)?;
+    if media.is_image() {
+        if trim_start.is_some() || trim_end.is_some() {
+            bail!("--start and --end are for videos; this is a picture");
+        }
+        return run_picture(config, tools, &media, output, picks);
+    }
+    if picks.scale.is_some() || picks.long.is_some() || picks.format.is_some() {
+        bail!("--scale, --long and --format are for pictures; this is a video");
+    }
+    let offer = Offer::new(&media, g, tools.ai)?
+        .with_sharp_model(tools.x4plus.is_some())
+        .with_span2x_model(tools.span2x.is_some());
+    let mut c = offer.recommended;
+    c.resolution = picks.resolution.unwrap_or(c.resolution);
+    c.method = picks.method.unwrap_or(c.method);
+    c.codec = picks.codec.unwrap_or(c.codec);
+    c.quality = picks.quality.unwrap_or(c.quality);
+    c.container = picks.container.unwrap_or(c.container);
+    if picks.smaller && (!offer.smaller_ok || c.codec != options::Codec::Av1) {
+        bail!("--smaller needs AV1 on an RTX 50 series card (av1_nvenc with -tune uhq)");
+    }
+    c.smaller = picks.smaller;
+    if picks.sharp && !offer.sharp_ok {
+        bail!("--sharp needs the built-in AI engine (SPAN, not ai_engine = \"realesrgan\") and a video of at most 720p");
+    }
+    if picks.sharp
+        && let Err(why) = &offer.sharp_model
+    {
+        bail!("{why}");
+    }
+    if picks.sharp || picks.natural {
+        c.sharp = picks.sharp;
+    }
+    c.trim_start = trim_start;
+    c.trim_end = trim_end;
+    let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
+    let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container));
+    let plan = offer.plan(&c, output, &config.realesrgan_model)?;
+    upscale(config, tools, &plan)
 }
 
 fn describe_link(i: &fetch::LinkInfo) {
@@ -568,7 +664,9 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
                     let target = output.join(name.file_name().context("output name")?);
                     return upscale_picture(config, &tools, &offer.plan(&c, target)?);
                 }
-                let offer = Offer::new(&media, &g, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
+                let offer = Offer::new(&media, &g, tools.ai)?
+                    .with_sharp_model(tools.x4plus.is_some())
+                    .with_span2x_model(tools.span2x.is_some());
                 // The configured size and codec when this file allows them, else the recommendation.
                 let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None };
                 let mut c = offer.choices_for(&preferred);

@@ -456,7 +456,7 @@ impl Queue {
                             }
                         } else {
                             let g = q.gpu();
-                            match Offer::new(&media, &g, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some())) {
+                            match Offer::new(&media, &g, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some()).with_span2x_model(q.tools.span2x.is_some())) {
                                 Ok(offer) => {
                                     let c = offer.choices_for(&q.preferred_video);
                                     let res = offer.resolution(c.resolution).cloned();

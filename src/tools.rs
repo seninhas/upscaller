@@ -31,6 +31,8 @@ pub struct Tools {
     pub tensorrt_rtx: Option<PathBuf>,
     /// The Sharp style's model, `realesrgan-x4plus.onnx`, when it is there.
     pub x4plus: Option<PathBuf>,
+    /// Optional native 2× SPAN model (`span2x-tensorrt.onnx` or `span2x-directml.onnx`) for the active provider.
+    pub span2x: Option<PathBuf>,
     /// What runs the AI method on this PC, if anything.
     pub ai: Option<AiEngine>,
     /// yt-dlp, for videos from web pages, and Deno, which it needs for YouTube.
@@ -90,10 +92,14 @@ impl Tools {
         }
         .filter(|d| d.join(TENSORRT_RTX_PLUGIN).is_file());
         let ai = pick_ai(config.ai_engine, tensorrt_rtx.is_some(), realesrgan.is_some());
-        let x4plus = find_x4plus(&config.models);
+        let x4plus = find_model(&config.models, crate::onnx::X4PLUS_FILE);
+        let span2x = match ai {
+            Some(AiEngine::Span(provider)) => find_model(&config.models, crate::onnx::span2x_file(provider)),
+            _ => None,
+        };
         let ytdlp = locate(&config.ytdlp, "yt-dlp", None);
         let deno = locate(&config.deno, "deno", ytdlp.as_deref());
-        Ok(Self { ffmpeg, ffprobe, realesrgan, tensorrt_rtx, x4plus, ai, ytdlp, deno })
+        Ok(Self { ffmpeg, ffprobe, realesrgan, tensorrt_rtx, x4plus, span2x, ai, ytdlp, deno })
     }
 
     pub fn ffmpeg(&self) -> Command {
@@ -114,10 +120,10 @@ impl Tools {
     }
 }
 
-/// The Sharp model: in the configured models folder, else in `models` next to the app. Built
-/// for development (not a release), the copy in the source tree is used too, so `cargo run`
-/// and the tests work without copying it.
-fn find_x4plus(configured: &Path) -> Option<PathBuf> {
+/// Looks up an external ONNX model (`file`) in the configured models folder, else in `models`
+/// next to the app. Built for development (not a release), the copy in the source tree is used
+/// too, so `cargo run` and the tests work without copying it.
+fn find_model(configured: &Path, file: &str) -> Option<PathBuf> {
     let mut dirs = Vec::new();
     if configured.as_os_str().is_empty() {
         if let Some(d) = std::env::current_exe().ok().and_then(|me| me.parent().map(|d| d.join(MODELS_FOLDER))) {
@@ -129,7 +135,7 @@ fn find_x4plus(configured: &Path) -> Option<PathBuf> {
     } else {
         dirs.push(std::path::absolute(configured).unwrap_or_else(|_| configured.to_path_buf()));
     }
-    dirs.into_iter().map(|d| d.join(crate::onnx::X4PLUS_FILE)).find(|p| p.is_file())
+    dirs.into_iter().map(|d| d.join(file)).find(|p| p.is_file())
 }
 
 /// SPAN in ONNX Runtime unless Real-ESRGAN is asked for: on TensorRT-RTX when its files are

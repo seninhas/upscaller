@@ -122,9 +122,10 @@ fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider) -> Result
     let mut rgb = out.stdout;
     rgb.truncate(need);
     let (mw, mh) = plan.ai_out_size();
+    let scale = if plan.use_span2x() { onnx::SpanScale::X2 } else { onnx::SpanScale::X4 };
     // The model stays open between previews: moving along the video asks for one frame after
     // another with the same settings.
-    let yuv = onnx::with_preview_model(provider, plan.sharp(), onnx::Files::of(tools), (sw, sh), (mw, mh), |model| model.run(rgb))?;
+    let yuv = onnx::with_preview_model(provider, plan.sharp(), scale, onnx::Files::of(tools), (sw, sh), (mw, mh), |model| model.run_ref(&rgb))?;
     if (mw, mh) == (plan.width, plan.height) {
         return Ok(Picture { width: plan.width, height: plan.height, rgba: onnx::yuv444_to_rgba(&yuv, plan.width, plan.height) });
     }
@@ -211,6 +212,163 @@ pub fn after(tools: &Tools, plan: &Plan, at: f64, model: &str, scratch: &Path, c
 /// lot of memory, and the viewer's zoom stops being 1:1 only past this.
 pub const PICTURE_PREVIEW_MAX: u32 = 4096;
 
+/// Pictures above this pixel count (4 MP) default to a fast single-tile 1:1 center-crop
+/// preview so a 12 MP photo previews in under a second even with Sharp.
+pub const LARGE_PICTURE_PX: u64 = 4_000_000;
+
+/// Whether a `width` × `height` picture is large enough to default to quick center-crop preview.
+pub fn is_large_picture(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) > LARGE_PICTURE_PX
+}
+
+/// Output dimensions for a `crop` taken from a `src` picture whose full output is `full_out`,
+/// shrunk proportionally if needed so the largest side fits [`PICTURE_PREVIEW_MAX`].
+pub fn crop_out_size((sw, sh): (u32, u32), (cw, ch): (u32, u32), (fw, fh): (u32, u32)) -> (u32, u32) {
+    let round = |num: u64, den: u64| ((num + den / 2) / den).max(1) as u32;
+    let ow = round(u64::from(cw) * u64::from(fw), u64::from(sw.max(1)));
+    let oh = round(u64::from(ch) * u64::from(fh), u64::from(sh.max(1)));
+    let k = (f64::from(PICTURE_PREVIEW_MAX) / f64::from(ow.max(oh).max(1))).min(1.0);
+    (((f64::from(ow) * k).round() as u32).max(1), ((f64::from(oh) * k).round() as u32).max(1))
+}
+
+fn rgb_to_rgba(rgb: &crate::image::Rgb) -> Picture {
+    let mut rgba = Vec::with_capacity(rgb.width as usize * rgb.height as usize * 4);
+    for &[r, g, b] in rgb.data.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[r, g, b, 255]);
+    }
+    Picture { width: rgb.width, height: rgb.height, rgba }
+}
+
+/// Resizes an in-memory rgb24 picture to `(ow, oh)` as RGBA via FFmpeg.
+fn resize_rgb_to_rgba(tools: &Tools, rgb: &crate::image::Rgb, (ow, oh): (u32, u32), flags: &str) -> Result<Picture> {
+    if (rgb.width, rgb.height) == (ow, oh) {
+        return Ok(rgb_to_rgba(rgb));
+    }
+    use std::io::Write;
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{}x{}", rgb.width, rgb.height), "-i", "pipe:0"]);
+    cmd.args(["-vf", &format!("scale={ow}:{oh}:flags={flags},format=rgba"), "-f", "rawvideo", "pipe:1"]);
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
+    let mut stdin = child.stdin.take().context("FFmpeg's input")?;
+    let frame = rgb.data.clone();
+    let writer = std::thread::spawn(move || stdin.write_all(&frame));
+    let out = child.wait_with_output().context("running FFmpeg")?;
+    let _ = writer.join();
+    let need = ow as usize * oh as usize * 4;
+    if !out.status.success() || out.stdout.len() < need {
+        bail!("FFmpeg could not resize the preview crop: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut rgba = out.stdout;
+    rgba.truncate(need);
+    Ok(Picture { width: ow, height: oh, rgba })
+}
+
+/// Fast 1:1 center-crop preview for a large picture: crops up to 768 × 768 source pixels from
+/// the centre (1 AI tile = < 1 s even for 12 MP Sharp) and returns `(before, after)` at the
+/// chosen upscale ratio.
+pub fn picture_crop_pair(tools: &Tools, plan: &crate::picture::Plan, scratch: &Path, cancel: &Cancel) -> Result<(Picture, Picture)> {
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+    let (sw, sh) = (plan.media.video.width, plan.media.video.height);
+    let tile = match plan.ai_engine {
+        Some(AiEngine::Span(p)) => onnx::tile_size(p),
+        _ => 768,
+    };
+    let cw = sw.min(tile);
+    let ch = sh.min(tile);
+    let x0 = (sw - cw) / 2;
+    let y0 = (sh - ch) / 2;
+    let (ow, oh) = crop_out_size((sw, sh), (cw, ch), (plan.width, plan.height));
+
+    if !plan.ai() {
+        let show = |flags: &str| {
+            let mut cmd = tools.ffmpeg();
+            cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
+            cmd.arg(&plan.input);
+            cmd.args([
+                "-frames:v",
+                "1",
+                "-vf",
+                &format!("crop={cw}:{ch}:{x0}:{y0},scale={ow}:{oh}:flags={flags}:out_range=full,format=rgba"),
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]);
+            run_raw(cmd, ow, oh)
+        };
+        let before = show("bicubic")?;
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        let after = show("lanczos+accurate_rnd+full_chroma_int")?;
+        return Ok((before, after));
+    }
+
+    match plan.ai_engine {
+        Some(AiEngine::Span(provider)) => {
+            crate::vram::claim_picture_ai();
+            let out = tools.ffmpeg().args(plan.decode_args()).stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+            if cancel.is_cancelled() {
+                return Err(Cancelled.into());
+            }
+            if !out.status.success() {
+                bail!("FFmpeg could not read the picture: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            let rgb = crate::image::Rgb::new(sw, sh, out.stdout).context("FFmpeg read the picture at an unexpected size")?;
+            let (crop, _, _) = crate::image::crop_center(&rgb, tile);
+            drop(rgb);
+            let up = onnx::with_tiles(provider, plan.sharp(), onnx::Files::of(tools), |model| {
+                crate::image::upscale(model, &crop, cancel, &mut |_| {})
+            })?;
+            if cancel.is_cancelled() {
+                return Err(Cancelled.into());
+            }
+            let before = resize_rgb_to_rgba(tools, &crop, (ow, oh), "bicubic")?;
+            let after = resize_rgb_to_rgba(tools, &up, (ow, oh), "lanczos+accurate_rnd+full_chroma_int")?;
+            Ok((before, after))
+        }
+        Some(AiEngine::RealEsrgan) => {
+            crate::vram::claim_picture_ai();
+            let esrgan = tools.realesrgan.as_ref().context("Real-ESRGAN is not installed")?;
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let dir = scratch.join(format!("upscaler-crop-preview-{}-{stamp}", std::process::id()));
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            let result = (|| {
+                let (src, big) = (dir.join("in.png"), dir.join("out.png"));
+                let mut cmd = tools.ffmpeg();
+                cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"]);
+                cmd.arg(&plan.input);
+                cmd.args(["-frames:v", "1", "-vf", &format!("crop={cw}:{ch}:{x0}:{y0}"), "-pix_fmt", "rgb24", "-f", "image2", "-update", "1"]);
+                cmd.arg(&src);
+                let out = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+                if !out.status.success() {
+                    bail!("FFmpeg could not crop the picture: {}", String::from_utf8_lossy(&out.stderr).trim());
+                }
+                if cancel.is_cancelled() {
+                    return Err(Cancelled.into());
+                }
+                let status = tools::command(esrgan)
+                    .args(plan.esrgan_args(&src, &big))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .with_context(|| format!("starting {}", esrgan.display()))?;
+                if !status.success() || !big.exists() {
+                    bail!("Real-ESRGAN could not upscale the crop ({status})");
+                }
+                if cancel.is_cancelled() {
+                    return Err(Cancelled.into());
+                }
+                picture_pair(tools, &src, &big, (ow, oh))
+            })();
+            let _ = std::fs::remove_dir_all(&dir);
+            result
+        }
+        None => bail!("no AI runtime was found on this PC"),
+    }
+}
+
 /// Before and after for a picture: the original enlarged (bicubic, as a viewer would) and the
 /// finished result in `made`, both at the output size or shrunk to fit
 /// [`PICTURE_PREVIEW_MAX`].
@@ -260,7 +418,10 @@ mod tests {
         };
         let tools = Tools::find(&config).unwrap();
         let media = Media::probe(&tools, Path::new(&clip)).unwrap();
-        let offer = crate::options::Offer::new(&media, &crate::gpu::detect(&tools), tools.ai).unwrap().with_sharp_model(tools.x4plus.is_some());
+        let offer = crate::options::Offer::new(&media, &crate::gpu::detect(&tools), tools.ai)
+            .unwrap()
+            .with_sharp_model(tools.x4plus.is_some())
+            .with_span2x_model(tools.span2x.is_some());
         let choices = crate::options::Choices { method: Method::Ai, sharp: true, ..offer.recommended };
         let plan = offer.plan(&choices, std::env::temp_dir().join("o.mkv"), "").unwrap();
         for k in 0..10 {
@@ -274,5 +435,14 @@ mod tests {
     fn pictures_fit_their_box() {
         assert_eq!(fit_box(1920, 1080, 960.0, 960.0), (960.0, 540.0));
         assert_eq!(fit_box(1080, 1920, 960.0, 540.0), (303.75, 540.0));
+    }
+
+    #[test]
+    fn large_picture_threshold_and_crop_output_size() {
+        assert!(!is_large_picture(2000, 2000));
+        assert!(is_large_picture(4000, 3000));
+        assert_eq!(crop_out_size((4000, 3000), (768, 768), (8000, 6000)), (1536, 1536));
+        assert_eq!(crop_out_size((4000, 3000), (768, 768), (16000, 12000)), (3072, 3072));
+        assert_eq!(crop_out_size((6000, 4000), (768, 768), (7680, 5120)), (983, 983));
     }
 }

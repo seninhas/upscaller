@@ -115,6 +115,25 @@ pub fn is_picture_link(url: &str) -> bool {
     crate::media::IMAGE_EXTENSIONS.contains(&link_ext(url).as_str())
 }
 
+/// Default maximum number of videos expanded from a single playlist link.
+pub const MAX_PLAYLIST_ENTRIES: usize = 50;
+
+/// Whether `url` looks like a playlist/collection page (YouTube `?list=`, `/playlist`,
+/// Vimeo `/showcase` or `/album`, SoundCloud `/sets`, Twitch `/collections`, etc.).
+pub fn is_playlist_link(url: &str) -> bool {
+    if !is_link(url) || is_direct(url) {
+        return false;
+    }
+    let lower = url.trim().to_ascii_lowercase();
+    let before_frag = lower.split('#').next().unwrap_or("");
+    let (path_part, query) = before_frag.split_once('?').unwrap_or((before_frag, ""));
+    if query.split('&').any(|p| p.strip_prefix("list=").is_some_and(|v| !v.is_empty())) {
+        return true;
+    }
+    let after_host = path_part.splitn(4, '/').nth(3).unwrap_or("");
+    after_host.split('/').any(|seg| matches!(seg, "playlist" | "playlists" | "sets" | "album" | "showcase" | "collections"))
+}
+
 /// The folder downloads go to: `download_dir` from the settings, else "Downloaded" in the
 /// user's Videos folder.
 pub fn download_dir(config: &Config) -> PathBuf {
@@ -362,6 +381,78 @@ pub fn link_info(tools: &Tools, url: &str, sign_in: Option<&SignIn>) -> Result<L
         bail!("{}", explain_error(&String::from_utf8_lossy(&out.stderr), sign_in));
     }
     parse_link_info(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Expands a playlist link into up to `max` individual video URLs using `yt-dlp --flat-playlist -J`.
+pub fn expand_playlist(tools: &Tools, url: &str, sign_in: Option<&SignIn>, max: usize) -> Result<Vec<String>> {
+    if let Some(why) = why_not(tools, url) {
+        bail!("{why}");
+    }
+    if is_direct(url) {
+        return Ok(if max == 0 { Vec::new() } else { vec![url.trim().to_string()] });
+    }
+    let ytdlp = tools.ytdlp.as_ref().context("yt-dlp is not installed")?;
+    SignIn::check(sign_in)?;
+    let mut a = common_args(tools, sign_in);
+    a.extend(["--flat-playlist", "-J", "--no-warnings"].map(String::from));
+    if max > 0 {
+        a.extend(["--playlist-end".into(), max.to_string()]);
+    }
+    a.push("--".into());
+    a.push(url.trim().into());
+    let out = tools::command(ytdlp).args(a).env("PYTHONIOENCODING", "utf-8").output().with_context(|| format!("starting {}", ytdlp.display()))?;
+    if !out.status.success() {
+        bail!("{}", explain_error(&String::from_utf8_lossy(&out.stderr), sign_in));
+    }
+    parse_playlist_urls(&String::from_utf8_lossy(&out.stdout), max)
+}
+
+/// Extracts up to `max` video URLs from `yt-dlp --flat-playlist -J` JSON output.
+pub fn parse_playlist_urls(json: &str, max: usize) -> Result<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_str(json).context("reading yt-dlp's playlist answer")?;
+    if max == 0 {
+        return Ok(Vec::new());
+    }
+    let top_extractor = v.get("extractor_key").and_then(serde_json::Value::as_str).unwrap_or("");
+    let extract_url = |entry: &serde_json::Value| -> Option<String> {
+        for key in ["webpage_url", "url", "original_url"] {
+            if let Some(s) = entry.get(key).and_then(serde_json::Value::as_str).map(str::trim)
+                && is_link(s)
+            {
+                return Some(s.to_string());
+            }
+        }
+        let ie = entry.get("ie_key").and_then(serde_json::Value::as_str).unwrap_or(top_extractor);
+        if ie.to_ascii_lowercase().starts_with("youtube") {
+            let id = entry
+                .get("id")
+                .or_else(|| entry.get("url"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains(char::is_whitespace));
+            if let Some(id) = id {
+                return Some(format!("https://www.youtube.com/watch?v={id}"));
+            }
+        }
+        None
+    };
+
+    let mut urls = Vec::new();
+    if let Some(entries) = v.get("entries").and_then(serde_json::Value::as_array) {
+        for entry in entries {
+            if urls.len() >= max {
+                break;
+            }
+            if let Some(u) = extract_url(entry)
+                && !urls.contains(&u)
+            {
+                urls.push(u);
+            }
+        }
+    } else if let Some(u) = extract_url(&v) {
+        urls.push(u);
+    }
+    Ok(urls)
 }
 
 /// Reads `yt-dlp -J`: the chosen formats are in `requested_formats` (video and audio apart)
@@ -710,6 +801,7 @@ mod tests {
             realesrgan: None,
             tensorrt_rtx: None,
             x4plus: None,
+            span2x: None,
             ai: None,
             ytdlp: Some(PathBuf::from(r"C:\app\yt-dlp.exe")),
             deno: Some(PathBuf::from(r"C:\app\deno.exe")),
@@ -802,5 +894,52 @@ mod tests {
         assert_eq!(SignIn::parse("").unwrap(), None);
         assert!(SignIn::parse("safari").is_err());
         assert!(explain_error("ERROR: failed to load cookies", Some(&file)).contains("export it again"));
+    }
+
+    #[test]
+    fn playlist_links_are_recognized() {
+        assert!(is_playlist_link("https://www.youtube.com/playlist?list=PL12345"));
+        assert!(is_playlist_link("https://www.youtube.com/watch?v=abc&list=PL12345&index=2"));
+        assert!(is_playlist_link("https://music.youtube.com/playlist?list=OLAK5uy_abc"));
+        assert!(is_playlist_link("https://vimeo.com/showcase/987654"));
+        assert!(is_playlist_link("https://vimeo.com/album/987654"));
+        assert!(is_playlist_link("https://soundcloud.com/artist/sets/tracks"));
+        assert!(!is_playlist_link("https://www.youtube.com/watch?v=YE7VzlLtp-4"));
+        assert!(!is_playlist_link("https://vimeo.com/1084537"));
+        assert!(!is_playlist_link("https://cdn.example.com/playlist/index.m3u8"));
+        assert!(!is_playlist_link("not a link"));
+    }
+
+    #[test]
+    fn playlist_json_extracts_and_caps_urls() {
+        let json = r#"{
+            "_type": "playlist",
+            "extractor_key": "YoutubeTab",
+            "entries": [
+                {"url": "https://www.youtube.com/watch?v=aaa", "id": "aaa"},
+                null,
+                {"ie_key": "Youtube", "id": "bbb", "url": "bbb"},
+                {"webpage_url": "https://vimeo.com/12345"},
+                {"url": "https://www.youtube.com/watch?v=aaa", "id": "aaa"},
+                {"url": "https://www.youtube.com/watch?v=ccc", "id": "ccc"}
+            ]
+        }"#;
+        assert_eq!(
+            parse_playlist_urls(json, 10).unwrap(),
+            vec![
+                "https://www.youtube.com/watch?v=aaa",
+                "https://www.youtube.com/watch?v=bbb",
+                "https://vimeo.com/12345",
+                "https://www.youtube.com/watch?v=ccc",
+            ]
+        );
+        // Cap enforced.
+        assert_eq!(parse_playlist_urls(json, 2).unwrap().len(), 2);
+        assert!(parse_playlist_urls(json, 0).unwrap().is_empty());
+        // Single video JSON falls back to its own URL.
+        let single = r#"{"webpage_url":"https://www.youtube.com/watch?v=solo"}"#;
+        assert_eq!(parse_playlist_urls(single, 50).unwrap(), vec!["https://www.youtube.com/watch?v=solo"]);
+        // Invalid JSON fails.
+        assert!(parse_playlist_urls("not json", 50).is_err());
     }
 }
