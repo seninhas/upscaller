@@ -141,7 +141,7 @@ pub fn why_not(tools: &Tools, url: &str) -> Option<String> {
 /// Downloads `url` into `dir` and returns the finished file. `report` gets progress; the
 /// stage text names the video once its title is known. `sign_in` lets yt-dlp use that
 /// browser's sign-in to the site.
-pub fn download(tools: &Tools, url: &str, dir: &Path, sign_in: Option<Browser>, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+pub fn download(tools: &Tools, url: &str, dir: &Path, sign_in: Option<&SignIn>, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
     if let Some(why) = why_not(tools, url) {
         bail!("{why}");
     }
@@ -158,11 +158,66 @@ pub fn download(tools: &Tools, url: &str, dir: &Path, sign_in: Option<Browser>, 
 // ---------------------------------------------------------------------------------------------
 // yt-dlp
 
-/// yt-dlp's arguments for `url`.
-pub fn ytdlp_args(tools: &Tools, url: &str, dir: &Path, sign_in: Option<Browser>) -> Vec<String> {
+/// Whose sign-in yt-dlp uses for sites that show a video only to signed-in viewers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignIn {
+    /// Cookies read from this browser's profile.
+    Browser(Browser),
+    /// A cookies.txt file (Netscape format), exported from a browser with an extension. Works
+    /// when Chrome, Edge or Brave won't let their own cookies be read.
+    Cookies(PathBuf),
+}
+
+impl SignIn {
+    pub fn label(&self) -> String {
+        match self {
+            SignIn::Browser(b) => b.label().to_string(),
+            SignIn::Cookies(p) => format!("cookies file {}", p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())),
+        }
+    }
+
+    /// `sign_in_browser` from upscaler.toml: a browser's name, or the path of a cookies file.
+    pub fn parse(text: &str) -> Result<Option<SignIn>> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        if let Some(b) = Browser::parse(text) {
+            return Ok(Some(SignIn::Browser(b)));
+        }
+        let path = PathBuf::from(text);
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")) {
+            return Ok(Some(SignIn::Cookies(path)));
+        }
+        bail!("sign_in_browser = \"{text}\" is not one of firefox, edge, chrome, brave, or a cookies .txt file")
+    }
+
+    /// Fails if a cookies file isn't there (yt-dlp would quietly make an empty one).
+    fn check(sign_in: Option<&SignIn>) -> Result<()> {
+        if let Some(SignIn::Cookies(file)) = sign_in
+            && !file.is_file()
+        {
+            bail!("The cookies file {} isn't there. Export it again from your browser, or pick another sign-in.", file.display());
+        }
+        Ok(())
+    }
+}
+
+/// The best original: YouTube also offers its own AI-upscaled copies ("-sr" formats, "1080p,
+/// AI-upscaled"), which would be upscaling an upscale.
+const FORMAT: &str = "bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]";
+/// Highest resolution, then frame rate, then bitrate: at the same size the copy with more bits
+/// has less compression damage for the upscaler to work around.
+const SORT: &str = "res,fps,br";
+
+/// yt-dlp's arguments common to looking up and downloading: sign-in, YouTube's JavaScript
+/// runtime and the text encoding.
+fn common_args(tools: &Tools, sign_in: Option<&SignIn>) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
-    if let Some(b) = sign_in {
-        a.extend(["--cookies-from-browser".into(), b.ytdlp_name().into()]);
+    match sign_in {
+        Some(SignIn::Browser(b)) => a.extend(["--cookies-from-browser".into(), b.ytdlp_name().into()]),
+        Some(SignIn::Cookies(file)) => a.extend(["--cookies".into(), file.display().to_string()]),
+        None => {}
     }
     if let Some(deno) = &tools.deno {
         a.extend(["--js-runtimes".into(), format!("deno:{}", deno.display())]);
@@ -171,6 +226,12 @@ pub fn ytdlp_args(tools: &Tools, url: &str, dir: &Path, sign_in: Option<Browser>
     // Through a pipe yt-dlp would print in the console's code page, which can't hold titles
     // such as "𝐉𝐃" or emoji: the printed path would not be the file's.
     a.extend(["--encoding".into(), "utf-8".into()]);
+    a
+}
+
+/// yt-dlp's arguments for `url`.
+pub fn ytdlp_args(tools: &Tools, url: &str, dir: &Path, sign_in: Option<&SignIn>) -> Vec<String> {
+    let mut a = common_args(tools, sign_in);
     a.extend(
         [
             "--no-playlist",
@@ -180,14 +241,10 @@ pub fn ytdlp_args(tools: &Tools, url: &str, dir: &Path, sign_in: Option<Browser>
             "--progress",
             // The file's date is when it was downloaded, not when it was uploaded.
             "--no-mtime",
-            // The best original: YouTube also offers its own AI-upscaled copies ("-sr"
-            // formats, "1080p, AI-upscaled"), which would be upscaling an upscale.
             "-f",
-            "bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]",
-            // Highest resolution, then frame rate, then bitrate: at the same size the copy
-            // with more bits has less compression damage for the upscaler to work around.
+            FORMAT,
             "-S",
-            "res,fps,br",
+            SORT,
             "--merge-output-format",
             "mkv",
         ]
@@ -243,11 +300,15 @@ pub fn parse_line(line: &str) -> Line {
 
 /// A clearer message for what yt-dlp said when it failed, given the browser whose sign-in
 /// was used (if any).
-pub fn explain_error(stderr: &str, sign_in: Option<Browser>) -> String {
+pub fn explain_error(stderr: &str, sign_in: Option<&SignIn>) -> String {
     let error = stderr.lines().rev().find(|l| l.starts_with("ERROR:")).map(|l| l.trim_start_matches("ERROR:").trim()).unwrap_or_else(|| stderr.trim());
     let lower = error.to_lowercase();
     let cookie_trouble = lower.contains("cookie") || lower.contains("dpapi") || lower.contains("decrypt");
-    if let (Some(b), true) = (sign_in, cookie_trouble) {
+    if let (Some(SignIn::Cookies(file)), true) = (sign_in, cookie_trouble) {
+        return format!("Couldn't use the cookies file {}: export it again from your browser (Netscape cookies.txt format) while signed in to the site. ({error})", file.display());
+    }
+    if let (Some(SignIn::Browser(b)), true) = (sign_in, cookie_trouble) {
+        let b = *b;
         let hint = match b {
             Browser::Firefox => "Close Firefox and try again.".to_string(),
             _ => format!("{} keeps its sign-ins locked while it is open, and newer versions encrypt them so that other programs can't read them. Close {} completely and try again, or sign in to the site in Firefox and use that.", b.label(), b.label()),
@@ -261,8 +322,8 @@ pub fn explain_error(stderr: &str, sign_in: Option<Browser>) -> String {
     if needs_sign_in {
         let what = if x_hidden { "X shows this video only to signed-in viewers, or it was deleted." } else { "This video needs a sign-in." };
         return match sign_in {
-            None => format!("{what} If it plays for you in your browser, pick that browser under \"Use my sign-in from\" and try again (command line: sign_in_browser in upscaler.toml). ({error})"),
-            Some(b) => format!("{what} The sign-in from {} didn't get it either: check that you are signed in to the site there, and that the video still plays. ({error})", b.label()),
+            None => format!("{what} If it plays for you in your browser, pick that browser (or a cookies file) under \"Use my sign-in from\" and try again (command line: sign_in_browser in upscaler.toml). ({error})"),
+            Some(s) => format!("{what} The sign-in from {} didn't get it either: check that you are signed in to the site there, and that the video still plays. ({error})", s.label()),
         };
     }
     if lower.contains("drm") {
@@ -274,8 +335,65 @@ pub fn explain_error(stderr: &str, sign_in: Option<Browser>) -> String {
     }
 }
 
-fn site(tools: &Tools, url: &str, dir: &Path, sign_in: Option<Browser>, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+/// What a link holds, as yt-dlp sees it, for the copy a download would get.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LinkInfo {
+    pub site: String,
+    pub title: String,
+    pub seconds: Option<f64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f64>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    /// Bytes, exact or yt-dlp's estimate.
+    pub size: Option<u64>,
+}
+
+/// Looks up a web page's video with yt-dlp, without downloading it.
+pub fn link_info(tools: &Tools, url: &str, sign_in: Option<&SignIn>) -> Result<LinkInfo> {
     let ytdlp = tools.ytdlp.as_ref().context("yt-dlp is not installed")?;
+    SignIn::check(sign_in)?;
+    let mut a = common_args(tools, sign_in);
+    a.extend(["-J", "--no-playlist", "--no-warnings", "-f", FORMAT, "-S", SORT, "--"].map(String::from));
+    a.push(url.trim().into());
+    let out = tools::command(ytdlp).args(a).env("PYTHONIOENCODING", "utf-8").output().with_context(|| format!("starting {}", ytdlp.display()))?;
+    if !out.status.success() {
+        bail!("{}", explain_error(&String::from_utf8_lossy(&out.stderr), sign_in));
+    }
+    parse_link_info(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Reads `yt-dlp -J`: the chosen formats are in `requested_formats` (video and audio apart)
+/// or, for a single file, at the top level.
+pub fn parse_link_info(json: &str) -> Result<LinkInfo> {
+    let v: serde_json::Value = serde_json::from_str(json).context("reading yt-dlp's answer")?;
+    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).filter(|s| !s.is_empty() && *s != "none").map(str::to_string);
+    let num = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_f64);
+    let parts: Vec<&serde_json::Value> = v.get("requested_formats").and_then(|r| r.as_array()).map_or_else(|| vec![&v], |r| r.iter().collect());
+    let video = parts.iter().find(|p| text(p, "vcodec").is_some()).copied().unwrap_or(&v);
+    let audio = parts.iter().find(|p| text(p, "acodec").is_some()).copied();
+    let seconds = num(&v, "duration");
+    // Streamed formats (HLS) give only a bitrate, in kb/s.
+    let size = |p: &serde_json::Value| num(p, "filesize").or_else(|| num(p, "filesize_approx")).or_else(|| Some(num(p, "tbr")? * 1000.0 / 8.0 * seconds?));
+    // A part with no size makes the total unknown: half a total would mislead.
+    let total: Option<f64> = parts.iter().map(|p| size(p)).sum();
+    Ok(LinkInfo {
+        site: text(&v, "extractor_key").unwrap_or_default(),
+        title: text(&v, "title").unwrap_or_default(),
+        seconds,
+        width: num(video, "width").map(|w| w as u32),
+        height: num(video, "height").map(|h| h as u32),
+        fps: num(video, "fps"),
+        video_codec: text(video, "vcodec"),
+        audio_codec: audio.and_then(|a| text(a, "acodec")),
+        size: total.map(|b| b as u64),
+    })
+}
+
+fn site(tools: &Tools, url: &str, dir: &Path, sign_in: Option<&SignIn>, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    let ytdlp = tools.ytdlp.as_ref().context("yt-dlp is not installed")?;
+    SignIn::check(sign_in)?;
     report(stage("Looking up the video", None, None, None));
     let mut child = tools::command(ytdlp)
         .args(ytdlp_args(tools, url, dir, sign_in))
@@ -591,6 +709,7 @@ mod tests {
             ffprobe: PathBuf::from(r"C:\app\ffprobe.exe"),
             realesrgan: None,
             tensorrt_rtx: None,
+            x4plus: None,
             ai: None,
             ytdlp: Some(PathBuf::from(r"C:\app\yt-dlp.exe")),
             deno: Some(PathBuf::from(r"C:\app\deno.exe")),
@@ -621,9 +740,9 @@ mod tests {
         let x = "ERROR: [twitter] 2131775495369072921: No video could be found in this tweet";
         assert!(explain_error(x, None).starts_with("X shows this video only to signed-in viewers") && explain_error(x, None).contains("Use my sign-in from"));
         assert!(explain_error("ERROR: [twitter] 1: Video #1 is unavailable", None).starts_with("X shows"));
-        assert!(explain_error(x, Some(Browser::Firefox)).contains("The sign-in from Firefox didn't get it either"));
+        assert!(explain_error(x, Some(&SignIn::Browser(Browser::Firefox))).contains("The sign-in from Firefox didn't get it either"));
         let locked = "ERROR: Could not copy Chrome cookie database. See  https://github.com/yt-dlp/yt-dlp/issues/7271";
-        assert!(explain_error(locked, Some(Browser::Edge)).starts_with("Couldn't read the sign-in from Edge. Edge keeps"));
+        assert!(explain_error(locked, Some(&SignIn::Browser(Browser::Edge))).starts_with("Couldn't read the sign-in from Edge. Edge keeps"));
     }
 
     #[test]
@@ -642,9 +761,46 @@ mod tests {
     #[test]
     fn a_browser_sign_in_is_passed_to_ytdlp() {
         let tools = test_tools();
-        let a = ytdlp_args(&tools, "https://x.com/a/status/1", Path::new(r"D:\dl"), Some(Browser::Edge));
+        let a = ytdlp_args(&tools, "https://x.com/a/status/1", Path::new(r"D:\dl"), Some(&SignIn::Browser(Browser::Edge)));
         assert_eq!(a[..2], ["--cookies-from-browser", "edge"]);
         assert_eq!(Browser::parse(" Firefox "), Some(Browser::Firefox));
         assert_eq!(Browser::parse("safari"), None);
+    }
+
+    #[test]
+    fn link_info_reads_the_chosen_formats() {
+        let json = r#"{"extractor_key":"Youtube","title":"A film","duration":596.5,
+            "requested_formats":[
+              {"format_id":"401","vcodec":"av01.0.12M.08","acodec":"none","width":3840,"height":2160,"fps":30,"filesize":400000000},
+              {"format_id":"251","vcodec":"none","acodec":"opus","filesize_approx":9000000}]}"#;
+        let i = parse_link_info(json).unwrap();
+        assert_eq!((i.site.as_str(), i.title.as_str()), ("Youtube", "A film"));
+        assert_eq!((i.width, i.height, i.fps), (Some(3840), Some(2160), Some(30.0)));
+        assert_eq!((i.video_codec.as_deref(), i.audio_codec.as_deref()), (Some("av01.0.12M.08"), Some("opus")));
+        assert_eq!(i.size, Some(409_000_000));
+        // One file with both, and no size given.
+        let one = parse_link_info(r#"{"title":"B","vcodec":"h264","acodec":"aac","width":1280,"height":720}"#).unwrap();
+        assert_eq!((one.height, one.audio_codec.as_deref(), one.size), (Some(720), Some("aac"), None));
+        // A streamed part has only a bitrate (kb/s): 8000 kb/s for 100 s is 100 MB.
+        let hls = parse_link_info(r#"{"duration":100,"filesize_approx":1000000,"requested_formats":[
+              {"vcodec":"vp9","acodec":"none","tbr":8000},{"vcodec":"none","acodec":"aac","filesize":1000000}]}"#).unwrap();
+        assert_eq!(hls.size, Some(101_000_000));
+        // With neither, no size, rather than the audio's alone.
+        let unknown = parse_link_info(r#"{"filesize_approx":1000000,"requested_formats":[
+              {"vcodec":"vp9","acodec":"none"},{"vcodec":"none","acodec":"aac","filesize":1000000}]}"#).unwrap();
+        assert_eq!(unknown.size, None);
+    }
+
+    #[test]
+    fn a_cookies_file_is_passed_to_ytdlp() {
+        let tools = test_tools();
+        let file = SignIn::Cookies(PathBuf::from(r"D:\keys\cookies.txt"));
+        let a = ytdlp_args(&tools, "https://x.com/a/status/1", Path::new(r"D:\dl"), Some(&file));
+        assert_eq!(a[..2], ["--cookies", r"D:\keys\cookies.txt"]);
+        assert_eq!(SignIn::parse(" firefox ").unwrap(), Some(SignIn::Browser(Browser::Firefox)));
+        assert_eq!(SignIn::parse(r"D:\keys\cookies.txt").unwrap(), Some(file.clone()));
+        assert_eq!(SignIn::parse("").unwrap(), None);
+        assert!(SignIn::parse("safari").is_err());
+        assert!(explain_error("ERROR: failed to load cookies", Some(&file)).contains("export it again"));
     }
 }

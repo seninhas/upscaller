@@ -29,9 +29,12 @@ pub struct Config {
     pub realesrgan: PathBuf,
     /// "realesr-animevideov3" does 2x/3x/4x; "realesrgan-x4plus" is 4x only.
     pub realesrgan_model: String,
-    /// Scratch space for the AI method's frames. A 2-hour 1080p film needs hundreds of GB,
-    /// so point it at a big, fast drive. Empty: the system temp folder.
+    /// Where the AI method keeps its work. Empty: SPAN's finished segments go in a folder
+    /// beside the output, and Real-ESRGAN's PNG frames in the system temp folder.
     pub work_dir: PathBuf,
+    /// The folder with `realesrgan-x4plus.onnx`, the Sharp AI style's model. Empty: `models`
+    /// next to the app.
+    pub models: PathBuf,
     /// `yt-dlp.exe`, for videos from web pages. Empty: next to the app, then `PATH`.
     pub ytdlp: PathBuf,
     /// `deno.exe`, which yt-dlp needs for YouTube. Empty: next to yt-dlp, the app, then `PATH`.
@@ -39,8 +42,8 @@ pub struct Config {
     /// Where videos from links are saved. Empty: a "Downloaded" folder in your Videos folder.
     pub download_dir: PathBuf,
     /// Use this browser's sign-ins for videos from web pages (`upscaler run <link>`):
-    /// "firefox", "edge", "chrome" or "brave". Empty: download as a guest. The window app
-    /// has its own setting.
+    /// "firefox", "edge", "chrome" or "brave", or the path of a cookies.txt file. Empty:
+    /// download as a guest. The window app has its own setting.
     pub sign_in_browser: String,
     /// ComfyUI's folder (the one with `main.py`), for AI editing of pictures. Empty: the one
     /// Comfy Desktop installed.
@@ -86,6 +89,7 @@ impl Default for Config {
             realesrgan: PathBuf::new(),
             realesrgan_model: "realesr-animevideov3".into(),
             work_dir: PathBuf::new(),
+            models: PathBuf::new(),
             ytdlp: PathBuf::new(),
             deno: PathBuf::new(),
             download_dir: PathBuf::new(),

@@ -76,7 +76,7 @@ pub struct Settings<'a> {
 
 pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
     // A model kept from a run of pictures would hold graphics memory a video needs.
-    onnx::release_tiles();
+    onnx::release_kept();
     // Windows would otherwise sleep after its idle timeout and kill a long job. The request
     // belongs to this thread and ends when `_awake` is dropped, i.e. when the job does.
     let _awake = keepawake::Builder::default().idle(true).reason("Upscaling").app_name(crate::APP_NAME).create();
@@ -132,7 +132,7 @@ pub fn run_picture(settings: &Settings, plan: &picture::Plan, cancel: &Cancel, r
                 let rgb = run_capture(settings.tools.ffmpeg().args(plan.decode_args()), None, "read the picture")?;
                 let rgb = image::Rgb::new(w, h, rgb).context("FFmpeg read the picture at an unexpected size")?;
                 report(stage("Loading the AI model", None));
-                let up = onnx::with_tiles(provider, plan.sharp(), settings.tools.tensorrt_rtx.as_deref(), |model| {
+                let up = onnx::with_tiles(provider, plan.sharp(), onnx::Files::of(settings.tools), |model| {
                     image::upscale(model, &rgb, cancel, &mut |f| report(stage("AI upscaling", Some(f as f32))))
                 })?;
                 drop(rgb);
@@ -230,6 +230,7 @@ fn kill(child: &mut Child) {
 /// Runs FFmpeg started with `-progress pipe:1`, reporting after each progress block
 /// (FFmpeg writes one every half second).
 fn ffmpeg(cmd: &mut Command, stage: &str, total: Option<u64>, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
+    tracing::debug!("ffmpeg {}", cmd.get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
     // stderr on its own thread so a chatty FFmpeg cannot fill the pipe and stall.
     let stderr = child.stderr.take().and_then(|e| {
@@ -421,10 +422,10 @@ fn join_segments(settings: &Settings, plan: &Plan, work: &Path, chunks: u64, out
 /// FFmpeg encodes them from a pipe to a segment. No frames touch the disk, so the scratch
 /// space is only the finished segments. Segments are kept and resumed exactly as in [`ai`].
 fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
-    let base = scratch_dir(settings.work_dir);
-    check_scratch_space(&base, estimate::ai_scratch_bytes(plan))?;
+    let base = ai_work_base(settings.work_dir, plan);
+    check_scratch_space(&base, ai_space_needed(&base, plan))?;
     let model = if plan.sharp() { "realesrgan-x4plus" } else { "span4x-nomos" };
-    let name = format!("video-upscaler-{:016x}", job_key(plan, &format!("{model}/{}", provider.label())));
+    let name = format!("{SEGMENTS_PREFIX}{:016x}", job_key(plan, &format!("{model}/{}", provider.label())));
     remove_stale_work_dirs(&base, &name);
     let work = base.join(name);
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
@@ -443,7 +444,7 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
 
     report(estimate("Loading the AI model", 0, None, None, None));
     let size = (plan.media.video.width, plan.media.video.height);
-    let mut model = Upscaler::open(provider, plan.sharp(), onnx::Output::Yuv, settings.tools.tensorrt_rtx.as_deref(), size, plan.ai_out_size())?;
+    let mut model = Upscaler::open(provider, plan.sharp(), onnx::Output::Yuv, onnx::Files::of(settings.tools), size, plan.ai_out_size())?;
     tracing::info!(provider = provider.label(), "AI model loaded");
 
     let started = Instant::now();
@@ -578,11 +579,45 @@ fn remove_stale_work_dirs(base: &Path, keep: &str) {
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(3 * 24 * 3600));
-        if name.starts_with("video-upscaler-") && name != keep && old {
+        if (name.starts_with("video-upscaler-") || name.starts_with(SEGMENTS_PREFIX)) && name != keep && old {
             tracing::info!("removing an old scratch folder: {name}");
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+}
+
+/// The folder SPAN's segments for one job go in, named for the job so a restarted job finds
+/// them.
+pub const SEGMENTS_PREFIX: &str = "upscaler-work-";
+
+/// Where the AI method keeps its work for `plan`: `work_dir` when set. Otherwise SPAN, whose
+/// work is only the finished segments (about the size of the output), keeps them in a folder
+/// beside the output: they're on the drive the video goes to, and joining them into it at the
+/// end doesn't copy the whole video from another drive. Real-ESRGAN's PNG frames go in the
+/// temp folder.
+pub fn ai_work_base(work_dir: &Path, plan: &Plan) -> PathBuf {
+    if !work_dir.as_os_str().is_empty() {
+        return work_dir.to_path_buf();
+    }
+    match plan.ai_engine {
+        Some(AiEngine::Span(_)) => plan.output.parent().filter(|d| !d.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+        _ => std::env::temp_dir(),
+    }
+}
+
+/// The space the AI method needs on the drive of `base`: its work, plus the finished video
+/// when that goes to the same drive (the segments are joined into it before they're removed).
+pub fn ai_space_needed(base: &Path, plan: &Plan) -> u64 {
+    let work = estimate::ai_scratch_bytes(plan);
+    let output = if same_drive(base, &plan.output) { estimate::estimate(plan).map_or(0, |e| e.bytes) } else { 0 };
+    work + output
+}
+
+/// Whether two paths are on the same drive (by drive letter or share; relative paths are on
+/// the current one).
+pub fn same_drive(a: &Path, b: &Path) -> bool {
+    let root = |p: &Path| std::path::absolute(p).ok().and_then(|p| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase()));
+    root(a) == root(b)
 }
 
 /// Where the AI method keeps its frames: `work_dir`, or the system temp folder when unset.
@@ -634,6 +669,33 @@ mod tests {
     #[test]
     fn partial_files_keep_their_container() {
         assert_eq!(partial_path(Path::new("out/a (upscaled 3840x2160).mkv")), Path::new("out/a (upscaled 3840x2160).partial.mkv"));
+    }
+
+    #[test]
+    fn span_keeps_its_segments_beside_the_output_unless_work_dir_is_set() {
+        use crate::options::tests::{media, rtx};
+        use crate::options::{Offer, Provider};
+        let plan_for = |engine| {
+            let o = Offer::new(&media(1280, 720), &rtx(), Some(engine)).unwrap();
+            let c = crate::options::Choices { method: Method::Ai, ..o.recommended };
+            o.plan(&c, PathBuf::from("D:/Videos/out.mkv"), "realesr-animevideov3").unwrap()
+        };
+        let span = plan_for(AiEngine::Span(Provider::TensorRtRtx));
+        assert_eq!(ai_work_base(Path::new(""), &span), Path::new("D:/Videos"));
+        assert_eq!(ai_work_base(Path::new("E:/scratch"), &span), Path::new("E:/scratch"));
+        // Real-ESRGAN's PNG frames stay in the temp folder.
+        assert_eq!(ai_work_base(Path::new(""), &plan_for(AiEngine::RealEsrgan)), std::env::temp_dir());
+        // Beside the output, the space counts the segments and the joined video; elsewhere only the segments.
+        let work = estimate::ai_scratch_bytes(&span);
+        let video = estimate::estimate(&span).unwrap().bytes;
+        assert_eq!(ai_space_needed(Path::new("D:/Videos"), &span), work + video);
+        assert_eq!(ai_space_needed(Path::new("E:/scratch"), &span), work);
+    }
+
+    #[test]
+    fn drives_are_compared_by_letter() {
+        assert!(same_drive(Path::new("D:/a/b"), Path::new("d:/c")));
+        assert!(!same_drive(Path::new("C:/a"), Path::new("D:/a")));
     }
 
     #[test]

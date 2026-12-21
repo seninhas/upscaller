@@ -176,6 +176,9 @@ pub struct Offer {
     pub ai_engine: Option<AiEngine>,
     /// The Natural/Sharp choice applies (the ONNX engine runs AI).
     pub styles: bool,
+    /// `Err(reason)` when the Sharp style's model file isn't on this PC (see
+    /// [`Offer::with_sharp_model`]).
+    pub sharp_model: Result<(), String>,
     pub recommended: Choices,
     pub notes: Vec<String>,
 }
@@ -243,6 +246,7 @@ impl Offer {
             ai,
             ai_engine,
             styles,
+            sharp_model: Ok(()),
             notes,
         })
     }
@@ -266,6 +270,16 @@ impl Offer {
     }
 
     /// The recommendation, with the preferred size and format swapped in where they fit.
+    /// Says whether the Sharp style's model file was found: without it Sharp is shown but
+    /// can't be picked, and Natural is recommended.
+    pub fn with_sharp_model(mut self, found: bool) -> Self {
+        if !found {
+            self.sharp_model = Err(crate::onnx::x4plus_missing());
+            self.recommended.sharp = false;
+        }
+        self
+    }
+
     pub fn choices_for(&self, preferred: &Preferred) -> Choices {
         let mut c = self.recommended;
         if let Some(size) = preferred.size.filter(|s| self.sizes.contains(s)) {
@@ -288,6 +302,13 @@ impl Offer {
         }
         if choices.method == Method::Ai
             && let Err(why) = &self.ai
+        {
+            bail!("{why}");
+        }
+        if choices.method == Method::Ai
+            && choices.sharp
+            && self.styles
+            && let Err(why) = &self.sharp_model
         {
             bail!("{why}");
         }

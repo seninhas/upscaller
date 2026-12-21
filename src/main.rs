@@ -162,6 +162,8 @@ fn run(cli: Cli) -> Result<()> {
             println!("Card:        {}", g.summary());
             if g.has_nvenc() {
                 println!("NVENC:       {}", g.nvenc.iter().map(|c| c.label()).collect::<Vec<_>>().join(", "));
+                let split: Vec<_> = g.split_encode.iter().map(|c| c.label()).collect();
+                println!("Split frames: {}", if split.is_empty() { "no (one encoder at a time)".to_string() } else { format!("{} across both encoders", split.join(", ")) });
             } else {
                 println!("NVENC:       not working ({})", g.nvenc_error.as_deref().unwrap_or("unknown"));
                 println!("CPU encoders: {}", g.software.iter().map(|c| c.label()).collect::<Vec<_>>().join(", "));
@@ -169,16 +171,23 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Info { input } => {
-            if fetch::is_link(&input.to_string_lossy()) {
-                bail!("download it first with `upscaler download <link>`, then run `upscaler info` on the file");
-            }
             let tools = Tools::find(&config)?;
-            let media = Media::probe(&tools, &input)?;
-            if media.is_image() {
-                describe_picture(&picture::Offer::new(&media, tools.ai)?);
+            let link = input.to_string_lossy().trim().to_string();
+            if fetch::is_link(&link) && !fetch::is_direct(&link) {
+                if let Some(why) = fetch::why_not(&tools, &link) {
+                    bail!("{why}");
+                }
+                let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
+                describe_link(&fetch::link_info(&tools, &link, sign_in.as_ref())?);
                 return Ok(());
             }
-            let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?;
+            // FFmpeg reads direct links to files itself.
+            let media = Media::probe(&tools, &input)?;
+            if media.is_image() {
+                describe_picture(&picture::Offer::new(&media, tools.ai)?.with_sharp_model(tools.x4plus.is_some()));
+                return Ok(());
+            }
+            let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?.with_sharp_model(tools.x4plus.is_some());
             describe(&offer);
             Ok(())
         }
@@ -265,7 +274,7 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("--scale, --long and --format are for pictures; this is a video");
             }
             let g = gpu::detect(&tools);
-            let offer = Offer::new(&media, &g, tools.ai)?;
+            let offer = Offer::new(&media, &g, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
             let mut c = offer.recommended;
             c.resolution = picks.resolution.unwrap_or(c.resolution);
             c.method = picks.method.unwrap_or(c.method);
@@ -278,6 +287,11 @@ fn run(cli: Cli) -> Result<()> {
             c.smaller = picks.smaller;
             if picks.sharp && !offer.sharp_ok {
                 bail!("--sharp needs the built-in AI engine (SPAN, not ai_engine = \"realesrgan\") and a video of at most 720p");
+            }
+            if picks.sharp
+                && let Err(why) = &offer.sharp_model
+            {
+                bail!("{why}");
             }
             if picks.sharp || picks.natural {
                 c.sharp = picks.sharp;
@@ -300,6 +314,21 @@ fn run(cli: Cli) -> Result<()> {
             watch_loop(&config, &input, &output)
         }
     }
+}
+
+fn describe_link(i: &fetch::LinkInfo) {
+    println!("{}  ({})", i.title, if i.site.is_empty() { "web page" } else { &i.site });
+    if let Some(s) = i.seconds {
+        println!("Length:      {}", units::duration(s));
+    }
+    if let (Some(w), Some(h)) = (i.width, i.height) {
+        let fps = i.fps.map_or(String::new(), |f| format!(", {} fps", format!("{f:.3}").trim_end_matches('0').trim_end_matches('.')));
+        println!("Best copy:   {w}×{h}{fps}, {}{}", i.video_codec.as_deref().unwrap_or("unknown codec"), i.audio_codec.as_deref().map_or(String::new(), |a| format!(" + {a} audio")));
+    }
+    if let Some(b) = i.size {
+        println!("Download:    about {}", units::bytes(b));
+    }
+    println!("Download it with `upscaler download <link>` (or `upscaler run <link>`) for the upscaling choices.");
 }
 
 fn describe_picture(o: &picture::Offer) {
@@ -329,7 +358,7 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
     if picks.resolution.is_some() || picks.codec.is_some() || picks.quality.is_some() || picks.container.is_some() || picks.smaller {
         bail!("--resolution, --codec, --quality, --container and --smaller are for videos; pictures take --scale or --long, and --format");
     }
-    let offer = picture::Offer::new(media, tools.ai)?;
+    let offer = picture::Offer::new(media, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
     let mut c = offer.recommended;
     if let Some(k) = picks.scale {
         c.size = picture::Size::Times(k);
@@ -406,12 +435,9 @@ fn describe(o: &Offer) {
 /// Downloads `url` into the download folder, printing progress, and returns the file.
 fn download(config: &Config, tools: &Tools, url: &str) -> Result<PathBuf> {
     let dir = fetch::download_dir(config);
-    let sign_in = match config.sign_in_browser.trim() {
-        "" => None,
-        name => Some(fetch::Browser::parse(name).with_context(|| format!("sign_in_browser = \"{name}\" is not one of firefox, edge, chrome, brave"))?),
-    };
+    let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
     let mut last = (String::new(), -1i32);
-    let file = fetch::download(tools, url, &dir, sign_in, &Cancel::default(), &mut |p| {
+    let file = fetch::download(tools, url, &dir, sign_in.as_ref(), &Cancel::default(), &mut |p| {
         let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
         let what = p.stage.split(" · ").next().unwrap_or("").to_string();
         if what != last.0 || pct / 10 != last.1 / 10 {
@@ -466,7 +492,7 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
             let result = (|| -> Result<()> {
                 let media = Media::probe(&tools, &file)?;
                 if media.is_image() {
-                    let offer = picture::Offer::new(&media, tools.ai)?;
+                    let offer = picture::Offer::new(&media, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
                     let mut c = offer.recommended;
                     if offer.ai.is_ok() {
                         c.method = w.method;
@@ -476,7 +502,7 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
                     let target = output.join(name.file_name().context("output name")?);
                     return upscale_picture(config, &tools, &offer.plan(&c, target)?);
                 }
-                let offer = Offer::new(&media, &g, tools.ai)?;
+                let offer = Offer::new(&media, &g, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
                 // The configured size and codec when this file allows them, else the recommendation.
                 let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None };
                 let mut c = offer.choices_for(&preferred);

@@ -77,6 +77,7 @@ fn status_line(item: &Item) -> (String, Color32) {
             let speed = w.progress.stage.split_once(" · ").map(|(_, s)| format!(" · {s}")).unwrap_or_default();
             (if w.cancelling { "Stopping…".into() } else { format!("{pct}{speed}") }, theme::ACCENT_HI)
         }
+        Status::DownloadWaiting => ("Waiting to download".into(), WEAK),
         Status::DownloadFailed(_) => ("Download failed".into(), BAD),
         Status::Analysing => ("Reading…".into(), WEAK),
         Status::Unusable(_) => ("Can't be upscaled".into(), BAD),
@@ -296,7 +297,7 @@ pub fn central(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
         };
         let item_count = app.items.iter().filter(|i| i.editable()).count();
         let config = app.config.clone();
-        let sign_in = (app.prefs.sign_in, app.browsers.clone());
+        let sign_in = (app.prefs.sign_in(), app.browsers.clone());
         let comfy = app.comfy.clone();
         let loras = app.loras.clone();
         let item = &mut app.items[index];
@@ -451,7 +452,7 @@ fn header(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
 }
 
 /// The browser whose sign-ins downloads use, and the browsers on this PC.
-type SignIn = (Option<Browser>, Vec<Browser>);
+type SignIn = (Option<upscaler::fetch::SignIn>, Vec<Browser>);
 
 fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, sign_in: &SignIn, comfy: Ai<'_>, editable_items: usize, actions: &mut Vec<Action>) {
     header(ui, item, actions);
@@ -459,6 +460,13 @@ fn detail(ui: &mut egui::Ui, item: &mut Item, config: &Config, sign_in: &SignIn,
     match &item.status {
         Status::Downloading(_) => {
             download_card(ui, item, actions);
+            return;
+        }
+        Status::DownloadWaiting => {
+            theme::card(ui, |ui| {
+                ui.label(theme::strong("Waiting to download", 16.0));
+                ui.label(theme::weak(format!("{} downloads run at a time; this one starts when one of them finishes.", crate::MAX_DOWNLOADS)));
+            });
             return;
         }
         Status::DownloadFailed(message) => {
@@ -583,26 +591,38 @@ fn download_card(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
 
 /// "Use my sign-in from [browser]": for videos a site shows only to signed-in viewers.
 fn sign_in_picker(ui: &mut egui::Ui, (current, installed): &SignIn, salt: &str, actions: &mut Vec<Action>) {
+    use upscaler::fetch::SignIn as Who;
     let mut choices: Vec<Browser> = installed.clone();
-    if let Some(b) = current.filter(|b| !choices.contains(b)) {
-        choices.push(b);
+    if let Some(Who::Browser(b)) = current
+        && !choices.contains(b)
+    {
+        choices.push(*b);
     }
-    let name = |b: Option<Browser>| b.map_or("Nobody (download as a guest)", |b| b.label());
-    let mut picked = *current;
+    let name = |s: &Option<Who>| s.as_ref().map_or_else(|| "Nobody (download as a guest)".to_string(), Who::label);
+    let mut picked = current.clone();
+    let mut pick_file = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Use my sign-in from").color(TEXT).size(12.5));
-        egui::ComboBox::from_id_salt(("sign-in", salt)).selected_text(name(picked)).width(210.0).show_ui(ui, |ui| {
-            ui.selectable_value(&mut picked, None, name(None));
+        egui::ComboBox::from_id_salt(("sign-in", salt)).selected_text(name(&picked)).width(230.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut picked, None, name(&None));
             for b in &choices {
-                ui.selectable_value(&mut picked, Some(*b), b.label());
+                ui.selectable_value(&mut picked, Some(Who::Browser(*b)), b.label());
+            }
+            if let Some(file @ Who::Cookies(_)) = current {
+                ui.selectable_value(&mut picked, Some(file.clone()), file.label());
+            }
+            if ui.selectable_label(false, "Cookies file (cookies.txt)\u{2026}").on_hover_text("A cookies.txt file exported from your browser with an extension, while signed in to the site. Works when Chrome, Edge or Brave won't let their own sign-ins be read. yt-dlp may update the file.").clicked() {
+                pick_file = true;
             }
         });
     })
     .response
     .on_hover_text(
-        "For videos a site shows only to signed-in viewers (on X, posts marked sensitive). yt-dlp reads that site's sign-in cookies from the browser and sends them only to the site; nothing is stored. Firefox works best: Edge and Chrome must be closed completely, and newer versions may refuse.",
+        "For videos a site shows only to signed-in viewers (on X, posts marked sensitive). yt-dlp reads that site's sign-in cookies from the browser, or from a cookies file, and sends them only to the site. Firefox works best: Edge and Chrome must be closed completely, and newer versions may refuse; a cookies file works with any browser.",
     );
-    if picked != *current {
+    if pick_file {
+        actions.push(Action::PickCookies);
+    } else if picked != *current {
         actions.push(Action::SetSignIn(picked));
     }
 }
@@ -658,7 +678,7 @@ fn link_box(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             }
         });
         if tools.is_some_and(|t| t.ytdlp.is_some()) {
-            sign_in_picker(ui, &(app.prefs.sign_in, app.browsers.clone()), "link-box", actions);
+            sign_in_picker(ui, &(app.prefs.sign_in(), app.browsers.clone()), "link-box", actions);
         }
         let saved_to = upscaler::fetch::download_dir(&app.config);
         ui.label(RichText::new(format!("Saved to {}. Only download videos you have the right to: your own, Creative Commons or public domain.", saved_to.display())).color(WEAK).size(11.5));
@@ -861,7 +881,7 @@ fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable:
                         Some(AiEngine::Span(_)) => "A neural network (SPAN) redraws fine detail and texture. Slower than Fast: about 40 frames a second for 720p to 4K on TensorRT.".to_string(),
                         _ => format!("A neural network redraws detail. Much slower. Needs about {} of disk space while it works.", units::bytes(scratch)),
                     }),
-                    Ok(()) => (false, format!("Needs about {} of disk space, but only {} is free.", units::bytes(scratch), units::bytes(item.free_scratch.unwrap_or(0)))),
+                    Ok(()) => (false, format!("Needs about {} of disk space while it works, but only {} is free there.", units::bytes(scratch), units::bytes(item.free_scratch.unwrap_or(0)))),
                     Err(why) => (false, why.clone()),
                 };
                 let badge = (rec.method == Method::Ai).then_some(("Recommended", GOOD));
@@ -884,7 +904,7 @@ fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable:
                     theme::Segment {
                         value: true,
                         label: "Sharp".into(),
-                        enabled: Ok(()),
+                        enabled: offer.sharp_model.clone(),
                         hover: "Real-ESRGAN x4plus: crisp edges on soft, blurry or heavily compressed video, with a slightly painted look on fine texture. About ten times slower.".into(),
                         recommended: rec.sharp,
                     },
@@ -976,9 +996,11 @@ fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable:
                         changed = true;
                     }
                 });
-                if item.choices.method == Method::Ai {
-                    let place = upscaler::job::scratch_dir(&config.work_dir);
-                    ui.label(theme::weak(format!("AI frames are kept in {} while it works (work_dir in upscaler.toml changes it).", place.display())));
+                if item.choices.method == Method::Ai
+                    && let Some((place, _)) = item.ai_work(config)
+                {
+                    let what = if matches!(offer.ai_engine, Some(AiEngine::Span(_))) { "finished parts of the video" } else { "AI frames" };
+                    ui.label(theme::weak(format!("The {what} are kept in {} while it works, so a stopped job can carry on (work_dir in upscaler.toml changes it).", place.display())));
                 }
             });
             if !offer.notes.is_empty() {
@@ -1138,7 +1160,7 @@ fn picture_options(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable
                 theme::section(ui, "AI style");
                 let segments = [
                     theme::Segment { value: false, label: "Natural".into(), enabled: Ok(()), hover: "SPAN: true to the original, never invents texture. Under a second for most photos.".into(), recommended: !rec.sharp },
-                    theme::Segment { value: true, label: "Sharp".into(), enabled: Ok(()), hover: "Real-ESRGAN x4plus: crisp edges and redrawn texture, best for soft, small or compressed pictures. About a second per megapixel.".into(), recommended: rec.sharp },
+                    theme::Segment { value: true, label: "Sharp".into(), enabled: offer.sharp_model.clone(), hover: "Real-ESRGAN x4plus: crisp edges and redrawn texture, best for soft, small or compressed pictures. About a second per megapixel.".into(), recommended: rec.sharp },
                 ];
                 changed |= theme::segmented(ui, &mut c.sharp, &segments);
                 ui.label(theme::weak(if c.sharp { "Crisp edges and redrawn texture." } else { "Faithful detail, nothing invented. For soft pictures, try Sharp." }));

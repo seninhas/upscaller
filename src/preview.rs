@@ -121,8 +121,9 @@ fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider) -> Result
     let mut rgb = out.stdout;
     rgb.truncate(need);
     let (mw, mh) = plan.ai_out_size();
-    let mut model = onnx::Upscaler::open(provider, plan.sharp(), onnx::Output::Yuv, tools.tensorrt_rtx.as_deref(), (sw, sh), (mw, mh))?;
-    let yuv = model.run(rgb)?;
+    // The model stays open between previews: moving along the video asks for one frame after
+    // another with the same settings.
+    let yuv = onnx::with_preview_model(provider, plan.sharp(), onnx::Files::of(tools), (sw, sh), (mw, mh), |model| model.run(rgb))?;
     if (mw, mh) == (plan.width, plan.height) {
         return Ok(Picture { width: plan.width, height: plan.height, rgba: onnx::yuv444_to_rgba(&yuv, plan.width, plan.height) });
     }
@@ -235,6 +236,34 @@ pub fn output_size(media: &Media, short: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Times ten Sharp previews along a video, as moving the preview slider does. Needs the
+    /// release build's tools: `UPSCALER_PREVIEW_CLIP=<video> cargo test --release --lib
+    /// preview_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn preview_speed() {
+        let clip = std::env::var("UPSCALER_PREVIEW_CLIP").expect("set UPSCALER_PREVIEW_CLIP to a video");
+        let release = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release");
+        let release = std::env::var_os("UPSCALER_RELEASE").map_or(release, std::path::PathBuf::from);
+        let config = crate::config::Config {
+            ffmpeg: release.join("ffmpeg.exe"),
+            ffprobe: release.join("ffprobe.exe"),
+            tensorrt_rtx: release.join("tensorrt-rtx"),
+            models: release.join("models"),
+            ..Default::default()
+        };
+        let tools = Tools::find(&config).unwrap();
+        let media = Media::probe(&tools, Path::new(&clip)).unwrap();
+        let offer = crate::options::Offer::new(&media, &crate::gpu::detect(&tools), tools.ai).unwrap().with_sharp_model(tools.x4plus.is_some());
+        let choices = crate::options::Choices { method: Method::Ai, sharp: true, ..offer.recommended };
+        let plan = offer.plan(&choices, std::env::temp_dir().join("o.mkv"), "").unwrap();
+        for k in 0..10 {
+            let t = std::time::Instant::now();
+            after(&tools, &plan, moment(&media, 0.05 + 0.09 * f64::from(k)), "", &std::env::temp_dir()).unwrap();
+            println!("preview {k}: {:.2} s", t.elapsed().as_secs_f64());
+        }
+    }
 
     #[test]
     fn pictures_fit_their_box() {

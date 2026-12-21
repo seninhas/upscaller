@@ -99,7 +99,7 @@ impl Method {
     pub fn blurb(self) -> &'static str {
         match self {
             Method::Fast => "Sharp Lanczos scaling on the GPU. Many times faster than real time. Adds no detail that isn't there.",
-            Method::Ai => "A neural network redraws detail. Best for animation and soft or low-resolution video. Much slower; needs free disk space.",
+            Method::Ai => "A neural network redraws detail. Best for animation and soft or low-resolution video. Slower, and needs room for the video's parts while it works.",
         }
     }
 }
@@ -273,9 +273,14 @@ pub struct Offer {
     pub gpu_decode: bool,
     /// The "smaller files" AV1 setting works here (see [`nvenc_cq`]).
     pub smaller_ok: bool,
+    /// Codecs the card splits each frame for across its two encoders ([`Gpu::split_encode`]).
+    pub split_encode: Vec<Codec>,
     /// The Sharp AI style can be used: the ONNX engine runs the AI method, and the video is
     /// at most 720p (x4plus at 4x of anything bigger needs more memory and time than is sane).
     pub sharp_ok: bool,
+    /// `Err(reason)` when the Sharp style's model file isn't on this PC (see
+    /// [`Offer::with_sharp_model`]).
+    pub sharp_model: Result<(), String>,
     pub recommended: Choices,
     /// Things worth telling the user about this file, in plain words.
     pub notes: Vec<String>,
@@ -371,7 +376,9 @@ impl Offer {
             codecs,
             gpu_decode,
             smaller_ok: engine == Engine::Nvidia && gpu.av1_uhq,
+            split_encode: gpu.split_encode.clone(),
             sharp_ok,
+            sharp_model: Ok(()),
             recommended: Choices {
                 resolution,
                 method,
@@ -384,6 +391,16 @@ impl Offer {
             },
             notes,
         })
+    }
+
+    /// Says whether the Sharp style's model file was found ([`crate::tools::Tools::x4plus`]):
+    /// without it Sharp is shown but can't be picked, and isn't recommended.
+    pub fn with_sharp_model(mut self, found: bool) -> Self {
+        if !found {
+            self.sharp_model = Err(crate::onnx::x4plus_missing());
+            self.recommended.sharp = false;
+        }
+        self
     }
 
     /// The recommendation, with each preferred choice swapped in where this file allows it.
@@ -456,6 +473,13 @@ impl Offer {
         {
             bail!("{why}");
         }
+        if choices.method == Method::Ai
+            && choices.sharp
+            && self.sharp_ok
+            && let Err(why) = &self.sharp_model
+        {
+            bail!("{why}");
+        }
         Ok(Plan {
             input: self.media.path.clone(),
             output,
@@ -470,6 +494,7 @@ impl Offer {
                 _ => esrgan_factor(realesrgan_model, self.media.short_side(), res.short),
             },
             ai_engine: self.ai_engine,
+            split_encode: self.engine == Engine::Nvidia && self.split_encode.contains(&choices.codec),
         })
     }
 }
@@ -560,6 +585,8 @@ pub struct Plan {
     /// The AI model's own scale (4 for SPAN; 2 to 4 for Real-ESRGAN's video model).
     pub esrgan_factor: u32,
     pub ai_engine: Option<AiEngine>,
+    /// NVENC splits each frame across the card's two encoders (`-split_encode_mode 2`).
+    pub split_encode: bool,
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -622,7 +649,7 @@ impl Plan {
                     // 160 Mbit/s at level 5.1, and CQ alone sets the rate. Measured on an RTX 5070 Ti.
                     a.extend(s(&["-tier", "high", "-maxrate", "160M", "-bufsize", "160M"]));
                 }
-                if self.choices.codec != Codec::H264 {
+                if self.split_encode {
                     // Split-frame encoding: the card's two NVENC engines each take half of every
                     // frame. Measured on an RTX 5070 Ti, 1080p game footage to 1440p and 4K: AV1
                     // and HEVC 1.6x to 1.9x faster at every quality, same size, VMAF within 0.15.
@@ -692,6 +719,12 @@ impl Plan {
                 f.push(format!("format={fmt}"));
             }
         }
+        // FFmpeg takes colour tags from the frames, and untagged frames say "unknown": the
+        // tags made up for SD video go on the frames too, or only the matrix sticks. setparams
+        // changes no pixels, so it works on frames on the card as well.
+        if !from_png && let Some((primaries, trc, space)) = self.sd_tags() {
+            f.push(format!("setparams=color_primaries={primaries}:color_trc={trc}:colorspace={space}:range=tv"));
+        }
         f.join(",")
     }
 
@@ -701,14 +734,38 @@ impl Plan {
             return s(&["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]);
         }
         let c = &self.media.video.color;
+        // Untagged SD video is BT.601, as players assume at that size; at HD sizes they assume
+        // BT.709, so the fast method (which keeps the pixels' colours as they are) has to say
+        // BT.601 or the colours shift: greens and skin tones most.
+        let sd = self.sd_tags();
+        let pick = |v: &Option<String>, sd_value: Option<&str>| v.clone().or_else(|| sd_value.map(str::to_string));
         let mut a = Vec::new();
-        for (flag, v) in [("-color_primaries", &c.primaries), ("-color_trc", &c.transfer), ("-colorspace", &c.space), ("-color_range", &c.range)] {
+        for (flag, v) in [
+            ("-color_primaries", pick(&c.primaries, sd.map(|s| s.0))),
+            ("-color_trc", pick(&c.transfer, sd.map(|s| s.1))),
+            ("-colorspace", pick(&c.space, sd.map(|s| s.2))),
+            ("-color_range", pick(&c.range, sd.map(|_| "tv"))),
+        ] {
             if let Some(v) = v {
                 a.push(flag.to_string());
-                a.push(v.clone());
+                a.push(v);
             }
         }
         a
+    }
+
+    /// The BT.601 tags for SD video that has no colour matrix tag (primaries, transfer,
+    /// matrix), as players assume them at that size.
+    fn sd_tags(&self) -> Option<(&'static str, &'static str, &'static str)> {
+        (self.media.video.color.space.is_none() && self.source_matrix() == "bt601").then(|| self.sd_standard())
+    }
+
+    /// The SD standard an untagged SD video most likely follows, as FFmpeg names its primaries,
+    /// transfer and matrix: PAL (576 lines, 25 or 50 fps) or NTSC (the rest).
+    fn sd_standard(&self) -> (&'static str, &'static str, &'static str) {
+        let fps = self.media.video.fps;
+        let pal = self.media.short_side() == 576 || (fps - 25.0).abs() < 0.1 || (fps - 50.0).abs() < 0.1;
+        if pal { ("bt470bg", "smpte170m", "bt470bg") } else { ("smpte170m", "smpte170m", "smpte170m") }
     }
 
     /// Stream selection and audio/subtitle handling, with the source as input `n`.
@@ -729,16 +786,21 @@ impl Plan {
             }
             Container::Mp4 => {
                 a.extend(s(&["-c:a", "copy"]));
-                for (i, audio) in self.media.audio.iter().enumerate() {
-                    if !MP4_AUDIO.contains(&audio.codec.as_str()) {
-                        let rate = if audio.channels > 2 { "640k" } else { "256k" };
-                        a.extend([format!("-c:a:{i}"), "aac".into(), format!("-b:a:{i}"), rate.into()]);
+                for i in 0..self.media.audio.len() {
+                    if let Some(rate) = self.audio_reencoded(i) {
+                        a.extend([format!("-c:a:{i}"), "aac".into(), format!("-b:a:{i}"), format!("{}k", rate / 1000)]);
                     }
                 }
                 a.extend(s(&["-movflags", "+faststart"]));
             }
         }
         a
+    }
+
+    /// The AAC bitrate audio track `i` is re-encoded at, when MP4 can't take it as it is.
+    pub fn audio_reencoded(&self, i: usize) -> Option<u64> {
+        let audio = self.media.audio.get(i)?;
+        (self.choices.container == Container::Mp4 && !MP4_AUDIO.contains(&audio.codec.as_str())).then_some(if audio.channels > 2 { 640_000 } else { 256_000 })
     }
 
     fn common() -> Vec<String> {
@@ -974,11 +1036,11 @@ impl Plan {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::media::{Audio, Color, Subtitle, Video};
 
-    fn media(w: u32, h: u32) -> Media {
+    pub(crate) fn media(w: u32, h: u32) -> Media {
         Media {
             path: PathBuf::from("in/clip.mkv"),
             kind: crate::media::Kind::Video,
@@ -1002,13 +1064,13 @@ mod tests {
                 color: Color { primaries: Some("bt709".into()), transfer: Some("bt709".into()), space: Some("bt709".into()), range: Some("tv".into()) },
                 alpha: false,
             },
-            audio: vec![Audio { codec: "dts".into(), channels: 6, language: None, title: None }, Audio { codec: "aac".into(), channels: 2, language: None, title: None }],
+            audio: vec![Audio { codec: "dts".into(), channels: 6, bit_rate: Some(1_509_000), language: None, title: None }, Audio { codec: "aac".into(), channels: 2, bit_rate: None, language: None, title: None }],
             subtitles: vec![Subtitle { codec: "subrip".into(), language: None, bitmap: false }],
         }
     }
 
-    fn rtx() -> Gpu {
-        Gpu { nvenc: vec![Codec::Av1, Codec::Hevc, Codec::H264], ..Gpu::default() }
+    pub(crate) fn rtx() -> Gpu {
+        Gpu { nvenc: vec![Codec::Av1, Codec::Hevc, Codec::H264], split_encode: vec![Codec::Av1, Codec::Hevc], ..Gpu::default() }
     }
 
     #[test]
@@ -1212,6 +1274,12 @@ mod tests {
         // 1080p, or the Real-ESRGAN engine: not offered.
         assert!(!Offer::new(&media(1920, 1080), &rtx(), span).unwrap().sharp_ok);
         assert!(!Offer::new(&media(854, 480), &rtx(), Some(AiEngine::RealEsrgan)).unwrap().sharp_ok);
+        // Without its model file, Sharp is shown greyed out and never recommended or planned.
+        let o = Offer::new(&media(854, 480), &rtx(), span).unwrap().with_sharp_model(false);
+        assert!(o.sharp_ok && o.sharp_model.is_err() && !o.recommended.sharp);
+        let c = Choices { method: Method::Ai, sharp: true, ..o.recommended };
+        assert!(o.plan(&c, PathBuf::from("o.mkv"), "x").unwrap_err().to_string().contains("realesrgan-x4plus.onnx"));
+        assert!(Offer::new(&media(854, 480), &rtx(), span).unwrap().with_sharp_model(true).recommended.sharp);
     }
 
     #[test]
@@ -1241,6 +1309,31 @@ mod tests {
     }
 
     #[test]
+    fn untagged_sd_video_is_tagged_bt601_by_the_fast_method() {
+        let untagged = |w, h, fps| {
+            let mut m = media(w, h);
+            m.video.color = Color::default();
+            m.video.fps = fps;
+            m
+        };
+        let tags = |m: &Media| {
+            let o = Offer::new(m, &rtx(), None).unwrap();
+            let plan = o.plan(&o.recommended, PathBuf::from("o.mkv"), "").unwrap();
+            plan.fast_args(Path::new("o.mkv")).join(" ")
+        };
+        let ntsc = tags(&untagged(720, 480, 29.97));
+        assert!(ntsc.contains("-color_primaries smpte170m -color_trc smpte170m -colorspace smpte170m -color_range tv"), "{ntsc}");
+        assert!(ntsc.contains("setparams=color_primaries=smpte170m:color_trc=smpte170m:colorspace=smpte170m:range=tv"), "{ntsc}");
+        let pal = tags(&untagged(720, 576, 25.0));
+        assert!(pal.contains("-color_primaries bt470bg -color_trc smpte170m -colorspace bt470bg"), "{pal}");
+        // HD without tags is BT.709, which players assume anyway: no tags are made up.
+        assert!(!tags(&untagged(1280, 720, 30.0)).contains("-colorspace"));
+        assert!(!tags(&media(720, 480)).contains("setparams"));
+        // Tagged video keeps its own tags.
+        assert!(tags(&media(720, 480)).contains("-colorspace bt709"));
+    }
+
+    #[test]
     fn nvenc_av1_and_hevc_split_frames_across_both_engines() {
         let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
         let args = |codec| {
@@ -1251,6 +1344,11 @@ mod tests {
         assert!(args(Codec::Av1).contains("-split_encode_mode 2"));
         assert!(args(Codec::Hevc).contains("-split_encode_mode 2"));
         assert!(!args(Codec::H264).contains("-split_encode_mode"));
+        // A card whose test encode refused it (or that has one encoder and said so) never
+        // gets the flag.
+        let single = Offer::new(&media(1920, 1080), &Gpu { split_encode: vec![], ..rtx() }, None).unwrap();
+        let plan = single.plan(&single.recommended, PathBuf::from("o.mkv"), "").unwrap();
+        assert!(!plan.encoder_args().join(" ").contains("-split_encode_mode"));
     }
 
     #[test]

@@ -80,7 +80,7 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
     // more of them each compress better.
     let mbps = mbps_4k * (out_px / PX_4K).powf(0.75) * (fps / 60.0).powf(0.75);
     let video = mbps * 1e6 / 8.0 * seconds;
-    let audio: f64 = plan.media.audio.len() as f64 * 256e3 / 8.0 * seconds;
+    let audio: f64 = (0..plan.media.audio.len()).map(|i| audio_bps(plan, i)).sum::<f64>() / 8.0 * seconds;
     let bytes = (video + audio) as u64;
 
     let encode_fps = match plan.engine {
@@ -106,6 +106,16 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
         },
     };
     Some(Estimate { bytes, time: Duration::from_secs_f64(frames / rate.max(0.1)) })
+}
+
+/// Bits per second of audio track `i` in the output: its own rate when it is copied (and the
+/// file says it), the AAC rate when MP4 needs it re-encoded, else 256 kb/s.
+fn audio_bps(plan: &Plan, i: usize) -> f64 {
+    let a = &plan.media.audio[i];
+    match plan.audio_reencoded(i) {
+        Some(rate) => rate as f64,
+        None => a.bit_rate.map_or(256e3, |b| b as f64),
+    }
 }
 
 /// Peak scratch space for the AI method: two chunks of source frames and two of upscaled
@@ -162,6 +172,21 @@ pub fn picture(plan: &crate::picture::Plan) -> Estimate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_counts_at_its_own_rate_when_copied_and_at_aac_rates_when_reencoded() {
+        use crate::options::tests::{media, rtx};
+        use crate::options::{Container, Offer};
+        // The fixture has DTS 5.1 at 1509 kb/s and AAC stereo with no rate given.
+        let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
+        let plan = |container| o.plan(&crate::options::Choices { container, ..o.recommended }, "o.mkv".into(), "").unwrap();
+        let mkv = plan(Container::Mkv);
+        assert_eq!((audio_bps(&mkv, 0), audio_bps(&mkv, 1)), (1_509_000.0, 256_000.0));
+        // MP4 can't hold DTS: it becomes 640 kb/s AAC, and the arguments say the same.
+        let mp4 = plan(Container::Mp4);
+        assert_eq!(audio_bps(&mp4, 0), 640_000.0);
+        assert!(mp4.fast_args(std::path::Path::new("o.mp4")).join(" ").contains("-c:a:0 aac -b:a:0 640k"));
+    }
 
     #[test]
     fn a_12_megapixel_photo_takes_seconds() {

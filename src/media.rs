@@ -94,6 +94,8 @@ pub enum Dynamic {
 pub struct Audio {
     pub codec: String,
     pub channels: u32,
+    /// Bits per second, from the stream or (in Matroska) its `BPS` tag, when known.
+    pub bit_rate: Option<u64>,
     pub language: Option<String>,
     pub title: Option<String>,
 }
@@ -134,6 +136,7 @@ struct Stream {
     color_space: Option<String>,
     color_range: Option<String>,
     channels: Option<u32>,
+    bit_rate: Option<String>,
     tags: Tags,
     disposition: Disposition,
 }
@@ -143,6 +146,9 @@ struct Stream {
 struct Tags {
     language: Option<String>,
     title: Option<String>,
+    /// Matroska's statistics tag: the stream's average bitrate, where the stream has none.
+    #[serde(rename = "BPS", alias = "BPS-eng")]
+    bps: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -296,6 +302,7 @@ impl Media {
                 .map(|s| Audio {
                     codec: s.codec_name.clone().unwrap_or_default(),
                     channels: s.channels.unwrap_or(0),
+                    bit_rate: s.bit_rate.as_deref().or(s.tags.bps.as_deref()).and_then(|b| b.parse().ok()).filter(|&b| b > 0),
                     language: known(&s.tags.language).filter(|l| l != "und"),
                     title: s.tags.title.clone(),
                 })

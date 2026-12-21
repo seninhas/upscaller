@@ -95,8 +95,10 @@ quality it now gets at 28.
 | HEVC HDR10 10-bit, 60 fps | all on the card; colour tags and HDR10 metadata kept | 93 fps |
 
 **AI method** (SPAN 4×, then AV1 High). The model runs in ONNX Runtime on NVIDIA's
-TensorRT-RTX. Frames go from one FFmpeg to the model and on to another FFmpeg over pipes,
-and nothing touches the disk but the finished video:
+TensorRT-RTX. Frames go from one FFmpeg to the model and on to another FFmpeg over pipes, so
+no frames are written to disk. Each minute or so of video is encoded as its own part, kept in
+a folder beside the output (`upscaler-work-…`) and joined into the finished video at the end,
+so a stopped job carries on where it was:
 
 | Source → 4K | AI runtime | Speed |
 |---|---|---|
@@ -134,11 +136,14 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    `onnxruntime_ep_nv_tensorrt_rtx` folder into a `tensorrt-rtx` folder next to the app
    (about 220 MB). `upscaler check` shows which runtime the AI method
    will use.
-3. **Optional, for videos from web pages** (YouTube, Vimeo, …): put `yt-dlp.exe` from
+3. **Optional, for the Sharp AI style**: copy `assets\onnx\realesrgan-x4plus.onnx` (34 MB)
+   into a `models` folder next to the app (or set `models` in `upscaler.toml`). Without it
+   the app works as before, with Sharp greyed out. The Natural style's model is built in.
+4. **Optional, for videos from web pages** (YouTube, Vimeo, …): put `yt-dlp.exe` from
    <https://github.com/yt-dlp/yt-dlp/releases/latest> next to the app. For YouTube, put
    `deno.exe` from <https://github.com/denoland/deno/releases/latest> there too. Direct links
    to video files and streams (`.mp4`, `.m3u8`, …) need neither.
-4. **Build** (Rust from <https://rustup.rs>; the toolchain is pinned in `rust-toolchain.toml`):
+5. **Build** (Rust from <https://rustup.rs>; the toolchain is pinned in `rust-toolchain.toml`):
    ```
    cargo build --release --locked
    ```
@@ -157,7 +162,9 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    Some videos are shown only to signed-in viewers (on X, posts marked sensitive). For
    those, pick your browser under **Use my sign-in from**: yt-dlp then uses your sign-in
    from that browser, sending it only to the site. Firefox works best; Edge and Chrome
-   must be closed completely, and newer versions may refuse.
+   must be closed completely, and newer versions may refuse. If yours refuses, export a
+   `cookies.txt` from it with a browser extension while signed in, and pick **Cookies file**
+   instead. Two downloads run at a time; more links wait their turn.
 2. Each video goes into the queue on the left, with a thumbnail. Click one to see what the
    app found and to choose:
    - **Upscale to**: the standard sizes above your video (1080p, 1440p, 4K), with the
@@ -248,6 +255,7 @@ with the finished name is always a complete file.
 ```
 upscaler check                      # card, driver and which encoders work
 upscaler info  movie.mkv            # what the app would show and recommend
+upscaler info  https://www.youtube.com/watch?v=...   # what a download would get, without downloading
 upscaler run   movie.mkv            # upscale with the recommended settings
 upscaler run   movie.mkv --resolution 2160 --codec hevc --quality maximum --container mp4
 upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
@@ -261,7 +269,7 @@ upscaler edit  photo.jpg "..." --lora my-style --lora-strength 0.8   # a LoRA fr
 upscaler loras                      # the LoRAs there, and whether each fits Qwen-Image-2.1
 upscaler download <link>            # only download, into the download folder
 upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
-# sign_in_browser = "firefox" in upscaler.toml: download with your sign-in from that browser
+# sign_in_browser = "firefox" (or a cookies.txt path) in upscaler.toml: download signed in
 upscaler watch --input D:\in --output D:\out   # upscale videos and pictures that land in a folder
 ```
 

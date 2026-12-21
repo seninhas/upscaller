@@ -37,7 +37,10 @@ const DIRECTML_MODEL: &[u8] = include_bytes!("../assets/onnx/span4x-directml.onn
 /// times slower than SPAN. Its output stays at 4x (no resize inside), so this one file serves
 /// both runtimes, and the encoder's FFmpeg resizes the frames.
 /// It has both outputs: yuv444p for video and rgb24 for images.
-const X4PLUS_MODEL: &[u8] = include_bytes!("../assets/onnx/realesrgan-x4plus.onnx");
+///
+/// At 33.5 MB it is 40 times the size of SPAN, so it is a file beside the app (in
+/// [`crate::tools::MODELS_FOLDER`]) rather than built into both programs.
+pub const X4PLUS_FILE: &str = "realesrgan-x4plus.onnx";
 /// SPAN for images: 4x with no resize and rgb24 out, one file for both runtimes. A separate
 /// file because an unused output still costs SPAN about 15% on video.
 const SPAN_RGB_MODEL: &[u8] = include_bytes!("../assets/onnx/span4x-rgb.onnx");
@@ -112,6 +115,24 @@ impl Output {
     }
 }
 
+/// The model files outside the program: TensorRT-RTX's folder and the Sharp model.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Files<'a> {
+    pub tensorrt_rtx: Option<&'a Path>,
+    pub x4plus: Option<&'a Path>,
+}
+
+impl<'a> Files<'a> {
+    pub fn of(tools: &'a crate::tools::Tools) -> Self {
+        Self { tensorrt_rtx: tools.tensorrt_rtx.as_deref(), x4plus: tools.x4plus.as_deref() }
+    }
+}
+
+/// What to say when the Sharp model file isn't there.
+pub fn x4plus_missing() -> String {
+    format!("The Sharp style needs {X4PLUS_FILE} in a \"{}\" folder next to this app.", crate::tools::MODELS_FOLDER)
+}
+
 /// A loaded model for one input and output size.
 pub struct Upscaler {
     session: Session,
@@ -128,16 +149,20 @@ impl Upscaler {
     /// TensorRT-RTX, the first load for a size builds an engine (a few seconds) and caches it.
     /// `sharp` picks Real-ESRGAN x4plus, whose output is always 4x the input, as is every
     /// model's with [`Output::Rgb`].
-    pub fn open(provider: Provider, sharp: bool, output: Output, tensorrt_rtx: Option<&Path>, (in_w, in_h): (u32, u32), (out_w, out_h): (u32, u32)) -> Result<Self> {
+    pub fn open(provider: Provider, sharp: bool, output: Output, files: Files, (in_w, in_h): (u32, u32), (out_w, out_h): (u32, u32)) -> Result<Self> {
         let env = environment()?;
         let fixed_4x = sharp || output == Output::Rgb;
         if fixed_4x && (out_w, out_h) != (in_w * 4, in_h * 4) {
             bail!("this AI model gives 4x pictures, not {out_w} × {out_h}");
         }
-        let model = match (sharp, output) {
-            (true, _) => X4PLUS_MODEL.to_vec(),
-            (false, Output::Rgb) => SPAN_RGB_MODEL.to_vec(),
-            (false, Output::Yuv) => model_bytes(provider, out_w, out_h)?,
+        // Only SPAN for video is patched (its output size); the others load as they are.
+        let model: std::borrow::Cow<[u8]> = match (sharp, output) {
+            (true, _) => {
+                let path = files.x4plus.with_context(x4plus_missing)?;
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?.into()
+            }
+            (false, Output::Rgb) => SPAN_RGB_MODEL.into(),
+            (false, Output::Yuv) => model_bytes(provider, out_w, out_h)?.into(),
         };
         let err = |e: ort::Error<_>| anyhow::anyhow!("{e}");
         let mut builder = Session::builder(&env).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -148,7 +173,7 @@ impl Upscaler {
         }
         builder = match provider {
             Provider::TensorRtRtx => {
-                let dir = tensorrt_rtx.context("TensorRT-RTX's files were not found")?;
+                let dir = files.tensorrt_rtx.context("TensorRT-RTX's files were not found")?;
                 register_tensorrt(&env, dir)?;
                 let devices: Vec<_> = env.devices().filter(|d| d.ep().is_ok_and(|e| e == "NvTensorRtRtx")).collect();
                 if devices.is_empty() {
@@ -205,8 +230,8 @@ pub struct Tiles {
 
 impl Tiles {
     /// Loads the model for `tile` × `tile` pieces of a picture (normally [`tile_size`]).
-    pub fn open(provider: Provider, sharp: bool, tensorrt_rtx: Option<&Path>, tile: u32) -> Result<Self> {
-        Ok(Self { model: Upscaler::open(provider, sharp, Output::Rgb, tensorrt_rtx, (tile, tile), (tile * 4, tile * 4))?, tile })
+    pub fn open(provider: Provider, sharp: bool, files: Files, tile: u32) -> Result<Self> {
+        Ok(Self { model: Upscaler::open(provider, sharp, Output::Rgb, files, (tile, tile), (tile * 4, tile * 4))?, tile })
     }
 }
 
@@ -228,20 +253,43 @@ static KEPT: Mutex<Option<((Provider, bool), Tiles)>> = Mutex::new(None);
 
 /// Runs `f` with the tile model for `provider` and style, loading it unless the last picture
 /// used the same one.
-pub fn with_tiles<T>(provider: Provider, sharp: bool, tensorrt_rtx: Option<&Path>, f: impl FnOnce(&mut Tiles) -> Result<T>) -> Result<T> {
+pub fn with_tiles<T>(provider: Provider, sharp: bool, files: Files, f: impl FnOnce(&mut Tiles) -> Result<T>) -> Result<T> {
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     let key = (provider, sharp);
     if kept.as_ref().is_none_or(|(k, _)| *k != key) {
         *kept = None; // free the old one before loading
-        *kept = Some((key, Tiles::open(provider, sharp, tensorrt_rtx, tile_size(provider))?));
+        *kept = Some((key, Tiles::open(provider, sharp, files, tile_size(provider))?));
     }
     let (_, tiles) = kept.as_mut().expect("just loaded");
     f(tiles)
 }
 
-/// Frees the kept tile model (before a video, which needs the memory).
-pub fn release_tiles() {
+/// What a kept preview model was opened for: runtime, style, input and output size.
+type PreviewKey = (Provider, bool, (u32, u32), (u32, u32));
+
+/// The model of the last video preview, kept for the next. Opening one costs a second or more
+/// (Sharp reads and loads 33 MB), and moving along the video asks for frame after frame with
+/// the same settings.
+static PREVIEW: Mutex<Option<(PreviewKey, Upscaler)>> = Mutex::new(None);
+
+/// Runs `f` with the video model for these settings (yuv444p out), loading it unless the
+/// last preview used the same one.
+pub fn with_preview_model<T>(provider: Provider, sharp: bool, files: Files, size: (u32, u32), out: (u32, u32), f: impl FnOnce(&mut Upscaler) -> Result<T>) -> Result<T> {
+    let mut kept = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (provider, sharp, size, out);
+    if kept.as_ref().is_none_or(|(k, _)| *k != key) {
+        *kept = None; // free the old one before loading
+        *kept = Some((key, Upscaler::open(provider, sharp, Output::Yuv, files, size, out)?));
+    }
+    let (_, model) = kept.as_mut().expect("just loaded");
+    f(model)
+}
+
+/// Frees the kept models, for pictures and for video previews (before a job, which needs the
+/// graphics memory, and when the app closes).
+pub fn release_kept() {
     *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PREVIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// yuv444p (BT.709, limited range) to RGBA, for showing a frame in the window.
@@ -293,7 +341,7 @@ mod tests {
     #[test]
     #[ignore = "needs a graphics card; run with --ignored"]
     fn directml_upscales_a_frame() {
-        let mut u = Upscaler::open(Provider::DirectMl, false, Output::Yuv, None, (64, 36), (192, 108)).unwrap();
+        let mut u = Upscaler::open(Provider::DirectMl, false, Output::Yuv, Files::default(), (64, 36), (192, 108)).unwrap();
         let out = u.run(vec![128; 64 * 36 * 3]).unwrap();
         assert_eq!(out.len(), 192 * 108 * 3);
         // Mid grey stays about mid grey in the middle of the frame (edges can shade a little):
@@ -326,7 +374,9 @@ mod tests {
         for provider in providers {
             for sharp in [false, true] {
                 for tile in [512, 768] {
-                    let mut m = Tiles::open(provider, sharp, trt.as_deref(), tile).unwrap();
+                    let x4plus = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/onnx").join(X4PLUS_FILE);
+                    let files = Files { tensorrt_rtx: trt.as_deref(), x4plus: Some(&x4plus) };
+                    let mut m = Tiles::open(provider, sharp, files, tile).unwrap();
                     m.run(vec![0; (tile * tile * 3) as usize]).unwrap(); // warm up
                     let t = std::time::Instant::now();
                     let out = image::upscale(&mut m, &img, &Default::default(), &mut |_| {}).unwrap();

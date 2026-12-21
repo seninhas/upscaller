@@ -131,6 +131,13 @@ output.
 
 Issue: #4
 
+**Closed: superseded by SPAN in ONNX Runtime (item 9).** An outside review of the code
+(December 2026) came to the same view: SPAN on TensorRT-RTX already runs on the Tensor cores
+at about 40 fps from 720p to 4K, through a runtime the app loads without unsafe code, and its
+look is measured and documented. RTX VSR would add a C API behind `unsafe`, a separate SDK the
+user must fetch under NVIDIA's licence, and a model tuned for live playback rather than
+archiving. The notes below are kept for reference.
+
 **Why.** It is NVIDIA's own video upscaler, running on the Tensor cores that Real-ESRGAN
 (via Vulkan) leaves idle. It should be much faster, so AI upscaling of full films becomes
 practical on this card.

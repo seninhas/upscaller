@@ -167,6 +167,8 @@ impl PictureItem {
 }
 
 pub enum Status {
+    /// A link waiting for one of the [`MAX_DOWNLOADS`] running downloads to finish.
+    DownloadWaiting,
     /// Coming from a web link (see `upscaler::fetch`).
     Downloading(Box<Work>),
     /// The download failed; the item keeps its link so it can be tried again.
@@ -180,6 +182,16 @@ pub enum Status {
     Working(Box<Work>),
     Done(Box<Done>),
     Failed(String),
+}
+
+/// Downloads that run at once: more would share the connection without finishing sooner, and
+/// sites throttle or block many requests from one address.
+pub const MAX_DOWNLOADS: usize = 2;
+
+/// Which waiting downloads (by position) to start now, given every item's status.
+pub fn downloads_to_start(statuses: &[&Status]) -> Vec<usize> {
+    let running = statuses.iter().filter(|s| matches!(s, Status::Downloading(_))).count();
+    statuses.iter().enumerate().filter(|(_, s)| matches!(s, Status::DownloadWaiting)).map(|(k, _)| k).take(MAX_DOWNLOADS.saturating_sub(running)).collect()
 }
 
 pub struct Work {
@@ -313,16 +325,23 @@ impl Item {
         }
         let plan = self.plan(&config.realesrgan_model);
         self.estimate = plan.as_ref().and_then(estimate::estimate);
-        self.free_scratch = job::free_space(&job::scratch_dir(&config.work_dir));
+        self.free_scratch = self.ai_work(config).and_then(|(base, _)| job::free_space(&base));
         self.free_output = self.output.parent().and_then(job::free_space);
     }
 
-    /// Scratch space the AI method would need with the current choices.
-    pub fn ai_scratch(&self, config: &Config) -> Option<u64> {
+    /// Where the AI method would work with the current choices, and the space it needs there.
+    pub fn ai_work(&self, config: &Config) -> Option<(PathBuf, u64)> {
         let mut choices = self.choices;
         choices.method = Method::Ai;
         let plan = self.offer.as_ref()?.plan(&choices, self.output.clone(), &config.realesrgan_model).ok()?;
-        Some(estimate::ai_scratch_bytes(&plan))
+        let base = job::ai_work_base(&config.work_dir, &plan);
+        let need = job::ai_space_needed(&base, &plan);
+        Some((base, need))
+    }
+
+    /// Space the AI method would need with the current choices.
+    pub fn ai_scratch(&self, config: &Config) -> Option<u64> {
+        self.ai_work(config).map(|(_, need)| need)
     }
 
     pub fn preview_key(&self) -> PreviewKey {
@@ -358,7 +377,9 @@ pub enum Action {
     RetryDownload(u64),
     UpdateYtdlp,
     /// Use this browser's sign-ins for downloads from now on (none: as a guest).
-    SetSignIn(Option<fetch::Browser>),
+    SetSignIn(Option<fetch::SignIn>),
+    /// Asks for a cookies.txt file to sign in with.
+    PickCookies,
     Add(Vec<PathBuf>),
     Select(u64),
     Remove(u64),
@@ -568,9 +589,9 @@ impl App {
                 let result = Media::probe(&tools, &path)
                     .and_then(|m| {
                         if m.is_image() {
-                            picture::Offer::new(&m, tools.ai).map(|o| Analysis::Picture(Box::new(o)))
+                            picture::Offer::new(&m, tools.ai).map(|o| Analysis::Picture(Box::new(o.with_sharp_model(tools.x4plus.is_some()))))
                         } else {
-                            Offer::new(&m, &gpu, tools.ai).map(|o| Analysis::Video(Box::new(o)))
+                            Offer::new(&m, &gpu, tools.ai).map(|o| Analysis::Video(Box::new(o.with_sharp_model(tools.x4plus.is_some()))))
                         }
                     })
                     .map(|analysis| {
@@ -624,23 +645,39 @@ impl App {
         self.download(id);
     }
 
-    /// Starts (or restarts) the download of a link item.
+    /// Puts a link item in line for downloading (again), and starts it if there's room.
     fn download(&mut self, id: u64) {
-        let Some(tools) = self.tools().cloned() else {
+        if self.tools().is_none() {
             if let Some(item) = self.item_mut(id) {
                 item.status = Status::DownloadFailed("The app is still checking this PC; try again in a moment.".into());
             }
             return;
-        };
+        }
+        let Some(item) = self.item_mut(id) else { return };
+        item.status = Status::DownloadWaiting;
+        self.start_downloads();
+    }
+
+    /// Starts waiting downloads, oldest first, while fewer than [`MAX_DOWNLOADS`] run.
+    fn start_downloads(&mut self) {
+        let statuses: Vec<&Status> = self.items.iter().map(|i| &i.status).collect();
+        let ids: Vec<u64> = downloads_to_start(&statuses).into_iter().map(|k| self.items[k].id).collect();
+        for id in ids {
+            self.begin_download(id);
+        }
+    }
+
+    fn begin_download(&mut self, id: u64) {
+        let Some(tools) = self.tools().cloned() else { return };
         let dir = fetch::download_dir(&self.config);
-        let sign_in = self.prefs.sign_in;
+        let sign_in = self.prefs.sign_in();
         let Some(item) = self.item_mut(id) else { return };
         let Some(url) = item.link.clone() else { return };
         let cancel = Cancel::default();
         item.status = Status::Downloading(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: cancel.clone(), cancelling: false }));
         self.spawn("upscaler-download", move |tx| {
             let progress_tx = tx.clone();
-            let result = fetch::download(&tools, &url, &dir, sign_in, &cancel, &mut |p| {
+            let result = fetch::download(&tools, &url, &dir, sign_in.as_ref(), &cancel, &mut |p| {
                 let _ = progress_tx.send(Msg::Progress(id, p));
             });
             let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
@@ -716,6 +753,7 @@ impl App {
                         }
                         Err(m) => item.status = Status::DownloadFailed(m),
                     }
+                    self.start_downloads();
                 }
                 Msg::YtdlpUpdated(result) => self.ytdlp_update = Some(Some(result)),
                 Msg::OriginalRecycled(id, result) => self.original_recycled(id, result),
@@ -1063,8 +1101,18 @@ impl App {
             Action::AddLink(url) => self.add_link(url),
             Action::RetryDownload(id) => self.download(id),
             Action::UpdateYtdlp => self.update_ytdlp(),
-            Action::SetSignIn(b) => {
-                self.prefs.sign_in = b;
+            Action::PickCookies => {
+                let file = rfd::FileDialog::new().set_title("Cookies file (cookies.txt, Netscape format)").add_filter("Cookies file", &["txt"]).pick_file();
+                if let Some(file) = file {
+                    self.handle(Action::SetSignIn(Some(fetch::SignIn::Cookies(file))));
+                }
+            }
+            Action::SetSignIn(s) => {
+                (self.prefs.sign_in, self.prefs.cookies_file) = match s {
+                    Some(fetch::SignIn::Browser(b)) => (Some(b), None),
+                    Some(fetch::SignIn::Cookies(f)) => (None, Some(f)),
+                    None => (None, None),
+                };
                 self.prefs.save();
             }
             Action::Remove(id) => {
@@ -1322,6 +1370,7 @@ impl eframe::App for App {
         }
         // Edits stop at their next check; then ComfyUI is stopped, freeing the graphics card.
         edit::stop_server();
+        upscaler::onnx::release_kept();
         // Stop the running job and downloads, so FFmpeg, Real-ESRGAN and yt-dlp don't carry on
         // without the app. yt-dlp keeps what it has and carries on from there next time.
         let mut waiting = 0;
@@ -1398,6 +1447,17 @@ pub fn play(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_downloads_run_at_a_time_oldest_first() {
+        let running = || Status::Downloading(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: Cancel::default(), cancelling: false }));
+        let pick = |s: &[Status]| downloads_to_start(&s.iter().collect::<Vec<_>>());
+        use Status::{DownloadWaiting as W, Ready};
+        assert_eq!(pick(&[W, Ready, W, W, W]), [0, 2]);
+        assert_eq!(pick(&[running(), W, W]), [1]);
+        assert_eq!(pick(&[running(), W, running(), W]), Vec::<usize>::new());
+        assert_eq!(pick(&[Ready, Status::Queued]), Vec::<usize>::new());
+    }
 
     /// Puts a small file in the real Recycle Bin, so not run by default:
     /// `cargo test --bin upscaler-gui recycle -- --ignored`.
