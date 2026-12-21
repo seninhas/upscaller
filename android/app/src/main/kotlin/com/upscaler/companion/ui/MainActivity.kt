@@ -130,6 +130,8 @@ private fun CompanionRoot(app: UpscalerApp) {
     var pcItems by remember { mutableStateOf<List<PcQueueItem>>(emptyList()) }
     var health by remember { mutableStateOf<PcHealth?>(null) }
     var sseConnected by remember { mutableStateOf(false) }
+    var sseRetryTick by remember { mutableIntStateOf(0) }
+    val isOnline = sseConnected || health != null
 
     // Discover Upscaler PCs on Wi-Fi LAN and auto-heal DHCP IP changes for a paired PC.
     DisposableEffect(config.pcName, config.isPaired) {
@@ -144,7 +146,7 @@ private fun CompanionRoot(app: UpscalerApp) {
     }
 
     // Maintain live SSE stream + initial health check whenever paired config changes.
-    DisposableEffect(config.host, config.port, config.token) {
+    DisposableEffect(config.host, config.port, config.token, sseRetryTick) {
         var source: okhttp3.sse.EventSource? = null
         if (config.isPaired && LanGuard.isPrivateLanHost(config.host)) {
             scope.launch {
@@ -164,7 +166,15 @@ private fun CompanionRoot(app: UpscalerApp) {
                     }
                 },
                 onRemoved = { id -> pcItems = pcItems.filterNot { it.id == id } },
-                onStateChanged = { connected -> sseConnected = connected },
+                onStateChanged = { connected ->
+                    sseConnected = connected
+                    if (!connected) {
+                        scope.launch {
+                            kotlinx.coroutines.delay(4000)
+                            sseRetryTick++
+                        }
+                    }
+                },
             )
         } else {
             health = null
@@ -184,10 +194,10 @@ private fun CompanionRoot(app: UpscalerApp) {
                         Text("Upscaler Companion", color = UpscalerColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                         val sub = when {
                             !config.isPaired -> "Tap PC tab to scan QR and pair"
-                            sseConnected -> "${health?.hostName ?: config.pcName} · Connected on Wi-Fi"
+                            isOnline -> "${health?.hostName ?: config.pcName} · Connected on Wi-Fi"
                             else -> "${config.pcName} · Offline (queues locally until Wi-Fi)"
                         }
-                        Text(sub, color = if (sseConnected) UpscalerColors.Good else UpscalerColors.Weak, fontSize = 12.sp)
+                        Text(sub, color = if (isOnline) UpscalerColors.Good else UpscalerColors.Weak, fontSize = 12.sp)
                     }
                 },
                 actions = {
@@ -228,9 +238,9 @@ private fun CompanionRoot(app: UpscalerApp) {
     ) { pad ->
         Box(modifier = Modifier.fillMaxSize().padding(pad)) {
             when (tab) {
-                0 -> QueueTab(app, config, pending, pcItems, sseConnected)
-                1 -> IngestTab(app, config, sseConnected)
-                2 -> PcTab(app, config, health, sseConnected, discovered)
+                0 -> QueueTab(app, config, pending, pcItems, isOnline)
+                1 -> IngestTab(app, config, isOnline)
+                2 -> PcTab(app, config, health, isOnline, discovered)
             }
         }
     }

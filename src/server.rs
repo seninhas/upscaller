@@ -11,7 +11,6 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +20,7 @@ use tiny_http::{Header, Method, Request, Response, Server as HttpServer, StatusC
 
 use crate::config::Companion;
 use crate::job::partial_path;
-use crate::queue::{CompanionBackend, IngestMode, QueueEvent};
+use crate::queue::{CompanionBackend, IngestMode};
 
 /// mDNS service type advertised on the local Wi-Fi network.
 pub const MDNS_SERVICE_TYPE: &str = "_upscaler._tcp.local.";
@@ -660,57 +659,32 @@ fn mime_for(path: &Path) -> &'static str {
     }
 }
 
-struct SseReader {
-    rx: Receiver<QueueEvent>,
-    stop: Arc<AtomicBool>,
-    pending: Vec<u8>,
-    pos: usize,
-}
-
-impl Read for SseReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos < self.pending.len() {
-            let n = (self.pending.len() - self.pos).min(buf.len());
-            buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
-            self.pos += n;
-            return Ok(n);
-        }
-        self.pending.clear();
-        self.pos = 0;
-        if self.stop.load(Ordering::Acquire) {
-            return Ok(0);
-        }
-        match self.rx.recv_timeout(Duration::from_secs(15)) {
-            Ok(ev) => {
-                let json = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                self.pending.extend_from_slice(format!("data: {json}\n\n").as_bytes());
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if self.stop.load(Ordering::Acquire) {
-                    return Ok(0);
-                }
-                self.pending.extend_from_slice(b": keepalive\n\n");
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
-        }
-        let n = self.pending.len().min(buf.len());
-        buf[..n].copy_from_slice(&self.pending[..n]);
-        self.pos = n;
-        Ok(n)
-    }
-}
-
 fn handle_sse(req: Request, ctx: &ServerCtx) {
     let rx = ctx.backend.subscribe();
-    let reader = SseReader { rx, stop: Arc::clone(&ctx.stop), pending: Vec::new(), pos: 0 };
-    let mut headers = Vec::new();
-    for (k, v) in [("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-cache"), ("X-Accel-Buffering", "no")] {
-        if let Ok(h) = Header::from_bytes(k, v) {
-            headers.push(h);
+    let mut writer = req.into_writer();
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n";
+    if writer.write_all(head.as_bytes()).is_err() || writer.flush().is_err() {
+        return;
+    }
+    while !ctx.stop.load(Ordering::Acquire) {
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(ev) => {
+                let json = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                if writer.write_all(format!("data: {json}\n\n").as_bytes()).is_err() || writer.flush().is_err() {
+                    return;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if ctx.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if writer.write_all(b": keepalive\n\n").is_err() || writer.flush().is_err() {
+                    return;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
-    let resp = Response::new(StatusCode(200), headers, reader, None, None);
-    let _ = req.respond(resp);
 }
 
 /// Registers `upscaler-daemon.exe` to start silently on Windows login via the user's Startup
@@ -754,8 +728,9 @@ pub fn uninstall_startup() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::queue::{HealthSnapshot, ItemSnapshot, ItemState};
+    use crate::queue::{HealthSnapshot, ItemSnapshot, ItemState, QueueEvent};
     use std::net::TcpStream;
+    use std::sync::mpsc::Receiver;
 
     struct DummyBackend {
         dir: PathBuf,
