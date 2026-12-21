@@ -24,6 +24,8 @@ pub mod onnx;
 pub mod options;
 pub mod picture;
 pub mod preview;
+pub mod queue;
+pub mod server;
 pub mod tools;
 pub mod units;
 pub mod vram;

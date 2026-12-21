@@ -20,6 +20,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod companion;
 mod compare;
 mod prefs;
 mod theme;
@@ -41,6 +42,7 @@ use upscaler::media::{self, IMAGE_EXTENSIONS, Media, VIDEO_EXTENSIONS};
 use upscaler::options::{self, Choices, Method, Offer, Plan, Preferred};
 use upscaler::picture;
 use upscaler::preview::{self, Picture};
+use upscaler::queue::IngestMode;
 use upscaler::tools::{self, Tools};
 
 fn main() -> eframe::Result {
@@ -76,6 +78,7 @@ pub enum Msg {
     OriginalRecycled(u64, Result<(), String>),
     EditProgress(u64, Progress),
     Edited(u64, Result<EditDone, String>),
+    Remote(companion::RemoteCmd),
 }
 
 /// A finished AI edit: ComfyUI's file, what it was made with, and before/after to show.
@@ -261,6 +264,8 @@ pub struct Item {
     pub free_scratch: Option<u64>,
     pub free_output: Option<u64>,
     pub preview: PreviewState,
+    /// When added via the Android companion app, what to do once downloaded/probed.
+    pub remote_mode: Option<IngestMode>,
     probing: bool,
 }
 
@@ -425,6 +430,14 @@ pub enum Action {
     EditLoraChanged(u64),
     /// Looks in ComfyUI's loras folder again.
     RefreshLoras,
+    /// Opens or closes the Phone Companion QR pairing dialog.
+    ToggleCompanionModal,
+    /// Starts or stops the embedded LAN companion server.
+    SetCompanionEnabled(bool),
+    /// Rotates the shared pairing Bearer token.
+    RotateCompanionToken,
+    /// Registers and starts the background `upscaler-daemon.exe` on Windows login.
+    InstallCompanionDaemon,
 }
 
 pub struct App {
@@ -448,6 +461,7 @@ pub struct App {
     pub comfy: Result<edit::Comfy, String>,
     /// The LoRAs in ComfyUI's loras folder, with how each fits the model.
     pub loras: Vec<edit::LoraFile>,
+    pub companion: companion::CompanionState,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: egui::Context,
@@ -464,9 +478,11 @@ impl App {
         let scratch = job::scratch_dir(&config.work_dir);
         let config_for_comfy = config.clone();
         let _ = std::thread::Builder::new().name("upscaler-sweep".into()).spawn(move || sweep_previews(&scratch));
+        let prefs = prefs::Prefs::load();
+        let companion = companion::CompanionState::new(&config, prefs.companion_enabled, tx.clone(), ctx);
         let mut app = Self {
             config,
-            prefs: prefs::Prefs::load(),
+            prefs,
             browsers: fetch::Browser::installed(),
             setup: None,
             items: Vec::new(),
@@ -478,6 +494,7 @@ impl App {
             pending_links: Vec::new(),
             comfy: comfy_for(&config_for_comfy),
             loras: Vec::new(),
+            companion,
             tx,
             rx,
             ctx: ctx.clone(),
@@ -607,6 +624,7 @@ impl App {
                 free_scratch: None,
                 free_output: None,
                 preview: PreviewState { at: 0.33, ..Default::default() },
+                remote_mode: None,
                 probing: false,
             });
             let current = self.selected.and_then(|s| self.item(s));
@@ -684,6 +702,7 @@ impl App {
             free_scratch: None,
             free_output: None,
             preview: PreviewState { at: 0.33, ..Default::default() },
+            remote_mode: None,
             probing: false,
         });
         self.selected = Some(id);
@@ -827,8 +846,29 @@ impl App {
                             }
                             item.thumb = thumb;
                             item.refresh(&config);
-                            // Added while the queue runs: it joins the queue.
-                            item.status = if running && item.blocker(&config).is_none() { Status::Queued } else { Status::Ready };
+                            // Apply companion ingest mode when the item came from the phone.
+                            match item.remote_mode {
+                                Some(IngestMode::DownloadOnly) => {
+                                    let bytes = std::fs::metadata(&item.path).map(|m| m.len()).unwrap_or(0);
+                                    item.status = Status::Done(Box::new(Done {
+                                        output: item.path.clone(),
+                                        took: Duration::ZERO,
+                                        bytes,
+                                        original_gone: false,
+                                        deleting: false,
+                                        delete_error: None,
+                                    }));
+                                }
+                                Some(IngestMode::Upscale) if item.blocker(&config).is_none() => {
+                                    item.status = Status::Queued;
+                                    self.running = true;
+                                    self.start_next();
+                                }
+                                _ => {
+                                    // Added while the queue runs: it joins the queue.
+                                    item.status = if running && item.blocker(&config).is_none() { Status::Queued } else { Status::Ready };
+                                }
+                            }
                         }
                         Err(message) => item.status = Status::Unusable(message),
                     }
@@ -915,7 +955,63 @@ impl App {
                         (Ok(_), None) => {}
                     }
                 }
+                Msg::Remote(cmd) => self.handle_remote(cmd),
             }
+        }
+    }
+
+    fn handle_remote(&mut self, cmd: companion::RemoteCmd) {
+        use companion::RemoteCmd;
+        match cmd {
+            RemoteCmd::IngestLink(url, mode) => {
+                let before = self.items.len();
+                self.add_link(url);
+                if self.items.len() > before
+                    && let Some(item) = self.items.last_mut()
+                {
+                    item.remote_mode = Some(mode);
+                }
+            }
+            RemoteCmd::IngestFile(path, mode) => {
+                let before = self.items.len();
+                self.add(vec![path]);
+                if self.items.len() > before
+                    && let Some(item) = self.items.last_mut()
+                {
+                    item.remote_mode = Some(mode);
+                }
+            }
+            RemoteCmd::Start(id) => {
+                let config = self.config.clone();
+                if let Some(item) = self.item_mut(id)
+                    && matches!(item.status, Status::Ready | Status::Failed(_))
+                    && item.blocker(&config).is_none()
+                {
+                    item.status = Status::Queued;
+                    self.running = true;
+                    self.start_next();
+                }
+            }
+            RemoteCmd::StartAll => self.handle(Action::Start),
+            RemoteCmd::Cancel(id) => {
+                if let Some(Item { status: Status::Working(w) | Status::Downloading(w), .. }) = self.item_mut(id) {
+                    w.cancel.cancel();
+                    w.cancelling = true;
+                } else if let Some(item) = self.item_mut(id)
+                    && matches!(item.status, Status::Queued)
+                {
+                    item.status = Status::Ready;
+                }
+            }
+            RemoteCmd::Retry(id) => {
+                let is_dl = self.item(id).is_some_and(|i| matches!(i.status, Status::DownloadFailed(_)));
+                if is_dl {
+                    self.download(id);
+                } else {
+                    self.handle(Action::Retry(id));
+                }
+            }
+            RemoteCmd::Remove(id) => self.handle(Action::Remove(id)),
         }
     }
 
@@ -1335,6 +1431,39 @@ impl App {
                 self.setup = None;
                 self.check_setup();
             }
+            Action::ToggleCompanionModal => {
+                self.companion.open = !self.companion.open;
+                if self.companion.open {
+                    self.companion.host_ip = upscaler::server::local_lan_ip();
+                    self.companion.rebuild_qr(&self.ctx);
+                }
+            }
+            Action::SetCompanionEnabled(on) => {
+                self.prefs.companion_enabled = on;
+                self.prefs.save();
+                if on {
+                    self.companion.start(&self.config, &self.ctx);
+                } else {
+                    self.companion.stop();
+                }
+            }
+            Action::RotateCompanionToken => {
+                self.companion.rotate(&self.config, &self.ctx);
+            }
+            Action::InstallCompanionDaemon => {
+                match std::env::current_exe().map(|e| e.with_file_name(if cfg!(windows) { "upscaler-daemon.exe" } else { "upscaler-daemon" })) {
+                    Ok(exe) => match upscaler::server::install_startup(&exe) {
+                        Ok(link) => {
+                            if exe.is_file() {
+                                let _ = tools::command(&exe).spawn();
+                            }
+                            self.companion.startup_note = Some(format!("Registered background daemon in Startup ({})", link.display()));
+                        }
+                        Err(e) => self.companion.error = Some(format!("{e:#}")),
+                    },
+                    Err(e) => self.companion.error = Some(format!("{e:#}")),
+                }
+            }
         }
     }
 
@@ -1421,11 +1550,17 @@ impl eframe::App for App {
         }
         views::central(ui, self, &mut actions);
         views::confirm_delete(ui, self, &mut actions);
+        views::companion_modal(ui, self, &mut actions);
         views::drop_overlay(ui);
 
         for a in actions {
             self.handle(a);
         }
+        let gpu_info = match &self.setup {
+            Some(Ok((_, g))) => Some((g.summary(), g.has_nvenc())),
+            _ => None,
+        };
+        self.companion.bridge.sync_from_app(&self.items, self.tools(), gpu_info, self.comfy.is_ok(), self.prefs.sign_in());
         self.update_title();
         let busy = self.setup.is_none()
             || self.items.iter().any(|i| {
@@ -1440,6 +1575,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.companion.stop();
         self.save_queue();
         for i in &mut self.items {
             i.preview.cancel_pending();

@@ -58,3 +58,13 @@ method = "fast"        # fast | ai
 codec = "av1"          # av1 | hevc | h264
 quality = "high"       # balanced | high | maximum
 container = "mkv"      # mkv | mp4
+
+# LAN companion server for the Android companion app (`upscaler serve`, `upscaler-daemon`,
+# and "Phone Companion" in the window app).
+[companion]
+enabled = false
+bind = "0.0.0.0"
+port = 7865
+token = ""             # empty: auto-generated in %APPDATA%\Upscaler\companion.toml
+default_mode = "queue" # download_only | queue | upscale
+advertise_mdns = true

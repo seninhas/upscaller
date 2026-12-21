@@ -12,8 +12,9 @@ use upscaler::job::{self, Cancel, Settings};
 use upscaler::media::Media;
 use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, UPSCALED_MARK};
 use upscaler::picture;
+use upscaler::queue::{IngestMode, Queue};
 use upscaler::tools::Tools;
-use upscaler::{edit, fetch, gpu, units, watch};
+use upscaler::{edit, fetch, gpu, server, units, watch};
 
 #[derive(Parser)]
 #[command(version, about = "GPU video and picture upscaling for the RTX 5070 Ti (FFmpeg + NVENC, AI models in ONNX Runtime)")]
@@ -122,6 +123,30 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Run the low-energy Wi-Fi LAN companion server for the Android companion app.
+    Serve {
+        /// Port to listen on (default: 7865 or [companion].port).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Bind address (default: 0.0.0.0 or [companion].bind).
+        #[arg(long)]
+        bind: Option<String>,
+        /// Default action for ingested links and uploads: download-only, queue, or upscale.
+        #[arg(long, value_enum)]
+        mode: Option<IngestMode>,
+        /// Print the pairing QR code and exit without running the server.
+        #[arg(long)]
+        pair_only: bool,
+        /// Generate a fresh pairing token before starting (invalidates previous phone pairings).
+        #[arg(long)]
+        rotate_token: bool,
+        /// Register the windowless background daemon (`upscaler-daemon.exe`) to start on Windows login.
+        #[arg(long)]
+        install_startup: bool,
+        /// Remove the Windows login startup entry for the background daemon.
+        #[arg(long)]
+        uninstall_startup: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -146,6 +171,47 @@ fn run(cli: Cli) -> Result<()> {
             std::fs::write(&path, Config::default().to_toml()?).with_context(|| format!("writing {}", path.display()))?;
             println!("wrote {}", path.display());
             Ok(())
+        }
+        Cmd::Serve { port, bind, mode, pair_only, rotate_token, install_startup, uninstall_startup } => {
+            if uninstall_startup {
+                if server::uninstall_startup()? {
+                    println!("removed Upscaler Companion from Windows Startup");
+                } else {
+                    println!("Upscaler Companion was not registered in Windows Startup");
+                }
+                return Ok(());
+            }
+            if install_startup {
+                let exe = std::env::current_exe()?.with_file_name(if cfg!(windows) { "upscaler-daemon.exe" } else { "upscaler-daemon" });
+                let link = server::install_startup(&exe)?;
+                println!("registered {} in Windows Startup ({})", exe.display(), link.display());
+                return Ok(());
+            }
+            let token = if rotate_token { server::rotate_token()? } else { server::resolve_token(&config.companion)? };
+            let bind = bind.unwrap_or_else(|| config.companion.bind.clone());
+            let port = port.unwrap_or(config.companion.port);
+            let mode = mode.unwrap_or(config.companion.default_mode);
+            let lan_ip = server::local_lan_ip();
+            let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Upscaler PC".into());
+            let uri = server::pairing_uri(&host, &lan_ip, port, &token);
+            println!("Upscaler Companion Server");
+            println!("  LAN URL:   http://{lan_ip}:{port}");
+            println!("  Mode:      {}", mode.as_str());
+            println!("  Pair URI:  {uri}\n");
+            if let Ok(qr) = server::qr_terminal(&uri) {
+                println!("{qr}");
+            }
+            if pair_only {
+                return Ok(());
+            }
+            let tools = Tools::find(&config)?;
+            let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
+            let queue = Queue::new(config.clone(), tools, None, sign_in, Preferred::default(), picture::Preferred::default());
+            let _srv = server::start(std::sync::Arc::new(queue), &bind, port, token, mode, config.companion.max_upload_bytes, config.companion.advertise_mdns)?;
+            println!("Listening on http://{bind}:{port} (Ctrl+C to stop)...");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
         }
         Cmd::Check => {
             let tools = Tools::find(&config)?;

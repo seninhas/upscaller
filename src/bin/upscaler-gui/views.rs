@@ -28,7 +28,16 @@ pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             ui.painter().rect_filled(rect, 7, ACCENT);
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "⬆", egui::FontId::proportional(15.0), Color32::WHITE);
             ui.label(theme::strong(upscaler::APP_NAME, 17.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &app.setup {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (phone_text, phone_col) = if app.companion.active() { ("Phone · Ready", GOOD) } else { ("Phone", WEAK) };
+                if ui
+                    .add(egui::Button::new(RichText::new(phone_text).color(phone_col).size(12.5)).corner_radius(255))
+                    .on_hover_text("Android companion app: Wi-Fi LAN ingest proxy & QR pairing")
+                    .clicked()
+                {
+                    actions.push(Action::ToggleCompanionModal);
+                }
+                match &app.setup {
                 None => {
                     ui.label(theme::weak("Checking the graphics card…"));
                     ui.spinner();
@@ -62,6 +71,7 @@ pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                         }
                     }
                 }
+            }
             });
         });
     });
@@ -836,6 +846,69 @@ pub fn confirm_delete(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
     });
     if modal.should_close() {
         actions.push(Action::CancelDelete);
+    }
+}
+
+/// Phone Companion LAN server & QR pairing modal.
+pub fn companion_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    if !app.companion.open {
+        return;
+    }
+    let c = &app.companion;
+    let modal = egui::Modal::new(egui::Id::unique("phone-companion")).show(ui.ctx(), |ui| {
+        ui.set_width(420.0);
+        ui.horizontal(|ui| {
+            ui.label(theme::strong("Phone Companion (Wi-Fi LAN)", 17.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if c.external_daemon {
+                    theme::pill(ui, "Background daemon", GOOD);
+                } else if c.server.is_some() {
+                    theme::pill(ui, "Listening", GOOD);
+                } else {
+                    theme::pill(ui, "Off", WEAK);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.label(theme::weak("Share links, photos or videos from the Android companion app straight into this PC over your home Wi-Fi."));
+        ui.add_space(8.0);
+        if !c.external_daemon {
+            let mut enabled = c.server.is_some();
+            if ui.checkbox(&mut enabled, "Allow phone companion while this window is open").changed() {
+                actions.push(Action::SetCompanionEnabled(enabled));
+            }
+        } else {
+            ui.label(RichText::new("The low-energy background daemon (upscaler-daemon) is already listening on this port.").color(GOOD).size(12.5));
+        }
+        ui.add_space(8.0);
+        if let Some(qr) = &c.qr {
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Image::new((qr.id(), Vec2::splat(210.0))).corner_radius(8));
+                ui.add_space(4.0);
+                ui.label(theme::weak(format!("http://{}:{}", c.host_ip, c.port)));
+            });
+        }
+        ui.add_space(8.0);
+        if let Some(err) = &c.error {
+            ui.label(RichText::new(err).color(BAD).size(12.5));
+        }
+        if let Some(note) = &c.startup_note {
+            ui.label(RichText::new(note).color(GOOD).size(12.5));
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Rotate pairing token").on_hover_text("Invalidates previous phone pairings and generates a new QR code").clicked() {
+                actions.push(Action::RotateCompanionToken);
+            }
+            if ui.button("Start background daemon with Windows").on_hover_text("Runs upscaler-daemon.exe silently on login so your phone can sync even when this window is closed").clicked() {
+                actions.push(Action::InstallCompanionDaemon);
+            }
+            if ui.button("Close").clicked() {
+                actions.push(Action::ToggleCompanionModal);
+            }
+        });
+    });
+    if modal.should_close() {
+        actions.push(Action::ToggleCompanionModal);
     }
 }
 

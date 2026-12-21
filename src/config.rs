@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::options::{Codec, Container, Method, Quality};
+use crate::queue::IngestMode;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -52,6 +53,43 @@ pub struct Config {
     /// models folder, else `models` in the ComfyUI folder.
     pub comfyui_models: PathBuf,
     pub watch: Watch,
+    pub companion: Companion,
+}
+
+/// Settings for the LAN companion HTTP server (`upscaler serve`, `upscaler-daemon`, and
+/// the "Phone Companion" option in `upscaler-gui`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Companion {
+    /// Start the companion server automatically in the window app.
+    pub enabled: bool,
+    /// Address to listen on (`0.0.0.0` for Wi-Fi LAN, `127.0.0.1` for local only).
+    pub bind: String,
+    /// TCP port (default: 7865).
+    pub port: u16,
+    /// Shared secret for `Authorization: Bearer <token>`. Empty: loaded from or generated in
+    /// `%APPDATA%\Upscaler\companion.toml`.
+    pub token: String,
+    /// Default action for links and media sent from the Android companion app.
+    pub default_mode: IngestMode,
+    /// Maximum upload size accepted in bytes (default: 20 GB).
+    pub max_upload_bytes: u64,
+    /// Advertise `_upscaler._tcp.local.` over mDNS so the Android app finds the PC automatically.
+    pub advertise_mdns: bool,
+}
+
+impl Default for Companion {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "0.0.0.0".into(),
+            port: 7865,
+            token: String::new(),
+            default_mode: IngestMode::Queue,
+            max_upload_bytes: 20 * 1024 * 1024 * 1024,
+            advertise_mdns: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +135,7 @@ impl Default for Config {
             comfyui: PathBuf::new(),
             comfyui_models: PathBuf::new(),
             watch: Watch::default(),
+            companion: Companion::default(),
         }
     }
 }
