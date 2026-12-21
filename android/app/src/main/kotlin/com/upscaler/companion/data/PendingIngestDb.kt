@@ -1,0 +1,167 @@
+package com.upscaler.companion.data
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Entity
+import androidx.room.Insert
+import androidx.room.PrimaryKey
+import androidx.room.Query
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+
+/**
+ * Dual offline queue persisted in SQLite (Room):
+ * - [KIND_LINK]: web URLs (YouTube, X, Vimeo, direct video/picture links) queued away from Wi-Fi
+ * - [KIND_MEDIA]: local images & videos staged into app-private storage so Android's temporary
+ *   ACTION_SEND URI read permissions never expire before the phone reconnects to home Wi-Fi.
+ */
+@Entity(tableName = "pending_ingest")
+data class PendingIngestEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val kind: String,
+    val url: String? = null,
+    val stagedPath: String? = null,
+    val displayName: String,
+    val mimeType: String? = null,
+    val sizeBytes: Long = 0,
+    val modeWire: String = IngestMode.QUEUE.wire,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val attempts: Int = 0,
+    val lastError: String? = null,
+) {
+    val mode: IngestMode get() = IngestMode.fromWire(modeWire)
+    val isLink: Boolean get() = kind == KIND_LINK
+    val isMedia: Boolean get() = kind == KIND_MEDIA
+
+    companion object {
+        const val KIND_LINK = "link"
+        const val KIND_MEDIA = "media"
+    }
+}
+
+@Dao
+interface PendingIngestDao {
+    @Query("SELECT * FROM pending_ingest ORDER BY createdAtMs ASC")
+    fun observeAll(): Flow<List<PendingIngestEntity>>
+
+    @Query("SELECT * FROM pending_ingest ORDER BY createdAtMs ASC")
+    suspend fun getAll(): List<PendingIngestEntity>
+
+    @Query("SELECT COUNT(*) FROM pending_ingest")
+    suspend fun count(): Int
+
+    @Query("SELECT * FROM pending_ingest WHERE kind = 'link' AND url = :url LIMIT 1")
+    suspend fun findByUrl(url: String): PendingIngestEntity?
+
+    @Insert
+    suspend fun insert(item: PendingIngestEntity): Long
+
+    @Query("UPDATE pending_ingest SET attempts = attempts + 1, lastError = :error WHERE id = :id")
+    suspend fun recordFailure(id: Long, error: String)
+
+    @Query("DELETE FROM pending_ingest WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}
+
+@Database(entities = [PendingIngestEntity::class], version = 1, exportSchema = false)
+abstract class PendingIngestDb : RoomDatabase() {
+    abstract fun dao(): PendingIngestDao
+
+    companion object {
+        @Volatile
+        private var instance: PendingIngestDb? = null
+
+        fun get(context: Context): PendingIngestDb =
+            instance ?: synchronized(this) {
+                instance ?: Room.databaseBuilder(
+                    context.applicationContext,
+                    PendingIngestDb::class.java,
+                    "pending_ingest.db"
+                ).build().also { instance = it }
+            }
+    }
+}
+
+/**
+ * Safely copies shared `content://` URIs into app-private `filesDir/staged/` so the bytes remain
+ * readable until the phone connects to home Wi-Fi and uploads them to the Windows PC.
+ */
+object MediaStager {
+    suspend fun stageUri(context: Context, uri: Uri, mode: IngestMode): PendingIngestEntity =
+        withContext(Dispatchers.IO) {
+            val cr = context.contentResolver
+            val mime = cr.getType(uri)
+            val originalName = resolveDisplayName(context, uri, mime)
+            val stagedDir = File(context.filesDir, "staged").apply { mkdirs() }
+            val safeExt = originalName.substringAfterLast('.', "").take(10)
+            val stagedFile = File(stagedDir, "${UUID.randomUUID()}${if (safeExt.isNotEmpty()) ".$safeExt" else ""}")
+
+            var totalBytes = 0L
+            cr.openInputStream(uri)?.use { input ->
+                FileOutputStream(stagedFile).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        totalBytes += n
+                    }
+                    output.flush()
+                }
+            } ?: error("Could not read selected file")
+
+            if (totalBytes <= 0L) {
+                stagedFile.delete()
+                error("Selected file is empty")
+            }
+
+            PendingIngestEntity(
+                kind = PendingIngestEntity.KIND_MEDIA,
+                stagedPath = stagedFile.absolutePath,
+                displayName = originalName,
+                mimeType = mime,
+                sizeBytes = totalBytes,
+                modeWire = mode.wire,
+            )
+        }
+
+    fun deleteStagedFile(item: PendingIngestEntity) {
+        val path = item.stagedPath ?: return
+        runCatching { File(path).delete() }
+    }
+
+    private fun resolveDisplayName(context: Context, uri: Uri, mime: String?): String {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val name = c.getString(idx)
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        }
+        val ext = when {
+            mime == null -> "bin"
+            mime.contains("jpeg") || mime.contains("jpg") -> "jpg"
+            mime.contains("png") -> "png"
+            mime.contains("webp") -> "webp"
+            mime.contains("avif") -> "avif"
+            mime.contains("gif") -> "gif"
+            mime.contains("mp4") -> "mp4"
+            mime.contains("webm") -> "webm"
+            mime.contains("quicktime") -> "mov"
+            mime.contains("matroska") -> "mkv"
+            else -> "bin"
+        }
+        return "shared_${System.currentTimeMillis()}.$ext"
+    }
+}

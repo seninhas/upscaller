@@ -1,0 +1,75 @@
+package com.upscaler.companion.data
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+data class DiscoveredPc(
+    val name: String,
+    val host: String,
+    val port: Int,
+)
+
+/**
+ * Discovers Upscaler PC instances advertising `_upscaler._tcp.` on the local Wi-Fi LAN.
+ * Automatically heals DHCP IP changes for a paired PC when the phone rejoins home Wi-Fi.
+ */
+class LanDiscovery(context: Context) {
+    private val nsd = context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+    private val _found = MutableStateFlow<List<DiscoveredPc>>(emptyList())
+    val found: StateFlow<List<DiscoveredPc>> = _found.asStateFlow()
+    private var listener: NsdManager.DiscoveryListener? = null
+
+    fun start(onResolved: (DiscoveredPc) -> Unit = {}) {
+        val mgr = nsd ?: return
+        if (listener != null) return
+        val dl = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(serviceType: String) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                stop()
+            }
+
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                stop()
+            }
+
+            override fun onServiceFound(service: NsdServiceInfo) {
+                if (!service.serviceType.contains("_upscaler._tcp")) return
+                @Suppress("DEPRECATION")
+                mgr.resolveService(service, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
+                    override fun onServiceResolved(info: NsdServiceInfo) {
+                        @Suppress("DEPRECATION")
+                        val host = info.host?.hostAddress ?: return
+                        if (!LanGuard.isPrivateLanHost(host)) return
+                        val pc = DiscoveredPc(name = info.serviceName, host = host, port = info.port)
+                        val updated = (_found.value.filterNot { it.name == pc.name && it.port == pc.port } + pc)
+                        _found.value = updated
+                        onResolved(pc)
+                    }
+                })
+            }
+
+            override fun onServiceLost(service: NsdServiceInfo) {
+                _found.value = _found.value.filterNot { it.name == service.serviceName }
+            }
+        }
+        listener = dl
+        runCatching { mgr.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, dl) }
+    }
+
+    fun stop() {
+        val mgr = nsd ?: return
+        val dl = listener ?: return
+        listener = null
+        runCatching { mgr.stopServiceDiscovery(dl) }
+    }
+
+    companion object {
+        const val SERVICE_TYPE = "_upscaler._tcp."
+    }
+}
