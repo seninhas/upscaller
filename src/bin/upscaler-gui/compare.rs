@@ -3,9 +3,9 @@
 //!
 //! - Drag the divider to move it.
 //! - Scroll to zoom in around the pointer; drag to move around when zoomed in.
-//! - Double-click or use the bottom-right quick zoom pills (`Fit`, `1:1`, `2×`) to inspect pixels.
+//! - Double-click or use the bottom-right quick zoom controls (`FIT`, `1:1`, `2×`) to inspect pixels.
 
-use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
 use crate::theme;
 
@@ -51,18 +51,26 @@ pub struct Pair<'a> {
     pub labels: (&'a str, &'a str),
 }
 
-/// Draws the viewer in a box as wide as the space, at most `max_height` tall.
+/// Draws the viewer centered inside the available canvas box, at most `max_height` tall.
 pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) {
     let Pair { before, after, aspect, after_px, labels } = *pair;
-    let width = ui.available_width();
-    let height = (width / aspect.max(0.1)).min(max_height);
-    let width = width.min(height * aspect);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    let avail_w = ui.available_width().max(120.0);
+    let max_h = max_height.max(160.0);
+    let height = (avail_w / aspect.max(0.1)).min(max_h);
+    let width = avail_w.min(height * aspect.max(0.1));
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(avail_w, max_h), Sense::hover());
+    let rect = Rect::from_center_size(outer.center(), Vec2::new(width, height));
+    let response = ui.interact(rect, ui.scope_id().with("compare-canvas"), Sense::click_and_drag());
     let one_to_one = (after_px as f32 / (rect.width() * ui.ctx().pixels_per_point()).max(1.0)).max(1.0);
 
-    // Reserve a small bottom-right zone for floating zoom buttons so clicks there don't drag the divider.
-    let toolbar_h = 26.0;
-    let toolbar_w = 138.0;
+    // Paint matte framing canvas behind letterboxed media.
+    let bg_painter = ui.painter_at(outer);
+    bg_painter.rect_filled(outer, theme::RADIUS, Color32::from_rgb(10, 11, 13));
+    bg_painter.rect_stroke(outer, theme::RADIUS, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+
+    // Reserve a compact bottom-right toolbar for FIT / 1:1 / 2x buttons.
+    let toolbar_h = 24.0;
+    let toolbar_w = 126.0;
     let toolbar_rect = Rect::from_min_size(rect.right_bottom() - Vec2::new(toolbar_w + 8.0, toolbar_h + 8.0), Vec2::new(toolbar_w, toolbar_h));
     let over_toolbar = response.hover_pos().is_some_and(|p| toolbar_rect.contains(p))
         || response.interact_pointer_pos().is_some_and(|p| toolbar_rect.contains(p));
@@ -134,86 +142,71 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) {
     let uv = view.visible();
     let split_x = rect.left() + view.split * rect.width();
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 10, Color32::BLACK);
+    painter.rect_filled(rect, 0, Color32::BLACK);
     let left = Rect::from_min_max(rect.min, Pos2::new(split_x, rect.bottom()));
     let right = Rect::from_min_max(Pos2::new(split_x, rect.top()), rect.max);
     ui.painter_at(left).image(before, rect, uv, Color32::WHITE);
     ui.painter_at(right).image(after, rect, uv, Color32::WHITE);
 
-    // High-contrast divider with dark halo so it stays crisp on bright scenes.
+    // High-contrast divider with dark halo + Signal Red handle.
     let top = Pos2::new(split_x, rect.top());
     let bot = Pos2::new(split_x, rect.bottom());
-    painter.line_segment([top, bot], Stroke::new(4.0, Color32::from_black_alpha(130)));
-    painter.line_segment([top, bot], Stroke::new(1.8, Color32::WHITE));
+    painter.line_segment([top, bot], Stroke::new(3.5, Color32::from_black_alpha(150)));
+    painter.line_segment([top, bot], Stroke::new(1.5, Color32::WHITE));
 
     let handle = Pos2::new(split_x, rect.center().y);
     let active_handle = near_divider || view.dragging_split;
-    painter.circle_filled(handle, 16.0, Color32::from_black_alpha(120));
-    painter.circle_filled(handle, 14.0, if active_handle { theme::ACCENT } else { Color32::WHITE });
-    painter.circle_stroke(handle, 14.0, Stroke::new(1.2, if active_handle { Color32::WHITE } else { Color32::from_black_alpha(70) }));
-    painter.text(
-        handle,
-        egui::Align2::CENTER_CENTER,
-        "◀ ▶",
-        egui::FontId::proportional(8.5),
-        if active_handle { Color32::WHITE } else { theme::BG },
-    );
+    let handle_rect = Rect::from_center_size(handle, Vec2::splat(24.0));
+    painter.rect_filled(handle_rect.expand(1.5), theme::RADIUS, Color32::from_black_alpha(150));
+    painter.rect_filled(handle_rect, theme::RADIUS, if active_handle { theme::ACCENT } else { theme::SURFACE });
+    painter.rect_stroke(handle_rect, theme::RADIUS, Stroke::new(1.0, if active_handle { Color32::WHITE } else { theme::BORDER_HI }), egui::StrokeKind::Inside);
+    painter.text(handle, egui::Align2::CENTER_CENTER, "◀▶", FontId::new(9.0, FontFamily::Proportional), Color32::WHITE);
 
-    // Crisp outer frame so dark images don't blend into the card.
-    painter.rect_stroke(rect, 10, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
-
-    // Corner labels.
+    // Sharp monospace telemetry badges.
     let badge = |pos: Pos2, align: egui::Align2, text: &str, accent: bool| {
-        let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(12.0), Color32::WHITE);
-        let r = align.anchor_size(pos, galley.size() + Vec2::new(16.0, 7.0));
-        painter.rect_filled(r, 6, Color32::from_rgba_unmultiplied(13, 15, 20, 195));
-        painter.rect_stroke(
-            r,
-            6,
-            Stroke::new(1.0, if accent { theme::ACCENT.gamma_multiply(0.7) } else { Color32::from_white_alpha(28) }),
-            egui::StrokeKind::Inside,
-        );
-        painter.galley(r.min + Vec2::new(8.0, 3.5), galley, Color32::WHITE);
+        let galley = painter.layout_no_wrap(text.to_uppercase(), FontId::new(11.0, FontFamily::Monospace), Color32::WHITE);
+        let r = align.anchor_size(pos, galley.size() + Vec2::new(12.0, 6.0));
+        painter.rect_filled(r, theme::RADIUS, Color32::from_rgba_unmultiplied(15, 16, 18, 215));
+        painter.rect_stroke(r, theme::RADIUS, Stroke::new(1.0, if accent { theme::ACCENT } else { theme::BORDER }), egui::StrokeKind::Inside);
+        painter.galley(r.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
     };
-    badge(rect.left_top() + Vec2::new(10.0, 10.0), egui::Align2::LEFT_TOP, labels.0, false);
-    badge(rect.right_top() + Vec2::new(-10.0, 10.0), egui::Align2::RIGHT_TOP, labels.1, true);
+    badge(rect.left_top() + Vec2::new(8.0, 8.0), egui::Align2::LEFT_TOP, labels.0, false);
+    badge(rect.right_top() + Vec2::new(-8.0, 8.0), egui::Align2::RIGHT_TOP, labels.1, true);
     if view.zoom > 1.01 {
-        badge(rect.left_bottom() + Vec2::new(10.0, -10.0), egui::Align2::LEFT_BOTTOM, &format!("{:.1}× · drag to pan", view.zoom), false);
-    } else if rect.width() > 360.0 {
-        badge(rect.left_bottom() + Vec2::new(10.0, -10.0), egui::Align2::LEFT_BOTTOM, "Scroll to zoom · drag handle", false);
+        badge(rect.left_bottom() + Vec2::new(8.0, -8.0), egui::Align2::LEFT_BOTTOM, &format!("{:.1}×", view.zoom), false);
     }
 
-    // Bottom-right quick zoom pills (Fit · 1:1 · 2×).
-    if rect.width() >= 220.0 && rect.height() >= 100.0 {
+    // Bottom-right quick zoom strip (FIT | 1:1 | 2x).
+    if rect.width() >= 200.0 && rect.height() >= 90.0 {
         let btns = [
-            ("Fit", 1.0_f32, view.zoom <= 1.02),
+            ("FIT", 1.0_f32, view.zoom <= 1.02),
             ("1:1", one_to_one, (view.zoom - one_to_one).abs() < 0.08 && one_to_one > 1.05),
             ("2×", 2.0_f32, (view.zoom - 2.0).abs() < 0.08),
         ];
-        painter.rect_filled(toolbar_rect, 8, Color32::from_rgba_unmultiplied(13, 15, 20, 205));
-        painter.rect_stroke(toolbar_rect, 8, Stroke::new(1.0, Color32::from_white_alpha(32)), egui::StrokeKind::Inside);
-        let seg_w = (toolbar_rect.width() - 6.0) / 3.0;
+        painter.rect_filled(toolbar_rect, theme::RADIUS, Color32::from_rgba_unmultiplied(15, 16, 18, 220));
+        painter.rect_stroke(toolbar_rect, theme::RADIUS, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+        let seg_w = (toolbar_rect.width() - 4.0) / 3.0;
         for (idx, (lbl, target_zoom, is_active)) in btns.into_iter().enumerate() {
             let b_rect = Rect::from_min_size(
-                Pos2::new(toolbar_rect.left() + 3.0 + idx as f32 * seg_w, toolbar_rect.top() + 3.0),
-                Vec2::new(seg_w, toolbar_rect.height() - 6.0),
+                Pos2::new(toolbar_rect.left() + 2.0 + idx as f32 * seg_w, toolbar_rect.top() + 2.0),
+                Vec2::new(seg_w, toolbar_rect.height() - 4.0),
             );
             let b_resp = ui.interact(b_rect, ui.scope_id().with(("zoom-btn", idx)), Sense::click());
             let fill = if is_active {
                 theme::ACCENT
             } else if b_resp.hovered() {
-                Color32::from_white_alpha(26)
+                theme::HOVER
             } else {
                 Color32::TRANSPARENT
             };
             if fill != Color32::TRANSPARENT {
-                painter.rect_filled(b_rect, 5, fill);
+                painter.rect_filled(b_rect, theme::RADIUS.saturating_sub(1), fill);
             }
             painter.text(
                 b_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 lbl,
-                egui::FontId::proportional(11.5),
+                FontId::new(11.0, FontFamily::Monospace),
                 if is_active { Color32::WHITE } else { theme::TEXT },
             );
             if b_resp.hovered() {

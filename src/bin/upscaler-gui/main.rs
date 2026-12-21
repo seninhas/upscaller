@@ -1656,6 +1656,7 @@ impl eframe::App for App {
         if !self.items.is_empty() {
             views::queue_panel(ui, self, &mut actions);
         }
+        views::inspector_panel(ui, self, &mut actions);
         views::central(ui, self, &mut actions);
         views::confirm_delete(ui, self, &mut actions);
         views::companion_modal(ui, self, &mut actions);
