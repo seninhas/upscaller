@@ -540,12 +540,30 @@ impl App {
             }
         }
         // Videos dropped on the .exe, or opened with "Open with", arrive as arguments.
-        let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        // `--pair` (launched from the background daemon's system tray) opens straight to the QR modal.
+        let mut open_pair = false;
+        let args: Vec<PathBuf> = std::env::args_os()
+            .skip(1)
+            .filter(|a| {
+                if a == "--pair" {
+                    open_pair = true;
+                    false
+                } else {
+                    true
+                }
+            })
+            .map(PathBuf::from)
+            .collect();
         let (links, files): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|a| fetch::is_link(&a.to_string_lossy()));
         restore_files.extend(files);
         app.add(restore_files);
         restore_links.extend(links.iter().map(|l| l.to_string_lossy().into_owned()));
         app.pending_links = restore_links;
+        if open_pair {
+            app.companion.open = true;
+            app.companion.host_ip = upscaler::server::local_lan_ip();
+            app.companion.rebuild_qr(ctx);
+        }
         app
     }
 

@@ -725,6 +725,19 @@ pub fn uninstall_startup() -> Result<bool> {
     Ok(false)
 }
 
+/// Reports whether the Windows Startup launcher for `upscaler-daemon` is currently installed.
+#[cfg(windows)]
+pub fn is_startup_installed() -> bool {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .is_some_and(|a| a.join(r"Microsoft\Windows\Start Menu\Programs\Startup\Upscaler Companion.vbs").is_file())
+}
+
+#[cfg(not(windows))]
+pub fn is_startup_installed() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

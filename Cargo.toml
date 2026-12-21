@@ -40,10 +40,13 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 # Screen-reader support on the platform the app is for.
 [target.'cfg(windows)'.dependencies]
+arboard = "3"
 # Pasting and copying (clipboard) and opening web links in the browser (links) are default
 # features that `default-features = false` above turns off.
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "links"] }
 ort = { version = "=2.0.0-rc.15", features = ["directml"] }
+tray-icon = "0.21"
+winit = "0.30"
 
 # Only so the crate also builds (and its tests run) on Linux; the app is for Windows.
 [target.'cfg(not(windows))'.dependencies]
