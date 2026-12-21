@@ -26,4 +26,5 @@ pub mod picture;
 pub mod preview;
 pub mod tools;
 pub mod units;
+pub mod vram;
 pub mod watch;

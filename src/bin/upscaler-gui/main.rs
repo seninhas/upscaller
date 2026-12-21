@@ -219,8 +219,25 @@ pub struct PreviewState {
     pub at: f32,
     pub shown: Option<(PreviewKey, egui::TextureHandle, egui::TextureHandle)>,
     pub pending: Option<PreviewKey>,
+    pub cancel: Option<Cancel>,
+    pub debounce_until: Option<Instant>,
     pub error: Option<String>,
     pub view: compare::View,
+}
+
+impl PreviewState {
+    pub fn cancel_pending(&mut self) {
+        if let Some(c) = self.cancel.take() {
+            c.cancel();
+        }
+        self.pending = None;
+    }
+
+    pub fn debounce(&mut self) {
+        self.cancel_pending();
+        self.error = None;
+        self.debounce_until = Some(Instant::now() + Duration::from_millis(250));
+    }
 }
 
 pub struct Item {
@@ -468,12 +485,39 @@ impl App {
         };
         app.refresh_loras();
         app.check_setup();
+        // Restore unfinished items from the previous run.
+        let saved = prefs::SavedQueue::load();
+        let mut restore_files = Vec::new();
+        let mut restore_links = Vec::new();
+        for s in saved.items {
+            if let Some(p) = s.path.filter(|p| p.is_file()) {
+                restore_files.push(p);
+            } else if let Some(l) = s.link.filter(|l| fetch::is_link(l)) {
+                restore_links.push(l);
+            }
+        }
         // Videos dropped on the .exe, or opened with "Open with", arrive as arguments.
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
         let (links, files): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|a| fetch::is_link(&a.to_string_lossy()));
-        app.add(files);
-        app.pending_links = links.iter().map(|l| l.to_string_lossy().into_owned()).collect();
+        restore_files.extend(files);
+        app.add(restore_files);
+        restore_links.extend(links.iter().map(|l| l.to_string_lossy().into_owned()));
+        app.pending_links = restore_links;
         app
+    }
+
+    fn save_queue(&self) {
+        let items = self
+            .items
+            .iter()
+            .filter(|i| !matches!(i.status, Status::Done(_) | Status::Unusable(_)))
+            .map(|i| prefs::SavedItem {
+                path: (!i.path.as_os_str().is_empty()).then(|| i.path.clone()),
+                link: i.link.clone(),
+                custom_output: i.custom_output.then(|| i.output.clone()),
+            })
+            .collect();
+        prefs::SavedQueue { items }.save();
     }
 
     fn spawn(&self, name: &str, work: impl FnOnce(Sender<Msg>) + Send + 'static) {
@@ -571,6 +615,7 @@ impl App {
             }
         }
         self.prefs.save();
+        self.save_queue();
         self.analyse_waiting();
     }
 
@@ -642,6 +687,7 @@ impl App {
             probing: false,
         });
         self.selected = Some(id);
+        self.save_queue();
         self.download(id);
     }
 
@@ -753,6 +799,7 @@ impl App {
                         }
                         Err(m) => item.status = Status::DownloadFailed(m),
                     }
+                    self.save_queue();
                     self.start_downloads();
                 }
                 Msg::YtdlpUpdated(result) => self.ytdlp_update = Some(Some(result)),
@@ -806,6 +853,7 @@ impl App {
                             Err(m) => Status::Failed(m),
                         };
                     }
+                    self.save_queue();
                     self.start_next();
                 }
                 Msg::EditProgress(id, p) => {
@@ -845,6 +893,13 @@ impl App {
                     };
                     if item.preview.pending == Some(key) {
                         item.preview.pending = None;
+                        item.preview.cancel = None;
+                    } else {
+                        // Stale preview from before an option change; clean up any temp file.
+                        if let Ok(PreviewDone { made: Some((_, f)), .. }) = result {
+                            let _ = std::fs::remove_file(f);
+                        }
+                        continue;
                     }
                     match (result, textures) {
                         (Ok(done), Some((b, a))) => {
@@ -855,6 +910,7 @@ impl App {
                                 p.made = Some(made);
                             }
                         }
+                        (Err(e), _) if e == CANCELLED => {}
                         (Err(e), _) => item.preview.error = Some(e),
                         (Ok(_), None) => {}
                     }
@@ -962,14 +1018,19 @@ impl App {
         if item.preview.pending == Some(key) {
             return;
         }
+        item.preview.cancel_pending();
+        let cancel = Cancel::default();
         item.preview.pending = Some(key);
+        item.preview.cancel = Some(cancel.clone());
+        item.preview.debounce_until = None;
         item.preview.error = None;
         let at = key.at_ms as f64 / 1000.0;
         let scratch = job::scratch_dir(&config.work_dir);
         self.spawn("upscaler-preview", move |tx| {
             let result = preview::before(&tools, &plan, at)
-                .and_then(|before| preview::after(&tools, &plan, at, &config.realesrgan_model, &scratch).map(|after| PreviewDone { before, after, made: None }));
-            let _ = tx.send(Msg::Preview(id, key, result.map_err(|e| format!("{e:#}"))));
+                .and_then(|before| preview::after(&tools, &plan, at, &config.realesrgan_model, &scratch, &cancel).map(|after| PreviewDone { before, after, made: None }));
+            let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::Preview(id, key, result));
         });
     }
 
@@ -982,20 +1043,25 @@ impl App {
             return;
         }
         let Some(choices) = item.pic.as_ref().map(|p| p.choices) else { return };
+        item.preview.cancel_pending();
+        let cancel = Cancel::default();
         item.preview.pending = Some(key);
+        item.preview.cancel = Some(cancel.clone());
+        item.preview.debounce_until = None;
         item.preview.error = None;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         plan.output = job::scratch_dir(&config.work_dir).join(format!("upscaler-preview-{}-{id}-{stamp}.{}", std::process::id(), choices.format.ext()));
         self.spawn("upscaler-preview", move |tx| {
             let settings = Settings { tools: &tools, realesrgan_model: &config.realesrgan_model, work_dir: &config.work_dir };
-            let result = job::run_picture(&settings, &plan, &Cancel::default(), &mut |_| {}).and_then(|made| {
+            let result = job::run_picture(&settings, &plan, &cancel, &mut |_| {}).and_then(|made| {
                 let pair = preview::picture_pair(&tools, &plan.input, &made, (plan.width, plan.height));
                 if pair.is_err() {
                     let _ = std::fs::remove_file(&made);
                 }
                 pair.map(|(before, after)| PreviewDone { before, after, made: Some((choices, made)) })
             });
-            let _ = tx.send(Msg::Preview(id, key, result.map_err(|e| format!("{e:#}"))));
+            let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::Preview(id, key, result));
         });
     }
 
@@ -1123,13 +1189,17 @@ impl App {
                     return;
                 }
                 let at = self.items.iter().position(|i| i.id == id);
-                if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
-                    p.drop_made();
+                if let Some(item) = self.item_mut(id) {
+                    item.preview.cancel_pending();
+                    if let Some(p) = item.pic.as_mut() {
+                        p.drop_made();
+                    }
                 }
                 self.items.retain(|i| i.id != id);
                 if self.selected == Some(id) {
                     self.selected = at.and_then(|a| self.items.get(a.min(self.items.len().saturating_sub(1)))).map(|i| i.id);
                 }
+                self.save_queue();
             }
             Action::ClearFinished => {
                 for i in self.items.iter_mut().filter(|i| matches!(i.status, Status::Done(_))) {
@@ -1177,6 +1247,7 @@ impl App {
                 let config = self.config.clone();
                 if let Some(item) = self.item_mut(id) {
                     item.refresh(&config);
+                    item.preview.debounce();
                     match &item.pic {
                         Some(p) => {
                             // The format is remembered only when it isn't simply the original's.
@@ -1186,6 +1257,7 @@ impl App {
                         None => self.prefs.choices = Preferred::from(&item.choices),
                     }
                     self.prefs.save();
+                    self.save_queue();
                 }
             }
             Action::ApplyToAll(id) => {
@@ -1355,7 +1427,12 @@ impl eframe::App for App {
             self.handle(a);
         }
         self.update_title();
-        let busy = self.setup.is_none() || self.items.iter().any(|i| matches!(i.status, Status::Analysing | Status::Working(_) | Status::Downloading(_)) || i.preview.pending.is_some())
+        let busy = self.setup.is_none()
+            || self.items.iter().any(|i| {
+                matches!(i.status, Status::Analysing | Status::Working(_) | Status::Downloading(_))
+                    || i.preview.pending.is_some()
+                    || i.preview.debounce_until.is_some()
+            })
             || self.ytdlp_update.as_ref().is_some_and(Option::is_none);
         if busy {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -1363,7 +1440,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_queue();
         for i in &mut self.items {
+            i.preview.cancel_pending();
             if let Some(p) = &mut i.pic {
                 p.drop_made();
             }

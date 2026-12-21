@@ -1099,13 +1099,18 @@ fn preview_card(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
             ui.spacing_mut().slider_width = (ui.available_width() - 10.0).max(80.0);
             let r = ui.add(egui::Slider::new(&mut item.preview.at, 0.0..=1.0).show_value(false));
             let dragging = r.dragged();
-            if !dragging && item.preview.pending.is_none() && item.preview.shown.as_ref().is_none_or(|(k, _, _)| *k != wanted) && item.preview.error.is_none() {
+            if r.drag_stopped() || (r.changed() && !dragging) {
+                item.preview.debounce();
+            }
+            let settled = item.preview.debounce_until.is_none_or(|t| std::time::Instant::now() >= t);
+            let gpu_paused = item.choices.method == Method::Ai && upscaler::vram::is_busy();
+            if !dragging && settled && !gpu_paused && item.preview.pending.is_none() && item.preview.shown.as_ref().is_none_or(|(k, _, _)| *k != wanted) && item.preview.error.is_none() {
                 actions.push(Action::Preview(item.id));
             }
-            if r.drag_stopped() || (r.changed() && !dragging) {
-                item.preview.error = None;
-            }
         });
+        if item.choices.method == Method::Ai && upscaler::vram::is_busy() && item.preview.shown.as_ref().is_none_or(|(k, _, _)| *k != wanted) {
+            ui.label(RichText::new("AI preview paused while the graphics card is busy with another job.").color(WEAK).size(11.5));
+        }
         ui.label(RichText::new("Shows the scaling only: the video's compression isn't in the preview.").color(WEAK).size(11.5));
     });
 }
@@ -1283,9 +1288,14 @@ fn picture_preview(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>
         if retry {
             item.preview.error = None;
         }
-        let idle = item.preview.pending.is_none() && item.preview.error.is_none();
+        let settled = item.preview.debounce_until.is_none_or(|t| std::time::Instant::now() >= t);
+        let gpu_paused = ai && upscaler::vram::is_busy();
+        let idle = settled && !gpu_paused && item.preview.pending.is_none() && item.preview.error.is_none();
         if idle && item.editable() && item.preview.shown.as_ref().is_none_or(|(k, _, _)| *k != wanted) {
             actions.push(Action::Preview(item.id));
+        }
+        if gpu_paused && item.preview.shown.as_ref().is_none_or(|(k, _, _)| *k != wanted) {
+            ui.label(RichText::new("AI preview paused while the graphics card is busy with another job.").color(WEAK).size(11.5));
         }
         let max = upscaler::preview::PICTURE_PREVIEW_MAX;
         let note = if w.max(h) > max {

@@ -70,6 +70,51 @@ impl Prefs {
     }
 }
 
+/// Unfinished items remembered between runs in `%APPDATA%\Upscaler\queue.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedQueue {
+    pub items: Vec<SavedItem>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedItem {
+    pub path: Option<PathBuf>,
+    pub link: Option<String>,
+    pub custom_output: Option<PathBuf>,
+}
+
+fn queue_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(upscaler::APP_NAME).join("queue.toml"))
+}
+
+impl SavedQueue {
+    pub fn load() -> Self {
+        let Some(p) = queue_path() else { return Self::default() };
+        match std::fs::read_to_string(&p) {
+            Ok(text) => toml::from_str(&text).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) {
+        let Some(p) = queue_path() else { return };
+        if self.items.is_empty() {
+            let _ = std::fs::remove_file(&p);
+            return;
+        }
+        let result = p
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| toml::to_string_pretty(self).map_err(std::io::Error::other))
+            .and_then(|text| std::fs::write(&p, text));
+        if let Err(e) = result {
+            tracing::warn!("could not save {}: {e}", p.display());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +126,17 @@ mod tests {
         let back: Prefs = toml::from_str(&toml::to_string_pretty(&p).unwrap()).unwrap();
         assert_eq!(back, p);
         assert_eq!(toml::from_str::<Prefs>("").unwrap(), Prefs::default());
+    }
+
+    #[test]
+    fn saved_queue_round_trips() {
+        let q = SavedQueue {
+            items: vec![
+                SavedItem { path: Some(PathBuf::from(r"D:\Videos\clip.mp4")), link: None, custom_output: Some(PathBuf::from(r"D:\Out\clip.mkv")) },
+                SavedItem { path: None, link: Some("https://example.com/a.mp4".into()), custom_output: None },
+            ],
+        };
+        let back: SavedQueue = toml::from_str(&toml::to_string_pretty(&q).unwrap()).unwrap();
+        assert_eq!(back, q);
     }
 }

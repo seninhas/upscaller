@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
+use crate::job::{Cancel, Cancelled};
 use crate::media::{Dynamic, Media};
 use crate::onnx;
 use crate::options::{AiEngine, Method, Plan, Provider, fit};
@@ -154,13 +155,17 @@ fn resize_yuv(tools: &Tools, yuv: &[u8], (w, h): (u32, u32), (ow, oh): (u32, u32
 
 /// The same frame upscaled with `plan`'s method, at the output size. For the AI method,
 /// Real-ESRGAN runs on that one frame in a folder under `scratch`.
-pub fn after(tools: &Tools, plan: &Plan, at: f64, model: &str, scratch: &Path) -> Result<Picture> {
+pub fn after(tools: &Tools, plan: &Plan, at: f64, model: &str, scratch: &Path, cancel: &Cancel) -> Result<Picture> {
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
     let m = &plan.media;
     let (w, h) = (plan.width, plan.height);
     let lanczos = format!("scale={w}:{h}:flags=lanczos:in_color_matrix={}:out_range=full", matrix(m));
     if plan.choices.method == Method::Fast {
         return grab(tools, &m.path, at, &to_screen(m, plan.choices.deinterlace), &lanczos, w, h);
     }
+    crate::vram::claim_picture_ai();
     if let Some(AiEngine::Span(provider)) = plan.ai_engine {
         return after_span(tools, plan, at, provider);
     }
@@ -260,7 +265,7 @@ mod tests {
         let plan = offer.plan(&choices, std::env::temp_dir().join("o.mkv"), "").unwrap();
         for k in 0..10 {
             let t = std::time::Instant::now();
-            after(&tools, &plan, moment(&media, 0.05 + 0.09 * f64::from(k)), "", &std::env::temp_dir()).unwrap();
+            after(&tools, &plan, moment(&media, 0.05 + 0.09 * f64::from(k)), "", &std::env::temp_dir(), &Cancel::default()).unwrap();
             println!("preview {k}: {:.2} s", t.elapsed().as_secs_f64());
         }
     }

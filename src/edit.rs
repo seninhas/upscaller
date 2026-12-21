@@ -614,6 +614,30 @@ pub fn stop_server() {
     }
 }
 
+/// Asks a running ComfyUI server to unload its models from VRAM without exiting Python, so a
+/// video or picture upscale has the full card and the next edit still starts quickly. If the
+/// server doesn't answer, it is stopped instead.
+pub fn free_vram() {
+    let Ok(mut kept) = SERVER.try_lock() else { return };
+    let Some(server) = kept.as_mut() else { return };
+    if !server.alive() {
+        *kept = None;
+        return;
+    }
+    let body = json!({ "unload_models": true, "free_memory": true });
+    match http(server.port, "POST", "/free", Some(&body)) {
+        Ok((200..300, _)) => tracing::info!("unloaded ComfyUI models from VRAM"),
+        Ok((status, _)) => {
+            tracing::warn!(status, "ComfyUI /free failed; stopping server to free VRAM");
+            *kept = None;
+        }
+        Err(e) => {
+            tracing::warn!("ComfyUI /free failed ({e}); stopping server to free VRAM");
+            *kept = None;
+        }
+    }
+}
+
 /// Whether a server is running (and holding graphics memory).
 pub fn server_running() -> bool {
     SERVER.try_lock().is_ok_and(|s| s.is_some())
@@ -622,6 +646,7 @@ pub fn server_running() -> bool {
 /// Edits `picture` with the kept server: the whole job, for the window and the command line.
 /// Returns ComfyUI's PNG in its output folder; the caller moves it where it belongs.
 pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
+    let _gpu = crate::vram::claim_edit();
     let missing = comfy.missing();
     if !missing.is_empty() {
         bail!("ComfyUI is missing Qwen-Image-2.1's files in {}: {}. Download them in ComfyUI (the Qwen Image 2.1 edit template lists them).", comfy.models.display(), missing.join(", "));
