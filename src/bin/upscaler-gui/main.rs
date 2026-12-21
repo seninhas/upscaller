@@ -418,6 +418,7 @@ impl Item {
 #[derive(Debug)]
 pub enum Action {
     Pick,
+    PickFolder,
     AddLink(String),
     RetryDownload(u64),
     UpdateYtdlp,
@@ -1302,6 +1303,15 @@ impl App {
                     self.add(paths);
                 }
             }
+            Action::PickFolder => {
+                let mut dialog = rfd::FileDialog::new().set_title("Add a folder of videos or pictures");
+                if let Some(dir) = &self.prefs.last_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(dir) = dialog.pick_folder() {
+                    self.add(vec![dir]);
+                }
+            }
             Action::Add(paths) => self.add(paths),
             Action::Select(id) => self.selected = Some(id),
             Action::AddLink(url) => self.add_link(url),
@@ -1591,8 +1601,9 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             actions.push(Action::Add(dropped));
         }
-        // Ctrl+V of a web link anywhere but in a text box adds it.
-        if ui.ctx().memory(|m| m.focused().is_none()) {
+        // Ctrl+V of a web link anywhere, plus desktop keyboard shortcuts when no text box is focused.
+        let modal_open = self.confirm.is_some() || self.companion.open;
+        if !modal_open && ui.ctx().memory(|m| m.focused().is_none()) {
             let pasted: Vec<String> = ui.ctx().input(|i| {
                 i.events.iter().filter_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }).collect()
             });
@@ -1600,6 +1611,43 @@ impl eframe::App for App {
                 for link in text.lines().map(str::trim).filter(|l| fetch::is_link(l)) {
                     actions.push(Action::AddLink(link.to_string()));
                 }
+            }
+            let (up, down, del, open_files, start_run, esc) = ui.ctx().input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::Delete),
+                    i.modifiers.command && i.key_pressed(egui::Key::O),
+                    i.modifiers.command && i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if open_files {
+                actions.push(Action::Pick);
+            } else if start_run && !self.running && matches!(self.setup, Some(Ok(_))) {
+                let has_ready = self.items.iter().any(|it| matches!(it.status, Status::Ready) && it.blocker(&self.config).is_none());
+                if has_ready {
+                    actions.push(Action::Start);
+                }
+            } else if (up || down) && !self.items.is_empty() {
+                let cur = self.selected.and_then(|id| self.items.iter().position(|it| it.id == id));
+                let next_idx = match (cur, down) {
+                    (Some(idx), true) => (idx + 1).min(self.items.len() - 1),
+                    (Some(idx), false) => idx.saturating_sub(1),
+                    (None, _) => 0,
+                };
+                if let Some(next) = self.items.get(next_idx)
+                    && self.selected != Some(next.id)
+                {
+                    actions.push(Action::Select(next.id));
+                }
+            } else if del
+                && let Some(id) = self.selected
+                && self.item(id).is_some_and(|it| !matches!(it.status, Status::Working(_) | Status::Downloading(_)))
+            {
+                actions.push(Action::Remove(id));
+            } else if esc {
+                views::close_link_box(ui);
             }
         }
 

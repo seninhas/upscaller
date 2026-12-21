@@ -21,57 +21,65 @@ use crate::{Action, App, Item, Status, compare};
 // Top bar
 
 pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
-    let frame = egui::Frame::new().fill(theme::BG).inner_margin(Margin::symmetric(18, 12)).stroke(Stroke::new(1.0, BORDER));
+    let frame = egui::Frame::new().fill(theme::BG).inner_margin(Margin::symmetric(18, 11)).stroke(Stroke::new(1.0, BORDER));
     egui::Panel::top("top").frame(frame).show(ui, |ui| {
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 7, ACCENT);
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 8, ACCENT);
+            ui.painter().rect_stroke(rect, 8, Stroke::new(1.0, theme::ACCENT_HI.gamma_multiply(0.55)), egui::StrokeKind::Inside);
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "⬆", egui::FontId::proportional(15.0), Color32::WHITE);
-            ui.label(theme::strong(upscaler::APP_NAME, 17.0));
+            ui.add_space(2.0);
+            ui.label(theme::strong(upscaler::APP_NAME, 17.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (phone_text, phone_col) = if app.companion.active() { ("Phone · Ready", GOOD) } else { ("Phone", WEAK) };
-                if ui
-                    .add(egui::Button::new(RichText::new(phone_text).color(phone_col).size(12.5)).corner_radius(255))
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (phone_text, phone_col) = if app.companion.external_daemon {
+                    ("Phone · Daemon", GOOD)
+                } else if app.companion.active() {
+                    ("Phone · Ready", GOOD)
+                } else {
+                    ("Phone", WEAK)
+                };
+                if theme::pill_button(ui, phone_text, phone_col, app.companion.active())
                     .on_hover_text("Android companion app: Wi-Fi LAN ingest proxy & QR pairing")
                     .clicked()
                 {
                     actions.push(Action::ToggleCompanionModal);
                 }
                 match &app.setup {
-                None => {
-                    ui.label(theme::weak("Checking the graphics card…"));
-                    ui.spinner();
-                }
-                Some(Err(_)) => {
-                    theme::pill(ui, "Setup needed", BAD);
-                }
-                Some(Ok((tools, g))) => {
-                    let (text, color) = match tools.ai {
-                        Some(AiEngine::Span(Provider::TensorRtRtx)) => ("AI ready · TensorRT", GOOD),
-                        Some(AiEngine::Span(Provider::DirectMl)) => ("AI ready · DirectML", GOOD),
-                        Some(AiEngine::RealEsrgan) => ("AI ready · Real-ESRGAN", GOOD),
-                        None => ("AI unavailable", WEAK),
-                    };
-                    theme::pill(ui, text, color).on_hover_text(match tools.ai {
-                        Some(AiEngine::Span(Provider::TensorRtRtx)) => "The AI method runs SPAN on NVIDIA TensorRT-RTX, the fastest way on this card.".to_string(),
-                        Some(AiEngine::Span(Provider::DirectMl)) => format!(
-                            "The AI method runs SPAN on DirectML. Put NVIDIA's TensorRT-RTX files in a \"{}\" folder next to this app to make it about twice as fast.",
-                            upscaler::tools::TENSORRT_RTX_FOLDER
-                        ),
-                        Some(AiEngine::RealEsrgan) => "The AI method runs Real-ESRGAN (ai_engine = \"realesrgan\" in upscaler.toml).".to_string(),
-                        None => "No AI runtime was found.".to_string(),
-                    });
-                    if g.has_nvenc() {
-                        let ready = g.nvenc.iter().map(|c| c.label()).collect::<Vec<_>>().join(", ");
-                        theme::pill(ui, format!("●  {}", g.summary()), GOOD).on_hover_text(format!("GPU encoding ready for {ready}"));
-                    } else {
-                        theme::pill(ui, format!("{} · GPU encoder unavailable", g.summary()), WARN).on_hover_text(g.nvenc_error.clone().unwrap_or_default());
-                        if ui.small_button("Check again").clicked() {
-                            actions.push(Action::RetrySetup);
+                    None => {
+                        ui.label(theme::weak("Checking the graphics card…"));
+                        ui.spinner();
+                    }
+                    Some(Err(_)) => {
+                        theme::pill_dot(ui, "Setup needed", BAD);
+                    }
+                    Some(Ok((tools, g))) => {
+                        let (text, color) = match tools.ai {
+                            Some(AiEngine::Span(Provider::TensorRtRtx)) => ("AI · TensorRT", GOOD),
+                            Some(AiEngine::Span(Provider::DirectMl)) => ("AI · DirectML", GOOD),
+                            Some(AiEngine::RealEsrgan) => ("AI · Real-ESRGAN", GOOD),
+                            None => ("AI unavailable", WEAK),
+                        };
+                        theme::pill_dot(ui, text, color).on_hover_text(match tools.ai {
+                            Some(AiEngine::Span(Provider::TensorRtRtx)) => "The AI method runs SPAN on NVIDIA TensorRT-RTX, the fastest way on this card.".to_string(),
+                            Some(AiEngine::Span(Provider::DirectMl)) => format!(
+                                "The AI method runs SPAN on DirectML. Put NVIDIA's TensorRT-RTX files in a \"{}\" folder next to this app to make it about twice as fast.",
+                                upscaler::tools::TENSORRT_RTX_FOLDER
+                            ),
+                            Some(AiEngine::RealEsrgan) => "The AI method runs Real-ESRGAN (ai_engine = \"realesrgan\" in upscaler.toml).".to_string(),
+                            None => "No AI runtime was found.".to_string(),
+                        });
+                        if g.has_nvenc() {
+                            let ready = g.nvenc.iter().map(|c| c.label()).collect::<Vec<_>>().join(", ");
+                            theme::pill_dot(ui, g.summary(), GOOD).on_hover_text(format!("GPU encoding ready for {ready}"));
+                        } else {
+                            theme::pill_dot(ui, format!("{} · No GPU encoder", g.summary()), WARN).on_hover_text(g.nvenc_error.clone().unwrap_or_default());
+                            if ui.small_button("Check again").clicked() {
+                                actions.push(Action::RetrySetup);
+                            }
                         }
                     }
                 }
-            }
             });
         });
     });
@@ -132,9 +140,9 @@ fn codec_short(c: Codec) -> &'static str {
     }
 }
 
-fn thumbnail(ui: &mut egui::Ui, item: &Item, size: Vec2) -> egui::Response {
+fn thumbnail(ui: &mut egui::Ui, item: &Item, size: Vec2, show_badge: bool) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect_filled(rect, 6, RAISED);
+    ui.painter().rect_filled(rect, 7, RAISED);
     if let Some(t) = &item.thumb {
         let tex = t.size_vec2();
         let k = (size.x / tex.x).min(size.y / tex.y);
@@ -143,61 +151,134 @@ fn thumbnail(ui: &mut egui::Ui, item: &Item, size: Vec2) -> egui::Response {
     } else if matches!(item.status, Status::Analysing | Status::Downloading(_)) {
         ui.put(rect, egui::Spinner::new());
     }
+    ui.painter().rect_stroke(rect, 7, Stroke::new(1.0, Color32::from_white_alpha(18)), egui::StrokeKind::Inside);
+    if show_badge {
+        let tag = if item.is_picture() {
+            Some(("PIC".to_string(), theme::ACCENT_HI))
+        } else {
+            item.offer.as_ref().map(|o| (short_name(o.media.short_side()), TEXT))
+        };
+        if let Some((lbl, col)) = tag {
+            let galley = ui.painter().layout_no_wrap(lbl, egui::FontId::proportional(9.5), col);
+            let pill_rect = egui::Align2::RIGHT_BOTTOM.anchor_size(rect.right_bottom() + Vec2::new(-3.0, -3.0), galley.size() + Vec2::new(8.0, 3.0));
+            ui.painter().rect_filled(pill_rect, 4, Color32::from_rgba_unmultiplied(13, 15, 20, 210));
+            ui.painter().galley(pill_rect.min + Vec2::new(4.0, 1.5), galley, col);
+        }
+    }
     r
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueFilter {
+    All,
+    Active,
+    Done,
 }
 
 pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, BORDER));
-    egui::Panel::left("queue").frame(frame).resizable(false).exact_size(318.0).show(ui, |ui| {
+    egui::Panel::left("queue").frame(frame).resizable(false).exact_size(326.0).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(theme::strong("Queue", 16.0));
             theme::pill(ui, app.items.len().to_string(), WEAK);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new("+  Add").corner_radius(8)).on_hover_text("Add videos or pictures").clicked() {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui
+                    .add(egui::Button::new(RichText::new("+ Add").color(Color32::WHITE).size(13.0)).fill(ACCENT).stroke(Stroke::NONE).corner_radius(8))
+                    .on_hover_text("Add videos or pictures (Ctrl+O)")
+                    .clicked()
+                {
                     actions.push(Action::Pick);
                 }
-                if ui.add(egui::Button::new("Link").corner_radius(8)).on_hover_text("Add a video or picture from a web link (or press Ctrl+V with a link copied)").clicked() {
+                if ui.add(egui::Button::new(RichText::new("Link").size(13.0)).corner_radius(8)).on_hover_text("Add a video or picture from a web link (or press Ctrl+V with a link copied)").clicked() {
                     toggle_link_box(ui);
                 }
             });
         });
+
+        let filter_id = egui::Id::unique("queue-filter");
+        let mut filter: QueueFilter = ui.ctx().data(|d| d.get_temp(filter_id).unwrap_or(QueueFilter::All));
+        let done_count = app.items.iter().filter(|i| matches!(i.status, Status::Done(_))).count();
+        let active_count = app.items.len() - done_count;
+        if app.items.len() >= 4 && done_count > 0 && active_count > 0 {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (val, lbl) in [
+                    (QueueFilter::All, format!("All ({})", app.items.len())),
+                    (QueueFilter::Active, format!("Active ({active_count})")),
+                    (QueueFilter::Done, format!("Done ({done_count})")),
+                ] {
+                    let on = filter == val;
+                    let b = egui::Button::new(RichText::new(lbl).size(11.5).color(if on { Color32::WHITE } else { WEAK }))
+                        .fill(if on { ACCENT } else { theme::BG })
+                        .stroke(Stroke::new(1.0, if on { ACCENT } else { BORDER }))
+                        .corner_radius(255)
+                        .min_size(Vec2::new(0.0, 22.0));
+                    if ui.add(b).clicked() {
+                        filter = val;
+                    }
+                }
+            });
+        } else {
+            filter = QueueFilter::All;
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter));
+
         link_box(ui, app, actions);
         ui.add_space(6.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for item in &app.items {
+                let is_done = matches!(item.status, Status::Done(_));
+                if (filter == QueueFilter::Active && is_done) || (filter == QueueFilter::Done && !is_done) {
+                    continue;
+                }
                 let selected = app.selected == Some(item.id);
                 let fill = if selected { RAISED } else { Color32::TRANSPARENT };
-                let stroke = if selected { Stroke::new(1.0, ACCENT) } else { Stroke::NONE };
+                let stroke = if selected { Stroke::new(1.0, ACCENT.gamma_multiply(0.85)) } else { Stroke::NONE };
                 let inner = egui::Frame::new().fill(fill).stroke(stroke).corner_radius(10).inner_margin(Margin::same(8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        thumbnail(ui, item, Vec2::new(88.0, 50.0));
+                        thumbnail(ui, item, Vec2::new(88.0, 50.0), true);
                         ui.vertical(|ui| {
-                            ui.set_width(ui.available_width() - 22.0);
+                            ui.set_width((ui.available_width() - 22.0).max(40.0));
                             ui.add(egui::Label::new(theme::strong(item.name(), 13.5)).truncate());
                             let (line, color) = status_line(item);
-                            ui.add(egui::Label::new(RichText::new(line).color(color).size(12.0)).truncate());
+                            let prefix = match &item.status {
+                                Status::Done(_) => "✔ ",
+                                Status::Working(_) | Status::Downloading(_) => "● ",
+                                Status::Failed(_) | Status::DownloadFailed(_) | Status::Unusable(_) => "⚠ ",
+                                _ => "",
+                            };
+                            ui.add(egui::Label::new(RichText::new(format!("{prefix}{line}")).color(color).size(12.0)).truncate());
                             if let Status::Working(w) | Status::Downloading(w) = &item.status {
+                                ui.add_space(2.0);
                                 theme::progress(ui, w.progress.fraction, 5.0);
                             }
                         });
                     });
                 });
                 let r = inner.response.interact(egui::Sense::click());
-                if r.hovered() && !selected {
-                    ui.painter().rect_filled(r.rect, 10, Color32::from_white_alpha(6));
+                if selected {
+                    let bar = egui::Rect::from_min_size(r.rect.left_top() + Vec2::new(1.0, 8.0), Vec2::new(3.0, (r.rect.height() - 16.0).max(8.0)));
+                    ui.painter().rect_filled(bar, 2, ACCENT);
+                } else if r.hovered() {
+                    ui.painter().rect_filled(r.rect, 10, Color32::from_white_alpha(8));
                 }
                 // A small remove button in the corner, on hover.
-                let close = egui::Rect::from_center_size(r.rect.right_top() + Vec2::new(-14.0, 14.0), Vec2::splat(18.0));
+                let close = egui::Rect::from_center_size(r.rect.right_top() + Vec2::new(-14.0, 14.0), Vec2::splat(20.0));
                 let mut removed = false;
                 if r.hovered() || ui.rect_contains_pointer(close) {
                     let c = ui.interact(close, ui.scope_id().with(("remove", item.id)), egui::Sense::click());
+                    if c.hovered() {
+                        ui.painter().circle_filled(close.center(), 9.0, BAD.gamma_multiply(0.22));
+                    }
                     let col = if c.hovered() { BAD } else { WEAK };
-                    ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(12.0), col);
+                    ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(11.5), col);
                     let tip = match item.status {
                         Status::Working(_) => "Cancel and keep in the queue",
                         Status::Downloading(_) => "Stop the download and remove it",
-                        _ => "Remove from the queue",
+                        _ => "Remove from the queue (Delete)",
                     };
                     if c.on_hover_text(tip).clicked() {
                         actions.push(Action::Remove(item.id));
@@ -233,14 +314,21 @@ pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             ui.vertical(|ui| {
                 if let Some(Item { status: Status::Working(w), .. }) = app.working() {
                     let name = app.working().map(Item::name).unwrap_or_default();
-                    ui.label(theme::strong(format!("Upscaling {name}"), 14.0));
+                    ui.horizontal(|ui| {
+                        ui.label(theme::strong(format!("Upscaling {name}"), 14.0));
+                        if let Some(f) = w.progress.fraction {
+                            theme::pill(ui, format!("{:.0}%", f * 100.0), theme::ACCENT_HI);
+                        }
+                        if !queued.is_empty() {
+                            theme::pill(ui, format!("+{} queued", queued.len()), WEAK);
+                        }
+                    });
                     let left = w.progress.eta.map(|e| format!(" · {} left", units::duration(e.as_secs_f64()))).unwrap_or_default();
-                    let more = if queued.is_empty() { String::new() } else { format!(" · {} more queued", queued.len()) };
-                    ui.label(theme::weak(format!("{}{left}{more}", w.progress.stage)));
+                    ui.label(theme::weak(format!("{}{left}", w.progress.stage)));
                 } else if ahead.is_empty() {
                     let text = if done > 0 { format!("{done} finished") } else { "Nothing ready to start yet".into() };
                     ui.label(theme::strong(text, 14.0));
-                    ui.label(theme::weak("Add videos or pictures with the button on the left, or drop them anywhere."));
+                    ui.label(theme::weak("Add videos or pictures on the left, drop them anywhere, or press Ctrl+V with a link."));
                 } else {
                     ui.label(theme::strong(format!("{} ready", things(&ahead)), 14.0));
                     ui.label(theme::weak(format!("About {} · about {} in all", units::duration(time.as_secs_f64()), units::bytes(bytes))));
@@ -250,7 +338,7 @@ pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let setup_ok = matches!(app.setup, Some(Ok(_)));
                 if app.running {
-                    if theme::secondary(ui, "Stop all").on_hover_text("Cancel the current one and unqueue the rest").clicked() {
+                    if theme::danger(ui, "Stop all").on_hover_text("Cancel the current one and unqueue the rest").clicked() {
                         actions.push(Action::StopAll);
                     }
                     if theme::secondary(ui, "Cancel current").clicked() {
@@ -261,7 +349,7 @@ pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     }
                 } else {
                     let label = if ready.len() > 1 { format!("Start all ({})", ready.len()) } else { "Start upscaling".into() };
-                    if theme::primary(ui, &label, setup_ok && !ready.is_empty()).clicked() {
+                    if theme::primary(ui, &label, setup_ok && !ready.is_empty()).on_hover_text("Start upscaling ready items (Ctrl+Enter)").clicked() {
                         actions.push(Action::Start);
                     }
                 }
@@ -336,40 +424,57 @@ fn setup_needed(ui: &mut egui::Ui, message: &str, actions: &mut Vec<Action>) {
 fn welcome(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
     let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
     let avail = ui.available_size();
-    ui.add_space((avail.y * 0.12).max(20.0));
+    ui.add_space((avail.y * 0.09).max(16.0));
     ui.vertical_centered(|ui| {
-        ui.set_max_width(640.0);
+        ui.set_max_width(680.0);
+        let fill = if hovering { theme::ACCENT_SOFT } else { SURFACE };
         let stroke = if hovering { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.5, BORDER) };
-        egui::Frame::new().fill(SURFACE).stroke(stroke).corner_radius(18).inner_margin(Margin::symmetric(40, 44)).show(ui, |ui| {
+        egui::Frame::new().fill(fill).stroke(stroke).corner_radius(18).inner_margin(Margin::symmetric(36, 40)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("⬆").size(40.0).color(ACCENT));
-                ui.add_space(6.0);
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), egui::Sense::hover());
+                ui.painter().rect_filled(icon_rect, 15, ACCENT.gamma_multiply(0.18));
+                ui.painter().rect_stroke(icon_rect, 15, Stroke::new(1.2, ACCENT.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+                ui.painter().text(icon_rect.center(), egui::Align2::CENTER_CENTER, "⬆", egui::FontId::proportional(26.0), theme::ACCENT_HI);
+                ui.add_space(12.0);
                 ui.label(theme::strong(if hovering { "Drop to add them" } else { "Drop videos or pictures here" }, 26.0));
-                ui.add_space(2.0);
-                ui.label(theme::weak("Files or whole folders. Each one gets options that suit it."));
-                ui.add_space(18.0);
-                if theme::primary(ui, "Add videos or pictures…", true).clicked() {
-                    actions.push(Action::Pick);
-                }
-                ui.add_space(8.0);
-                if ui.add(egui::Button::new("Add from a link…").corner_radius(8)).clicked() {
-                    toggle_link_box(ui);
-                }
                 ui.add_space(4.0);
+                ui.label(theme::weak("Files, folders, or web links. Each item automatically gets tailored options."));
+                ui.add_space(20.0);
+                ui.horizontal(|ui| {
+                    let row_w = 430.0_f32.min(ui.available_width());
+                    ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
+                    if theme::primary(ui, "Add files…", true).on_hover_text("Browse for videos or pictures (Ctrl+O)").clicked() {
+                        actions.push(Action::Pick);
+                    }
+                    if theme::secondary(ui, "Add folder…").on_hover_text("Add every video and picture inside a folder").clicked() {
+                        actions.push(Action::PickFolder);
+                    }
+                    if theme::secondary(ui, "From link…").on_hover_text("Download a video or picture from a URL (or press Ctrl+V)").clicked() {
+                        toggle_link_box(ui);
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Tip: Press Ctrl+V anywhere with a link copied, or share from the Phone Companion.").color(WEAK).size(12.0));
+                ui.add_space(6.0);
                 link_box(ui, app, actions);
             });
         });
         ui.add_space(18.0);
         ui.columns(3, |cols| {
             let facts = [
-                ("Fast", "Lanczos scaling and NVENC encoding, all on the graphics card. Several times real time."),
-                ("AI detail", "A neural network redraws fine detail in soft or low-resolution video and pictures. Slower than Fast."),
-                ("Queue", "Add several videos and pictures, or links from the web, and walk away. Your last choices carry over."),
+                ("Fast", "NVENC", "Sharp Lanczos scaling and hardware encoding on your GPU at several times real time."),
+                ("AI detail", "SPAN · ESRGAN", "Neural upscaling restores fine texture in soft or low-resolution video and photos."),
+                ("Queue & Phone", "Wi-Fi LAN", "Batch local files, web links, or phone shares — your last choices carry over."),
             ];
-            for (col, (title, text)) in cols.iter_mut().zip(facts) {
+            for (col, (title, tag, text)) in cols.iter_mut().zip(facts) {
                 theme::card(col, |ui| {
-                    ui.label(theme::strong(title, 14.0));
+                    ui.set_min_height(92.0);
+                    ui.horizontal(|ui| {
+                        ui.label(theme::strong(title, 14.0));
+                        theme::pill(ui, tag, theme::ACCENT_HI);
+                    });
+                    ui.add_space(4.0);
                     ui.label(RichText::new(text).color(WEAK).size(12.5));
                 });
             }
@@ -401,11 +506,20 @@ pub fn drop_overlay(ui: &mut egui::Ui) {
 
 fn header(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
-        thumbnail(ui, item, Vec2::new(144.0, 81.0));
-        ui.add_space(6.0);
+        thumbnail(ui, item, Vec2::new(144.0, 81.0), false);
+        ui.add_space(8.0);
         ui.vertical(|ui| {
             ui.add(egui::Label::new(theme::strong(item.name(), 21.0)).truncate());
-            ui.add(egui::Label::new(theme::weak(item.path.parent().map(|p| p.display().to_string()).unwrap_or_default())).truncate());
+            if let Some(parent) = item.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let path_resp = ui
+                    .add(egui::Label::new(theme::weak(parent.display().to_string())).truncate().sense(egui::Sense::click()))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click to show file in Explorer");
+                if path_resp.clicked() && item.path.exists() {
+                    crate::reveal(&item.path);
+                }
+            }
+            ui.add_space(2.0);
             if let Some(p) = &item.pic {
                 let m = &p.offer.media;
                 let v = &m.video;
@@ -454,7 +568,7 @@ fn header(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            if !matches!(item.status, Status::Working(_)) && ui.add(egui::Button::new("Remove").corner_radius(8)).clicked() {
+            if !matches!(item.status, Status::Working(_)) && ui.add(egui::Button::new("Remove").corner_radius(8)).on_hover_text("Remove from queue (Delete)").clicked() {
                 actions.push(Action::Remove(item.id));
             }
         });
@@ -644,6 +758,12 @@ fn toggle_link_box(ui: &egui::Ui) {
         let open = d.get_temp::<bool>(id).unwrap_or(false);
         d.insert_temp(id, !open);
     });
+}
+
+/// Closes the "Add from link" box (for Escape shortcut).
+pub fn close_link_box(ui: &egui::Ui) {
+    let id = egui::Id::unique("link-box-open");
+    ui.ctx().data_mut(|d| d.insert_temp(id, false));
 }
 
 /// The "Add from link" box, when open: a link in, a queue item out.
@@ -855,56 +975,88 @@ pub fn companion_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) 
         return;
     }
     let c = &app.companion;
+    let copied_id = egui::Id::unique("companion-copied-at");
     let modal = egui::Modal::new(egui::Id::unique("phone-companion")).show(ui.ctx(), |ui| {
-        ui.set_width(420.0);
+        ui.set_width(440.0);
         ui.horizontal(|ui| {
-            ui.label(theme::strong("Phone Companion (Wi-Fi LAN)", 17.0));
+            ui.label(theme::strong("Phone Companion", 18.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if c.external_daemon {
-                    theme::pill(ui, "Background daemon", GOOD);
+                    theme::pill_dot(ui, "Background daemon", GOOD);
                 } else if c.server.is_some() {
-                    theme::pill(ui, "Listening", GOOD);
+                    theme::pill_dot(ui, "Listening on Wi-Fi", GOOD);
                 } else {
-                    theme::pill(ui, "Off", WEAK);
+                    theme::pill_dot(ui, "Off", WEAK);
                 }
             });
         });
-        ui.add_space(6.0);
-        ui.label(theme::weak("Share links, photos or videos from the Android companion app straight into this PC over your home Wi-Fi."));
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+        ui.label(theme::weak("Share links, photos or videos from the Android companion app straight to this PC over your home Wi-Fi."));
+        ui.add_space(10.0);
         if !c.external_daemon {
             let mut enabled = c.server.is_some();
             if ui.checkbox(&mut enabled, "Allow phone companion while this window is open").changed() {
                 actions.push(Action::SetCompanionEnabled(enabled));
             }
         } else {
-            ui.label(RichText::new("The low-energy background daemon (upscaler-daemon) is already listening on this port.").color(GOOD).size(12.5));
+            egui::Frame::new()
+                .fill(GOOD.gamma_multiply(0.10))
+                .stroke(Stroke::new(1.0, GOOD.gamma_multiply(0.30)))
+                .corner_radius(8)
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("The low-energy background daemon (upscaler-daemon) is active on this port.").color(GOOD).size(12.5));
+                });
         }
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         if let Some(qr) = &c.qr {
+            let lan_url = format!("http://{}:{}", c.host_ip, c.port);
             ui.vertical_centered(|ui| {
-                ui.add(egui::Image::new((qr.id(), Vec2::splat(210.0))).corner_radius(8));
+                egui::Frame::new().fill(Color32::WHITE).corner_radius(12).inner_margin(Margin::same(10)).show(ui, |ui| {
+                    ui.add(egui::Image::new((qr.id(), Vec2::splat(200.0))));
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new(&lan_url).monospace().color(TEXT).size(13.0));
                 ui.add_space(4.0);
-                ui.label(theme::weak(format!("http://{}:{}", c.host_ip, c.port)));
+                let just_copied = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<std::time::Instant>(copied_id))
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                ui.horizontal(|ui| {
+                    ui.add_space(92.0);
+                    if ui.small_button(if just_copied { "✔ Copied" } else { "Copy LAN URL" }).clicked() {
+                        ui.ctx().copy_text(lan_url);
+                        ui.ctx().data_mut(|d| d.insert_temp(copied_id, std::time::Instant::now()));
+                    }
+                    if ui.small_button("Copy pair URI").on_hover_text("Copies the upscaler://pair URI containing host, port and token").clicked() {
+                        ui.ctx().copy_text(c.pairing_uri());
+                        ui.ctx().data_mut(|d| d.insert_temp(copied_id, std::time::Instant::now()));
+                    }
+                });
             });
         }
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         if let Some(err) = &c.error {
             ui.label(RichText::new(err).color(BAD).size(12.5));
         }
         if let Some(note) = &c.startup_note {
             ui.label(RichText::new(note).color(GOOD).size(12.5));
         }
+        ui.separator();
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Rotate pairing token").on_hover_text("Invalidates previous phone pairings and generates a new QR code").clicked() {
+            if ui.button("Rotate token").on_hover_text("Invalidates previous phone pairings and generates a new QR code").clicked() {
                 actions.push(Action::RotateCompanionToken);
             }
-            if ui.button("Start background daemon with Windows").on_hover_text("Runs upscaler-daemon.exe silently on login so your phone can sync even when this window is closed").clicked() {
+            if ui.button("Start daemon with Windows").on_hover_text("Runs upscaler-daemon.exe silently on login so your phone can sync even when this window is closed").clicked() {
                 actions.push(Action::InstallCompanionDaemon);
             }
-            if ui.button("Close").clicked() {
-                actions.push(Action::ToggleCompanionModal);
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    actions.push(Action::ToggleCompanionModal);
+                }
+            });
         });
     });
     if modal.should_close() {
@@ -918,7 +1070,7 @@ fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable:
     let mut changed = false;
     ui.add_enabled_ui(editable, |ui| {
         theme::card(ui, |ui| {
-            theme::section(ui, "Upscale to");
+            theme::section_first(ui, "Upscale to");
             let segments: Vec<theme::Segment<u32>> = offer
                 .resolutions
                 .iter()
@@ -1020,7 +1172,28 @@ fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable:
             ui.label(theme::weak(item.choices.quality.blurb()));
 
             ui.add_space(8.0);
-            egui::CollapsingHeader::new(RichText::new("More options").color(TEXT)).id_salt(("more", item.id)).show(ui, |ui| {
+            let mut active_more: Vec<&str> = Vec::new();
+            if item.choices.container == Container::Mp4 {
+                active_more.push("MP4");
+            }
+            if item.choices.deinterlace {
+                active_more.push("Deinterlace");
+            }
+            if item.choices.smaller {
+                active_more.push("Smaller");
+            }
+            if item.choices.trim_start.is_some() || item.choices.trim_end.is_some() {
+                active_more.push("Trimmed");
+            }
+            if item.custom_output {
+                active_more.push("Custom name");
+            }
+            let more_label = if active_more.is_empty() {
+                "More options".to_string()
+            } else {
+                format!("More options  ·  {}", active_more.join(", "))
+            };
+            egui::CollapsingHeader::new(RichText::new(more_label).color(TEXT)).id_salt(("more", item.id)).show(ui, |ui| {
                 theme::section(ui, "Container");
                 let losses = offer.mp4_losses();
                 let mp4_hover = if losses.is_empty() { "Plays on the widest range of devices.".to_string() } else { format!("Plays on more devices. {}", losses.join(" ")) };
@@ -1054,17 +1227,26 @@ fn options_column(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable:
                     d.get_temp(end_id).unwrap_or_else(|| item.choices.trim_end.map(units::duration).unwrap_or_default())
                 });
                 let mut trim_edited = false;
-                ui.horizontal(|ui| {
+                let preview_at = upscaler::preview::moment(&offer.media, f64::from(item.preview.at));
+                ui.horizontal_wrapped(|ui| {
                     ui.label(theme::weak("Start"));
                     let r1 = ui
-                        .add(egui::TextEdit::singleline(&mut start_text).hint_text("0:00").desired_width(78.0))
+                        .add(egui::TextEdit::singleline(&mut start_text).hint_text("0:00").desired_width(72.0))
                         .on_hover_text("Optional in-point (SS, MM:SS, or HH:MM:SS)");
+                    if ui.small_button("In").on_hover_text(format!("Set Start to current preview frame ({})", units::duration(preview_at))).clicked() {
+                        start_text = units::duration(preview_at.floor());
+                        trim_edited = true;
+                    }
                     ui.add_space(6.0);
                     ui.label(theme::weak("End"));
                     let end_hint = offer.media.duration.map(units::duration).unwrap_or_else(|| "end".into());
                     let r2 = ui
-                        .add(egui::TextEdit::singleline(&mut end_text).hint_text(end_hint).desired_width(78.0))
+                        .add(egui::TextEdit::singleline(&mut end_text).hint_text(end_hint).desired_width(72.0))
                         .on_hover_text("Optional out-point (SS, MM:SS, or HH:MM:SS)");
+                    if ui.small_button("Out").on_hover_text(format!("Set End to current preview frame ({})", units::duration(preview_at))).clicked() {
+                        end_text = units::duration(preview_at.ceil());
+                        trim_edited = true;
+                    }
                     if r1.changed() || r2.changed() {
                         trim_edited = true;
                     }
@@ -1239,11 +1421,28 @@ fn preview_card(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let at = upscaler::preview::moment(&offer.media, f64::from(item.preview.at));
-            ui.label(theme::weak(format!("Frame at {}", units::duration(at))));
+            let total_s = offer.media.duration.filter(|&d| d > 0.0);
+            let stamp = match total_s {
+                Some(total) => format!("{} / {}", units::duration(at), units::duration(total)),
+                None => units::duration(at),
+            };
+            ui.label(RichText::new(stamp).monospace().color(TEXT).size(12.5));
+            let mut nudged = false;
+            if let Some(total) = total_s {
+                let step = (5.0 / total) as f32;
+                if ui.small_button("−5s").on_hover_text("Step back 5 seconds").clicked() {
+                    item.preview.at = (item.preview.at - step).clamp(0.0, 1.0);
+                    nudged = true;
+                }
+                if ui.small_button("+5s").on_hover_text("Step forward 5 seconds").clicked() {
+                    item.preview.at = (item.preview.at + step).clamp(0.0, 1.0);
+                    nudged = true;
+                }
+            }
             ui.spacing_mut().slider_width = (ui.available_width() - 10.0).max(80.0);
             let r = ui.add(egui::Slider::new(&mut item.preview.at, 0.0..=1.0).show_value(false));
             let dragging = r.dragged();
-            if r.drag_stopped() || (r.changed() && !dragging) {
+            if nudged || r.drag_stopped() || (r.changed() && !dragging) {
                 item.preview.debounce();
             }
             let settled = item.preview.debounce_until.is_none_or(|t| std::time::Instant::now() >= t);
@@ -1273,7 +1472,7 @@ fn picture_options(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable
     let mut default_name = false;
     ui.add_enabled_ui(editable, |ui| {
         theme::card(ui, |ui| {
-            theme::section(ui, "Upscale to");
+            theme::section_first(ui, "Upscale to");
             let segments: Vec<theme::Segment<picture::Size>> = offer
                 .sizes
                 .iter()
@@ -1332,7 +1531,28 @@ fn picture_options(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable
             ui.label(theme::weak(c.format.blurb()));
 
             ui.add_space(8.0);
-            egui::CollapsingHeader::new(RichText::new("More options").color(TEXT)).id_salt(("more", item.id)).show(ui, |ui| {
+            let mut active_more: Vec<&str> = Vec::new();
+            if item.choices.container == Container::Mp4 {
+                active_more.push("MP4");
+            }
+            if item.choices.deinterlace {
+                active_more.push("Deinterlace");
+            }
+            if item.choices.smaller {
+                active_more.push("Smaller");
+            }
+            if item.choices.trim_start.is_some() || item.choices.trim_end.is_some() {
+                active_more.push("Trimmed");
+            }
+            if item.custom_output {
+                active_more.push("Custom name");
+            }
+            let more_label = if active_more.is_empty() {
+                "More options".to_string()
+            } else {
+                format!("More options  ·  {}", active_more.join(", "))
+            };
+            egui::CollapsingHeader::new(RichText::new(more_label).color(TEXT)).id_salt(("more", item.id)).show(ui, |ui| {
                 theme::section(ui, "Save as");
                 ui.add(egui::Label::new(RichText::new(item.output.display().to_string()).size(12.5)).truncate());
                 ui.horizontal(|ui| {
@@ -1400,12 +1620,36 @@ fn picture_preview(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>
             if item.preview.pending.is_some() {
                 ui.spinner();
                 let what = match (quick_crop, ai) {
-                    (true, true) => "Running the AI on a 1:1 center crop…",
-                    (true, false) => "Scaling a 1:1 center crop…",
-                    (false, true) => "Running the AI on the picture…",
-                    (false, false) => "Scaling the picture…",
+                    (true, true) => "Running AI on 1:1 crop…",
+                    (true, false) => "Scaling 1:1 crop…",
+                    (false, true) => "Running AI on picture…",
+                    (false, false) => "Scaling picture…",
                 };
                 ui.label(theme::weak(what));
+            }
+            if large {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut mode = quick_crop;
+                    let segs = [
+                        theme::Segment {
+                            value: true,
+                            label: "1:1 Crop".into(),
+                            enabled: Ok(()),
+                            hover: "Fast single-tile 768 × 768 center crop at 1:1 pixels".into(),
+                            recommended: false,
+                        },
+                        theme::Segment {
+                            value: false,
+                            label: "Full".into(),
+                            enabled: Ok(()),
+                            hover: "Render the entire picture (slower, but Start saves it directly)".into(),
+                            recommended: false,
+                        },
+                    ];
+                    if theme::segmented(ui, &mut mode, &segs) {
+                        actions.push(Action::ToggleQuickCrop(item.id));
+                    }
+                });
             }
         });
         ui.add_space(4.0);
@@ -1454,20 +1698,6 @@ fn picture_preview(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>
         }
         if gpu_paused && item.preview.shown.as_ref().is_none_or(|(k, _, _)| *k != wanted) {
             ui.label(RichText::new("AI preview paused while the graphics card is busy with another job.").color(WEAK).size(11.5));
-        }
-        if large {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let label = if quick_crop { "Full picture preview" } else { "Quick 1:1 crop" };
-                let tip = if quick_crop {
-                    "Render the entire picture for preview (slower, but Start saves it without redoing the work)."
-                } else {
-                    "Preview a single 768 × 768 center crop at 1:1 in under a second."
-                };
-                if ui.add(egui::Button::new(label).corner_radius(8)).on_hover_text(tip).clicked() {
-                    actions.push(Action::ToggleQuickCrop(item.id));
-                }
-            });
         }
         let max = upscaler::preview::PICTURE_PREVIEW_MAX;
         let note = if quick_crop {
@@ -1541,7 +1771,14 @@ fn edit_card(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai<'_>, actions
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(theme::strong("Edit with AI", 16.0));
-            ui.label(theme::weak("Qwen-Image-2.1 in ComfyUI"));
+            ui.label(theme::weak("Qwen-Image-2.1"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if comfy.is_ok() {
+                    theme::pill_dot(ui, "ComfyUI ready", GOOD);
+                } else {
+                    theme::pill_dot(ui, "ComfyUI not found", WEAK);
+                }
+            });
         });
         if let Err(why) = comfy {
             ui.label(RichText::new(why).color(WEAK).size(12.5));
@@ -1592,8 +1829,8 @@ fn edit_card(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai<'_>, actions
                 }
                 if let Some(mask) = &e.choices.mask {
                     let name = mask.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| mask.display().to_string());
-                    ui.label(RichText::new(name).color(TEXT).size(12.5)).on_hover_text(mask.display().to_string());
-                    if ui.small_button("Clear").on_hover_text("Remove the mask and edit the whole picture").clicked() {
+                    theme::pill(ui, format!("Mask: {name}"), theme::ACCENT_HI).on_hover_text(mask.display().to_string());
+                    if ui.small_button("✕").on_hover_text("Remove the mask and edit the whole picture").clicked() {
                         e.choices.mask = None;
                     }
                 }
