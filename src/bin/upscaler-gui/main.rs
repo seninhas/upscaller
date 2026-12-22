@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use upscaler::animate;
+use upscaler::comfy;
 use upscaler::config::Config;
 use upscaler::estimate::{self, Estimate};
 use upscaler::fetch;
@@ -78,7 +80,54 @@ pub enum Msg {
     OriginalRecycled(u64, Result<(), String>),
     EditProgress(u64, Progress),
     Edited(u64, Result<EditDone, String>),
+    AnimateProgress(u64, Progress),
+    Animated(u64, Result<AnimateDone, String>),
     Remote(companion::RemoteCmd),
+}
+
+/// A finished Wan 2.2 Image-to-Video clip in ComfyUI's output folder.
+pub struct AnimateDone {
+    pub made: PathBuf,
+    pub backend_label: String,
+    pub warning: Option<String>,
+    pub choices: animate::Choices,
+    pub preview_frame: Option<Picture>,
+    pub size: (u32, u32),
+    pub duration: f64,
+    pub fps: f64,
+    pub bytes: u64,
+}
+
+/// The Image-to-Video state of a picture.
+#[derive(Default)]
+pub struct AnimateState {
+    pub choices: animate::Choices,
+    pub running: Option<(Cancel, Progress)>,
+    pub result: Option<AnimateResult>,
+    pub error: Option<String>,
+}
+
+pub struct AnimateResult {
+    pub made: PathBuf,
+    pub backend_label: String,
+    pub warning: Option<String>,
+    pub choices: animate::Choices,
+    pub preview_frame: Option<egui::TextureHandle>,
+    pub size: (u32, u32),
+    pub duration: f64,
+    pub fps: f64,
+    pub bytes: u64,
+}
+
+impl AnimateState {
+    fn drop_result(&mut self) {
+        if let Some((cancel, _)) = &self.running {
+            cancel.cancel();
+        }
+        if let Some(r) = self.result.take() {
+            let _ = std::fs::remove_file(r.made);
+        }
+    }
 }
 
 /// A finished AI edit: ComfyUI's file, what it was made with, and before/after to show.
@@ -159,6 +208,7 @@ pub struct PictureItem {
     /// choices are still the same.
     pub made: Option<(picture::Choices, PathBuf)>,
     pub edit: EditState,
+    pub animate: AnimateState,
 }
 
 impl PictureItem {
@@ -169,10 +219,11 @@ impl PictureItem {
         }
     }
 
-    /// Forgets the preview's file and any AI edit, removing their files.
+    /// Forgets the preview's file and any AI edit or animation, removing their files.
     fn drop_made(&mut self) {
         self.drop_preview_made();
         self.edit.drop_result();
+        self.animate.drop_result();
     }
 }
 
@@ -456,6 +507,14 @@ pub enum Action {
     EditLoraChanged(u64),
     /// Looks in ComfyUI's loras folder again.
     RefreshLoras,
+    /// Runs Wan 2.2 Image-to-Video on a picture.
+    Animate(u64),
+    CancelAnimate(u64),
+    /// Saves the animated clip as "name (animated).mp4" and adds it to the queue as a video.
+    KeepAnimate(u64),
+    DiscardAnimate(u64),
+    /// Rescans ComfyUI's models folder for Wan 2.2 I2V models & LoRAs.
+    RefreshWan,
     /// Opens or closes the Phone Companion QR pairing dialog.
     ToggleCompanionModal,
     /// Starts or stops the embedded LAN companion server.
@@ -485,8 +544,14 @@ pub struct App {
     pending_links: Vec<String>,
     /// The ComfyUI that runs AI edits, or why there is none.
     pub comfy: Result<edit::Comfy, String>,
-    /// The LoRAs in ComfyUI's loras folder, with how each fits the model.
+    /// Base ComfyUI install (usable for Wan 2.2 I2V even if Qwen-Image-2.1 is absent).
+    pub comfy_base: Result<comfy::Comfy, String>,
+    /// The LoRAs in ComfyUI's loras folder, with how each fits Qwen-Image-2.1.
     pub loras: Vec<edit::LoraFile>,
+    /// Detected Wan 2.2 I2V models & missing hints.
+    pub wan: animate::WanInventory,
+    /// LoRAs matched against the primary detected Wan 2.2 backend.
+    pub wan_loras: Vec<comfy::LoraFile>,
     pub companion: companion::CompanionState,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -519,7 +584,10 @@ impl App {
             confirm: None,
             pending_links: Vec::new(),
             comfy: comfy_for(&config_for_comfy),
+            comfy_base: comfy::Comfy::find(&config_for_comfy.comfyui, &config_for_comfy.comfyui_models).map_err(|e| format!("{e:#}")),
             loras: Vec::new(),
+            wan: animate::WanInventory::default(),
+            wan_loras: Vec::new(),
             companion,
             tx,
             rx,
@@ -527,6 +595,7 @@ impl App {
             title: String::new(),
         };
         app.refresh_loras();
+        app.refresh_wan();
         app.check_setup();
         // Restore unfinished items from the previous run.
         let saved = prefs::SavedQueue::load();
@@ -893,7 +962,13 @@ impl App {
                                 Analysis::Picture(offer) => {
                                     let v = &offer.media.video;
                                     item.preview.quick_crop = preview::is_large_picture(v.width, v.height);
-                                    item.pic = Some(PictureItem { choices: offer.choices_for(&preferred_picture), offer, made: None, edit: edit_state });
+                                    item.pic = Some(PictureItem {
+                                        choices: offer.choices_for(&preferred_picture),
+                                        offer,
+                                        made: None,
+                                        edit: edit_state,
+                                        animate: AnimateState::default(),
+                                    });
                                 }
                             }
                             item.thumb = thumb;
@@ -973,6 +1048,41 @@ impl App {
                         }
                         (Err(why), _) => e.error = (why != CANCELLED).then_some(why),
                         (Ok(_), None) => {}
+                    }
+                }
+                Msg::AnimateProgress(id, p) => {
+                    if let Some((_, progress)) = self.item_mut(id).and_then(|i| i.pic.as_mut()).and_then(|p| p.animate.running.as_mut()) {
+                        *progress = p;
+                    }
+                }
+                Msg::Animated(id, result) => {
+                    let tex = result.as_ref().ok().and_then(|d| d.preview_frame.as_ref().map(|f| self.texture(format!("anim-preview-{id}"), f)));
+                    let Some(a) = self.item_mut(id).and_then(|i| i.pic.as_mut()).map(|p| &mut p.animate) else {
+                        if let Ok(d) = result {
+                            let _ = std::fs::remove_file(d.made);
+                        }
+                        continue;
+                    };
+                    a.running = None;
+                    match result {
+                        Ok(d) => {
+                            if let Some(old) = a.result.take() {
+                                let _ = std::fs::remove_file(old.made);
+                            }
+                            a.result = Some(AnimateResult {
+                                made: d.made,
+                                backend_label: d.backend_label,
+                                warning: d.warning,
+                                choices: d.choices,
+                                preview_frame: tex,
+                                size: d.size,
+                                duration: d.duration,
+                                fps: d.fps,
+                                bytes: d.bytes,
+                            });
+                            a.error = None;
+                        }
+                        Err(why) => a.error = (why != CANCELLED).then_some(why),
                     }
                 }
                 Msg::Preview(id, key, result) => {
@@ -1274,6 +1384,90 @@ impl App {
         self.loras = self.comfy.as_ref().map(|c| c.loras()).unwrap_or_default();
     }
 
+    /// Rescans ComfyUI's models folder for installed Wan 2.2 I2V models and LoRAs.
+    fn refresh_wan(&mut self) {
+        if self.comfy_base.is_err() {
+            self.comfy_base = comfy::Comfy::find(&self.config.comfyui, &self.config.comfyui_models).map_err(|e| format!("{e:#}"));
+        }
+        if let Ok(c) = &self.comfy_base {
+            self.wan = c.wan_inventory();
+            self.wan_loras = self.wan.backends.first().map(|b| c.wan_loras(b)).unwrap_or_default();
+        } else {
+            self.wan = animate::WanInventory::default();
+            self.wan_loras.clear();
+        }
+    }
+
+    /// Runs Wan 2.2 Image-to-Video on picture `id` using the shared kept ComfyUI server.
+    fn start_animate(&mut self, id: u64) {
+        let Some(tools) = self.tools().cloned() else { return };
+        if self.comfy_base.is_err() || !self.wan.is_ready() {
+            self.refresh_wan();
+        }
+        let comfy = match &self.comfy_base {
+            Ok(c) => c.clone(),
+            Err(e) => {
+                let e = e.clone();
+                if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
+                    p.animate.error = Some(e);
+                }
+                return;
+            }
+        };
+        let scratch = job::scratch_dir(&self.config.work_dir);
+        let Some(item) = self.item_mut(id) else { return };
+        let original = item.path.clone();
+        let Some(p) = item.pic.as_mut() else { return };
+        if p.animate.running.is_some() {
+            return;
+        }
+        let cancel = Cancel::default();
+        let choices = p.animate.choices.clone();
+        p.animate.running = Some((cancel.clone(), Progress { stage: "Starting".into(), ..Progress::default() }));
+        p.animate.error = None;
+        self.spawn("upscaler-animate", move |tx| {
+            let progress_tx = tx.clone();
+            let result = animate::run(&tools, &comfy, &scratch, &original, &choices, &cancel, &mut |p| {
+                let _ = progress_tx.send(Msg::AnimateProgress(id, p));
+            })
+            .and_then(|made| {
+                let animate::Animated { path: made, backend_label, warning } = made;
+                let m = Media::probe(&tools, &made)?;
+                let size = (m.video.width, m.video.height);
+                let duration = m.duration.unwrap_or(0.0);
+                let fps = m.video.fps;
+                let bytes = std::fs::metadata(&made).map(|md| md.len()).unwrap_or(m.file_size);
+                let preview_frame = preview::thumbnail(&tools, &m, 960, 540).ok();
+                Ok(AnimateDone { made, backend_label, warning, choices, preview_frame, size, duration, fps, bytes })
+            });
+            let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::Animated(id, result));
+        });
+    }
+
+    /// Saves the generated video clip next to the original photo and adds it to the queue, selected.
+    fn keep_animate(&mut self, id: u64) {
+        let Some(item) = self.item_mut(id) else { return };
+        let original = item.path.clone();
+        let Some(r) = item.pic.as_mut().and_then(|p| p.animate.result.take()) else { return };
+        let target = animate::default_output(&original, Path::exists);
+        match animate::save(&r.made, &target) {
+            Ok(()) => {
+                let next = self.next_id;
+                self.add(vec![target]);
+                if self.item(next).is_some() {
+                    self.selected = Some(next);
+                }
+            }
+            Err(e) => {
+                if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
+                    p.animate.error = Some(format!("{e:#}"));
+                    p.animate.result = Some(r);
+                }
+            }
+        }
+    }
+
     /// The edit choices a new picture starts with: the remembered LoRA, if it is still there.
     fn edit_start(&self) -> EditState {
         let lora = self.prefs.edit_lora.as_ref().filter(|name| self.loras.iter().any(|f| &f.name == *name && f.fit.usable()));
@@ -1509,6 +1703,19 @@ impl App {
                     p.edit.drop_result();
                 }
             }
+            Action::Animate(id) => self.start_animate(id),
+            Action::CancelAnimate(id) => {
+                if let Some((cancel, _)) = self.item_mut(id).and_then(|i| i.pic.as_mut()).and_then(|p| p.animate.running.as_ref()) {
+                    cancel.cancel();
+                }
+            }
+            Action::KeepAnimate(id) => self.keep_animate(id),
+            Action::DiscardAnimate(id) => {
+                if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
+                    p.animate.drop_result();
+                }
+            }
+            Action::RefreshWan => self.refresh_wan(),
             Action::AskDeleteOriginal(id) => self.confirm = Some(id),
             Action::CancelDelete => self.confirm = None,
             Action::DeleteOriginal(id) => {
@@ -1694,6 +1901,7 @@ impl eframe::App for App {
                 matches!(i.status, Status::Analysing | Status::Working(_) | Status::Downloading(_))
                     || i.preview.pending.is_some()
                     || i.preview.debounce_until.is_some()
+                    || i.pic.as_ref().is_some_and(|p| p.edit.running.is_some() || p.animate.running.is_some())
             })
             || self.ytdlp_update.as_ref().is_some_and(Option::is_none);
         if busy {

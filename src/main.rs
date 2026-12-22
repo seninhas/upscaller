@@ -14,7 +14,7 @@ use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Qualit
 use upscaler::picture;
 use upscaler::queue::{IngestMode, Queue};
 use upscaler::tools::Tools;
-use upscaler::{edit, fetch, gpu, server, units, watch};
+use upscaler::{animate, edit, fetch, gpu, server, units, watch};
 
 #[derive(Parser)]
 #[command(version, about = "GPU video and picture upscaling for the RTX 5070 Ti (FFmpeg + NVENC, AI models in ONNX Runtime)")]
@@ -122,6 +122,40 @@ enum Cmd {
         /// Optional grayscale mask image (white = edited area, black = keep original pixels).
         #[arg(long, value_name = "FILE")]
         mask: Option<PathBuf>,
+    },
+    /// Convert a picture into a video clip with Wan 2.2 in your ComfyUI, e.g.
+    /// `upscaler animate photo.jpg "slow camera push-in, wind blowing hair"`.
+    Animate {
+        input: PathBuf,
+        /// Motion / scene prompt, passed verbatim to ComfyUI.
+        prompt: String,
+        /// Optional negative prompt.
+        #[arg(long, default_value = animate::DEFAULT_NEGATIVE)]
+        negative: String,
+        /// Output MP4 file (default: "name (animated).mp4" next to the input).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Clip length in seconds: 2, 3, or 5.
+        #[arg(long, value_enum, default_value_t = animate::Length::S3)]
+        duration: animate::Length,
+        /// Generation short side: 480 or 720 (upscale to 4K afterwards).
+        #[arg(long, value_enum, default_value_t = animate::Resolution::P480)]
+        size: animate::Resolution,
+        /// Fast (4-step Lightning/Rapid if installed) or best (full steps).
+        #[arg(long, value_enum, default_value_t = animate::Quality::Fast)]
+        quality: animate::Quality,
+        /// Another seed gives another take on the same motion prompt.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Optional end-frame picture for start-to-end transitions (14B backends).
+        #[arg(long, value_name = "FILE")]
+        end_frame: Option<PathBuf>,
+        /// Optional LoRA from ComfyUI's loras folder.
+        #[arg(long)]
+        lora: Option<String>,
+        /// How strongly the LoRA applies (0 to 2).
+        #[arg(long, default_value_t = 1.0)]
+        lora_strength: f32,
     },
     /// List the LoRAs in ComfyUI's loras folder, and whether each fits Qwen-Image-2.1.
     Loras,
@@ -240,7 +274,9 @@ fn run(cli: Cli) -> Result<()> {
                 "yt-dlp:      {}",
                 fetch::ytdlp_version(&tools).map_or_else(|| "not installed (only direct links to video files can be downloaded)".to_string(), |v| format!("{v}, Deno {}", if tools.deno.is_some() { "found" } else { "not found (needed for YouTube)" }))
             );
-            println!("AI editing:  {}", edit::Comfy::find(&config.comfyui, &config.comfyui_models).map_or_else(|e| format!("unavailable ({e:#})"), |c| c.describe()));
+            let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models);
+            println!("AI editing:  {}", comfy.as_ref().map_or_else(|e| format!("unavailable ({e:#})"), edit::Comfy::describe));
+            println!("AI video:    {}", comfy.as_ref().map_or_else(|e| format!("unavailable ({e:#})"), edit::Comfy::describe_wan));
             let g = gpu::detect(&tools);
             println!("Card:        {}", g.summary());
             if g.has_nvenc() {
@@ -345,6 +381,58 @@ fn run(cli: Cli) -> Result<()> {
                     eprintln!("warning: {w}");
                 }
                 edit::save(&m.path, &output)
+            });
+            edit::stop_server();
+            saved?;
+            eprintln!("done: {}", output.display());
+            Ok(())
+        }
+        Cmd::Animate { input, prompt, negative, output, duration, size, quality, seed, end_frame, lora, lora_strength } => {
+            if !edit::LORA_STRENGTH.contains(&lora_strength) {
+                bail!("--lora-strength must be from {} to {}", edit::LORA_STRENGTH.start(), edit::LORA_STRENGTH.end());
+            }
+            let tools = Tools::find(&config)?;
+            let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models)?;
+            let inv = comfy.wan_inventory();
+            let Some(backend) = inv.backends.first() else {
+                bail!("Wan 2.2 I2V models missing in {}: {}", comfy.models.display(), inv.missing.join("; "));
+            };
+            let lora = match lora {
+                Some(wanted) => {
+                    let all = comfy.wan_loras(backend);
+                    let found = all.iter().find(|f| f.name.eq_ignore_ascii_case(&wanted) || f.label().eq_ignore_ascii_case(&wanted));
+                    let Some(found) = found else {
+                        bail!("no LoRA called {wanted} in {}", comfy.models.join("loras").display());
+                    };
+                    Some(edit::Lora { name: found.name.clone(), strength: lora_strength })
+                }
+                None => None,
+            };
+            let output = output.unwrap_or_else(|| animate::default_output(&input, Path::exists));
+            let choices = animate::Choices {
+                prompt,
+                negative_prompt: negative,
+                length: duration,
+                resolution: size,
+                quality,
+                seed,
+                end_frame,
+                lora,
+                backend_id: Some(backend.id().to_string()),
+            };
+            eprintln!("{} -> {} ({}, {}, {}, {})", input.display(), output.display(), backend.label(), duration.label(), size.label(), quality.label());
+            let mut last = String::new();
+            let made = animate::run(&tools, &comfy, &job::scratch_dir(&config.work_dir), &input, &choices, &Cancel::default(), &mut |p| {
+                if p.stage != last {
+                    eprintln!("{}", p.stage);
+                    last = p.stage;
+                }
+            });
+            let saved = made.and_then(|m| {
+                if let Some(w) = &m.warning {
+                    eprintln!("warning: {w}");
+                }
+                animate::save(&m.path, &output)
             });
             edit::stop_server();
             saved?;
