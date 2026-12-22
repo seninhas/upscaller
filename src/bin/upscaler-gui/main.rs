@@ -1,12 +1,17 @@
-//! The window app: a queue of videos on the left, the chosen one's options, preview and
-//! progress in the middle, and the queue's totals and Start button along the bottom.
+//! The window app: a queue of videos and pictures on the left, the chosen one's options,
+//! preview and progress in the middle, and the queue's totals and Start button along the
+//! bottom.
 //!
-//! - **Add videos** by dropping files or folders anywhere, with "Add videos…", or by opening
-//!   one with the app. Each is read in the background and gets a thumbnail and options that
-//!   fit it: the recommendation, with the choices made last time carried over where they
-//!   fit (remembered in `%APPDATA%\Video Upscaler\settings.toml`).
-//! - **Preview** a frame before and after, with the method and size chosen.
-//! - **Start** runs every ready video one after the other. A video's options can still be
+//! - **Add videos and pictures** by dropping files or folders anywhere, with "Add…", or by
+//!   opening one with the app. Each is read in the background and gets a thumbnail and
+//!   options that fit it: the recommendation, with the choices made last time carried over
+//!   where they fit (remembered in `%APPDATA%\Upscaler\settings.toml`, videos and pictures
+//!   apart).
+//! - **Preview** a frame before and after, with the method and size chosen. For a picture
+//!   the preview is the finished result, and Start saves it without doing the work again.
+//! - **Edit with AI** changes a picture from a text prompt, with Qwen-Image-2.1 in the user's
+//!   ComfyUI (`upscaler::edit`). A kept edit joins the queue, ready to upscale.
+//! - **Start** runs every ready item one after the other. An item's options can still be
 //!   changed until its turn comes. Cancel stops the current one; Stop all also unqueues the
 //!   rest.
 //!
@@ -15,6 +20,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod companion;
 mod compare;
 mod prefs;
 mod theme;
@@ -31,26 +37,27 @@ use upscaler::estimate::{self, Estimate};
 use upscaler::fetch;
 use upscaler::gpu::{self, Gpu};
 use upscaler::job::{self, Cancel, Cancelled, Progress, Settings};
-use upscaler::media::Media;
+use upscaler::edit;
+use upscaler::media::{self, IMAGE_EXTENSIONS, Media, VIDEO_EXTENSIONS};
 use upscaler::options::{self, Choices, Method, Offer, Plan, Preferred};
+use upscaler::picture;
 use upscaler::preview::{self, Picture};
+use upscaler::queue::IngestMode;
 use upscaler::tools::{self, Tools};
-
-pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "mts", "wmv", "flv", "mpg", "mpeg", "vob", "3gp"];
 
 fn main() -> eframe::Result {
     let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Video Upscaler")
+            .with_title(upscaler::APP_NAME)
             .with_inner_size([1280.0, 860.0])
             .with_min_inner_size([980.0, 640.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(
-        "Video Upscaler",
+        upscaler::APP_NAME,
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
@@ -61,26 +68,117 @@ fn main() -> eframe::Result {
 
 pub enum Msg {
     Setup(Box<Result<(Tools, Gpu), String>>),
-    Analysed(u64, Result<(Box<Offer>, Option<Picture>), String>),
+    Analysed(u64, Result<(Analysis, Option<Picture>), String>),
     Progress(u64, Progress),
     Finished(u64, Result<PathBuf, String>),
-    Preview(u64, PreviewKey, Result<(Picture, Picture), String>),
+    Preview(u64, PreviewKey, Result<PreviewDone, String>),
     Downloaded(u64, Result<PathBuf, String>),
     YtdlpUpdated(Result<String, String>),
     /// The original of a finished item went to the Recycle Bin (or didn't).
     OriginalRecycled(u64, Result<(), String>),
+    EditProgress(u64, Progress),
+    Edited(u64, Result<EditDone, String>),
+    Remote(companion::RemoteCmd),
+}
+
+/// A finished AI edit: ComfyUI's file, what it was made with, and before/after to show.
+pub struct EditDone {
+    pub made: PathBuf,
+    /// Something to know about how it went, e.g. a LoRA that didn't fully apply.
+    pub warning: Option<String>,
+    pub choices: edit::Choices,
+    pub before: Picture,
+    pub after: Picture,
+    pub size: (u32, u32),
+}
+
+/// The AI edit of a picture: the request, and the edit running or made.
+#[derive(Default)]
+pub struct EditState {
+    pub choices: edit::Choices,
+    pub running: Option<(Cancel, Progress)>,
+    pub result: Option<EditResult>,
+    pub error: Option<String>,
+    pub view: compare::View,
+}
+
+pub struct EditResult {
+    pub made: PathBuf,
+    pub warning: Option<String>,
+    pub choices: edit::Choices,
+    pub before: egui::TextureHandle,
+    pub after: egui::TextureHandle,
+    pub size: (u32, u32),
+}
+
+impl EditState {
+    /// Stops a running edit and forgets the made one, removing its file.
+    fn drop_result(&mut self) {
+        if let Some((cancel, _)) = &self.running {
+            cancel.cancel();
+        }
+        if let Some(r) = self.result.take() {
+            let _ = std::fs::remove_file(r.made);
+        }
+    }
+}
+
+/// What reading a file found: a video or a picture, and what is on offer for it.
+pub enum Analysis {
+    Video(Box<Offer>),
+    Picture(Box<picture::Offer>),
+}
+
+/// A finished preview: before and after, and for a picture the finished file it showed.
+pub struct PreviewDone {
+    pub before: Picture,
+    pub after: Picture,
+    pub made: Option<(picture::Choices, PathBuf)>,
 }
 
 /// What a preview was made for; a new one is needed when any of it changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewKey {
     pub method: Method,
+    /// The short side for a video, the output width for a picture.
     pub resolution: u32,
     pub deinterlace: bool,
+    pub sharp: bool,
+    /// A picture's format: its preview is the finished file, so that Start can save it.
+    pub format: Option<picture::Format>,
+    /// Picture only: fast single-tile 1:1 center-crop preview instead of full-picture preview.
+    pub quick_crop: bool,
     pub at_ms: u64,
 }
 
+/// A picture's offer and choices.
+pub struct PictureItem {
+    pub offer: Box<picture::Offer>,
+    pub choices: picture::Choices,
+    /// The preview's finished file, and the choices it was made with: Start saves it when the
+    /// choices are still the same.
+    pub made: Option<(picture::Choices, PathBuf)>,
+    pub edit: EditState,
+}
+
+impl PictureItem {
+    /// Forgets the preview's rendered file, removing it from scratch.
+    fn drop_preview_made(&mut self) {
+        if let Some((_, f)) = self.made.take() {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// Forgets the preview's file and any AI edit, removing their files.
+    fn drop_made(&mut self) {
+        self.drop_preview_made();
+        self.edit.drop_result();
+    }
+}
+
 pub enum Status {
+    /// A link waiting for one of the [`MAX_DOWNLOADS`] running downloads to finish.
+    DownloadWaiting,
     /// Coming from a web link (see `upscaler::fetch`).
     Downloading(Box<Work>),
     /// The download failed; the item keeps its link so it can be tried again.
@@ -94,6 +192,16 @@ pub enum Status {
     Working(Box<Work>),
     Done(Box<Done>),
     Failed(String),
+}
+
+/// Downloads that run at once: more would share the connection without finishing sooner, and
+/// sites throttle or block many requests from one address.
+pub const MAX_DOWNLOADS: usize = 2;
+
+/// Which waiting downloads (by position) to start now, given every item's status.
+pub fn downloads_to_start(statuses: &[&Status]) -> Vec<usize> {
+    let running = statuses.iter().filter(|s| matches!(s, Status::Downloading(_))).count();
+    statuses.iter().enumerate().filter(|(_, s)| matches!(s, Status::DownloadWaiting)).map(|(k, _)| k).take(MAX_DOWNLOADS.saturating_sub(running)).collect()
 }
 
 pub struct Work {
@@ -119,10 +227,30 @@ pub struct Done {
 pub struct PreviewState {
     /// Where in the video, 0 to 1.
     pub at: f32,
+    /// Large pictures (> 4 MP): preview a single 768×768 center crop at 1:1 instead of
+    /// upscaling the whole picture up front.
+    pub quick_crop: bool,
     pub shown: Option<(PreviewKey, egui::TextureHandle, egui::TextureHandle)>,
     pub pending: Option<PreviewKey>,
+    pub cancel: Option<Cancel>,
+    pub debounce_until: Option<Instant>,
     pub error: Option<String>,
     pub view: compare::View,
+}
+
+impl PreviewState {
+    pub fn cancel_pending(&mut self) {
+        if let Some(c) = self.cancel.take() {
+            c.cancel();
+        }
+        self.pending = None;
+    }
+
+    pub fn debounce(&mut self) {
+        self.cancel_pending();
+        self.error = None;
+        self.debounce_until = Some(Instant::now() + Duration::from_millis(250));
+    }
 }
 
 pub struct Item {
@@ -132,8 +260,11 @@ pub struct Item {
     /// The web link the video came from.
     pub link: Option<String>,
     pub thumb: Option<egui::TextureHandle>,
+    /// A video's offer and choices (none for a picture).
     pub offer: Option<Box<Offer>>,
     pub choices: Choices,
+    /// Set for a picture.
+    pub pic: Option<PictureItem>,
     pub output: PathBuf,
     /// The user named the output, so changing options keeps their name.
     pub custom_output: bool,
@@ -143,6 +274,8 @@ pub struct Item {
     pub free_scratch: Option<u64>,
     pub free_output: Option<u64>,
     pub preview: PreviewState,
+    /// When added via the Android companion app, what to do once downloaded/probed.
+    pub remote_mode: Option<IngestMode>,
     probing: bool,
 }
 
@@ -160,6 +293,28 @@ impl Item {
         self.offer.as_ref()?.plan(&self.choices, self.output.clone(), model).ok()
     }
 
+    pub fn picture_plan(&self) -> Option<picture::Plan> {
+        let p = self.pic.as_ref()?;
+        p.offer.plan(&p.choices, self.output.clone()).ok()
+    }
+
+    /// What was read from the file, for a video or a picture.
+    pub fn media(&self) -> Option<&Media> {
+        self.offer.as_ref().map(|o| &o.media).or_else(|| self.pic.as_ref().map(|p| &p.offer.media))
+    }
+
+    pub fn is_picture(&self) -> bool {
+        self.pic.is_some()
+    }
+
+    /// The output's size with the current choices.
+    pub fn out_size(&self) -> Option<(u32, u32)> {
+        if let Some(p) = &self.pic {
+            return Some(p.choices.size.of(p.offer.media.video.width, p.offer.media.video.height));
+        }
+        self.offer.as_ref()?.resolution(self.choices.resolution).map(|r| (r.width, r.height))
+    }
+
     pub fn editable(&self) -> bool {
         matches!(self.status, Status::Ready | Status::Queued | Status::Failed(_))
     }
@@ -167,6 +322,23 @@ impl Item {
     /// Keeps the codec, the suggested output name, the estimate and free space in step with
     /// the choices.
     pub fn refresh(&mut self, config: &Config) {
+        if let Some(p) = &mut self.pic {
+            if p.offer.ai.is_err() {
+                p.choices.method = Method::Fast;
+            }
+            if p.offer.why_not(p.choices.format, p.choices.size).is_some() {
+                p.choices.format = picture::Format::Png;
+            }
+            let (w, h) = p.choices.size.of(p.offer.media.video.width, p.offer.media.video.height);
+            if self.custom_output {
+                self.output.set_extension(p.choices.format.ext());
+            } else {
+                self.output = picture::default_output(&p.offer.media.path, w, h, p.choices.format);
+            }
+            self.estimate = self.picture_plan().map(|plan| estimate::picture(&plan));
+            self.free_output = self.output.parent().and_then(job::free_space);
+            return;
+        }
         let Some(offer) = &self.offer else { return };
         let Some(res) = offer.resolution(self.choices.resolution).cloned() else { return };
         let codecs = offer.codecs_for(&res);
@@ -185,34 +357,59 @@ impl Item {
         }
         let plan = self.plan(&config.realesrgan_model);
         self.estimate = plan.as_ref().and_then(estimate::estimate);
-        self.free_scratch = job::free_space(&job::scratch_dir(&config.work_dir));
+        self.free_scratch = self.ai_work(config).and_then(|(base, _)| job::free_space(&base));
         self.free_output = self.output.parent().and_then(job::free_space);
     }
 
-    /// Scratch space the AI method would need with the current choices.
-    pub fn ai_scratch(&self, config: &Config) -> Option<u64> {
+    /// Where the AI method would work with the current choices, and the space it needs there.
+    pub fn ai_work(&self, config: &Config) -> Option<(PathBuf, u64)> {
         let mut choices = self.choices;
         choices.method = Method::Ai;
         let plan = self.offer.as_ref()?.plan(&choices, self.output.clone(), &config.realesrgan_model).ok()?;
-        Some(estimate::ai_scratch_bytes(&plan))
+        let base = job::ai_work_base(&config.work_dir, &plan);
+        let need = job::ai_space_needed(&base, &plan);
+        Some((base, need))
+    }
+
+    /// Space the AI method would need with the current choices.
+    pub fn ai_scratch(&self, config: &Config) -> Option<u64> {
+        self.ai_work(config).map(|(_, need)| need)
     }
 
     pub fn preview_key(&self) -> PreviewKey {
+        if let Some(p) = &self.pic {
+            let (w, _) = self.out_size().unwrap_or_default();
+            let quick_crop = self.preview.quick_crop;
+            return PreviewKey {
+                method: p.choices.method,
+                resolution: w,
+                deinterlace: false,
+                sharp: p.choices.sharp,
+                format: if quick_crop { None } else { Some(p.choices.format) },
+                quick_crop,
+                at_ms: 0,
+            };
+        }
         let at = self.offer.as_ref().map_or(0.0, |o| preview::moment(&o.media, f64::from(self.preview.at)));
-        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, at_ms: (at * 1000.0) as u64 }
+        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64 }
     }
 
     /// Why this item can't start as it is, if it can't.
     pub fn blocker(&self, config: &Config) -> Option<String> {
-        let offer = self.offer.as_ref()?;
-        if self.output == offer.media.path {
+        if self.media().is_some_and(|m| m.path == self.output) {
             return Some("The output can't replace the original. Choose another name under More options.".into());
         }
-        if self.choices.method == Method::Ai
-            && let (Some(need), Some(free)) = (self.ai_scratch(config), self.free_scratch)
-            && !job::scratch_fits(need, free)
-        {
-            return Some("Not enough free disk space for the AI method's frames.".into());
+        // The AI's scratch space is a video matter: pictures need none.
+        if let Some(offer) = &self.offer {
+            if let Err(e) = offer.plan(&self.choices, self.output.clone(), &config.realesrgan_model) {
+                return Some(format!("{e:#}"));
+            }
+            if self.choices.method == Method::Ai
+                && let (Some(need), Some(free)) = (self.ai_scratch(config), self.free_scratch)
+                && !job::scratch_fits(need, free)
+            {
+                return Some("Not enough free disk space for the AI method's frames.".into());
+            }
         }
         None
     }
@@ -221,11 +418,14 @@ impl Item {
 #[derive(Debug)]
 pub enum Action {
     Pick,
+    PickFolder,
     AddLink(String),
     RetryDownload(u64),
     UpdateYtdlp,
     /// Use this browser's sign-ins for downloads from now on (none: as a guest).
-    SetSignIn(Option<fetch::Browser>),
+    SetSignIn(Option<fetch::SignIn>),
+    /// Asks for a cookies.txt file to sign in with.
+    PickCookies,
     Add(Vec<PathBuf>),
     Select(u64),
     Remove(u64),
@@ -237,6 +437,8 @@ pub enum Action {
     ApplyToAll(u64),
     Retry(u64),
     Preview(u64),
+    /// Switches a picture between the fast 1:1 center-crop preview and full-picture preview.
+    ToggleQuickCrop(u64),
     RetrySetup,
     /// A finished video back to Ready, with its options open, to be done again.
     Redo(u64),
@@ -244,6 +446,24 @@ pub enum Action {
     AskDeleteOriginal(u64),
     CancelDelete,
     DeleteOriginal(u64),
+    /// Runs the AI edit of a picture with its prompt.
+    Edit(u64),
+    CancelEdit(u64),
+    /// Saves the edit as "name (edited).png" and adds it to the queue.
+    KeepEdit(u64),
+    DiscardEdit(u64),
+    /// The LoRA or its strength changed: remember it for next time.
+    EditLoraChanged(u64),
+    /// Looks in ComfyUI's loras folder again.
+    RefreshLoras,
+    /// Opens or closes the Phone Companion QR pairing dialog.
+    ToggleCompanionModal,
+    /// Starts or stops the embedded LAN companion server.
+    SetCompanionEnabled(bool),
+    /// Rotates the shared pairing Bearer token.
+    RotateCompanionToken,
+    /// Registers and starts the background `upscaler-daemon.exe` on Windows login.
+    InstallCompanionDaemon,
 }
 
 pub struct App {
@@ -263,6 +483,11 @@ pub struct App {
     pub confirm: Option<u64>,
     /// Links given before the start-up check finished; they start once it has.
     pending_links: Vec<String>,
+    /// The ComfyUI that runs AI edits, or why there is none.
+    pub comfy: Result<edit::Comfy, String>,
+    /// The LoRAs in ComfyUI's loras folder, with how each fits the model.
+    pub loras: Vec<edit::LoraFile>,
+    pub companion: companion::CompanionState,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: egui::Context,
@@ -276,9 +501,14 @@ impl App {
             tracing::warn!("{e:#}; using defaults");
             Config::default()
         });
+        let scratch = job::scratch_dir(&config.work_dir);
+        let config_for_comfy = config.clone();
+        let _ = std::thread::Builder::new().name("upscaler-sweep".into()).spawn(move || sweep_previews(&scratch));
+        let prefs = prefs::Prefs::load();
+        let companion = companion::CompanionState::new(&config, prefs.companion_enabled, tx.clone(), ctx);
         let mut app = Self {
             config,
-            prefs: prefs::Prefs::load(),
+            prefs,
             browsers: fetch::Browser::installed(),
             setup: None,
             items: Vec::new(),
@@ -288,18 +518,67 @@ impl App {
             ytdlp_update: None,
             confirm: None,
             pending_links: Vec::new(),
+            comfy: comfy_for(&config_for_comfy),
+            loras: Vec::new(),
+            companion,
             tx,
             rx,
             ctx: ctx.clone(),
             title: String::new(),
         };
+        app.refresh_loras();
         app.check_setup();
+        // Restore unfinished items from the previous run.
+        let saved = prefs::SavedQueue::load();
+        let mut restore_files = Vec::new();
+        let mut restore_links = Vec::new();
+        for s in saved.items {
+            if let Some(p) = s.path.filter(|p| p.is_file()) {
+                restore_files.push(p);
+            } else if let Some(l) = s.link.filter(|l| fetch::is_link(l)) {
+                restore_links.push(l);
+            }
+        }
         // Videos dropped on the .exe, or opened with "Open with", arrive as arguments.
-        let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        // `--pair` (launched from the background daemon's system tray) opens straight to the QR modal.
+        let mut open_pair = false;
+        let args: Vec<PathBuf> = std::env::args_os()
+            .skip(1)
+            .filter(|a| {
+                if a == "--pair" {
+                    open_pair = true;
+                    false
+                } else {
+                    true
+                }
+            })
+            .map(PathBuf::from)
+            .collect();
         let (links, files): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|a| fetch::is_link(&a.to_string_lossy()));
-        app.add(files);
-        app.pending_links = links.iter().map(|l| l.to_string_lossy().into_owned()).collect();
+        restore_files.extend(files);
+        app.add(restore_files);
+        restore_links.extend(links.iter().map(|l| l.to_string_lossy().into_owned()));
+        app.pending_links = restore_links;
+        if open_pair {
+            app.companion.open = true;
+            app.companion.host_ip = upscaler::server::local_lan_ip();
+            app.companion.rebuild_qr(ctx);
+        }
         app
+    }
+
+    fn save_queue(&self) {
+        let items = self
+            .items
+            .iter()
+            .filter(|i| !matches!(i.status, Status::Done(_) | Status::Unusable(_)))
+            .map(|i| prefs::SavedItem {
+                path: (!i.path.as_os_str().is_empty()).then(|| i.path.clone()),
+                link: i.link.clone(),
+                custom_output: i.custom_output.then(|| i.output.clone()),
+            })
+            .collect();
+        prefs::SavedQueue { items }.save();
     }
 
     fn spawn(&self, name: &str, work: impl FnOnce(Sender<Msg>) + Send + 'static) {
@@ -339,13 +618,13 @@ impl App {
         self.items.iter_mut().find(|i| i.id == id)
     }
 
-    /// Adds videos, and the videos directly inside folders, skipping ones already waiting
-    /// and unfinished outputs.
+    /// Adds videos and pictures, and those directly inside folders, skipping ones already
+    /// waiting and unfinished outputs.
     fn add(&mut self, paths: Vec<PathBuf>) {
         let mut files = Vec::new();
         for p in paths {
             if p.is_dir() {
-                let mut inside: Vec<PathBuf> = std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()).filter(|f| f.is_file() && is_video(f)).collect();
+                let mut inside: Vec<PathBuf> = std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()).filter(|f| f.is_file() && media::is_media_file(f)).collect();
                 inside.sort();
                 files.extend(inside);
             } else if p.is_file() {
@@ -380,7 +659,10 @@ impl App {
                     deinterlace: false,
                     smaller: false,
                     sharp: false,
+                    trim_start: None,
+                    trim_end: None,
                 },
+                pic: None,
                 output: PathBuf::new(),
                 custom_output: false,
                 status: Status::Analysing,
@@ -388,6 +670,7 @@ impl App {
                 free_scratch: None,
                 free_output: None,
                 preview: PreviewState { at: 0.33, ..Default::default() },
+                remote_mode: None,
                 probing: false,
             });
             let current = self.selected.and_then(|s| self.item(s));
@@ -396,6 +679,7 @@ impl App {
             }
         }
         self.prefs.save();
+        self.save_queue();
         self.analyse_waiting();
     }
 
@@ -411,10 +695,24 @@ impl App {
         for (id, path) in jobs {
             let (tools, gpu) = (tools.clone(), gpu.clone());
             self.spawn("upscaler-probe", move |tx| {
-                let result = Media::probe(&tools, &path).and_then(|m| Offer::new(&m, &gpu, tools.ai)).map(|offer| {
-                    let thumb = preview::thumbnail(&tools, &offer.media, 320, 180).map_err(|e| tracing::warn!("thumbnail: {e:#}")).ok();
-                    (Box::new(offer), thumb)
-                });
+                let result = Media::probe(&tools, &path)
+                    .and_then(|m| {
+                        if m.is_image() {
+                            picture::Offer::new(&m, tools.ai).map(|o| Analysis::Picture(Box::new(o.with_sharp_model(tools.x4plus.is_some()))))
+                        } else {
+                            Offer::new(&m, &gpu, tools.ai).map(|o| {
+                                Analysis::Video(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_span2x_model(tools.span2x.is_some())))
+                            })
+                        }
+                    })
+                    .map(|analysis| {
+                        let media = match &analysis {
+                            Analysis::Video(o) => &o.media,
+                            Analysis::Picture(o) => &o.media,
+                        };
+                        let thumb = preview::thumbnail(&tools, media, 320, 180).map_err(|e| tracing::warn!("thumbnail: {e:#}")).ok();
+                        (analysis, thumb)
+                    });
                 let _ = tx.send(Msg::Analysed(id, result.map_err(|e| format!("{e:#}"))));
             });
         }
@@ -443,7 +741,10 @@ impl App {
                 deinterlace: false,
                 smaller: false,
                 sharp: false,
+                trim_start: None,
+                trim_end: None,
             },
+            pic: None,
             output: PathBuf::new(),
             custom_output: false,
             status: Status::DownloadFailed(String::new()),
@@ -451,29 +752,47 @@ impl App {
             free_scratch: None,
             free_output: None,
             preview: PreviewState { at: 0.33, ..Default::default() },
+            remote_mode: None,
             probing: false,
         });
         self.selected = Some(id);
+        self.save_queue();
         self.download(id);
     }
 
-    /// Starts (or restarts) the download of a link item.
+    /// Puts a link item in line for downloading (again), and starts it if there's room.
     fn download(&mut self, id: u64) {
-        let Some(tools) = self.tools().cloned() else {
+        if self.tools().is_none() {
             if let Some(item) = self.item_mut(id) {
                 item.status = Status::DownloadFailed("The app is still checking this PC; try again in a moment.".into());
             }
             return;
-        };
+        }
+        let Some(item) = self.item_mut(id) else { return };
+        item.status = Status::DownloadWaiting;
+        self.start_downloads();
+    }
+
+    /// Starts waiting downloads, oldest first, while fewer than [`MAX_DOWNLOADS`] run.
+    fn start_downloads(&mut self) {
+        let statuses: Vec<&Status> = self.items.iter().map(|i| &i.status).collect();
+        let ids: Vec<u64> = downloads_to_start(&statuses).into_iter().map(|k| self.items[k].id).collect();
+        for id in ids {
+            self.begin_download(id);
+        }
+    }
+
+    fn begin_download(&mut self, id: u64) {
+        let Some(tools) = self.tools().cloned() else { return };
         let dir = fetch::download_dir(&self.config);
-        let sign_in = self.prefs.sign_in;
+        let sign_in = self.prefs.sign_in();
         let Some(item) = self.item_mut(id) else { return };
         let Some(url) = item.link.clone() else { return };
         let cancel = Cancel::default();
         item.status = Status::Downloading(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: cancel.clone(), cancelling: false }));
         self.spawn("upscaler-download", move |tx| {
             let progress_tx = tx.clone();
-            let result = fetch::download(&tools, &url, &dir, sign_in, &cancel, &mut |p| {
+            let result = fetch::download(&tools, &url, &dir, sign_in.as_ref(), &cancel, &mut |p| {
                 let _ = progress_tx.send(Msg::Progress(id, p));
             });
             let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
@@ -549,11 +868,14 @@ impl App {
                         }
                         Err(m) => item.status = Status::DownloadFailed(m),
                     }
+                    self.save_queue();
+                    self.start_downloads();
                 }
                 Msg::YtdlpUpdated(result) => self.ytdlp_update = Some(Some(result)),
                 Msg::OriginalRecycled(id, result) => self.original_recycled(id, result),
                 Msg::Analysed(id, result) => {
-                    let preferred = self.prefs.choices;
+                    let (preferred, preferred_picture) = (self.prefs.choices, self.prefs.picture);
+                    let edit_state = self.edit_start();
                     let config = self.config.clone();
                     let running = self.running;
                     let thumb = match &result {
@@ -562,13 +884,43 @@ impl App {
                     };
                     let Some(item) = self.item_mut(id) else { continue };
                     match result {
-                        Ok((offer, _)) => {
-                            item.choices = offer.choices_for(&preferred);
-                            item.offer = Some(offer);
+                        Ok((analysis, _)) => {
+                            match analysis {
+                                Analysis::Video(offer) => {
+                                    item.choices = offer.choices_for(&preferred);
+                                    item.offer = Some(offer);
+                                }
+                                Analysis::Picture(offer) => {
+                                    let v = &offer.media.video;
+                                    item.preview.quick_crop = preview::is_large_picture(v.width, v.height);
+                                    item.pic = Some(PictureItem { choices: offer.choices_for(&preferred_picture), offer, made: None, edit: edit_state });
+                                }
+                            }
                             item.thumb = thumb;
                             item.refresh(&config);
-                            // Added while the queue runs: it joins the queue.
-                            item.status = if running && item.blocker(&config).is_none() { Status::Queued } else { Status::Ready };
+                            // Apply companion ingest mode when the item came from the phone.
+                            match item.remote_mode {
+                                Some(IngestMode::DownloadOnly) => {
+                                    let bytes = std::fs::metadata(&item.path).map(|m| m.len()).unwrap_or(0);
+                                    item.status = Status::Done(Box::new(Done {
+                                        output: item.path.clone(),
+                                        took: Duration::ZERO,
+                                        bytes,
+                                        original_gone: false,
+                                        deleting: false,
+                                        delete_error: None,
+                                    }));
+                                }
+                                Some(IngestMode::Upscale) if item.blocker(&config).is_none() => {
+                                    item.status = Status::Queued;
+                                    self.running = true;
+                                    self.start_next();
+                                }
+                                _ => {
+                                    // Added while the queue runs: it joins the queue.
+                                    item.status = if running && item.blocker(&config).is_none() { Status::Queued } else { Status::Ready };
+                                }
+                            }
                         }
                         Err(message) => item.status = Status::Unusable(message),
                     }
@@ -593,25 +945,125 @@ impl App {
                             Err(m) => Status::Failed(m),
                         };
                     }
+                    self.save_queue();
                     self.start_next();
                 }
-                Msg::Preview(id, key, result) => {
-                    let textures = result.as_ref().ok().map(|(b, a)| (self.texture(format!("before-{id}"), b), self.texture(format!("after-{id}"), a)));
-                    if let Some(item) = self.item_mut(id) {
-                        if item.preview.pending == Some(key) {
-                            item.preview.pending = None;
-                        }
-                        match (result, textures) {
-                            (Ok(_), Some((b, a))) => {
-                                item.preview.shown = Some((key, b, a));
-                                item.preview.error = None;
-                            }
-                            (Err(e), _) => item.preview.error = Some(e),
-                            (Ok(_), None) => {}
-                        }
+                Msg::EditProgress(id, p) => {
+                    if let Some((_, progress)) = self.item_mut(id).and_then(|i| i.pic.as_mut()).and_then(|p| p.edit.running.as_mut()) {
+                        *progress = p;
                     }
                 }
+                Msg::Edited(id, result) => {
+                    let textures = result.as_ref().ok().map(|d| (self.texture(format!("edit-before-{id}"), &d.before), self.texture(format!("edit-after-{id}"), &d.after)));
+                    let Some(e) = self.item_mut(id).and_then(|i| i.pic.as_mut()).map(|p| &mut p.edit) else {
+                        if let Ok(d) = result {
+                            let _ = std::fs::remove_file(d.made);
+                        }
+                        continue;
+                    };
+                    e.running = None;
+                    match (result, textures) {
+                        (Ok(d), Some((before, after))) => {
+                            if let Some(old) = e.result.take() {
+                                let _ = std::fs::remove_file(old.made);
+                            }
+                            e.result = Some(EditResult { made: d.made, warning: d.warning, choices: d.choices, before, after, size: d.size });
+                            e.error = None;
+                            e.view = compare::View::default();
+                        }
+                        (Err(why), _) => e.error = (why != CANCELLED).then_some(why),
+                        (Ok(_), None) => {}
+                    }
+                }
+                Msg::Preview(id, key, result) => {
+                    let textures = result.as_ref().ok().map(|d| (self.texture(format!("before-{id}"), &d.before), self.texture(format!("after-{id}"), &d.after)));
+                    let Some(item) = self.item_mut(id) else {
+                        if let Ok(PreviewDone { made: Some((_, f)), .. }) = result {
+                            let _ = std::fs::remove_file(f);
+                        }
+                        continue;
+                    };
+                    if item.preview.pending == Some(key) {
+                        item.preview.pending = None;
+                        item.preview.cancel = None;
+                    } else {
+                        // Stale preview from before an option change; clean up any temp file.
+                        if let Ok(PreviewDone { made: Some((_, f)), .. }) = result {
+                            let _ = std::fs::remove_file(f);
+                        }
+                        continue;
+                    }
+                    match (result, textures) {
+                        (Ok(done), Some((b, a))) => {
+                            item.preview.shown = Some((key, b, a));
+                            item.preview.error = None;
+                            if let (Some(p), Some(made)) = (&mut item.pic, done.made) {
+                                p.drop_preview_made();
+                                p.made = Some(made);
+                            }
+                        }
+                        (Err(e), _) if e == CANCELLED => {}
+                        (Err(e), _) => item.preview.error = Some(e),
+                        (Ok(_), None) => {}
+                    }
+                }
+                Msg::Remote(cmd) => self.handle_remote(cmd),
             }
+        }
+    }
+
+    fn handle_remote(&mut self, cmd: companion::RemoteCmd) {
+        use companion::RemoteCmd;
+        match cmd {
+            RemoteCmd::IngestLink(url, mode) => {
+                let before = self.items.len();
+                self.add_link(url);
+                if self.items.len() > before
+                    && let Some(item) = self.items.last_mut()
+                {
+                    item.remote_mode = Some(mode);
+                }
+            }
+            RemoteCmd::IngestFile(path, mode) => {
+                let before = self.items.len();
+                self.add(vec![path]);
+                if self.items.len() > before
+                    && let Some(item) = self.items.last_mut()
+                {
+                    item.remote_mode = Some(mode);
+                }
+            }
+            RemoteCmd::Start(id) => {
+                let config = self.config.clone();
+                if let Some(item) = self.item_mut(id)
+                    && matches!(item.status, Status::Ready | Status::Failed(_))
+                    && item.blocker(&config).is_none()
+                {
+                    item.status = Status::Queued;
+                    self.running = true;
+                    self.start_next();
+                }
+            }
+            RemoteCmd::StartAll => self.handle(Action::Start),
+            RemoteCmd::Cancel(id) => {
+                if let Some(Item { status: Status::Working(w) | Status::Downloading(w), .. }) = self.item_mut(id) {
+                    w.cancel.cancel();
+                    w.cancelling = true;
+                } else if let Some(item) = self.item_mut(id)
+                    && matches!(item.status, Status::Queued)
+                {
+                    item.status = Status::Ready;
+                }
+            }
+            RemoteCmd::Retry(id) => {
+                let is_dl = self.item(id).is_some_and(|i| matches!(i.status, Status::DownloadFailed(_)));
+                if is_dl {
+                    self.download(id);
+                } else {
+                    self.handle(Action::Retry(id));
+                }
+            }
+            RemoteCmd::Remove(id) => self.handle(Action::Remove(id)),
         }
     }
 
@@ -631,6 +1083,9 @@ impl App {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
             return;
         };
+        if item.pic.is_some() {
+            return self.start_picture();
+        }
         let plan = match item.offer.as_ref().map(|o| o.plan(&item.choices, item.output.clone(), &config.realesrgan_model)) {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
@@ -657,29 +1112,208 @@ impl App {
         });
     }
 
+    /// Starts the next queued item, a picture: its preview's file when that was made with the
+    /// same choices, else the job.
+    fn start_picture(&mut self) {
+        let Some(tools) = self.tools().cloned() else { return };
+        let config = self.config.clone();
+        let Some(item) = self.items.iter_mut().find(|i| matches!(i.status, Status::Queued)) else { return };
+        let plan = match item.picture_plan() {
+            Some(p) => p,
+            None => {
+                item.status = Status::Failed("these options can't be used for this picture".into());
+                return self.start_next();
+            }
+        };
+        let id = item.id;
+        let use_made = !item.preview.quick_crop;
+        let made = item.pic.as_mut().and_then(|p| {
+            let fits = use_made && p.made.as_ref().is_some_and(|(c, f)| *c == p.choices && f.is_file());
+            if fits {
+                p.made.take().map(|(_, f)| f)
+            } else {
+                p.drop_preview_made();
+                None
+            }
+        });
+        let cancel = Cancel::default();
+        item.status = Status::Working(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: cancel.clone(), cancelling: false }));
+        let (model, work_dir) = (config.realesrgan_model.clone(), config.work_dir.clone());
+        self.spawn("upscaler-job", move |tx| {
+            let result = match made {
+                Some(file) => save_made(&file, &plan.output),
+                None => {
+                    let settings = Settings { tools: &tools, realesrgan_model: &model, work_dir: &work_dir };
+                    let progress_tx = tx.clone();
+                    job::run_picture(&settings, &plan, &cancel, &mut |p| {
+                        let _ = progress_tx.send(Msg::Progress(id, p));
+                    })
+                }
+            };
+            let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::Finished(id, result));
+        });
+    }
+
     fn request_preview(&mut self, id: u64) {
         let Some(tools) = self.tools().cloned() else { return };
         let config = self.config.clone();
         let Some(item) = self.item_mut(id) else { return };
         let key = item.preview_key();
+        if item.is_picture() {
+            return Self::request_picture_preview(self, id, key, tools, config);
+        }
         let Some(plan) = item.plan(&config.realesrgan_model) else { return };
         if item.preview.pending == Some(key) {
             return;
         }
+        item.preview.cancel_pending();
+        let cancel = Cancel::default();
         item.preview.pending = Some(key);
+        item.preview.cancel = Some(cancel.clone());
+        item.preview.debounce_until = None;
         item.preview.error = None;
         let at = key.at_ms as f64 / 1000.0;
         let scratch = job::scratch_dir(&config.work_dir);
         self.spawn("upscaler-preview", move |tx| {
-            let result = preview::before(&tools, &plan, at).and_then(|b| preview::after(&tools, &plan, at, &config.realesrgan_model, &scratch).map(|a| (b, a)));
-            let _ = tx.send(Msg::Preview(id, key, result.map_err(|e| format!("{e:#}"))));
+            let result = preview::before(&tools, &plan, at)
+                .and_then(|before| preview::after(&tools, &plan, at, &config.realesrgan_model, &scratch, &cancel).map(|after| PreviewDone { before, after, made: None }));
+            let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::Preview(id, key, result));
         });
+    }
+
+    /// A picture's preview is the job itself, written to the scratch folder; the result is
+    /// shown, and kept for Start.
+    fn request_picture_preview(&mut self, id: u64, key: PreviewKey, tools: Tools, config: Config) {
+        let Some(item) = self.item_mut(id) else { return };
+        let Some(mut plan) = item.picture_plan() else { return };
+        if item.preview.pending == Some(key) {
+            return;
+        }
+        let Some(choices) = item.pic.as_ref().map(|p| p.choices) else { return };
+        item.preview.cancel_pending();
+        let cancel = Cancel::default();
+        item.preview.pending = Some(key);
+        item.preview.cancel = Some(cancel.clone());
+        item.preview.debounce_until = None;
+        item.preview.error = None;
+        if key.quick_crop {
+            let scratch = job::scratch_dir(&config.work_dir);
+            self.spawn("upscaler-preview", move |tx| {
+                let result = preview::picture_crop_pair(&tools, &plan, &scratch, &cancel)
+                    .map(|(before, after)| PreviewDone { before, after, made: None });
+                let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+                let _ = tx.send(Msg::Preview(id, key, result));
+            });
+            return;
+        }
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        plan.output = job::scratch_dir(&config.work_dir).join(format!("upscaler-preview-{}-{id}-{stamp}.{}", std::process::id(), choices.format.ext()));
+        self.spawn("upscaler-preview", move |tx| {
+            let settings = Settings { tools: &tools, realesrgan_model: &config.realesrgan_model, work_dir: &config.work_dir };
+            let result = job::run_picture(&settings, &plan, &cancel, &mut |_| {}).and_then(|made| {
+                let pair = preview::picture_pair(&tools, &plan.input, &made, (plan.width, plan.height));
+                if pair.is_err() {
+                    let _ = std::fs::remove_file(&made);
+                }
+                pair.map(|(before, after)| PreviewDone { before, after, made: Some((choices, made)) })
+            });
+            let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::Preview(id, key, result));
+        });
+    }
+
+    /// Runs the AI edit of the picture `id` on a thread, with the kept ComfyUI server.
+    fn start_edit(&mut self, id: u64) {
+        let Some(tools) = self.tools().cloned() else { return };
+        if self.comfy.is_err() {
+            self.comfy = comfy_for(&self.config);
+            self.refresh_loras();
+        }
+        let comfy = match &self.comfy {
+            Ok(c) => c.clone(),
+            Err(e) => {
+                let e = e.clone();
+                if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
+                    p.edit.error = Some(e);
+                }
+                return;
+            }
+        };
+        let scratch = job::scratch_dir(&self.config.work_dir);
+        let Some(item) = self.item_mut(id) else { return };
+        let original = item.path.clone();
+        let Some(p) = item.pic.as_mut() else { return };
+        if p.edit.running.is_some() {
+            return;
+        }
+        let cancel = Cancel::default();
+        let choices = p.edit.choices.clone();
+        p.edit.running = Some((cancel.clone(), Progress { stage: "Starting".into(), ..Progress::default() }));
+        p.edit.error = None;
+        self.spawn("upscaler-edit", move |tx| {
+            let progress_tx = tx.clone();
+            let result = edit::run(&tools, &comfy, &scratch, &original, &choices, &cancel, &mut |p| {
+                let _ = progress_tx.send(Msg::EditProgress(id, p));
+            })
+            .and_then(|made| {
+                let edit::Edited { path: made, warning } = made;
+                let m = Media::probe(&tools, &made)?;
+                let size = (m.video.width, m.video.height);
+                let (before, after) = preview::picture_pair(&tools, &original, &made, size)?;
+                Ok(EditDone { made, warning, choices, before, after, size })
+            });
+            let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::Edited(id, result));
+        });
+    }
+
+    /// Lists ComfyUI's LoRAs again (reading each file's header, which is quick).
+    fn refresh_loras(&mut self) {
+        self.loras = self.comfy.as_ref().map(|c| c.loras()).unwrap_or_default();
+    }
+
+    /// The edit choices a new picture starts with: the remembered LoRA, if it is still there.
+    fn edit_start(&self) -> EditState {
+        let lora = self.prefs.edit_lora.as_ref().filter(|name| self.loras.iter().any(|f| &f.name == *name && f.fit.usable()));
+        let lora = lora.map(|name| edit::Lora { name: name.clone(), strength: self.prefs.edit_lora_strength.unwrap_or(1.0) });
+        EditState { choices: edit::Choices { lora, ..edit::Choices::default() }, ..EditState::default() }
+    }
+
+    /// Saves the made edit next to the original and adds it to the queue, selected.
+    fn keep_edit(&mut self, id: u64) {
+        let Some(item) = self.item_mut(id) else { return };
+        let original = item.path.clone();
+        let Some(r) = item.pic.as_mut().and_then(|p| p.edit.result.take()) else { return };
+        let target = edit::default_output(&original, Path::exists);
+        match edit::save(&r.made, &target) {
+            Ok(()) => {
+                let next = self.next_id;
+                self.add(vec![target]);
+                if self.item(next).is_some() {
+                    self.selected = Some(next);
+                }
+            }
+            Err(e) => {
+                if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
+                    p.edit.error = Some(format!("{e:#}"));
+                    p.edit.result = Some(r);
+                }
+            }
+        }
     }
 
     fn handle(&mut self, action: Action) {
         match action {
             Action::Pick => {
-                let mut dialog = rfd::FileDialog::new().set_title("Add videos to upscale").add_filter("Video", VIDEO_EXTENSIONS).add_filter("All files", &["*"]);
+                let both: Vec<&str> = VIDEO_EXTENSIONS.iter().chain(IMAGE_EXTENSIONS).copied().collect();
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Add videos or pictures to upscale")
+                    .add_filter("Videos and pictures", &both)
+                    .add_filter("Videos", VIDEO_EXTENSIONS)
+                    .add_filter("Pictures", IMAGE_EXTENSIONS)
+                    .add_filter("All files", &["*"]);
                 if let Some(dir) = &self.prefs.last_dir {
                     dialog = dialog.set_directory(dir);
                 }
@@ -687,13 +1321,32 @@ impl App {
                     self.add(paths);
                 }
             }
+            Action::PickFolder => {
+                let mut dialog = rfd::FileDialog::new().set_title("Add a folder of videos or pictures");
+                if let Some(dir) = &self.prefs.last_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(dir) = dialog.pick_folder() {
+                    self.add(vec![dir]);
+                }
+            }
             Action::Add(paths) => self.add(paths),
             Action::Select(id) => self.selected = Some(id),
             Action::AddLink(url) => self.add_link(url),
             Action::RetryDownload(id) => self.download(id),
             Action::UpdateYtdlp => self.update_ytdlp(),
-            Action::SetSignIn(b) => {
-                self.prefs.sign_in = b;
+            Action::PickCookies => {
+                let file = rfd::FileDialog::new().set_title("Cookies file (cookies.txt, Netscape format)").add_filter("Cookies file", &["txt"]).pick_file();
+                if let Some(file) = file {
+                    self.handle(Action::SetSignIn(Some(fetch::SignIn::Cookies(file))));
+                }
+            }
+            Action::SetSignIn(s) => {
+                (self.prefs.sign_in, self.prefs.cookies_file) = match s {
+                    Some(fetch::SignIn::Browser(b)) => (Some(b), None),
+                    Some(fetch::SignIn::Cookies(f)) => (None, Some(f)),
+                    None => (None, None),
+                };
                 self.prefs.save();
             }
             Action::Remove(id) => {
@@ -704,12 +1357,24 @@ impl App {
                     return;
                 }
                 let at = self.items.iter().position(|i| i.id == id);
+                if let Some(item) = self.item_mut(id) {
+                    item.preview.cancel_pending();
+                    if let Some(p) = item.pic.as_mut() {
+                        p.drop_made();
+                    }
+                }
                 self.items.retain(|i| i.id != id);
                 if self.selected == Some(id) {
                     self.selected = at.and_then(|a| self.items.get(a.min(self.items.len().saturating_sub(1)))).map(|i| i.id);
                 }
+                self.save_queue();
             }
             Action::ClearFinished => {
+                for i in self.items.iter_mut().filter(|i| matches!(i.status, Status::Done(_))) {
+                    if let Some(p) = &mut i.pic {
+                        p.drop_made();
+                    }
+                }
                 self.items.retain(|i| !matches!(i.status, Status::Done(_)));
                 if self.selected.is_some_and(|s| self.item(s).is_none()) {
                     self.selected = self.items.first().map(|i| i.id);
@@ -750,19 +1415,43 @@ impl App {
                 let config = self.config.clone();
                 if let Some(item) = self.item_mut(id) {
                     item.refresh(&config);
-                    let remembered = Preferred::from(&item.choices);
-                    self.prefs.choices = remembered;
+                    item.preview.debounce();
+                    match &item.pic {
+                        Some(p) => {
+                            // The format is remembered only when it isn't simply the original's.
+                            let format = (p.choices.format != p.offer.recommended.format).then_some(p.choices.format);
+                            self.prefs.picture = picture::Preferred { size: Some(p.choices.size), format };
+                        }
+                        None => self.prefs.choices = Preferred::from(&item.choices),
+                    }
                     self.prefs.save();
+                    self.save_queue();
                 }
             }
             Action::ApplyToAll(id) => {
                 let config = self.config.clone();
+                if let Some(p) = self.item(id).and_then(|i| i.pic.as_ref()) {
+                    let preferred = picture::Preferred { size: Some(p.choices.size), format: Some(p.choices.format) };
+                    let (method, sharp) = (p.choices.method, p.choices.sharp);
+                    for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
+                        if let Some(q) = &mut i.pic {
+                            let mut c = q.offer.choices_for(&preferred);
+                            c.method = if q.offer.ai.is_ok() { method } else { Method::Fast };
+                            c.sharp = sharp && q.offer.styles;
+                            q.choices = c;
+                            i.refresh(&config);
+                        }
+                    }
+                    return;
+                }
                 let Some((preferred, method)) = self.item(id).map(|i| (Preferred::from(&i.choices), i.choices.method)) else { return };
                 for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
                     if let Some(offer) = &i.offer {
                         let mut c = offer.choices_for(&preferred);
                         c.method = if offer.ai.is_ok() { method } else { Method::Fast };
                         c.deinterlace = i.choices.deinterlace;
+                        c.trim_start = i.choices.trim_start;
+                        c.trim_end = i.choices.trim_end;
                         i.choices = c;
                         i.refresh(&config);
                     }
@@ -774,6 +1463,20 @@ impl App {
                 }
             }
             Action::Preview(id) => self.request_preview(id),
+            Action::ToggleQuickCrop(id) => {
+                if let Some(item) = self.item_mut(id) {
+                    item.preview.quick_crop = !item.preview.quick_crop;
+                    item.preview.cancel_pending();
+                    item.preview.debounce_until = None;
+                    item.preview.error = None;
+                    item.preview.view = compare::View::default();
+                    if item.preview.quick_crop
+                        && let Some(p) = &mut item.pic
+                    {
+                        p.drop_preview_made();
+                    }
+                }
+            }
             Action::Redo(id) => {
                 if let Some(i) = self.item_mut(id)
                     && let Status::Done(d) = &i.status
@@ -781,6 +1484,29 @@ impl App {
                 {
                     i.status = Status::Ready;
                     self.selected = Some(id);
+                }
+            }
+            Action::Edit(id) => self.start_edit(id),
+            Action::CancelEdit(id) => {
+                if let Some((cancel, _)) = self.item_mut(id).and_then(|i| i.pic.as_mut()).and_then(|p| p.edit.running.as_ref()) {
+                    cancel.cancel();
+                }
+            }
+            Action::KeepEdit(id) => self.keep_edit(id),
+            Action::EditLoraChanged(id) => {
+                let lora = self.item(id).and_then(|i| i.pic.as_ref()).map(|p| p.edit.choices.lora.clone());
+                if let Some(lora) = lora {
+                    self.prefs.edit_lora = lora.as_ref().map(|l| l.name.clone());
+                    if let Some(l) = lora {
+                        self.prefs.edit_lora_strength = Some(l.strength);
+                    }
+                    self.prefs.save();
+                }
+            }
+            Action::RefreshLoras => self.refresh_loras(),
+            Action::DiscardEdit(id) => {
+                if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
+                    p.edit.drop_result();
                 }
             }
             Action::AskDeleteOriginal(id) => self.confirm = Some(id),
@@ -793,16 +1519,49 @@ impl App {
                 self.setup = None;
                 self.check_setup();
             }
+            Action::ToggleCompanionModal => {
+                self.companion.open = !self.companion.open;
+                if self.companion.open {
+                    self.companion.host_ip = upscaler::server::local_lan_ip();
+                    self.companion.rebuild_qr(&self.ctx);
+                }
+            }
+            Action::SetCompanionEnabled(on) => {
+                self.prefs.companion_enabled = on;
+                self.prefs.save();
+                if on {
+                    self.companion.start(&self.config, &self.ctx);
+                } else {
+                    self.companion.stop();
+                }
+            }
+            Action::RotateCompanionToken => {
+                self.companion.rotate(&self.config, &self.ctx);
+            }
+            Action::InstallCompanionDaemon => {
+                match std::env::current_exe().map(|e| e.with_file_name(if cfg!(windows) { "upscaler-daemon.exe" } else { "upscaler-daemon" })) {
+                    Ok(exe) => match upscaler::server::install_startup(&exe) {
+                        Ok(link) => {
+                            if exe.is_file() {
+                                let _ = tools::command(&exe).spawn();
+                            }
+                            self.companion.startup_note = Some(format!("Registered background daemon in Startup ({})", link.display()));
+                        }
+                        Err(e) => self.companion.error = Some(format!("{e:#}")),
+                    },
+                    Err(e) => self.companion.error = Some(format!("{e:#}")),
+                }
+            }
         }
     }
 
     fn update_title(&mut self) {
         let title = match self.working().map(|i| &i.status) {
             Some(Status::Working(w)) => match w.progress.fraction {
-                Some(f) => format!("{:.0}% · Video Upscaler", f * 100.0),
-                None => "Working · Video Upscaler".into(),
+                Some(f) => format!("{:.0}% · {}", f * 100.0, upscaler::APP_NAME),
+                None => format!("Working · {}", upscaler::APP_NAME),
             },
-            _ => "Video Upscaler".into(),
+            _ => upscaler::APP_NAME.into(),
         };
         if title != self.title {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -813,8 +1572,42 @@ impl App {
 
 pub const CANCELLED: &str = "cancelled";
 
-fn is_video(p: &Path) -> bool {
-    p.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+/// The ComfyUI for AI edits, with Qwen-Image-2.1's files, or why it can't edit.
+fn comfy_for(config: &Config) -> Result<edit::Comfy, String> {
+    let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models).map_err(|e| format!("{e:#}"))?;
+    let missing = comfy.missing();
+    if missing.is_empty() {
+        Ok(comfy)
+    } else {
+        Err(format!("ComfyUI is missing Qwen-Image-2.1's files in {}: {}.", comfy.models.display(), missing.join(", ")))
+    }
+}
+
+/// Removes picture previews an earlier run left behind (one that was closed by force), once
+/// they are an hour old so that another window's are left alone.
+fn sweep_previews(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(3600));
+        if old && e.file_name().to_string_lossy().starts_with("upscaler-preview-") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Puts a picture made by the preview at `output`: moved when it can be, copied across drives.
+fn save_made(made: &Path, output: &Path) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+    if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    if std::fs::rename(made, output).is_err() {
+        let partial = job::partial_path(output);
+        std::fs::copy(made, &partial).with_context(|| format!("copying the picture to {}", output.display()))?;
+        std::fs::rename(&partial, output).with_context(|| format!("renaming {} into place", partial.display()))?;
+        let _ = std::fs::remove_file(made);
+    }
+    Ok(output.to_path_buf())
 }
 
 impl eframe::App for App {
@@ -826,8 +1619,9 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             actions.push(Action::Add(dropped));
         }
-        // Ctrl+V of a web link anywhere but in a text box adds it.
-        if ui.ctx().memory(|m| m.focused().is_none()) {
+        // Ctrl+V of a web link anywhere, plus desktop keyboard shortcuts when no text box is focused.
+        let modal_open = self.confirm.is_some() || self.companion.open;
+        if !modal_open && ui.ctx().memory(|m| m.focused().is_none()) {
             let pasted: Vec<String> = ui.ctx().input(|i| {
                 i.events.iter().filter_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }).collect()
             });
@@ -836,6 +1630,43 @@ impl eframe::App for App {
                     actions.push(Action::AddLink(link.to_string()));
                 }
             }
+            let (up, down, del, open_files, start_run, esc) = ui.ctx().input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::Delete),
+                    i.modifiers.command && i.key_pressed(egui::Key::O),
+                    i.modifiers.command && i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if open_files {
+                actions.push(Action::Pick);
+            } else if start_run && !self.running && matches!(self.setup, Some(Ok(_))) {
+                let has_ready = self.items.iter().any(|it| matches!(it.status, Status::Ready) && it.blocker(&self.config).is_none());
+                if has_ready {
+                    actions.push(Action::Start);
+                }
+            } else if (up || down) && !self.items.is_empty() {
+                let cur = self.selected.and_then(|id| self.items.iter().position(|it| it.id == id));
+                let next_idx = match (cur, down) {
+                    (Some(idx), true) => (idx + 1).min(self.items.len() - 1),
+                    (Some(idx), false) => idx.saturating_sub(1),
+                    (None, _) => 0,
+                };
+                if let Some(next) = self.items.get(next_idx)
+                    && self.selected != Some(next.id)
+                {
+                    actions.push(Action::Select(next.id));
+                }
+            } else if del
+                && let Some(id) = self.selected
+                && self.item(id).is_some_and(|it| !matches!(it.status, Status::Working(_) | Status::Downloading(_)))
+            {
+                actions.push(Action::Remove(id));
+            } else if esc {
+                views::close_link_box(ui);
+            }
         }
 
         views::top_bar(ui, self, &mut actions);
@@ -843,15 +1674,27 @@ impl eframe::App for App {
         if !self.items.is_empty() {
             views::queue_panel(ui, self, &mut actions);
         }
+        views::inspector_panel(ui, self, &mut actions);
         views::central(ui, self, &mut actions);
         views::confirm_delete(ui, self, &mut actions);
+        views::companion_modal(ui, self, &mut actions);
         views::drop_overlay(ui);
 
         for a in actions {
             self.handle(a);
         }
+        let gpu_info = match &self.setup {
+            Some(Ok((_, g))) => Some((g.summary(), g.has_nvenc())),
+            _ => None,
+        };
+        self.companion.bridge.sync_from_app(&self.items, self.tools(), gpu_info, self.comfy.is_ok(), self.prefs.sign_in());
         self.update_title();
-        let busy = self.setup.is_none() || self.items.iter().any(|i| matches!(i.status, Status::Analysing | Status::Working(_) | Status::Downloading(_)) || i.preview.pending.is_some())
+        let busy = self.setup.is_none()
+            || self.items.iter().any(|i| {
+                matches!(i.status, Status::Analysing | Status::Working(_) | Status::Downloading(_))
+                    || i.preview.pending.is_some()
+                    || i.preview.debounce_until.is_some()
+            })
             || self.ytdlp_update.as_ref().is_some_and(Option::is_none);
         if busy {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -859,6 +1702,17 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.companion.stop();
+        self.save_queue();
+        for i in &mut self.items {
+            i.preview.cancel_pending();
+            if let Some(p) = &mut i.pic {
+                p.drop_made();
+            }
+        }
+        // Edits stop at their next check; then ComfyUI is stopped, freeing the graphics card.
+        edit::stop_server();
+        upscaler::onnx::release_kept();
         // Stop the running job and downloads, so FFmpeg, Real-ESRGAN and yt-dlp don't carry on
         // without the app. yt-dlp keeps what it has and carries on from there next time.
         let mut waiting = 0;
@@ -936,6 +1790,17 @@ pub fn play(path: &Path) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn two_downloads_run_at_a_time_oldest_first() {
+        let running = || Status::Downloading(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: Cancel::default(), cancelling: false }));
+        let pick = |s: &[Status]| downloads_to_start(&s.iter().collect::<Vec<_>>());
+        use Status::{DownloadWaiting as W, Ready};
+        assert_eq!(pick(&[W, Ready, W, W, W]), [0, 2]);
+        assert_eq!(pick(&[running(), W, W]), [1]);
+        assert_eq!(pick(&[running(), W, running(), W]), Vec::<usize>::new());
+        assert_eq!(pick(&[Ready, Status::Queued]), Vec::<usize>::new());
+    }
+
     /// Puts a small file in the real Recycle Bin, so not run by default:
     /// `cargo test --bin upscaler-gui recycle -- --ignored`.
     #[test]
@@ -958,8 +1823,9 @@ mod tests {
     }
 
     #[test]
-    fn videos_are_known_by_their_extension() {
-        assert!(is_video(Path::new("a/b.MKV")));
-        assert!(!is_video(Path::new("a/b.png")));
+    fn videos_and_pictures_are_known_by_their_extension() {
+        assert!(media::is_media_file(Path::new("a/b.MKV")));
+        assert!(media::is_media_file(Path::new("a/b.png")));
+        assert!(!media::is_media_file(Path::new("a/b.txt")));
     }
 }

@@ -1,102 +1,111 @@
-# Research: upscaling images too
+# Upscaling pictures
 
-**Short answer: yes, and cheaply.** Everything an image needs is already in the app:
-Real-ESRGAN upscales single images natively, FFmpeg reads and writes every common image
-format, and the queue, preview and estimates in the window work the same way for a picture as
-for a video. What's needed is a second kind of item in the queue and a model choice that
-suits photos and game screenshots. HDR screenshots (`.jxr`) are the one awkward part.
+**Status: built** (roadmap item 12). Pictures go through the same queue, preview, estimates,
+web links and command line as videos. This page records how it works and what was measured
+on this PC (RTX 5070 Ti 16 GB, FFmpeg 9.1, ONNX Runtime with TensorRT-RTX or DirectML) in
+December 2026. An earlier version of this page researched the idea with Real-ESRGAN's own
+program. The AI now runs in ONNX Runtime, like the video AI.
 
-Measured on this PC (RTX 5070 Ti, Real-ESRGAN ncnn-vulkan v0.2.5.0), December 2026.
+## What the app offers for a picture
 
-## What was tried
+`src/picture.rs` decides it, in pure functions with tests, as `src/options.rs` does for video.
 
-A 2560 × 1440 Red Dead Redemption 2 screenshot (PNG, from Game Bar) was shrunk to
-1280 × 720, upscaled back with each installed model, and compared with the original.
+- **Size**: 2×, 3× and 4×, plus 4K and 8K on the long side. Duplicates are dropped (for a
+  720 × 1280 picture, 3× is already 4K), and so are sizes over 16384 pixels a side. The
+  recommendation is 4× up to about 1 megapixel and 2× above, kept within 8192 pixels.
+- **Method**: Fast (Lanczos in FFmpeg) or AI. AI is not offered for HDR or more than 8 bits,
+  nor when the long side is over 4096 pixels, where the 4× picture in between would be
+  larger than 16384.
+- **AI style**: Natural (SPAN) or Sharp (Real-ESRGAN x4plus), as for video. Sharp is
+  recommended: a picture takes seconds either way.
+- **Format**: PNG, JPEG, WebP or AVIF, the original's by default (BMP, TIFF and GIF come out
+  as PNG). JPEG and AVIF are greyed out for pictures with transparency, WebP above 16383
+  pixels.
+- **Output name**: `name (upscaled 3200x1800).jpg`, next to the original.
 
-| Method | Time for one 720p image | SSIM vs the original | How it looks |
+## How a picture is upscaled
+
+1. FFmpeg decodes it to 8-bit RGB, turned upright from its EXIF orientation.
+2. The AI runs on it in tiles (below), or nothing runs for Fast.
+3. FFmpeg scales the result to the chosen size with Lanczos and writes it. Transparency is
+   scaled separately with Lanczos and put back exactly.
+4. The file is written as `….partial` and renamed when complete.
+
+For Sharp with `ai_engine = "realesrgan"` in `upscaler.toml`, Real-ESRGAN's own program runs
+on a PNG in a scratch folder instead (it tiles by itself).
+
+### Why the AI gives RGB for pictures
+
+The video models return BT.709 limited-range YUV, which the encoder wants. For a picture that
+round trip costs precision: in a test, greys kept 220 of 256 levels and a blue ramp 158 of 256,
+with errors of up to 2 levels. So the models also have an `rgb24` output:
+
+- `realesrgan-x4plus.onnx` has both outputs. Asking for one with
+  `OutputSelector` costs the video path nothing measurable (50.5 s vs 50.9 s on the test clip).
+- SPAN got a separate `span4x-rgb.onnx` (no resize inside, RGB out). Adding the RGB output to
+  the video SPAN models made video about 15% slower (5.1 s to 5.9 s), even unused.
+
+The RGB branch rounds and clips to 0–255 before turning to bytes. Without that, TensorRT
+wrapped values just above 255 to 0, and white turned black.
+
+### Tiles
+
+The models run on 768 × 768 tiles that overlap by 32 pixels (`src/image.rs`). Tiles are
+spread evenly over each side; past the edges the picture is mirrored. Where tiles overlap,
+they are blended with a linear ramp (in corners, the product of both ramps). A test that runs a
+stand-in model whole and tiled gets identical pictures, and the GPU test checks for seams.
+
+A fixed tile shape matters. TensorRT builds one engine for it and caches it, and DirectML runs
+much faster on a fixed shape. Sharp on DirectML at 768 took 18 s per megapixel with a dynamic
+shape and 1.24 s with a fixed one. The model stays loaded across a run of pictures.
+
+| Per source megapixel | Tile | Natural | Sharp |
 |---|---|---|---|
-| Lanczos (FFmpeg, the Fast method) | instant | 0.971 | soft, no new detail |
-| `realesrgan-x4plus` (4×, then scaled to 1440p) | 9.0 s | 0.954 | sharp grass, bark and leaves; closest to the original by eye |
-| `realesrgan-x4plus-anime` (4×) | 4.9 s | 0.948 | flat, cartoon-like |
-| `realesr-animevideov3` (2×), the app's video model | 1.4 s | 0.957 | smeared, painted look on grass and trees |
+| TensorRT-RTX | 768 | 0.09 s | 0.88 s |
+| TensorRT-RTX | 512 | 0.16 s | 1.31 s |
+| DirectML | 768 | 0.12 s | 1.24 s |
+| DirectML | 512 | 0.19 s | 1.74 s |
 
-SSIM scores the GAN models lower than Lanczos because they invent plausible texture rather
-than reproduce the original pixels. That is the trade-off of this kind of upscaler, and why
-SSIM and VMAF are poor judges of it: side by side, `realesrgan-x4plus` looks the most like
-the real 1440p screenshot. (Each time includes about 1.1 s of Real-ESRGAN starting up.)
+Real-ESRGAN's own program (ncnn): 4.5 s for 0.9 MP and 5.3 s for 1.4 MP, start-up included.
 
-**For images, `realesrgan-x4plus` is the right default.** Its 9 s per image is fine for
-pictures, but at around 8 s per frame it is far too slow for video.
+## Measured end to end
 
-**This also says something about the video AI method.** `realesr-animevideov3` is the only
-model fast enough for video (about 14 fps at 720p → 4K), but it is trained on animation and
-paints over realistic texture. For live-action and realistic games, AI upscaling of video
-needs a better model. That is the case for NVIDIA RTX Video Super Resolution (roadmap item 3),
-which runs on the Tensor cores and is made for real-world video.
-
-## Formats
-
-| Format | Read | Write | Notes |
+| Picture | Settings | Time | Result |
 |---|---|---|---|
-| PNG, JPEG, WebP, BMP, TIFF | FFmpeg | FFmpeg | all in the gyan.dev full build |
-| AVIF | FFmpeg (libdav1d) | FFmpeg (`libaom-av1` / `libsvtav1`, or `av1_nvenc` as a still) | smallest files |
-| HEIC (phone photos) | not in FFmpeg 9.1 | — | Windows can read it with the HEIF extension (WIC) |
-| JPEG XR (`.jxr`, Game Bar HDR screenshots) | **no**: FFmpeg reports "Invalid data" | — | see below |
+| 720 × 1280 PNG with transparency and a colour profile | Sharp 4× → PNG | 6.9 s (first run, engine built) | 2880 × 5120, transparency identical to a Lanczos scale of the original, profile kept |
+| 360 × 640 JPEG, EXIF rotated, Display P3 profile | 2× → AVIF | 5.2 s (engine built) | upright |
+| 1600 × 900 JPEG | Natural 2× | 1.8 s | 3200 × 1800 |
+| 1600 × 900 JPEG | Fast 3× → WebP | 0.6 s | |
+| 4000 × 3000 JPEG | Natural 2× → 8000 × 6000 | 3.4 s (3.3 s estimated) | |
+| 4000 × 3000 JPEG | Sharp 2× | 13.0 s (12.8 s estimated) | |
 
-Real-ESRGAN itself reads and writes PNG, JPEG and WebP, and works on 8-bit RGB(A). Transparent
-PNGs keep their alpha channel (it is upscaled separately).
+Writing a 4K picture: JPEG 0.2 s, WebP 0.48 s, AVIF 0.88 s (libaom, `-cpu-used 6`, 2 × 2
+tiles; 133 KB).
 
-### HDR screenshots (`.jxr`)
+## What FFmpeg 9.1 does with pictures
 
-Game Bar saves every HDR screenshot twice: a `.jxr` with the HDR picture and a `.png` that is
-already tone-mapped to SDR. Both pairs in `Videos\Captures` are like that. So the simple,
-complete answer is to upscale the `.png`. Reading `.jxr` directly would need Windows' own
-image decoder (WIC, which has a JPEG XR codec) or a separate tool such as DirectXTex's
-`texconv` or `hdrfix`. And since Real-ESRGAN works on 8-bit pictures, the result could not
-stay HDR anyway. Not worth doing until there's an HDR-capable upscaler.
+- **Orientation**: decoding applies the EXIF rotation, even to raw output, and the EXIF it
+  writes back has no orientation tag. ffprobe shows the rotation only in frame side data, so
+  `Media::probe` reads the first frame for it to report the upright size.
+- **Colour profiles**: kept in PNG and JPEG output. WebP and AVIF output lose them. AVIF is
+  written with sRGB tags (BT.709 primaries, sRGB transfer, full range).
+- **Telling pictures from videos**: ffprobe names picture formats `*_pipe` or `image2`. AVIF
+  and GIF come through containers, so a single frame with no audio also counts as a picture.
+  An animated GIF is a video.
+- **Direct links**: `-c copy` with `-f image2` (or `avif`) and `-update 1` copies a picture
+  byte for byte. PNG, JPEG, WebP, AVIF and GIF were checked.
 
-## Other models worth knowing about
+## Formats left out
 
-Real-ESRGAN ncnn-vulkan loads any model in NCNN form (`.param` + `.bin` in its `models`
-folder, chosen with `-n`). The Upscayl project keeps it alive as `upscayl-ncnn` and publishes
-community models, among them **4x-UltraSharp**, which is popular for game screenshots and
-photos and is available as NCNN (fp16 and fp32). Supporting extra models would be a config
-setting (`realesrgan_model` already exists) plus a list in the window. They'd need the same
-side-by-side check as above before being offered.
+| Format | Why |
+|---|---|
+| HEIC (phone photos) | FFmpeg 9.1 can't read it; Windows can with its HEIF extension (WIC) |
+| JPEG XR (`.jxr`, Game Bar HDR screenshots) | FFmpeg can't read it. Game Bar also saves a tone-mapped `.png`, which can be upscaled |
+| 16-bit and HDR | Fast only: the AI works on 8 bits |
 
-## How it would fit the app
+## Still open
 
-- **Queue items become "video or image".** `Media::probe` already reads images (ffprobe sees a
-  one-frame stream). Add `Media::is_image()` (one frame, image codec or image container), and
-  have `Offer::new` offer image choices for it:
-  - **Size**: the same standard sizes, plus 2× and 4× (images aren't tied to video sizes).
-  - **Method**: Fast (Lanczos) or AI (`realesrgan-x4plus` by default; 4× then Lanczos to size).
-  - **Format**: same as the source, PNG, JPEG (quality 92) or AVIF; WebP if asked.
-- **The job** is two commands, not a pipeline: Real-ESRGAN on the file (or FFmpeg's Lanczos for
-  Fast), then FFmpeg to the final size and format, keeping EXIF orientation and the colour
-  profile. Write to `….partial.png` and rename, like videos.
-- **The preview** is the job itself: run it, and show the result in the before/after viewer.
-- **Folders of images** go through the queue one by one; Real-ESRGAN also takes a whole folder
-  in one run, which saves its 1.1 s start-up per image. That's worth it for big batches.
-- **Estimates**: about 1.1 s + 8 s per 720p image at 4× with `x4plus`, scaling with the pixel
-  count; size from the format's typical bytes per pixel.
-
-**Effort.** About a day: `is_image` and the image offer in `options.rs` (with tests like the
-video ones), a short `job::image`, extension lists and labels in the window. No new
-dependencies, nothing that needs `unsafe`.
-
-## Recommendation
-
-1. Build image support as above, with `realesrgan-x4plus` as the AI model, PNG/JPEG/AVIF
-   output, and `.jxr` left to its `.png` twin.
-2. For video, the AI method's real limit is the model, not the speed: research and try RTX
-   Video Super Resolution (roadmap item 3) next.
-
-## Sources
-
-- Upscayl custom models: <https://github.com/upscayl/custom-models>, and the Upscayl guide
-  on loading NCNN models: <https://github.com/upscayl/upscayl/wiki/Guide>
-- 4x-UltraSharp in NCNN form: <https://huggingface.co/Kim2091/UltraSharp/tree/main/NCNN>
-- Windows' JPEG XR codec (WIC): <https://learn.microsoft.com/en-ie/Windows/Win32/wic/jpeg-xr-codec>
-- `texconv` (reads `.jxr` through WIC): <https://github.com/microsoft/DirectXTex/wiki/texconv>
-- `hdrfix` (`.jxr` to SDR JPEG): <https://github.com/brion/hdrfix>
+- Gallery pages (many pictures behind one link) through `gallery-dl`.
+- A quick crop preview for very large pictures; today the preview is the whole job.
+- More models for pictures, such as 4x-UltraSharp, after a side-by-side check.
+- AI editing by text prompt: researched separately (roadmap item 13).

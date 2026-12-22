@@ -1,12 +1,14 @@
-# Video Upscaler
+# Upscaler
 
-A Windows 11 desktop app that upscales videos on an NVIDIA RTX 5070 Ti.
+A Windows 11 desktop app that upscales videos and pictures on an NVIDIA RTX 5070 Ti. (It was
+called Video Upscaler until pictures came along.)
 
-Drop in one video or a whole folder. The app reads each file (resolution, frame rate, length,
-codec, HDR, audio and subtitle tracks) and offers only the options that suit it, with the best
-one already selected. A before/after preview shows what you'll get, and an estimate says how
-big the file will be and how long it will take. Press **Start all** and the queue runs one
-video after another.
+Drop in videos, pictures or a whole folder. The app reads each file (resolution, frame rate,
+length, codec, HDR, audio and subtitle tracks; for a picture its size, format, transparency
+and orientation) and offers only the options that suit it, with the best one already
+selected. A before/after preview shows what you'll get, and an estimate says how big the file
+will be and how long it will take. Press **Start all** and the queue runs one item after
+another.
 
 ## The 5070 Ti and the rest of this PC
 
@@ -93,8 +95,10 @@ quality it now gets at 28.
 | HEVC HDR10 10-bit, 60 fps | all on the card; colour tags and HDR10 metadata kept | 93 fps |
 
 **AI method** (SPAN 4×, then AV1 High). The model runs in ONNX Runtime on NVIDIA's
-TensorRT-RTX. Frames go from one FFmpeg to the model and on to another FFmpeg over pipes,
-and nothing touches the disk but the finished video:
+TensorRT-RTX. Frames go from one FFmpeg to the model and on to another FFmpeg over pipes, so
+no frames are written to disk. Each minute or so of video is encoded as its own part, kept in
+a folder beside the output (`upscaler-work-…`) and joined into the finished video at the end,
+so a stopped job carries on where it was:
 
 | Source → 4K | AI runtime | Speed |
 |---|---|---|
@@ -112,7 +116,7 @@ TensorRT-RTX. It gives crisp edges, but fine texture looks slightly painted, and
 slower: about 4 fps for 480p to 4K (2 fps on DirectML), where SPAN runs at about 70.
 It is offered for video up to 720p, and suggested up to 576p. The comparison is in [docs/ai-spike-results.md](docs/ai-spike-results.md). The first
 job at a new size spends a few seconds preparing TensorRT for it; after that it is cached in
-`%LOCALAPPDATA%\Video Upscaler\tensorrt-cache`.
+`%LOCALAPPDATA%\Upscaler\tensorrt-cache`.
 
 The AI method works in one-minute chunks. Each chunk is encoded to a segment; at the end the
 segments are joined without re-encoding, and the audio and subtitles are added. If the app
@@ -132,11 +136,14 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    `onnxruntime_ep_nv_tensorrt_rtx` folder into a `tensorrt-rtx` folder next to the app
    (about 220 MB). `upscaler check` shows which runtime the AI method
    will use.
-3. **Optional, for videos from web pages** (YouTube, Vimeo, …): put `yt-dlp.exe` from
+3. **Optional, for the Sharp AI style**: copy `assets\onnx\realesrgan-x4plus.onnx` (34 MB)
+   into a `models` folder next to the app (or set `models` in `upscaler.toml`). Without it
+   the app works as before, with Sharp greyed out. The Natural style's model is built in.
+4. **Optional, for videos from web pages** (YouTube, Vimeo, …): put `yt-dlp.exe` from
    <https://github.com/yt-dlp/yt-dlp/releases/latest> next to the app. For YouTube, put
    `deno.exe` from <https://github.com/denoland/deno/releases/latest> there too. Direct links
    to video files and streams (`.mp4`, `.m3u8`, …) need neither.
-4. **Build** (Rust from <https://rustup.rs>; the toolchain is pinned in `rust-toolchain.toml`):
+5. **Build** (Rust from <https://rustup.rs>; the toolchain is pinned in `rust-toolchain.toml`):
    ```
    cargo build --release --locked
    ```
@@ -145,8 +152,8 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
 
 ## Using the app
 
-1. Open `upscaler-gui.exe`, then drop videos or folders on the window, or click
-   **Add videos**. You can also drop videos onto the `.exe`, or use "Open with".
+1. Open `upscaler-gui.exe`, then drop videos, pictures or folders on the window, or click
+   **Add**. You can also drop them onto the `.exe`, or use "Open with".
    For a video on the web, click **Link** and paste its address, or just press Ctrl+V with
    a link copied. It downloads to `Videos\Downloaded` in your user folder, then joins the
    queue like any other video. The app picks the best original copy: on YouTube, the
@@ -155,7 +162,9 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    Some videos are shown only to signed-in viewers (on X, posts marked sensitive). For
    those, pick your browser under **Use my sign-in from**: yt-dlp then uses your sign-in
    from that browser, sending it only to the site. Firefox works best; Edge and Chrome
-   must be closed completely, and newer versions may refuse.
+   must be closed completely, and newer versions may refuse. If yours refuses, export a
+   `cookies.txt` from it with a browser extension while signed in, and pick **Cookies file**
+   instead. Two downloads run at a time; more links wait their turn.
 2. Each video goes into the queue on the left, with a thumbnail. Click one to see what the
    app found and to choose:
    - **Upscale to**: the standard sizes above your video (1080p, 1440p, 4K), with the
@@ -182,7 +191,61 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    **Stop all** stops the queue. Finished videos show their size, time and speed, with
    **Play** and **Show in folder**.
 
-Your last choices and folder are saved in `%APPDATA%\Video Upscaler\settings.toml`.
+Your last choices and folder are saved in `%APPDATA%\Upscaler\settings.toml` (read from
+the old `%APPDATA%\Video Upscaler` folder until the first save).
+
+### Pictures
+
+PNG, JPEG, WebP, AVIF, BMP, TIFF and still GIF pictures go in the same queue. A picture's
+options are:
+
+- **Upscale to**: 2×, 3× or 4×, or 4K or 8K on the long side.
+- **Method**: **Fast** (Lanczos) or **AI detail**, with the same **Natural** and **Sharp**
+  styles as video. AI is offered up to 4096 pixels on the long side, for 8-bit pictures.
+- **Format**: the original's, PNG, JPEG, WebP or AVIF. Formats that would lose the picture's
+  transparency are greyed out.
+
+For a picture, the preview *is* the result: the app does the whole job and shows it in the
+before/after viewer, and **Start** saves that file without doing the work again. The picture
+is turned upright from its EXIF orientation, and transparency is kept exactly. PNG and JPEG
+keep the colour profile; WebP and AVIF are written as sRGB.
+
+| 4000 × 3000 photo to 8000 × 6000 | Time |
+|---|---|
+| Fast | 0.4 s |
+| AI, Natural (TensorRT-RTX) | 3.4 s |
+| AI, Sharp (TensorRT-RTX) | 13 s |
+
+How it works, and what was measured, is in [docs/image-upscaling.md](docs/image-upscaling.md).
+
+### Editing pictures with AI
+
+**Edit with AI**, under a picture's preview, changes it from a sentence: "make the sky
+stormy", "remove the tent", "make it a snowy winter day". It uses Qwen-Image-2.1 in your own
+ComfyUI ([Comfy Desktop](https://www.comfy.org/download)): the app finds it, starts it in the
+background on a free local port, and stops it when the app closes. Nothing leaves the PC.
+The model isn't part of the app (its licence is for research and personal use); download it
+in ComfyUI from the Qwen Image 2.1 edit template. `upscaler check` says whether it is ready.
+
+- **Fast** (8 steps) or **Best** (40 steps, the model's defaults: a little more contrast).
+- **Size**: the edit is made at about 1, 2.4 or 4.2 megapixels, keeping the picture's shape.
+- **LoRA**: any LoRA made for Qwen-Image-2.1 in ComfyUI's `loras` folder, at a strength from
+  0 to 2, to add a style, a subject or a kind of content the base model doesn't do well. The
+  app reads each file's header and greys out LoRAs made for other models; if ComfyUI still
+  can't use some of a LoRA's layers, the edit says so. The last LoRA used is remembered.
+- **Try another** gives another take on the same request. **Keep** saves it as
+  `name (edited).png` next to the original (which is never changed) and adds it to the queue,
+  ready to upscale. **Discard** throws it away.
+
+| 1600 × 900 photo, edited at about 1 MP | Time |
+|---|---|
+| First edit (starts ComfyUI, loads the model) | 21–24 s |
+| Next edits, Fast | 5–9 s |
+| Best | 39 s |
+
+The app adds no content filter: it works on your own pictures, locally. It has no features
+aimed at sexual edits of real, identifiable people, or anything involving minors. How it
+works is in [docs/ai-editing.md](docs/ai-editing.md).
 
 The output is written as `….partial.mkv` and renamed only when it is complete, so a file
 with the finished name is always a complete file.
@@ -192,16 +255,36 @@ with the finished name is always a complete file.
 ```
 upscaler check                      # card, driver and which encoders work
 upscaler info  movie.mkv            # what the app would show and recommend
+upscaler info  https://www.youtube.com/watch?v=...   # what a download would get, without downloading
 upscaler run   movie.mkv            # upscale with the recommended settings
 upscaler run   movie.mkv --resolution 2160 --codec hevc --quality maximum --container mp4
 upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
 upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft video (--natural for SPAN)
+upscaler run   movie.mkv --start 0:15 --end 1:30  # upscale only a trimmed clip
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
+upscaler run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
+upscaler run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale or --long, --format
+upscaler run   https://example.com/photo.png   # a direct link to a picture works too
+upscaler edit  photo.jpg "make the sky stormy"   # AI edit in your ComfyUI: "photo (edited).png"
+upscaler edit  photo.jpg "remove the tent" --quality best --size 1536 --seed 7 --mask mask.png
+upscaler edit  photo.jpg "..." --lora my-style --lora-strength 0.8   # a LoRA from ComfyUI's loras folder
+upscaler loras                      # the LoRAs there, and whether each fits Qwen-Image-2.1
 upscaler download <link>            # only download, into the download folder
 upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
-# sign_in_browser = "firefox" in upscaler.toml: download with your sign-in from that browser
-upscaler watch --input D:\in --output D:\out   # upscale whatever lands in a folder
+upscaler serve                      # run the Wi-Fi LAN companion server + print QR pairing code
+upscaler serve --install-startup    # start the windowless background daemon (upscaler-daemon.exe) on login
+# sign_in_browser = "firefox" (or a cookies.txt path) in upscaler.toml: download signed in
+upscaler watch --input D:\in --output D:\out   # upscale videos and pictures that land in a folder
 ```
+
+### Companion Android app (Wi-Fi LAN proxy)
+
+The `android/` folder contains a native Kotlin + Jetpack Compose companion app (**Upscaler Companion**) that pairs with your Windows PC over home Wi-Fi via QR code (`Phone` button in the top bar or `upscaler serve`):
+
+- **Share Sheet proxy:** Share links (YouTube, X, Vimeo, direct video/image URLs) or local phone photos/videos straight to **Send to Upscaler PC** in *Queue*, *Auto-upscale*, or *Download only* mode.
+- **Dual offline queue:** When you are away from home Wi-Fi or the PC is asleep, shared URLs and staged copies of local images/videos queue safely on-device in Room and flush automatically over Wi-Fi via `WorkManager` as soon as the PC (or its low-energy background `upscaler-daemon.exe`) is reachable.
+- **Live progress & Gallery round-trip:** Streams live progress over Server-Sent Events (SSE) and saves finished upscaled files straight into Android Gallery (`Pictures/Upscaler` or `Movies/Upscaler`).
+- **Build:** `cd android && .\gradlew.bat testDebugUnitTest lintDebug assembleDebug` (also built automatically by `.github/workflows/android.yml`).
 
 Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 `upscaler.toml` next to the app (see `upscaler.example.toml`). The window app works without one.
@@ -211,21 +294,30 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | File | Role |
 |---|---|
 | `src/bin/upscaler-gui/main.rs` | the window app (egui): the queue, background work, messages |
+| `src/bin/upscaler-gui/companion.rs` | Phone Companion bridge and QR pairing state for the window app |
+| `src/bin/upscaler-daemon.rs` | low-energy, windowless Windows background companion daemon |
 | `src/bin/upscaler-gui/views.rs` | the window's screens and panels |
 | `src/bin/upscaler-gui/compare.rs` | the before/after viewer (divider, zoom, pan) |
 | `src/bin/upscaler-gui/theme.rs` | colours, fonts and the shared widgets |
-| `src/bin/upscaler-gui/prefs.rs` | remembered choices |
-| `src/main.rs` | the command line |
+| `src/bin/upscaler-gui/prefs.rs` | remembered choices and unfinished queue persistence |
+| `src/main.rs` | the command line (`check`, `info`, `run`, `edit`, `serve`, `watch`, …) |
+| `src/queue.rs` | shared headless ingestion, download and upscaling queue |
+| `src/server.rs` | Wi-Fi LAN HTTP/1.1 + SSE + Range companion server, QR pairing, mDNS |
+| `src/vram.rs` | GPU/VRAM handoff coordinator between ONNX/NVENC and ComfyUI |
+| `android/` | native Kotlin + Jetpack Compose Android Companion proxy app |
 | `src/media.rs` | reading a file with ffprobe |
 | `src/gpu.rs` | naming the card (`nvidia-smi`) and testing each NVENC encoder |
-| `src/options.rs` | what to offer and recommend for a file, and the exact FFmpeg arguments |
-| `src/job.rs` | running a job: progress, cancel, partial-then-rename, the chunked AI pipeline |
+| `src/options.rs` | what to offer and recommend for a video, and the exact FFmpeg arguments |
+| `src/picture.rs` | the same for a picture: sizes, method, format, and the FFmpeg arguments |
+| `src/image.rs` | running an AI model on a picture in overlapping tiles |
+| `src/job.rs` | running a job: progress, cancel, partial-then-rename, the chunked AI pipeline, pictures |
 | `src/onnx.rs` | the AI model in ONNX Runtime (TensorRT-RTX or DirectML) |
 | `assets/onnx/` | the AI model, with its licence (`scripts/build_onnx_models.py` makes it) |
 | `src/preview.rs` | thumbnails and the before/after frames |
 | `src/estimate.rs` | output size and time, from the measurements above |
 | `src/tools.rs` | finding FFmpeg, yt-dlp, and what runs the AI method |
-| `src/fetch.rs` | downloading a video from a link (FFmpeg for direct links, yt-dlp for web pages) |
+| `src/edit.rs` | AI editing: finding ComfyUI, starting it, the Qwen-Image-2.1 workflow, its progress |
+| `src/fetch.rs` | downloading from a link (FFmpeg for direct links to videos and pictures, yt-dlp for web pages) |
 | `src/watch.rs` | detecting when a file in the watched folder has finished copying |
 
 `cargo test` runs without a GPU or FFmpeg. `cargo test -- --ignored` also runs the AI model
@@ -236,5 +328,5 @@ on DirectML.
 The plan is in [ROADMAP.md](ROADMAP.md), with a GitHub issue for each item. Done so far: the
 test run on the RTX 5070 Ti, the before/after preview, the AI method in chunks, estimates,
 remembered choices and the queue, the tuned quality presets, and SPAN on TensorRT-RTX in
-place of Real-ESRGAN. Still to come: downloadable releases, and HDR10 metadata. Upscaling images as well
-as videos is researched in [docs/image-upscaling.md](docs/image-upscaling.md).
+place of Real-ESRGAN, and pictures. Still to come: downloadable releases, HDR10 metadata, and
+AI editing of pictures by text prompt (researched first).

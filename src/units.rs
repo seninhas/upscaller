@@ -1,5 +1,59 @@
 //! Numbers as people read them: sizes, durations, frame rates, channel layouts.
 
+use anyhow::{Result, bail};
+
+/// Parses a human timestamp (`SS`, `MM:SS`, `HH:MM:SS`, with optional fractional seconds
+/// like `1:23.5`) into non-negative seconds.
+pub fn parse_timestamp(s: &str) -> Result<f64> {
+    let s = s.trim();
+    if s.is_empty() {
+        bail!("timestamp is empty");
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    let parse_secs = |raw: &str, max: Option<f64>| -> Result<f64> {
+        if raw.is_empty() || raw.trim() != raw || raw.starts_with('-') || raw.starts_with('+') {
+            bail!("invalid seconds \"{raw}\" in timestamp \"{s}\"");
+        }
+        let v: f64 = raw.parse().map_err(|_| anyhow::anyhow!("invalid seconds \"{raw}\" in timestamp \"{s}\""))?;
+        if !v.is_finite() || v < 0.0 {
+            bail!("invalid seconds \"{raw}\" in timestamp \"{s}\"");
+        }
+        if let Some(limit) = max
+            && v >= limit
+        {
+            bail!("seconds must be under {limit} in timestamp \"{s}\"");
+        }
+        Ok(v)
+    };
+    let parse_int = |raw: &str, label: &str, max: Option<u64>| -> Result<u64> {
+        if raw.is_empty() || raw.trim() != raw || !raw.chars().all(|c| c.is_ascii_digit()) {
+            bail!("invalid {label} \"{raw}\" in timestamp \"{s}\"");
+        }
+        let v: u64 = raw.parse().map_err(|_| anyhow::anyhow!("invalid {label} \"{raw}\" in timestamp \"{s}\""))?;
+        if let Some(limit) = max
+            && v >= limit
+        {
+            bail!("{label} must be under {limit} in timestamp \"{s}\"");
+        }
+        Ok(v)
+    };
+    match parts.as_slice() {
+        [sec] => parse_secs(sec, None),
+        [min, sec] => {
+            let m = parse_int(min, "minutes", None)?;
+            let sec = parse_secs(sec, Some(60.0))?;
+            Ok(m as f64 * 60.0 + sec)
+        }
+        [hour, min, sec] => {
+            let h = parse_int(hour, "hours", None)?;
+            let m = parse_int(min, "minutes", Some(60))?;
+            let sec = parse_secs(sec, Some(60.0))?;
+            Ok(h as f64 * 3600.0 + m as f64 * 60.0 + sec)
+        }
+        _ => bail!("invalid timestamp \"{s}\" (use SS, MM:SS, or HH:MM:SS)"),
+    }
+}
+
 pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
@@ -66,5 +120,19 @@ mod tests {
         assert_eq!(rate("0/0"), 0.0);
         assert_eq!(channels(6), "5.1");
         assert_eq!(bitrate(12_345_678), "12.3 Mb/s");
+    }
+
+    #[test]
+    fn timestamps_are_parsed() {
+        assert_eq!(parse_timestamp("0").unwrap(), 0.0);
+        assert_eq!(parse_timestamp("45").unwrap(), 45.0);
+        assert_eq!(parse_timestamp("45.25").unwrap(), 45.25);
+        assert_eq!(parse_timestamp("1:23").unwrap(), 83.0);
+        assert_eq!(parse_timestamp(" 1:23.5 ").unwrap(), 83.5);
+        assert_eq!(parse_timestamp("01:02:03.25").unwrap(), 3723.25);
+        assert_eq!(parse_timestamp("2:00:00").unwrap(), 7200.0);
+        for bad in ["", "   ", "-5", "1:-2", "1:60", "1:60:00", "1:2:3:4", "abc", "NaN", "inf", "+5", "1: 23"] {
+            assert!(parse_timestamp(bad).is_err(), "should reject {bad:?}");
+        }
     }
 }

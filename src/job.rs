@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::estimate;
-use crate::onnx::Upscaler;
+use crate::image;
+use crate::onnx::{self, Upscaler};
 use crate::options::{AiEngine, Method, Plan, Provider};
+use crate::picture::{self, AiPicture};
 use crate::tools::{self, Tools};
 use crate::units;
 
@@ -73,9 +75,12 @@ pub struct Settings<'a> {
 }
 
 pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    // Free cached picture/preview models and ask ComfyUI to unload VRAM so the video job gets
+    // the full card.
+    let _gpu = crate::vram::claim_video_upscale();
     // Windows would otherwise sleep after its idle timeout and kill a long job. The request
     // belongs to this thread and ends when `_awake` is dropped, i.e. when the job does.
-    let _awake = keepawake::Builder::default().idle(true).reason("Upscaling a video").app_name("Video Upscaler").create();
+    let _awake = keepawake::Builder::default().idle(true).reason("Upscaling").app_name(crate::APP_NAME).create();
     if let Err(e) = &_awake {
         tracing::warn!("could not keep the PC awake during the job: {e}");
     }
@@ -103,6 +108,118 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
     std::fs::rename(&partial, &plan.output).with_context(|| format!("renaming {} into place", partial.display()))?;
     tracing::info!(output = %plan.output.display(), seconds = started.elapsed().as_secs(), "done");
     Ok(plan.output.clone())
+}
+
+/// Upscales one picture: FFmpeg alone for Fast; for AI, FFmpeg decodes it, the model upscales
+/// it in tiles (or Real-ESRGAN does, from a PNG), and FFmpeg writes the result. Written to
+/// `<name>.partial.<ext>` and renamed, like videos.
+pub fn run_picture(settings: &Settings, plan: &picture::Plan, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    if let Some(dir) = plan.output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let partial = partial_path(&plan.output);
+    let started = Instant::now();
+    tracing::info!(input = %plan.input.display(), output = %plan.output.display(), ai = plan.ai(), sharp = plan.sharp(), "starting a picture");
+    let stage = |s: &str, fraction: Option<f32>| Progress { stage: s.into(), fraction, ..Progress::default() };
+    let result = (|| -> Result<()> {
+        if cancel.is_cancelled() {
+            bail!(Cancelled);
+        }
+        match (plan.ai(), plan.ai_engine) {
+            (false, _) => {
+                report(stage("Upscaling", None));
+                run_capture(settings.tools.ffmpeg().args(plan.encode_args(None, &partial)), None, cancel, "write the picture")?;
+            }
+            (true, Some(AiEngine::Span(provider))) => {
+                crate::vram::claim_picture_ai();
+                report(stage("Reading the picture", None));
+                let (w, h) = (plan.media.video.width, plan.media.video.height);
+                let rgb = run_capture(settings.tools.ffmpeg().args(plan.decode_args()), None, cancel, "read the picture")?;
+                let rgb = image::Rgb::new(w, h, rgb).context("FFmpeg read the picture at an unexpected size")?;
+                report(stage("Loading the AI model", None));
+                let up = onnx::with_tiles(provider, plan.sharp(), onnx::Files::of(settings.tools), |model| {
+                    image::upscale(model, &rgb, cancel, &mut |f| report(stage("AI upscaling", Some(f as f32))))
+                })?;
+                drop(rgb);
+                if cancel.is_cancelled() {
+                    bail!(Cancelled);
+                }
+                report(stage("Saving", Some(1.0)));
+                let ai = AiPicture::Pipe(up.width, up.height);
+                run_capture(settings.tools.ffmpeg().args(plan.encode_args(Some(&ai), &partial)), Some(up.data), cancel, "write the picture")?;
+            }
+            (true, Some(AiEngine::RealEsrgan)) => {
+                crate::vram::claim_picture_ai();
+                let esrgan = settings.tools.realesrgan.as_ref().context("Real-ESRGAN is not installed")?;
+                let work = scratch_dir(settings.work_dir).join(format!("upscaler-picture-{}-{}", std::process::id(), started.elapsed().as_nanos()));
+                std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
+                let _cleanup = RemoveOnDrop::always(work.clone());
+                let (src, up) = (work.join("in.png"), work.join("out.png"));
+                report(stage("Reading the picture", None));
+                run_capture(settings.tools.ffmpeg().args(plan.esrgan_input_args(&src)), None, cancel, "read the picture")?;
+                report(stage("AI upscaling", None));
+                let mut cmd = tools::command(esrgan);
+                run_capture(cmd.args(plan.esrgan_args(&src, &up)), None, cancel, "upscale the picture with Real-ESRGAN")?;
+                if cancel.is_cancelled() {
+                    bail!(Cancelled);
+                }
+                report(stage("Saving", Some(1.0)));
+                run_capture(settings.tools.ffmpeg().args(plan.encode_args(Some(&AiPicture::File(up)), &partial)), None, cancel, "write the picture")?;
+            }
+            (true, None) => bail!("no AI runtime was found on this PC"),
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
+    std::fs::rename(&partial, &plan.output).with_context(|| format!("renaming {} into place", partial.display()))?;
+    tracing::info!(output = %plan.output.display(), seconds = started.elapsed().as_secs_f32(), "picture done");
+    Ok(plan.output.clone())
+}
+
+/// Runs a program to the end, feeding it `stdin` if given, stopping promptly on `cancel`,
+/// and returns what it wrote to stdout. `what` finishes "could not …" in the error.
+fn run_capture(cmd: &mut Command, stdin: Option<Vec<u8>>, cancel: &Cancel, what: &str) -> Result<Vec<u8>> {
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+    let mut child = cmd
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("could not start the program to {what}"))?;
+    let writer = child.stdin.take().zip(stdin).map(|(mut w, data)| std::thread::spawn(move || w.write_all(&data)));
+    let stdout = child.stdout.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr = child.stderr.take().map(|e| std::thread::spawn(move || std::io::read_to_string(e).unwrap_or_default()));
+    let status = loop {
+        if cancel.is_cancelled() {
+            kill(&mut child);
+            let _ = writer.map(|t| t.join());
+            let _ = stdout.map(|t| t.join());
+            let _ = stderr.map(|t| t.join());
+            return Err(Cancelled.into());
+        }
+        match child.try_wait().with_context(|| format!("could not {what}"))? {
+            Some(s) => break s,
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let wrote = writer.map(|t| t.join().unwrap_or(Ok(()))).unwrap_or(Ok(()));
+    let out = stdout.and_then(|t| t.join().ok()).unwrap_or_default();
+    let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+    if !status.success() || wrote.is_err() {
+        bail!("could not {what}: {}", err.trim());
+    }
+    Ok(out)
 }
 
 /// One `-progress` block's worth of state.
@@ -144,6 +261,7 @@ fn kill(child: &mut Child) {
 /// Runs FFmpeg started with `-progress pipe:1`, reporting after each progress block
 /// (FFmpeg writes one every half second).
 fn ffmpeg(cmd: &mut Command, stage: &str, total: Option<u64>, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
+    tracing::debug!("ffmpeg {}", cmd.get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
     // stderr on its own thread so a chatty FFmpeg cannot fill the pipe and stall.
     let stderr = child.stderr.take().and_then(|e| {
@@ -199,7 +317,10 @@ fn ai(settings: &Settings, plan: &Plan, output: &Path, cancel: &Cancel, report: 
     remove_stale_work_dirs(&base, &name);
     let work = base.join(name);
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
-    let _cleanup = RemoveOnDrop(work.clone());
+    // Keep completed segments on cancel/error so restarting the job carries on where it left
+    // off; temporary PNG/partial files are swept on drop, and the whole folder is removed once
+    // `join_segments` succeeds.
+    let mut cleanup = RemoveOnDrop::resumable(work.clone());
 
     let chunk = plan.ai_chunk();
     let total = plan.ai_frame_slots();
@@ -314,7 +435,9 @@ fn ai(settings: &Settings, plan: &Plan, output: &Path, cancel: &Cancel, report: 
         encode(k)?;
     }
 
-    join_segments(settings, plan, &work, chunks, output, cancel, report)
+    join_segments(settings, plan, &work, chunks, output, cancel, report)?;
+    cleanup.finish();
+    Ok(())
 }
 
 /// The last AI step: the finished segments joined, with the source's audio and subtitles.
@@ -335,14 +458,23 @@ fn join_segments(settings: &Settings, plan: &Plan, work: &Path, chunks: u64, out
 /// FFmpeg encodes them from a pipe to a segment. No frames touch the disk, so the scratch
 /// space is only the finished segments. Segments are kept and resumed exactly as in [`ai`].
 fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
-    let base = scratch_dir(settings.work_dir);
-    check_scratch_space(&base, estimate::ai_scratch_bytes(plan))?;
-    let model = if plan.sharp() { "realesrgan-x4plus" } else { "span4x-nomos" };
-    let name = format!("video-upscaler-{:016x}", job_key(plan, &format!("{model}/{}", provider.label())));
+    let base = ai_work_base(settings.work_dir, plan);
+    check_scratch_space(&base, ai_space_needed(&base, plan))?;
+    let model = if plan.sharp() {
+        "realesrgan-x4plus"
+    } else if plan.use_span2x() {
+        "span2x-nomos"
+    } else {
+        "span4x-nomos"
+    };
+    let name = format!("{SEGMENTS_PREFIX}{:016x}", job_key(plan, &format!("{model}/{}", provider.label())));
     remove_stale_work_dirs(&base, &name);
     let work = base.join(name);
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
-    let _cleanup = RemoveOnDrop(work.clone());
+    // Keep completed segments on cancel/error so restarting the job carries on where it left
+    // off; temporary PNG/partial files are swept on drop, and the whole folder is removed once
+    // `join_segments` succeeds.
+    let mut cleanup = RemoveOnDrop::resumable(work.clone());
 
     let chunk = plan.ai_chunk();
     let total = plan.ai_frame_slots();
@@ -357,8 +489,9 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
 
     report(estimate("Loading the AI model", 0, None, None, None));
     let size = (plan.media.video.width, plan.media.video.height);
-    let mut model = Upscaler::open(provider, plan.sharp(), settings.tools.tensorrt_rtx.as_deref(), size, plan.ai_out_size())?;
-    tracing::info!(provider = provider.label(), "AI model loaded");
+    let scale = if plan.use_span2x() { onnx::SpanScale::X2 } else { onnx::SpanScale::X4 };
+    let mut model = Upscaler::open(provider, plan.sharp(), scale, onnx::Output::Yuv, onnx::Files::of(settings.tools), size, plan.ai_out_size())?;
+    tracing::info!(provider = provider.label(), scale = ?scale, "AI model loaded");
 
     let started = Instant::now();
     let mut upscaled = 0u64; // in this run
@@ -381,7 +514,9 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
         }
         upscaled += made;
     }
-    join_segments(settings, plan, &work, chunks, output, cancel, report)
+    join_segments(settings, plan, &work, chunks, output, cancel, report)?;
+    cleanup.finish();
+    Ok(())
 }
 
 /// One chunk through the pipes: frames `first..first + count` decoded, upscaled and encoded to
@@ -401,13 +536,18 @@ fn span_chunk(tools: &Tools, plan: &Plan, model: &mut Upscaler, first: u64, coun
     let result = std::thread::scope(|scope| -> Result<u64> {
         let dec_err = scope.spawn(move || dec_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
         let enc_err = scope.spawn(move || enc_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
-        // A few frames buffered each way, so decoding and encoding run alongside the model.
-        let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+        // Preallocate a small pool of frame buffers and recycle them back to the decoder thread
+        // once inference finishes, avoiding ~1 GB/s of repeated heap allocation and zeroing.
+        const FRAME_POOL: usize = 4;
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_POOL);
+        for _ in 0..FRAME_POOL {
+            let _ = free_tx.send(vec![0u8; frame_len]);
+        }
+        let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_POOL);
         let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
         scope.spawn(move || {
             let Some(mut r) = dec_out else { return };
-            loop {
-                let mut buf = vec![0u8; frame_len];
+            while let Ok(mut buf) = free_rx.recv() {
                 if r.read_exact(&mut buf).is_err() || in_tx.send(buf).is_err() {
                     return;
                 }
@@ -427,22 +567,25 @@ fn span_chunk(tools: &Tools, plan: &Plan, model: &mut Upscaler, first: u64, coun
                 failed = Some(Cancelled.into());
                 break;
             }
-            match model.run(frame) {
+            let out = match model.run_ref(&frame) {
                 Ok(out) => {
-                    if out_tx.send(out).is_err() {
-                        break; // the encoder stopped; its error is reported below
-                    }
+                    let _ = free_tx.send(frame);
+                    out
                 }
                 Err(e) => {
                     failed = Some(e);
                     break;
                 }
+            };
+            if out_tx.send(out).is_err() {
+                break; // the encoder stopped; its error is reported below
             }
             n += 1;
             if n.is_multiple_of(15) {
                 tick(n);
             }
         }
+        drop(free_tx);
         drop(out_tx);
         if failed.is_some() {
             kill(&mut dec);
@@ -492,11 +635,45 @@ fn remove_stale_work_dirs(base: &Path, keep: &str) {
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(3 * 24 * 3600));
-        if name.starts_with("video-upscaler-") && name != keep && old {
+        if (name.starts_with("video-upscaler-") || name.starts_with(SEGMENTS_PREFIX)) && name != keep && old {
             tracing::info!("removing an old scratch folder: {name}");
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+}
+
+/// The folder SPAN's segments for one job go in, named for the job so a restarted job finds
+/// them.
+pub const SEGMENTS_PREFIX: &str = "upscaler-work-";
+
+/// Where the AI method keeps its work for `plan`: `work_dir` when set. Otherwise SPAN, whose
+/// work is only the finished segments (about the size of the output), keeps them in a folder
+/// beside the output: they're on the drive the video goes to, and joining them into it at the
+/// end doesn't copy the whole video from another drive. Real-ESRGAN's PNG frames go in the
+/// temp folder.
+pub fn ai_work_base(work_dir: &Path, plan: &Plan) -> PathBuf {
+    if !work_dir.as_os_str().is_empty() {
+        return work_dir.to_path_buf();
+    }
+    match plan.ai_engine {
+        Some(AiEngine::Span(_)) => plan.output.parent().filter(|d| !d.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+        _ => std::env::temp_dir(),
+    }
+}
+
+/// The space the AI method needs on the drive of `base`: its work, plus the finished video
+/// when that goes to the same drive (the segments are joined into it before they're removed).
+pub fn ai_space_needed(base: &Path, plan: &Plan) -> u64 {
+    let work = estimate::ai_scratch_bytes(plan);
+    let output = if same_drive(base, &plan.output) { estimate::estimate(plan).map_or(0, |e| e.bytes) } else { 0 };
+    work + output
+}
+
+/// Whether two paths are on the same drive (by drive letter or share; relative paths are on
+/// the current one).
+pub fn same_drive(a: &Path, b: &Path) -> bool {
+    let root = |p: &Path| std::path::absolute(p).ok().and_then(|p| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase()));
+    root(a) == root(b)
 }
 
 /// Where the AI method keeps its frames: `work_dir`, or the system temp folder when unset.
@@ -531,12 +708,53 @@ pub fn scratch_fits(need: u64, free: u64) -> bool {
     need.saturating_add(need / 10).saturating_add(2 << 30) <= free
 }
 
-struct RemoveOnDrop(PathBuf);
+/// Cleans temporary files inside a resumable AI work folder: removes PNG frame folders
+/// (`in-*`, `out-*`) and `.partial.mkv` files, while preserving finished `seg-*.mkv` and
+/// `seg-*.empty` markers so a later run resumes from the last completed chunk.
+pub fn clean_incomplete_work(work: &Path) {
+    let Ok(entries) = std::fs::read_dir(work) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() && (name.starts_with("in-") || name.starts_with("out-")) {
+            let _ = std::fs::remove_dir_all(&path);
+        } else if path.is_file() && (name.contains(".partial.") || name == "segments.txt") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+struct RemoveOnDrop {
+    path: PathBuf,
+    remove_all: bool,
+}
+
+impl RemoveOnDrop {
+    fn always(path: PathBuf) -> Self {
+        Self { path, remove_all: true }
+    }
+
+    fn resumable(path: PathBuf) -> Self {
+        Self { path, remove_all: false }
+    }
+
+    fn finish(&mut self) {
+        self.remove_all = true;
+    }
+}
 
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.0) {
-            tracing::warn!(dir = %self.0.display(), error = %e, "could not remove the scratch folder");
+        if self.remove_all {
+            if let Err(e) = std::fs::remove_dir_all(&self.path) {
+                tracing::warn!(dir = %self.path.display(), error = %e, "could not remove the scratch folder");
+            }
+        } else {
+            clean_incomplete_work(&self.path);
+            let has_segments = std::fs::read_dir(&self.path).into_iter().flatten().flatten().next().is_some();
+            if !has_segments {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
         }
     }
 }
@@ -548,6 +766,33 @@ mod tests {
     #[test]
     fn partial_files_keep_their_container() {
         assert_eq!(partial_path(Path::new("out/a (upscaled 3840x2160).mkv")), Path::new("out/a (upscaled 3840x2160).partial.mkv"));
+    }
+
+    #[test]
+    fn span_keeps_its_segments_beside_the_output_unless_work_dir_is_set() {
+        use crate::options::tests::{media, rtx};
+        use crate::options::{Offer, Provider};
+        let plan_for = |engine| {
+            let o = Offer::new(&media(1280, 720), &rtx(), Some(engine)).unwrap();
+            let c = crate::options::Choices { method: Method::Ai, ..o.recommended };
+            o.plan(&c, PathBuf::from("D:/Videos/out.mkv"), "realesr-animevideov3").unwrap()
+        };
+        let span = plan_for(AiEngine::Span(Provider::TensorRtRtx));
+        assert_eq!(ai_work_base(Path::new(""), &span), Path::new("D:/Videos"));
+        assert_eq!(ai_work_base(Path::new("E:/scratch"), &span), Path::new("E:/scratch"));
+        // Real-ESRGAN's PNG frames stay in the temp folder.
+        assert_eq!(ai_work_base(Path::new(""), &plan_for(AiEngine::RealEsrgan)), std::env::temp_dir());
+        // Beside the output, the space counts the segments and the joined video; elsewhere only the segments.
+        let work = estimate::ai_scratch_bytes(&span);
+        let video = estimate::estimate(&span).unwrap().bytes;
+        assert_eq!(ai_space_needed(Path::new("D:/Videos"), &span), work + video);
+        assert_eq!(ai_space_needed(Path::new("E:/scratch"), &span), work);
+    }
+
+    #[test]
+    fn drives_are_compared_by_letter() {
+        assert!(same_drive(Path::new("D:/a/b"), Path::new("d:/c")));
+        assert!(!same_drive(Path::new("C:/a"), Path::new("D:/a")));
     }
 
     #[test]
@@ -575,5 +820,30 @@ mod tests {
         assert_eq!(p.fraction, Some(0.1));
         assert_eq!(p.speed, Some(10.0));
         assert_eq!(p.eta.map(|d| d.as_secs()), Some(4));
+    }
+
+    #[test]
+    fn resumable_work_keeps_finished_segments_on_cancel_and_removes_all_on_finish() {
+        let dir = std::env::temp_dir().join(format!("upscaler-resume-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("in-00001")).unwrap();
+        std::fs::create_dir_all(dir.join("out-00001")).unwrap();
+        std::fs::write(dir.join("seg-00000.mkv"), b"done").unwrap();
+        std::fs::write(dir.join("seg-00001.partial.mkv"), b"half").unwrap();
+        std::fs::write(dir.join("in-00001/00000001.png"), b"png").unwrap();
+
+        {
+            let _guard = RemoveOnDrop::resumable(dir.clone());
+        }
+        assert!(dir.join("seg-00000.mkv").is_file(), "finished segments survive cancel/error");
+        assert!(!dir.join("seg-00001.partial.mkv").exists(), "partial segment removed");
+        assert!(!dir.join("in-00001").exists(), "temp PNG dir removed");
+        assert!(!dir.join("out-00001").exists(), "temp PNG dir removed");
+
+        {
+            let mut guard = RemoveOnDrop::resumable(dir.clone());
+            guard.finish();
+        }
+        assert!(!dir.exists(), "finished job cleans the entire work folder");
     }
 }

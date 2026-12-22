@@ -10,8 +10,9 @@ network (Wan et al., 2024) trained for 4x upscaling of photos with JPEG damage.
 
 Changes: the fp16 ONNX release is wrapped in steps before and after it (rgb24 in; resize to
 the output size and BT.709 YUV out), so a whole frame is processed on the graphics card. The
-two files differ only in the resize filter. `scripts/build_onnx_models.py` makes them from
-the original file.
+two files differ only in the resize filter. `span4x-rgb.onnx`, for pictures, has no resize
+and gives RGB (rounded and clipped to 0–255) instead of YUV, which would lose levels.
+`scripts/build_onnx_models.py` makes all three from the original file.
 
 ## Sharp style: Real-ESRGAN x4plus
 
@@ -42,5 +43,6 @@ Copyright (c) 2021, Xintao Wang. All rights reserved. Used under the BSD 3-Claus
 
 Changes: the weights were converted to fp16 ONNX (with no PyTorch involved) and wrapped like
 SPAN's, except that there is no resize inside: the output is 4x the input, and FFmpeg resizes
-it, so one file serves TensorRT-RTX and DirectML.
+it, so one file serves TensorRT-RTX and DirectML. It has two outputs, YUV for video and RGB
+for pictures; the app asks for the one it needs.
 `scripts/build_onnx_models.py x4plus RealESRGAN_x4plus.pth realesrgan-x4plus.onnx` makes it.

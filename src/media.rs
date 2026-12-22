@@ -5,6 +5,9 @@
 //! whether the RTX card's decoder (NVDEC) can read it, HDR rules out the AI path (which works
 //! on 8-bit pictures), and the audio and subtitle formats decide what an MP4 can carry.
 //!
+//! The same reading tells a picture from a video ([`Kind`]): FFmpeg reads PNG, JPEG, WebP,
+//! AVIF, BMP, TIFF and one-frame GIFs as one-frame videos.
+//!
 //! The JSON parse is separate from running `ffprobe` so it is tested on literal output.
 
 use std::path::{Path, PathBuf};
@@ -15,9 +18,31 @@ use serde::Deserialize;
 use crate::tools::Tools;
 use crate::units;
 
+/// Extensions the window app accepts as videos.
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "mts", "wmv", "flv", "mpg", "mpeg", "vob", "3gp"];
+/// Extensions accepted as pictures. GIFs that move are treated as videos once read.
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "jfif", "webp", "avif", "bmp", "tif", "tiff", "gif"];
+
+fn has_extension(p: &Path, list: &[&str]) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| list.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// A file the app takes, by its extension: a video or a picture.
+pub fn is_media_file(p: &Path) -> bool {
+    has_extension(p, VIDEO_EXTENSIONS) || has_extension(p, IMAGE_EXTENSIONS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Video,
+    Image,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Media {
     pub path: PathBuf,
+    pub kind: Kind,
     pub file_size: u64,
     /// ffprobe's long container name, e.g. "Matroska / WebM".
     pub container: String,
@@ -46,6 +71,8 @@ pub struct Video {
     pub frames: Option<u64>,
     pub interlaced: bool,
     pub color: Color,
+    /// The picture has a transparency channel (or a palette, which may have one).
+    pub alpha: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -67,6 +94,8 @@ pub enum Dynamic {
 pub struct Audio {
     pub codec: String,
     pub channels: u32,
+    /// Bits per second, from the stream or (in Matroska) its `BPS` tag, when known.
+    pub bit_rate: Option<u64>,
     pub language: Option<String>,
     pub title: Option<String>,
 }
@@ -107,6 +136,7 @@ struct Stream {
     color_space: Option<String>,
     color_range: Option<String>,
     channels: Option<u32>,
+    bit_rate: Option<String>,
     tags: Tags,
     disposition: Disposition,
 }
@@ -116,6 +146,9 @@ struct Stream {
 struct Tags {
     language: Option<String>,
     title: Option<String>,
+    /// Matroska's statistics tag: the stream's average bitrate, where the stream has none.
+    #[serde(rename = "BPS", alias = "BPS-eng")]
+    bps: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -127,11 +160,43 @@ struct Disposition {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Format {
+    format_name: Option<String>,
     format_long_name: Option<String>,
     duration: Option<String>,
     start_time: Option<String>,
     bit_rate: Option<String>,
     size: Option<String>,
+}
+
+/// Pixel formats with a transparency channel. `pal8` (GIF, PNG) can have one too.
+fn has_alpha(pix_fmt: &str) -> bool {
+    pix_fmt.starts_with("yuva") || pix_fmt.starts_with("ya") || pix_fmt.starts_with("gbrap") || pix_fmt.contains("rgba") || pix_fmt.contains("bgra") || pix_fmt.contains("argb") || pix_fmt.contains("abgr") || pix_fmt == "pal8"
+}
+
+#[derive(Deserialize)]
+struct FrameProbe {
+    #[serde(default)]
+    frames: Vec<FrameInfo>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FrameInfo {
+    side_data_list: Vec<SideData>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SideData {
+    rotation: Option<f64>,
+}
+
+/// The rotation FFmpeg applies when it reads a picture's first frame (from the EXIF
+/// orientation), from `ffprobe -show_frames`. FFmpeg turns pictures upright by itself, so the
+/// app only needs this to know the upright size.
+pub fn parse_rotation(json: &[u8]) -> i32 {
+    let Ok(probe) = serde_json::from_slice::<FrameProbe>(json) else { return 0 };
+    probe.frames.first().and_then(|f| f.side_data_list.iter().find_map(|s| s.rotation)).map_or(0, |r| r.round() as i32)
 }
 
 const BITMAP_SUBTITLES: &[&str] = &["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"];
@@ -153,6 +218,12 @@ impl Media {
         }
         let mut media = Self::parse(&out.stdout).context("reading ffprobe's answer")?;
         media.path = path.to_path_buf();
+        if media.kind == Kind::Image {
+            let frame = tools.ffprobe().args(["-v", "error", "-print_format", "json", "-read_intervals", "%+#1", "-show_frames", "-show_entries", "frame=side_data_list"]).arg(path).output();
+            if let Ok(frame) = frame {
+                media.turn(parse_rotation(&frame.stdout));
+            }
+        }
         if media.file_size == 0 {
             media.file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         }
@@ -173,7 +244,9 @@ impl Media {
         let fps = units::rate(&frame_rate);
         let duration = v.duration.as_deref().or(format.duration.as_deref()).and_then(|d| d.parse::<f64>().ok());
         let pix_fmt = v.pix_fmt.clone().unwrap_or_default();
-        let bit_depth = if pix_fmt.contains("12") {
+        let bit_depth = if ["48", "64", "16"].iter().any(|b| pix_fmt.contains(b)) {
+            16
+        } else if pix_fmt.contains("12") {
             12
         } else if pix_fmt.contains("10") {
             10
@@ -187,8 +260,16 @@ impl Media {
             .filter(|&n: &u64| n > 0)
             .or_else(|| duration.map(|d| (d * fps).round() as u64));
 
+        // FFmpeg reads still pictures through its image formats ("png_pipe", "image2", …);
+        // AVIF and GIF come through containers, as one frame.
+        let format_name = format.format_name.clone().unwrap_or_default();
+        let one_frame = frames == Some(1) && probe.streams.iter().filter(|s| s.codec_type.as_deref() == Some("audio")).count() == 0;
+        let kind = if format_name.ends_with("_pipe") || format_name == "image2" || one_frame { Kind::Image } else { Kind::Video };
+        let alpha = has_alpha(&pix_fmt);
+
         Ok(Self {
             path: PathBuf::new(),
+            kind,
             file_size: format.size.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
             container: format.format_long_name.unwrap_or_default(),
             duration,
@@ -212,6 +293,7 @@ impl Media {
                     space: known(&v.color_space),
                     range: known(&v.color_range),
                 },
+                alpha,
             },
             audio: probe
                 .streams
@@ -220,6 +302,7 @@ impl Media {
                 .map(|s| Audio {
                     codec: s.codec_name.clone().unwrap_or_default(),
                     channels: s.channels.unwrap_or(0),
+                    bit_rate: s.bit_rate.as_deref().or(s.tags.bps.as_deref()).and_then(|b| b.parse().ok()).filter(|&b| b > 0),
                     language: known(&s.tags.language).filter(|l| l != "und"),
                     title: s.tags.title.clone(),
                 })
@@ -242,6 +325,18 @@ impl Media {
             Some("arib-std-b67") => Dynamic::Hlg,
             _ => Dynamic::Sdr,
         }
+    }
+
+    /// Applies a rotation of `degrees` (a multiple of 90) to the size: FFmpeg reads pictures
+    /// upright, so their size is the upright one.
+    pub fn turn(&mut self, degrees: i32) {
+        if degrees.rem_euclid(180) == 90 {
+            std::mem::swap(&mut self.video.width, &mut self.video.height);
+        }
+    }
+
+    pub fn is_image(&self) -> bool {
+        self.kind == Kind::Image
     }
 
     /// The side the "p" in 1080p counts: the height for landscape, the width for portrait.
@@ -305,6 +400,43 @@ mod tests {
         assert_eq!(m.video.frame_rate, "25/1");
         assert_eq!(m.video.frames, Some(250));
         assert!(m.video.interlaced);
+    }
+
+    #[test]
+    fn pictures_are_told_from_videos() {
+        let png = br#"{"streams":[{"codec_type":"video","codec_name":"png","width":720,"height":1280,"pix_fmt":"rgba","avg_frame_rate":"25/1"}],
+            "format":{"format_name":"png_pipe","format_long_name":"piped png sequence"}}"#;
+        let m = Media::parse(png).unwrap();
+        assert!(m.is_image() && m.video.alpha);
+        let jpeg = br#"{"streams":[{"codec_type":"video","codec_name":"mjpeg","width":640,"height":360,"pix_fmt":"yuvj444p","duration":"0.040000"}],
+            "format":{"format_name":"image2","duration":"0.040000"}}"#;
+        let m = Media::parse(jpeg).unwrap();
+        assert!(m.is_image() && !m.video.alpha);
+        let avif = br#"{"streams":[{"codec_type":"video","codec_name":"av1","width":640,"height":360,"pix_fmt":"gbrp","nb_frames":"1","avg_frame_rate":"1/1"}],
+            "format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2"}}"#;
+        assert!(Media::parse(avif).unwrap().is_image());
+        let webp = br#"{"streams":[{"codec_type":"video","codec_name":"webp","width":720,"height":1280,"pix_fmt":"yuva420p"}],"format":{"format_name":"webp_pipe"}}"#;
+        assert!(Media::parse(webp).unwrap().video.alpha);
+        let deep = br#"{"streams":[{"codec_type":"video","codec_name":"png","width":64,"height":64,"pix_fmt":"rgb48be"}],"format":{"format_name":"png_pipe"}}"#;
+        assert_eq!(Media::parse(deep).unwrap().video.bit_depth, 16);
+        let anim = br#"{"streams":[{"codec_type":"video","codec_name":"gif","width":160,"height":90,"pix_fmt":"bgra","nb_frames":"5","avg_frame_rate":"5/1","duration":"1.0"}],"format":{"format_name":"gif"}}"#;
+        assert_eq!(Media::parse(anim).unwrap().kind, Kind::Video);
+        let still = br#"{"streams":[{"codec_type":"video","codec_name":"gif","width":640,"height":360,"pix_fmt":"bgra","nb_frames":"1"}],"format":{"format_name":"gif"}}"#;
+        assert!(Media::parse(still).unwrap().is_image());
+        assert_eq!(Media::parse(FILM).unwrap().kind, Kind::Video);
+    }
+
+    #[test]
+    fn exif_rotation_gives_the_upright_size() {
+        let frames = br#"{"frames":[{"side_data_list":[{"side_data_type":"ICC profile"},{"side_data_type":"3x3 displaymatrix","rotation":-90},{"side_data_type":"EXIF metadata"}]}]}"#;
+        assert_eq!(parse_rotation(frames), -90);
+        assert_eq!(parse_rotation(br#"{"frames":[{}]}"#), 0);
+        assert_eq!(parse_rotation(b"not json"), 0);
+        let mut m = Media::parse(br#"{"streams":[{"codec_type":"video","codec_name":"mjpeg","width":640,"height":360}],"format":{"format_name":"image2"}}"#).unwrap();
+        m.turn(-90);
+        assert_eq!((m.video.width, m.video.height), (360, 640));
+        m.turn(180);
+        assert_eq!((m.video.width, m.video.height), (360, 640));
     }
 
     #[test]

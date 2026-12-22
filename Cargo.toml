@@ -1,10 +1,10 @@
 [package]
-name = "video-upscaler"
+name = "upscaler"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
-description = "GPU video upscaling for Windows 11, tuned for an RTX 5070 Ti: FFmpeg with NVDEC, CUDA and NVENC, optionally Real-ESRGAN"
+description = "GPU video and image upscaling for Windows 11, tuned for an RTX 5070 Ti: FFmpeg with NVDEC, CUDA and NVENC, and AI models in ONNX Runtime"
 default-run = "upscaler-gui"
 
 [lib]
@@ -14,28 +14,39 @@ name = "upscaler"
 name = "upscaler"
 path = "src/main.rs"
 
+[[bin]]
+name = "upscaler-daemon"
+path = "src/bin/upscaler-daemon.rs"
+
 [dependencies]
 anyhow = "1.0.104"
 clap = { version = "4.6.9", features = ["derive"] }
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow"] }
 fs4 = { version = "1.1.1", features = ["sync"] }
+getrandom = "0.3"
 keepawake = "0.6.1"
+mdns-sd = "0.13"
 # ONNX Runtime for the AI method (SPAN). A pre-release, so pinned exactly. Its prebuilt
 # binaries are downloaded at build time; on Windows, DirectML.dll is copied next to the app.
 ort = "=2.0.0-rc.15"
+qrcode = { version = "0.14", default-features = false }
 rfd = { version = "0.18.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
+tiny_http = "0.12"
 toml = "1.2.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 # Screen-reader support on the platform the app is for.
 [target.'cfg(windows)'.dependencies]
+arboard = "3"
 # Pasting and copying (clipboard) and opening web links in the browser (links) are default
 # features that `default-features = false` above turns off.
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "links"] }
 ort = { version = "=2.0.0-rc.15", features = ["directml"] }
+tray-icon = "0.21"
+winit = "0.30"
 
 # Only so the crate also builds (and its tests run) on Linux; the app is for Windows.
 [target.'cfg(not(windows))'.dependencies]

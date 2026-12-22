@@ -15,6 +15,9 @@ use crate::options::{AiEngine, Provider};
 pub const TENSORRT_RTX_FOLDER: &str = "tensorrt-rtx";
 /// The ONNX Runtime plugin in that folder; the DLLs it needs sit beside it.
 pub const TENSORRT_RTX_PLUGIN: &str = "onnxruntime_providers_nv_tensorrt_rtx.dll";
+/// Where AI model files go by default: this folder next to the app (Real-ESRGAN's ncnn
+/// models go there too).
+pub const MODELS_FOLDER: &str = "models";
 
 pub const FFMPEG_DOWNLOAD: &str = "https://www.gyan.dev/ffmpeg/builds/";
 pub const REALESRGAN_DOWNLOAD: &str = "https://github.com/xinntao/Real-ESRGAN/releases";
@@ -26,6 +29,10 @@ pub struct Tools {
     pub realesrgan: Option<PathBuf>,
     /// The folder holding TensorRT-RTX's ONNX Runtime plugin, when it is there.
     pub tensorrt_rtx: Option<PathBuf>,
+    /// The Sharp style's model, `realesrgan-x4plus.onnx`, when it is there.
+    pub x4plus: Option<PathBuf>,
+    /// Optional native 2× SPAN model (`span2x-tensorrt.onnx` or `span2x-directml.onnx`) for the active provider.
+    pub span2x: Option<PathBuf>,
     /// What runs the AI method on this PC, if anything.
     pub ai: Option<AiEngine>,
     /// yt-dlp, for videos from web pages, and Deno, which it needs for YouTube.
@@ -85,9 +92,14 @@ impl Tools {
         }
         .filter(|d| d.join(TENSORRT_RTX_PLUGIN).is_file());
         let ai = pick_ai(config.ai_engine, tensorrt_rtx.is_some(), realesrgan.is_some());
+        let x4plus = find_model(&config.models, crate::onnx::X4PLUS_FILE);
+        let span2x = match ai {
+            Some(AiEngine::Span(provider)) => find_model(&config.models, crate::onnx::span2x_file(provider)),
+            _ => None,
+        };
         let ytdlp = locate(&config.ytdlp, "yt-dlp", None);
         let deno = locate(&config.deno, "deno", ytdlp.as_deref());
-        Ok(Self { ffmpeg, ffprobe, realesrgan, tensorrt_rtx, ai, ytdlp, deno })
+        Ok(Self { ffmpeg, ffprobe, realesrgan, tensorrt_rtx, x4plus, span2x, ai, ytdlp, deno })
     }
 
     pub fn ffmpeg(&self) -> Command {
@@ -106,6 +118,24 @@ impl Tools {
             .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(str::to_string))
             .unwrap_or_else(|| "unknown version".into())
     }
+}
+
+/// Looks up an external ONNX model (`file`) in the configured models folder, else in `models`
+/// next to the app. Built for development (not a release), the copy in the source tree is used
+/// too, so `cargo run` and the tests work without copying it.
+fn find_model(configured: &Path, file: &str) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if configured.as_os_str().is_empty() {
+        if let Some(d) = std::env::current_exe().ok().and_then(|me| me.parent().map(|d| d.join(MODELS_FOLDER))) {
+            dirs.push(d);
+        }
+        if cfg!(debug_assertions) {
+            dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join("onnx"));
+        }
+    } else {
+        dirs.push(std::path::absolute(configured).unwrap_or_else(|_| configured.to_path_buf()));
+    }
+    dirs.into_iter().map(|d| d.join(file)).find(|p| p.is_file())
 }
 
 /// SPAN in ONNX Runtime unless Real-ESRGAN is asked for: on TensorRT-RTX when its files are

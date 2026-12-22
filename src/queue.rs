@@ -1,0 +1,916 @@
+//! Headless ingestion, download and upscaling queue shared by the companion server,
+//! `upscaler serve`, and `upscaler-daemon`.
+//!
+//! Keeps at most [`MAX_DOWNLOADS`] web downloads in flight concurrently and runs at most one
+//! GPU upscale job at a time (two concurrent NVENC/ONNX jobs contend on VRAM and finish slower
+//! than running sequentially). When idle, zero background polling threads or GPU sessions are
+//! held, so the daemon uses negligible CPU and zero VRAM.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::estimate::{self, Estimate};
+use crate::fetch::{self, SignIn};
+use crate::gpu::{self, Gpu};
+use crate::job::{self, Cancel, Cancelled, Progress, Settings};
+use crate::media::{Kind, Media};
+use crate::options::{self, Choices, Offer, Preferred};
+use crate::picture;
+use crate::preview;
+use crate::tools::Tools;
+
+/// Concurrent web downloads allowed at once (matches the window app).
+pub const MAX_DOWNLOADS: usize = 2;
+
+/// What to do with an ingested web link or uploaded photo/video once it lands on disk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestMode {
+    /// Save the downloaded/uploaded file into the download folder and stop (no upscaling).
+    DownloadOnly,
+    /// Download/save, probe and add to the queue as Ready (wait for Start).
+    #[default]
+    Queue,
+    /// Download/save, probe and immediately upscale with the recommended/preferred settings.
+    Upscale,
+}
+
+impl IngestMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IngestMode::DownloadOnly => "download_only",
+            IngestMode::Queue => "queue",
+            IngestMode::Upscale => "upscale",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "download_only" | "download-only" | "download" => Some(IngestMode::DownloadOnly),
+            "queue" => Some(IngestMode::Queue),
+            "upscale" | "auto_upscale" | "auto-upscale" => Some(IngestMode::Upscale),
+            _ => None,
+        }
+    }
+}
+
+/// Wire-friendly status name for REST and SSE clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemState {
+    DownloadWaiting,
+    Downloading,
+    DownloadFailed,
+    Analysing,
+    Unusable,
+    Ready,
+    Queued,
+    Working,
+    Done,
+    Failed,
+}
+
+/// Read-only snapshot of one queue item, serialized over HTTP/SSE.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemSnapshot {
+    pub id: u64,
+    pub name: String,
+    pub kind: Option<Kind>,
+    pub link: Option<String>,
+    pub mode: IngestMode,
+    pub state: ItemState,
+    pub stage: String,
+    pub fraction: Option<f32>,
+    pub fps: Option<f32>,
+    pub speed: Option<f32>,
+    pub eta_secs: Option<u64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub out_width: Option<u32>,
+    pub out_height: Option<u32>,
+    pub file_bytes: Option<u64>,
+    pub out_bytes: Option<u64>,
+    pub est_bytes: Option<u64>,
+    pub est_secs: Option<u64>,
+    pub summary: String,
+    pub error: Option<String>,
+    pub has_thumbnail: bool,
+    pub has_output: bool,
+    pub output_name: Option<String>,
+    pub created_unix_ms: u64,
+}
+
+/// Events broadcast to SSE subscribers and UI listeners.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum QueueEvent {
+    Snapshot { items: Vec<ItemSnapshot> },
+    Updated { item: Box<ItemSnapshot> },
+    Removed { id: u64 },
+}
+
+/// Shared interface between the HTTP companion server and either the headless [`Queue`] or
+/// the live `upscaler-gui` window.
+pub trait CompanionBackend: Send + Sync {
+    fn health(&self) -> HealthSnapshot;
+    fn link_info(&self, url: &str) -> Result<fetch::LinkInfo>;
+    fn items(&self) -> Vec<ItemSnapshot>;
+    fn ingest_link(&self, url: String, mode: IngestMode) -> Result<ItemSnapshot>;
+    fn ingest_file(&self, path: PathBuf, mode: IngestMode) -> Result<ItemSnapshot>;
+    fn start_item(&self, id: u64) -> Result<ItemSnapshot>;
+    fn start_all(&self) -> usize;
+    fn cancel_item(&self, id: u64) -> Result<()>;
+    fn retry_item(&self, id: u64) -> Result<()>;
+    fn remove_item(&self, id: u64) -> Result<()>;
+    fn thumbnail_png(&self, id: u64) -> Option<Vec<u8>>;
+    fn output_file(&self, id: u64) -> Option<PathBuf>;
+    fn update_ytdlp(&self) -> Result<String>;
+    fn subscribe(&self) -> Receiver<QueueEvent>;
+    fn download_dir(&self) -> PathBuf;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthSnapshot {
+    pub app: String,
+    pub host_name: String,
+    pub gpu: String,
+    pub has_nvenc: bool,
+    pub ai_engine: Option<String>,
+    pub ytdlp_ready: bool,
+    pub deno_ready: bool,
+    pub comfy_ready: bool,
+    pub free_download_bytes: Option<u64>,
+    pub active_downloads: usize,
+    pub active_upscale: bool,
+    pub queued_count: usize,
+    pub default_mode: IngestMode,
+}
+
+struct Entry {
+    id: u64,
+    path: PathBuf,
+    link: Option<String>,
+    mode: IngestMode,
+    state: ItemState,
+    progress: Progress,
+    cancel: Option<Cancel>,
+    offer: Option<Offer>,
+    video_choices: Option<Choices>,
+    pic_offer: Option<picture::Offer>,
+    pic_choices: Option<picture::Choices>,
+    output: PathBuf,
+    estimate: Option<Estimate>,
+    out_bytes: Option<u64>,
+    error: Option<String>,
+    thumb_png: Option<Vec<u8>>,
+    created_unix_ms: u64,
+}
+
+impl Entry {
+    fn name(&self) -> String {
+        if self.path.as_os_str().is_empty()
+            && let Some(link) = &self.link
+        {
+            return link.clone();
+        }
+        self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.path.display().to_string())
+    }
+
+    fn media(&self) -> Option<&Media> {
+        self.offer.as_ref().map(|o| &o.media).or_else(|| self.pic_offer.as_ref().map(|o| &o.media))
+    }
+
+    fn out_size(&self) -> Option<(u32, u32)> {
+        if let (Some(o), Some(c)) = (&self.pic_offer, &self.pic_choices) {
+            return Some(c.size.of(o.media.video.width, o.media.video.height));
+        }
+        if let (Some(o), Some(c)) = (&self.offer, &self.video_choices) {
+            return o.resolution(c.resolution).map(|r| (r.width, r.height));
+        }
+        None
+    }
+
+    fn summary(&self) -> String {
+        if self.mode == IngestMode::DownloadOnly && matches!(self.state, ItemState::Done) {
+            return "Downloaded".into();
+        }
+        if let (Some(o), Some(c)) = (&self.pic_offer, &self.pic_choices) {
+            let (w, h) = c.size.of(o.media.video.width, o.media.video.height);
+            return format!("{} × {} → {w} × {h} · {}", o.media.video.width, o.media.video.height, c.format.label());
+        }
+        if let (Some(o), Some(c)) = (&self.offer, &self.video_choices) {
+            let to = o.resolution(c.resolution).map(|r| if r.short == 2160 { "4K".into() } else { format!("{}p", r.short) }).unwrap_or_default();
+            return format!("{}p → {to} · {} {}", o.media.short_side(), c.codec.label(), c.quality.label());
+        }
+        String::new()
+    }
+
+    fn snapshot(&self) -> ItemSnapshot {
+        let media = self.media();
+        let out_size = self.out_size();
+        let has_output = !self.output.as_os_str().is_empty() && self.output.is_file() && self.state == ItemState::Done;
+        ItemSnapshot {
+            id: self.id,
+            name: self.name(),
+            kind: media.map(|m| m.kind),
+            link: self.link.clone(),
+            mode: self.mode,
+            state: self.state,
+            stage: self.progress.stage.clone(),
+            fraction: self.progress.fraction,
+            fps: self.progress.fps,
+            speed: self.progress.speed,
+            eta_secs: self.progress.eta.map(|d| d.as_secs()),
+            width: media.map(|m| m.video.width),
+            height: media.map(|m| m.video.height),
+            out_width: out_size.map(|s| s.0),
+            out_height: out_size.map(|s| s.1),
+            file_bytes: media.map(|m| m.file_size),
+            out_bytes: self.out_bytes,
+            est_bytes: self.estimate.map(|e| e.bytes),
+            est_secs: self.estimate.map(|e| e.time.as_secs()),
+            summary: self.summary(),
+            error: self.error.clone(),
+            has_thumbnail: self.thumb_png.is_some(),
+            has_output,
+            output_name: has_output.then(|| self.output.file_name().map(|n| n.to_string_lossy().into_owned())).flatten(),
+            created_unix_ms: self.created_unix_ms,
+        }
+    }
+}
+
+struct State {
+    items: Vec<Entry>,
+    listeners: Vec<Sender<QueueEvent>>,
+}
+
+/// Thread-safe headless ingestion and upscaling queue.
+pub struct Queue {
+    config: Config,
+    tools: Tools,
+    gpu: Mutex<Option<Gpu>>,
+    sign_in: Option<SignIn>,
+    preferred_video: Preferred,
+    preferred_picture: picture::Preferred,
+    host_name: String,
+    next_id: AtomicU64,
+    state: Mutex<State>,
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn host_name() -> String {
+    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Upscaler PC".into())
+}
+
+impl Queue {
+    /// Creates a new headless queue. GPU detection is lazy so starting the background daemon
+    /// uses zero GPU time and practically zero memory until a video actually needs probing/upscaling.
+    pub fn new(config: Config, tools: Tools, gpu: Option<Gpu>, sign_in: Option<SignIn>, preferred_video: Preferred, preferred_picture: picture::Preferred) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            tools,
+            gpu: Mutex::new(gpu),
+            sign_in,
+            preferred_video,
+            preferred_picture,
+            host_name: host_name(),
+            next_id: AtomicU64::new(1),
+            state: Mutex::new(State { items: Vec::new(), listeners: Vec::new() }),
+        })
+    }
+
+    fn gpu(&self) -> Gpu {
+        let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(gpu) = g.as_ref() {
+            return gpu.clone();
+        }
+        let detected = gpu::detect(&self.tools);
+        *g = Some(detected.clone());
+        detected
+    }
+
+    fn broadcast(&self, event: QueueEvent) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.listeners.retain(|tx| tx.send(event.clone()).is_ok());
+    }
+
+    fn broadcast_item(&self, st: &mut State, id: u64) {
+        if let Some(snap) = st.items.iter().find(|i| i.id == id).map(Entry::snapshot) {
+            st.listeners.retain(|tx| tx.send(QueueEvent::Updated { item: Box::new(snap.clone()) }).is_ok());
+        }
+    }
+
+    fn kick_downloads(self: &Arc<Self>) {
+        let to_start: Vec<(u64, String)> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let running = st.items.iter().filter(|i| i.state == ItemState::Downloading).count();
+            let slots = MAX_DOWNLOADS.saturating_sub(running);
+            let mut picked = Vec::new();
+            for item in st.items.iter_mut() {
+                if picked.len() >= slots {
+                    break;
+                }
+                if item.state == ItemState::DownloadWaiting
+                    && let Some(url) = item.link.clone()
+                {
+                    item.state = ItemState::Downloading;
+                    item.error = None;
+                    item.progress = Progress { stage: "Starting download".into(), ..Progress::default() };
+                    item.cancel = Some(Cancel::default());
+                    picked.push((item.id, url));
+                }
+            }
+            for (id, _) in &picked {
+                self.broadcast_item(&mut st, *id);
+            }
+            picked
+        };
+
+        for (id, url) in to_start {
+            let q = Arc::clone(self);
+            let cancel = {
+                let st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.items.iter().find(|i| i.id == id).and_then(|i| i.cancel.clone()).unwrap_or_default()
+            };
+            let _ = std::thread::Builder::new().name(format!("upscaler-dl-{id}")).spawn(move || {
+                let dir = fetch::download_dir(&q.config);
+                let mut last_emit = Instant::now() - Duration::from_secs(1);
+                let result = fetch::download(&q.tools, &url, &dir, q.sign_in.as_ref(), &cancel, &mut |p| {
+                    let now = Instant::now();
+                    let throttle = now.duration_since(last_emit) >= Duration::from_millis(250);
+                    let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
+                        item.progress = p;
+                        if throttle {
+                            last_emit = now;
+                            q.broadcast_item(&mut st, id);
+                        }
+                    }
+                });
+                let next_probe = {
+                    let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut probe_path = None;
+                    if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
+                        item.cancel = None;
+                        match result {
+                            Ok(path) => {
+                                item.path = path.clone();
+                                item.state = ItemState::Analysing;
+                                item.progress = Progress { stage: "Reading file".into(), ..Progress::default() };
+                                probe_path = Some(path);
+                            }
+                            Err(e) if e.is::<Cancelled>() => {
+                                item.state = ItemState::DownloadFailed;
+                                item.error = Some("Cancelled".into());
+                            }
+                            Err(e) => {
+                                item.state = ItemState::DownloadFailed;
+                                item.error = Some(format!("{e:#}"));
+                            }
+                        }
+                        q.broadcast_item(&mut st, id);
+                    }
+                    probe_path
+                };
+                if let Some(path) = next_probe {
+                    q.spawn_probe(id, path);
+                }
+                q.kick_downloads();
+            });
+        }
+    }
+
+    fn spawn_probe(self: &Arc<Self>, id: u64, path: PathBuf) {
+        let q = Arc::clone(self);
+        let _ = std::thread::Builder::new().name(format!("upscaler-probe-{id}")).spawn(move || {
+            let mode = {
+                let st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.items.iter().find(|i| i.id == id).map(|i| i.mode).unwrap_or(IngestMode::Queue)
+            };
+            let probed = Media::probe(&q.tools, &path);
+            let thumb_png = probed.as_ref().ok().and_then(|m| make_thumbnail_png(&q.tools, m).ok());
+            let mut kick_gpu = false;
+            {
+                let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(item) = st.items.iter_mut().find(|i| i.id == id) else { return };
+                item.thumb_png = thumb_png;
+                match probed {
+                    Err(e) => {
+                        if mode == IngestMode::DownloadOnly && path.is_file() {
+                            item.output = path.clone();
+                            item.out_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+                            item.state = ItemState::Done;
+                            item.progress = Progress { stage: "Downloaded".into(), fraction: Some(1.0), ..Progress::default() };
+                        } else {
+                            item.state = ItemState::Unusable;
+                            item.error = Some(format!("{e:#}"));
+                        }
+                    }
+                    Ok(media) => {
+                        if mode == IngestMode::DownloadOnly {
+                            // Still store basic Offer/media if possible so dimensions show in UI.
+                            if media.is_image() {
+                                if let Ok(o) = picture::Offer::new(&media, q.tools.ai) {
+                                    item.pic_choices = Some(o.choices_for(&q.preferred_picture));
+                                    item.pic_offer = Some(o.with_sharp_model(q.tools.x4plus.is_some()));
+                                }
+                            } else {
+                                let g = q.gpu();
+                                if let Ok(o) = Offer::new(&media, &g, q.tools.ai) {
+                                    item.video_choices = Some(o.choices_for(&q.preferred_video));
+                                    item.offer = Some(o.with_sharp_model(q.tools.x4plus.is_some()));
+                                }
+                            }
+                            item.output = path.clone();
+                            item.out_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+                            item.state = ItemState::Done;
+                            item.progress = Progress { stage: "Downloaded".into(), fraction: Some(1.0), ..Progress::default() };
+                        } else if media.is_image() {
+                            match picture::Offer::new(&media, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some())) {
+                                Ok(offer) => {
+                                    let c = offer.choices_for(&q.preferred_picture);
+                                    let (w, h) = c.size.of(media.video.width, media.video.height);
+                                    let out = picture::default_output(&media.path, w, h, c.format);
+                                    item.estimate = offer.plan(&c, out.clone()).ok().map(|p| estimate::picture(&p));
+                                    item.output = out;
+                                    item.pic_choices = Some(c);
+                                    item.pic_offer = Some(offer);
+                                    item.state = if mode == IngestMode::Upscale { ItemState::Queued } else { ItemState::Ready };
+                                    item.progress = Progress::default();
+                                    kick_gpu = mode == IngestMode::Upscale;
+                                }
+                                Err(e) => {
+                                    item.state = ItemState::Unusable;
+                                    item.error = Some(format!("{e:#}"));
+                                }
+                            }
+                        } else {
+                            let g = q.gpu();
+                            match Offer::new(&media, &g, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some()).with_span2x_model(q.tools.span2x.is_some())) {
+                                Ok(offer) => {
+                                    let c = offer.choices_for(&q.preferred_video);
+                                    let res = offer.resolution(c.resolution).cloned();
+                                    let out = res.map(|r| options::default_output(&media.path, r.width, r.height, c.container)).unwrap_or_default();
+                                    item.estimate = offer.plan(&c, out.clone(), &q.config.realesrgan_model).ok().and_then(|p| estimate::estimate(&p));
+                                    item.output = out;
+                                    item.video_choices = Some(c);
+                                    item.offer = Some(offer);
+                                    item.state = if mode == IngestMode::Upscale { ItemState::Queued } else { ItemState::Ready };
+                                    item.progress = Progress::default();
+                                    kick_gpu = mode == IngestMode::Upscale;
+                                }
+                                Err(e) => {
+                                    item.state = ItemState::Unusable;
+                                    item.error = Some(format!("{e:#}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                q.broadcast_item(&mut st, id);
+            }
+            if kick_gpu {
+                q.kick_upscale();
+            }
+        });
+    }
+
+    fn kick_upscale(self: &Arc<Self>) {
+        enum NextJob {
+            Video(u64, Box<options::Plan>, Cancel),
+            Picture(u64, Box<picture::Plan>, Cancel),
+        }
+        let next = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.items.iter().any(|i| i.state == ItemState::Working) {
+                return;
+            }
+            let mut picked = None;
+            let mut failed_ids = Vec::new();
+            for item in st.items.iter_mut() {
+                if item.state != ItemState::Queued {
+                    continue;
+                }
+                let cancel = Cancel::default();
+                if let (Some(offer), Some(choices)) = (&item.pic_offer, &item.pic_choices) {
+                    match offer.plan(choices, item.output.clone()) {
+                        Ok(plan) => {
+                            item.state = ItemState::Working;
+                            item.error = None;
+                            item.cancel = Some(cancel.clone());
+                            item.progress = Progress { stage: "Starting".into(), ..Progress::default() };
+                            picked = Some(NextJob::Picture(item.id, Box::new(plan), cancel));
+                            break;
+                        }
+                        Err(e) => {
+                            item.state = ItemState::Failed;
+                            item.error = Some(format!("{e:#}"));
+                            failed_ids.push(item.id);
+                            continue;
+                        }
+                    }
+                } else if let (Some(offer), Some(choices)) = (&item.offer, &item.video_choices) {
+                    match offer.plan(choices, item.output.clone(), &self.config.realesrgan_model) {
+                        Ok(plan) => {
+                            item.state = ItemState::Working;
+                            item.error = None;
+                            item.cancel = Some(cancel.clone());
+                            item.progress = Progress { stage: "Starting".into(), ..Progress::default() };
+                            picked = Some(NextJob::Video(item.id, Box::new(plan), cancel));
+                            break;
+                        }
+                        Err(e) => {
+                            item.state = ItemState::Failed;
+                            item.error = Some(format!("{e:#}"));
+                            failed_ids.push(item.id);
+                            continue;
+                        }
+                    }
+                }
+            }
+            for id in failed_ids {
+                self.broadcast_item(&mut st, id);
+            }
+            if let Some(NextJob::Video(id, _, _) | NextJob::Picture(id, _, _)) = &picked {
+                self.broadcast_item(&mut st, *id);
+            }
+            picked
+        };
+
+        let Some(job) = next else { return };
+        let q = Arc::clone(self);
+        let _ = std::thread::Builder::new().name("upscaler-queue-job".into()).spawn(move || {
+            let settings = Settings { tools: &q.tools, realesrgan_model: &q.config.realesrgan_model, work_dir: &q.config.work_dir };
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let (id, result) = match job {
+                NextJob::Video(id, plan, cancel) => {
+                    let res = job::run(&settings, &plan, &cancel, &mut |p| {
+                        let now = Instant::now();
+                        let throttle = now.duration_since(last_emit) >= Duration::from_millis(250);
+                        let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
+                            item.progress = p;
+                            if throttle {
+                                last_emit = now;
+                                q.broadcast_item(&mut st, id);
+                            }
+                        }
+                    });
+                    (id, res)
+                }
+                NextJob::Picture(id, plan, cancel) => {
+                    let res = job::run_picture(&settings, &plan, &cancel, &mut |p| {
+                        let now = Instant::now();
+                        let throttle = now.duration_since(last_emit) >= Duration::from_millis(250);
+                        let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
+                            item.progress = p;
+                            if throttle {
+                                last_emit = now;
+                                q.broadcast_item(&mut st, id);
+                            }
+                        }
+                    });
+                    (id, res)
+                }
+            };
+            {
+                let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
+                    item.cancel = None;
+                    match result {
+                        Ok(out) => {
+                            item.out_bytes = std::fs::metadata(&out).ok().map(|m| m.len());
+                            item.output = out;
+                            item.state = ItemState::Done;
+                            item.progress = Progress { stage: "Finished".into(), fraction: Some(1.0), ..Progress::default() };
+                        }
+                        Err(e) if e.is::<Cancelled>() => {
+                            item.state = ItemState::Ready;
+                            item.progress = Progress::default();
+                        }
+                        Err(e) => {
+                            item.state = ItemState::Failed;
+                            item.error = Some(format!("{e:#}"));
+                        }
+                    }
+                    q.broadcast_item(&mut st, id);
+                }
+            }
+            q.kick_upscale();
+        });
+    }
+
+    /// Cancels all running downloads and jobs cleanly before process shutdown.
+    pub fn shutdown(&self) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for item in &st.items {
+            if let Some(c) = &item.cancel {
+                c.cancel();
+            }
+        }
+        crate::onnx::release_kept();
+        crate::edit::stop_server();
+    }
+}
+
+impl CompanionBackend for Arc<Queue> {
+    fn health(&self) -> HealthSnapshot {
+        let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dl_dir = fetch::download_dir(&self.config);
+        HealthSnapshot {
+            app: crate::APP_NAME.into(),
+            host_name: self.host_name.clone(),
+            gpu: g.as_ref().map_or_else(|| "Idle (checked on first job)".into(), Gpu::summary),
+            has_nvenc: g.as_ref().is_none_or(Gpu::has_nvenc),
+            ai_engine: self.tools.ai.map(|a| a.label()),
+            ytdlp_ready: self.tools.ytdlp.is_some(),
+            deno_ready: self.tools.deno.is_some(),
+            comfy_ready: crate::edit::Comfy::find(&self.config.comfyui, &self.config.comfyui_models).is_ok_and(|c| c.missing().is_empty()),
+            free_download_bytes: job::free_space(&dl_dir),
+            active_downloads: st.items.iter().filter(|i| i.state == ItemState::Downloading).count(),
+            active_upscale: st.items.iter().any(|i| i.state == ItemState::Working),
+            queued_count: st.items.iter().filter(|i| matches!(i.state, ItemState::Queued | ItemState::Ready | ItemState::DownloadWaiting)).count(),
+            default_mode: self.config.companion.default_mode,
+        }
+    }
+
+    fn link_info(&self, url: &str) -> Result<fetch::LinkInfo> {
+        let url = url.trim();
+        if let Some(why) = fetch::why_not(&self.tools, url) {
+            bail!("{why}");
+        }
+        if fetch::is_direct(url) {
+            let m = Media::probe(&self.tools, Path::new(url))?;
+            return Ok(fetch::LinkInfo {
+                site: "Direct link".into(),
+                title: fetch::direct_name(url),
+                seconds: m.duration,
+                width: Some(m.video.width),
+                height: Some(m.video.height),
+                fps: (!m.is_image()).then_some(m.video.fps),
+                video_codec: Some(m.video.codec),
+                audio_codec: m.audio.first().map(|a| a.codec.clone()),
+                size: (m.file_size > 0).then_some(m.file_size),
+            });
+        }
+        fetch::link_info(&self.tools, url, self.sign_in.as_ref())
+    }
+
+    fn items(&self) -> Vec<ItemSnapshot> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.items.iter().map(Entry::snapshot).collect()
+    }
+
+    fn ingest_link(&self, url: String, mode: IngestMode) -> Result<ItemSnapshot> {
+        let url = url.trim().to_string();
+        if let Some(why) = fetch::why_not(&self.tools, &url) {
+            bail!("{why}");
+        }
+        let snap = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = st.items.iter().find(|i| i.link.as_deref() == Some(url.as_str()) && i.state != ItemState::Done) {
+                return Ok(existing.snapshot());
+            }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            st.items.push(Entry {
+                id,
+                path: PathBuf::new(),
+                link: Some(url),
+                mode,
+                state: ItemState::DownloadWaiting,
+                progress: Progress { stage: "Waiting to download".into(), ..Progress::default() },
+                cancel: None,
+                offer: None,
+                video_choices: None,
+                pic_offer: None,
+                pic_choices: None,
+                output: PathBuf::new(),
+                estimate: None,
+                out_bytes: None,
+                error: None,
+                thumb_png: None,
+                created_unix_ms: now_unix_ms(),
+            });
+            self.broadcast_item(&mut st, id);
+            st.items.last().expect("just pushed").snapshot()
+        };
+        self.kick_downloads();
+        Ok(snap)
+    }
+
+    fn ingest_file(&self, path: PathBuf, mode: IngestMode) -> Result<ItemSnapshot> {
+        if !path.is_file() {
+            bail!("{} does not exist", path.display());
+        }
+        let (id, snap) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            st.items.push(Entry {
+                id,
+                path: path.clone(),
+                link: None,
+                mode,
+                state: ItemState::Analysing,
+                progress: Progress { stage: "Reading file".into(), ..Progress::default() },
+                cancel: None,
+                offer: None,
+                video_choices: None,
+                pic_offer: None,
+                pic_choices: None,
+                output: PathBuf::new(),
+                estimate: None,
+                out_bytes: None,
+                error: None,
+                thumb_png: None,
+                created_unix_ms: now_unix_ms(),
+            });
+            self.broadcast_item(&mut st, id);
+            (id, st.items.last().expect("just pushed").snapshot())
+        };
+        self.spawn_probe(id, path);
+        Ok(snap)
+    }
+
+    fn start_item(&self, id: u64) -> Result<ItemSnapshot> {
+        let snap = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let item = st.items.iter_mut().find(|i| i.id == id).context("item not found")?;
+            if matches!(item.state, ItemState::Ready | ItemState::Failed) {
+                item.state = ItemState::Queued;
+                item.error = None;
+                self.broadcast_item(&mut st, id);
+            }
+            st.items.iter().find(|i| i.id == id).expect("exists").snapshot()
+        };
+        self.kick_upscale();
+        Ok(snap)
+    }
+
+    fn start_all(&self) -> usize {
+        let count = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ids = Vec::new();
+            for item in st.items.iter_mut() {
+                if item.state == ItemState::Ready {
+                    item.state = ItemState::Queued;
+                    ids.push(item.id);
+                }
+            }
+            for id in &ids {
+                self.broadcast_item(&mut st, *id);
+            }
+            ids.len()
+        };
+        self.kick_upscale();
+        count
+    }
+
+    fn cancel_item(&self, id: u64) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let item = st.items.iter_mut().find(|i| i.id == id).context("item not found")?;
+        if let Some(c) = &item.cancel {
+            c.cancel();
+        } else if item.state == ItemState::Queued {
+            item.state = ItemState::Ready;
+            self.broadcast_item(&mut st, id);
+        }
+        Ok(())
+    }
+
+    fn retry_item(&self, id: u64) -> Result<()> {
+        let (is_dl, is_up) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let item = st.items.iter_mut().find(|i| i.id == id).context("item not found")?;
+            let (mut dl, mut up) = (false, false);
+            match item.state {
+                ItemState::DownloadFailed if item.link.is_some() => {
+                    item.state = ItemState::DownloadWaiting;
+                    item.error = None;
+                    dl = true;
+                }
+                ItemState::Failed => {
+                    item.state = ItemState::Queued;
+                    item.error = None;
+                    up = true;
+                }
+                _ => {}
+            }
+            self.broadcast_item(&mut st, id);
+            (dl, up)
+        };
+        if is_dl {
+            self.kick_downloads();
+        }
+        if is_up {
+            self.kick_upscale();
+        }
+        Ok(())
+    }
+
+    fn remove_item(&self, id: u64) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = st.items.iter().find(|i| i.id == id)
+            && let Some(c) = &item.cancel
+        {
+            c.cancel();
+        }
+        let before = st.items.len();
+        st.items.retain(|i| i.id != id);
+        if st.items.len() == before {
+            bail!("item not found");
+        }
+        drop(st);
+        self.broadcast(QueueEvent::Removed { id });
+        Ok(())
+    }
+
+    fn thumbnail_png(&self, id: u64) -> Option<Vec<u8>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.items.iter().find(|i| i.id == id).and_then(|i| i.thumb_png.clone())
+    }
+
+    fn output_file(&self, id: u64) -> Option<PathBuf> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let item = st.items.iter().find(|i| i.id == id)?;
+        if item.state == ItemState::Done && item.output.is_file() {
+            return Some(item.output.clone());
+        }
+        if !item.path.as_os_str().is_empty() && item.path.is_file() {
+            return Some(item.path.clone());
+        }
+        None
+    }
+
+    fn update_ytdlp(&self) -> Result<String> {
+        fetch::update_ytdlp(&self.tools)
+    }
+
+    fn subscribe(&self) -> Receiver<QueueEvent> {
+        let (tx, rx) = mpsc::channel();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let items = st.items.iter().map(Entry::snapshot).collect();
+        let _ = tx.send(QueueEvent::Snapshot { items });
+        st.listeners.push(tx);
+        rx
+    }
+
+    fn download_dir(&self) -> PathBuf {
+        fetch::download_dir(&self.config)
+    }
+}
+
+/// Generates a compact JPEG thumbnail (320×180 max) via FFmpeg for serving to companion apps.
+fn make_thumbnail_png(tools: &Tools, media: &Media) -> Result<Vec<u8>> {
+    let at = preview::moment(media, 0.1);
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
+    if at > 0.0 && !media.is_image() {
+        cmd.args(["-ss", &format!("{at:.3}")]);
+    }
+    cmd.arg("-i").arg(&media.path);
+    cmd.args([
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=320:180:force_original_aspect_ratio=decrease",
+        "-c:v",
+        "png",
+        "-f",
+        "image2pipe",
+        "pipe:1",
+    ]);
+    let out = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).output().context("making thumbnail")?;
+    if !out.status.success() || out.stdout.is_empty() {
+        bail!("thumbnail failed");
+    }
+    Ok(out.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ingest_modes_parse_and_round_trip() {
+        for m in [IngestMode::DownloadOnly, IngestMode::Queue, IngestMode::Upscale] {
+            assert_eq!(IngestMode::parse(m.as_str()), Some(m));
+        }
+        assert_eq!(IngestMode::parse("auto-upscale"), Some(IngestMode::Upscale));
+        assert_eq!(IngestMode::parse("download"), Some(IngestMode::DownloadOnly));
+        assert_eq!(IngestMode::parse("unknown"), None);
+    }
+}

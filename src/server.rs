@@ -1,0 +1,944 @@
+//! Local Wi-Fi LAN HTTP/1.1 + SSE companion server for the Android companion app.
+//!
+//! Runs either embedded inside `upscaler-gui` or headless inside `upscaler serve` /
+//! `upscaler-daemon`. All requests under `/api/v1/*` require a shared Bearer token paired
+//! once via QR code (`upscaler://pair?...`). Uploads stream straight from the socket into
+//! `<download_dir>/<name>.partial.<ext>` and rename atomically on completion, using constant
+//! memory regardless of file size.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::UdpSocket;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use tiny_http::{Header, Method, Request, Response, Server as HttpServer, StatusCode};
+
+use crate::config::Companion;
+use crate::job::partial_path;
+use crate::queue::{CompanionBackend, IngestMode};
+
+/// mDNS service type advertised on the local Wi-Fi network.
+pub const MDNS_SERVICE_TYPE: &str = "_upscaler._tcp.local.";
+
+/// Persistent companion credentials shared between `upscaler-gui`, `upscaler serve`, and
+/// `upscaler-daemon` so pairing once works across all of them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompanionStore {
+    pub token: String,
+    pub port: Option<u16>,
+    pub default_mode: Option<IngestMode>,
+}
+
+fn store_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join("companion.toml"))
+}
+
+/// Loads or creates the shared Bearer token. If `config.token` is set in `upscaler.toml`,
+/// that value always wins.
+pub fn resolve_token(config: &Companion) -> Result<String> {
+    if !config.token.trim().is_empty() {
+        return Ok(config.token.trim().to_string());
+    }
+    if let Some(p) = store_path()
+        && let Ok(text) = std::fs::read_to_string(&p)
+        && let Ok(store) = toml::from_str::<CompanionStore>(&text)
+        && store.token.len() >= 32
+    {
+        return Ok(store.token);
+    }
+    rotate_token()
+}
+
+/// Generates a fresh 32-byte cryptographically random hex token and saves it to
+/// `%APPDATA%\Upscaler\companion.toml`.
+pub fn rotate_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("generating random token: {e}"))?;
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(p) = store_path() {
+        let mut store = std::fs::read_to_string(&p).ok().and_then(|t| toml::from_str::<CompanionStore>(&t).ok()).unwrap_or_default();
+        store.token = token.clone();
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&p, toml::to_string_pretty(&store)?);
+    }
+    Ok(token)
+}
+
+/// Best-effort local Wi-Fi/LAN IPv4 address via UDP route lookup (sends no packets).
+pub fn local_lan_ip() -> String {
+    UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("192.0.2.1:80")?;
+            s.local_addr()
+        })
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "127.0.0.1".into())
+}
+
+/// Pairing URI encoded in the QR code scanned by the Android companion app.
+pub fn pairing_uri(name: &str, host: &str, port: u16, token: &str) -> String {
+    format!("upscaler://pair?v=1&name={}&host={}&port={port}&token={}", pct_encode(name), pct_encode(host), pct_encode(token))
+}
+
+/// Renders a QR code for `text` as a square RGBA pixel buffer (`size` × `size`) for egui.
+pub fn qr_rgba(text: &str, scale: usize) -> Result<(u32, Vec<u8>)> {
+    let code = qrcode::QrCode::new(text.as_bytes()).context("building QR code")?;
+    let w = code.width();
+    let quiet = 2usize;
+    let total = (w + quiet * 2) * scale;
+    let mut rgba = vec![255u8; total * total * 4];
+    for y in 0..w {
+        for x in 0..w {
+            if code[(x, y)] == qrcode::Color::Dark {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let px = (x + quiet) * scale + dx;
+                        let py = (y + quiet) * scale + dy;
+                        let i = (py * total + px) * 4;
+                        rgba[i] = 14;
+                        rgba[i + 1] = 16;
+                        rgba[i + 2] = 21;
+                        rgba[i + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    Ok((total as u32, rgba))
+}
+
+/// Renders a compact Unicode half-block QR code for terminal output (`upscaler serve --pair`).
+pub fn qr_terminal(text: &str) -> Result<String> {
+    let code = qrcode::QrCode::new(text.as_bytes()).context("building QR code")?;
+    let w = code.width();
+    let dark = |x: isize, y: isize| {
+        if x < 0 || y < 0 || x as usize >= w || y as usize >= w {
+            false
+        } else {
+            code[(x as usize, y as usize)] == qrcode::Color::Dark
+        }
+    };
+    let mut out = String::new();
+    let mut y = -2isize;
+    while y < w as isize + 2 {
+        for x in -2isize..(w as isize + 2) {
+            let ch = match (dark(x, y), dark(x, y + 1)) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            };
+            out.push(ch);
+        }
+        out.push('\n');
+        y += 2;
+    }
+    Ok(out)
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Constant-time comparison for Bearer tokens.
+pub fn token_matches(header_value: &str, expected: &str) -> bool {
+    let Some(given) = header_value.strip_prefix("Bearer ").or_else(|| header_value.strip_prefix("bearer ")) else {
+        return false;
+    };
+    let (a, b) = (given.trim().as_bytes(), expected.as_bytes());
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Sanitizes an uploaded filename into a safe Windows single-segment name with an allowed
+/// extension, avoiding path traversal and reserved characters.
+pub fn sanitize_upload_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').chars().take(180).collect::<String>();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return "upload.bin".into();
+    }
+    // Strip leading dots or Windows reserved device names.
+    let stem = Path::new(&cleaned).file_stem().map(|s| s.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "LPT1" | "LPT2" | "LPT3") {
+        return format!("file_{cleaned}");
+    }
+    cleaned
+}
+
+/// Picks a non-colliding file path in `dir` for `filename`.
+pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    let safe = sanitize_upload_name(filename);
+    let candidate = dir.join(&safe);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = Path::new(&safe);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "upload".into());
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    for n in 2.. {
+        let next = dir.join(format!("{stem} ({n}){ext}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+/// Parses an HTTP `Range: bytes=start-end` header against a file of `total` bytes.
+pub fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (s, e) = first.split_once('-')?;
+    if s.is_empty() {
+        let suffix: u64 = e.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = s.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if e.is_empty() { total - 1 } else { e.parse::<u64>().ok()?.min(total - 1) };
+    (start <= end).then_some((start, end))
+}
+
+/// Checks whether a local Upscaler companion server is already listening on `127.0.0.1:port`.
+pub fn probe_local(port: u16, token: &str) -> Option<crate::queue::HealthSnapshot> {
+    let mut stream = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    write!(stream, "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").ok()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    serde_json::from_str(body).ok()
+}
+
+/// A running companion HTTP/1.1 + SSE server. Dropping it stops the server and unregisters mDNS.
+pub struct RunningServer {
+    http: Arc<HttpServer>,
+    stop: Arc<AtomicBool>,
+    pub port: u16,
+    pub host_ip: String,
+    pub token: String,
+    pub host_name: String,
+    _mdns: Option<mdns_sd::ServiceDaemon>,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RunningServer {
+    pub fn pairing_uri(&self) -> String {
+        pairing_uri(&self.host_name, &self.host_ip, self.port, &self.token)
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.http.unblock();
+        if let Some(t) = self.accept_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(mdns) = self._mdns.take() {
+            let _ = mdns.shutdown();
+        }
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts the companion server bound to `bind:port` (pass `port = 0` for an ephemeral port in tests).
+pub fn start(backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: String, default_mode: IngestMode, max_upload_bytes: u64, advertise_mdns: bool) -> Result<RunningServer> {
+    let addr = format!("{bind}:{port}");
+    let http = Arc::new(HttpServer::http(&addr).map_err(|e| anyhow::anyhow!("binding companion server on {addr}: {e}"))?);
+    let actual_port = http.server_addr().to_ip().map(|a| a.port()).unwrap_or(port);
+    let host_ip = local_lan_ip();
+    let host_name = backend.health().host_name;
+    let mdns = if advertise_mdns { start_mdns(&host_name, &host_ip, actual_port) } else { None };
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctx = Arc::new(ServerCtx { backend, token: token.clone(), default_mode, max_upload_bytes, stop: Arc::clone(&stop) });
+    let http_loop = Arc::clone(&http);
+    let stop_loop = Arc::clone(&stop);
+    let accept_thread = std::thread::Builder::new().name("upscaler-http-accept".into()).spawn(move || {
+        while !stop_loop.load(Ordering::Acquire) {
+            match http_loop.recv_timeout(Duration::from_millis(500)) {
+                Ok(Some(req)) => {
+                    let c = Arc::clone(&ctx);
+                    let _ = std::thread::Builder::new().name("upscaler-http-req".into()).spawn(move || {
+                        handle_request(req, &c);
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+    })?;
+    tracing::info!(bind, port = actual_port, lan_ip = %host_ip, mdns = mdns.is_some(), "companion server listening");
+    Ok(RunningServer { http, stop, port: actual_port, host_ip, token, host_name, _mdns: mdns, accept_thread: Some(accept_thread) })
+}
+
+fn start_mdns(host_name: &str, ip: &str, port: u16) -> Option<mdns_sd::ServiceDaemon> {
+    let daemon = mdns_sd::ServiceDaemon::new().map_err(|e| tracing::warn!("mDNS init failed: {e}")).ok()?;
+    let safe_host: String = host_name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let host_fqdn = format!("{}.local.", if safe_host.is_empty() { "upscaler" } else { &safe_host });
+    let props = [("v", "1"), ("app", crate::APP_NAME)];
+    let info = mdns_sd::ServiceInfo::new(MDNS_SERVICE_TYPE, host_name, &host_fqdn, ip, port, &props[..])
+        .map_err(|e| tracing::warn!("mDNS service info failed: {e}"))
+        .ok()?;
+    if let Err(e) = daemon.register(info) {
+        tracing::warn!("mDNS register failed: {e}");
+        let _ = daemon.shutdown();
+        return None;
+    }
+    Some(daemon)
+}
+
+struct ServerCtx {
+    backend: Arc<dyn CompanionBackend>,
+    token: String,
+    default_mode: IngestMode,
+    max_upload_bytes: u64,
+    stop: Arc<AtomicBool>,
+}
+
+fn header_val<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
+    req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str())
+}
+
+fn json_response(status: u16, value: &impl Serialize) -> Response<io::Cursor<Vec<u8>>> {
+    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::from_data(bytes).with_status_code(StatusCode(status));
+    if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        resp = resp.with_header(h);
+    }
+    resp
+}
+
+fn error_response(status: u16, message: impl Into<String>) -> Response<io::Cursor<Vec<u8>>> {
+    json_response(status, &serde_json::json!({ "error": message.into() }))
+}
+
+#[derive(Deserialize)]
+struct InfoReq {
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct LinkReq {
+    url: String,
+    mode: Option<IngestMode>,
+}
+
+fn handle_request(mut req: Request, ctx: &ServerCtx) {
+    let raw_url = req.url().to_string();
+    let path = raw_url.split('?').next().unwrap_or(&raw_url);
+    let method = req.method().clone();
+
+    // Unauthenticated ping so the Android app can tell "server alive, wrong token" from "offline".
+    if method == Method::Get && path == "/api/v1/ping" {
+        let _ = req.respond(json_response(200, &serde_json::json!({ "app": crate::APP_NAME, "v": 1 })));
+        return;
+    }
+
+    let authed = header_val(&req, "Authorization").is_some_and(|v| token_matches(v, &ctx.token));
+    if !authed {
+        let _ = req.respond(error_response(401, "Missing or invalid Bearer token"));
+        return;
+    }
+
+    match (method, path) {
+        (Method::Get, "/api/v1/health") => {
+            let _ = req.respond(json_response(200, &ctx.backend.health()));
+        }
+        (Method::Get, "/api/v1/items") => {
+            let _ = req.respond(json_response(200, &serde_json::json!({ "items": ctx.backend.items() })));
+        }
+        (Method::Post, "/api/v1/info") => {
+            let mut body = String::new();
+            if req.as_reader().take(64 * 1024).read_to_string(&mut body).is_err() {
+                let _ = req.respond(error_response(400, "Could not read request body"));
+                return;
+            }
+            let Ok(parsed) = serde_json::from_str::<InfoReq>(&body) else {
+                let _ = req.respond(error_response(400, "Invalid JSON: expected { \"url\": \"...\" }"));
+                return;
+            };
+            match ctx.backend.link_info(&parsed.url) {
+                Ok(info) => {
+                    let _ = req.respond(json_response(
+                        200,
+                        &serde_json::json!({
+                            "site": info.site,
+                            "title": info.title,
+                            "seconds": info.seconds,
+                            "width": info.width,
+                            "height": info.height,
+                            "fps": info.fps,
+                            "video_codec": info.video_codec,
+                            "audio_codec": info.audio_codec,
+                            "size": info.size,
+                        }),
+                    ));
+                }
+                Err(e) => {
+                    let _ = req.respond(error_response(422, format!("{e:#}")));
+                }
+            }
+        }
+        (Method::Post, "/api/v1/ingest/link") => {
+            let mut body = String::new();
+            if req.as_reader().take(64 * 1024).read_to_string(&mut body).is_err() {
+                let _ = req.respond(error_response(400, "Could not read request body"));
+                return;
+            }
+            let Ok(parsed) = serde_json::from_str::<LinkReq>(&body) else {
+                let _ = req.respond(error_response(400, "Invalid JSON: expected { \"url\": \"...\" }"));
+                return;
+            };
+            let mode = parsed.mode.unwrap_or(ctx.default_mode);
+            match ctx.backend.ingest_link(parsed.url, mode) {
+                Ok(item) => {
+                    let _ = req.respond(json_response(202, &item));
+                }
+                Err(e) => {
+                    let _ = req.respond(error_response(422, format!("{e:#}")));
+                }
+            }
+        }
+        (Method::Post, "/api/v1/ingest/upload") => handle_upload(req, ctx),
+        (Method::Get, "/api/v1/events") => handle_sse(req, ctx),
+        (Method::Post, "/api/v1/items/start-all") => {
+            let started = ctx.backend.start_all();
+            let _ = req.respond(json_response(200, &serde_json::json!({ "started": started })));
+        }
+        (Method::Post, "/api/v1/ytdlp/update") => match ctx.backend.update_ytdlp() {
+            Ok(msg) => {
+                let _ = req.respond(json_response(200, &serde_json::json!({ "message": msg })));
+            }
+            Err(e) => {
+                let _ = req.respond(error_response(500, format!("{e:#}")));
+            }
+        },
+        (method, path) if path.starts_with("/api/v1/items/") => handle_item_route(req, method, &path["/api/v1/items/".len()..], ctx),
+        _ => {
+            let _ = req.respond(error_response(404, "Not found"));
+        }
+    }
+}
+
+fn handle_upload(mut req: Request, ctx: &ServerCtx) {
+    let filename = header_val(&req, "X-Filename").unwrap_or("upload.bin").to_string();
+    let mode = header_val(&req, "X-Mode").and_then(IngestMode::parse).unwrap_or(ctx.default_mode);
+    if let Some(len) = req.body_length()
+        && len as u64 > ctx.max_upload_bytes
+    {
+        let _ = req.respond(error_response(413, format!("Upload exceeds limit of {} bytes", ctx.max_upload_bytes)));
+        return;
+    }
+    let dir = ctx.backend.download_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        let _ = req.respond(error_response(500, format!("creating download dir: {e}")));
+        return;
+    }
+    // Synchronize path allocation so two concurrent uploads with the same name never collide.
+    static ALLOC_LOCK: Mutex<()> = Mutex::new(());
+    let (target, partial) = {
+        let _guard = ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let target = unique_path(&dir, &filename);
+        let partial = partial_path(&target);
+        if let Err(e) = File::create(&partial) {
+            let _ = req.respond(error_response(500, format!("creating partial upload: {e}")));
+            return;
+        }
+        (target, partial)
+    };
+
+    let write_res = (|| -> Result<u64> {
+        let mut file = File::create(&partial).with_context(|| format!("opening {}", partial.display()))?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        let reader = req.as_reader();
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > ctx.max_upload_bytes {
+                bail!("upload exceeds max size");
+            }
+            file.write_all(&buf[..n])?;
+        }
+        file.flush()?;
+        if total == 0 {
+            bail!("empty upload body");
+        }
+        Ok(total)
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&partial);
+        let _ = req.respond(error_response(400, format!("upload failed: {e:#}")));
+        return;
+    }
+    if let Err(e) = std::fs::rename(&partial, &target) {
+        let _ = std::fs::remove_file(&partial);
+        let _ = req.respond(error_response(500, format!("finalizing upload: {e}")));
+        return;
+    }
+    match ctx.backend.ingest_file(target, mode) {
+        Ok(item) => {
+            let _ = req.respond(json_response(202, &item));
+        }
+        Err(e) => {
+            let _ = req.respond(error_response(422, format!("{e:#}")));
+        }
+    }
+}
+
+fn handle_item_route(req: Request, method: Method, rest: &str, ctx: &ServerCtx) {
+    let (id_str, action) = match rest.split_once('/') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    let Ok(id) = id_str.parse::<u64>() else {
+        let _ = req.respond(error_response(400, "Invalid item id"));
+        return;
+    };
+    match (method, action) {
+        (Method::Post, Some("start")) => match ctx.backend.start_item(id) {
+            Ok(item) => {
+                let _ = req.respond(json_response(200, &item));
+            }
+            Err(e) => {
+                let _ = req.respond(error_response(404, format!("{e:#}")));
+            }
+        },
+        (Method::Post, Some("cancel")) => match ctx.backend.cancel_item(id) {
+            Ok(()) => {
+                let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true })));
+            }
+            Err(e) => {
+                let _ = req.respond(error_response(404, format!("{e:#}")));
+            }
+        },
+        (Method::Post, Some("retry")) => match ctx.backend.retry_item(id) {
+            Ok(()) => {
+                let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true })));
+            }
+            Err(e) => {
+                let _ = req.respond(error_response(404, format!("{e:#}")));
+            }
+        },
+        (Method::Delete, None) => match ctx.backend.remove_item(id) {
+            Ok(()) => {
+                let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true })));
+            }
+            Err(e) => {
+                let _ = req.respond(error_response(404, format!("{e:#}")));
+            }
+        },
+        (Method::Get, Some("thumbnail")) => match ctx.backend.thumbnail_png(id) {
+            Some(bytes) => {
+                let mut resp = Response::from_data(bytes);
+                if let Ok(h) = Header::from_bytes("Content-Type", "image/png") {
+                    resp = resp.with_header(h);
+                }
+                let _ = req.respond(resp);
+            }
+            None => {
+                let _ = req.respond(error_response(404, "No thumbnail available"));
+            }
+        },
+        (Method::Get, Some("output")) => handle_output_download(req, id, ctx),
+        _ => {
+            let _ = req.respond(error_response(404, "Not found"));
+        }
+    }
+}
+
+fn handle_output_download(req: Request, id: u64, ctx: &ServerCtx) {
+    let Some(path) = ctx.backend.output_file(id) else {
+        let _ = req.respond(error_response(404, "No finished file available"));
+        return;
+    };
+    let Ok(mut file) = File::open(&path) else {
+        let _ = req.respond(error_response(404, "File no longer exists"));
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        let _ = req.respond(error_response(500, "Could not stat file"));
+        return;
+    };
+    let total = meta.len();
+    let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "output.bin".into());
+    let mime = mime_for(&path);
+    let range = header_val(&req, "Range").map(str::to_string);
+
+    let (status, start, len, content_range) = match range {
+        Some(ref r) => match parse_range(r, total) {
+            Some((s, e)) => (206, s, e - s + 1, Some(format!("bytes {s}-{e}/{total}"))),
+            None => {
+                let _ = req.respond(error_response(416, "Invalid byte range"));
+                return;
+            }
+        },
+        None => (200, 0, total, None),
+    };
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        let _ = req.respond(error_response(500, "Seek failed"));
+        return;
+    }
+    let mut headers = Vec::new();
+    for (k, v) in [
+        ("Content-Type", mime.to_string()),
+        ("Accept-Ranges", "bytes".to_string()),
+        ("Content-Disposition", format!("attachment; filename=\"{}\"", filename.replace('"', "_"))),
+    ] {
+        if let Ok(h) = Header::from_bytes(k, v) {
+            headers.push(h);
+        }
+    }
+    if let Some(cr) = content_range
+        && let Ok(h) = Header::from_bytes("Content-Range", cr)
+    {
+        headers.push(h);
+    }
+    let body = file.take(len);
+    let resp = Response::new(StatusCode(status), headers, body, Some(len as usize), None);
+    let _ = req.respond(resp);
+}
+
+fn mime_for(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mkv") => "video/x-matroska",
+        Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg" | "jfif") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("gif") => "image/gif",
+        _ => "application/octet-stream",
+    }
+}
+
+fn handle_sse(req: Request, ctx: &ServerCtx) {
+    let rx = ctx.backend.subscribe();
+    let mut writer = req.into_writer();
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n";
+    if writer.write_all(head.as_bytes()).is_err() || writer.flush().is_err() {
+        return;
+    }
+    while !ctx.stop.load(Ordering::Acquire) {
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(ev) => {
+                let json = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                if writer.write_all(format!("data: {json}\n\n").as_bytes()).is_err() || writer.flush().is_err() {
+                    return;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if ctx.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if writer.write_all(b": keepalive\n\n").is_err() || writer.flush().is_err() {
+                    return;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Registers `upscaler-daemon.exe` to start silently on Windows login via the user's Startup
+/// folder (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Upscaler Companion.vbs`),
+/// so the low-energy background proxy is always ready on Wi-Fi without opening a window.
+#[cfg(windows)]
+pub fn install_startup(daemon_exe: &Path) -> Result<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").context("APPDATA is not set")?;
+    let startup = PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+    std::fs::create_dir_all(&startup)?;
+    let link = startup.join("Upscaler Companion.vbs");
+    let exe = daemon_exe.display().to_string().replace('"', "\"\"");
+    let script = format!("CreateObject(\"WScript.Shell\").Run \"\"\"{exe}\"\"\", 0, False\r\n");
+    std::fs::write(&link, script).with_context(|| format!("writing {}", link.display()))?;
+    Ok(link)
+}
+
+#[cfg(not(windows))]
+pub fn install_startup(_daemon_exe: &Path) -> Result<PathBuf> {
+    bail!("Windows Startup registration is only supported on Windows")
+}
+
+/// Removes the Windows Startup entry if present.
+#[cfg(windows)]
+pub fn uninstall_startup() -> Result<bool> {
+    let appdata = std::env::var_os("APPDATA").context("APPDATA is not set")?;
+    let link = PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup\Upscaler Companion.vbs");
+    if link.exists() {
+        std::fs::remove_file(&link)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn uninstall_startup() -> Result<bool> {
+    Ok(false)
+}
+
+/// Reports whether the Windows Startup launcher for `upscaler-daemon` is currently installed.
+#[cfg(windows)]
+pub fn is_startup_installed() -> bool {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .is_some_and(|a| a.join(r"Microsoft\Windows\Start Menu\Programs\Startup\Upscaler Companion.vbs").is_file())
+}
+
+#[cfg(not(windows))]
+pub fn is_startup_installed() -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::{HealthSnapshot, ItemSnapshot, ItemState, QueueEvent};
+    use std::net::TcpStream;
+    use std::sync::mpsc::Receiver;
+
+    struct DummyBackend {
+        dir: PathBuf,
+        items: Mutex<Vec<ItemSnapshot>>,
+        uploaded: Mutex<Vec<PathBuf>>,
+    }
+
+    impl CompanionBackend for DummyBackend {
+        fn health(&self) -> HealthSnapshot {
+            HealthSnapshot {
+                app: "Upscaler".into(),
+                host_name: "TestPC".into(),
+                gpu: "RTX 5070 Ti".into(),
+                has_nvenc: true,
+                ai_engine: Some("SPAN on TensorRT-RTX".into()),
+                ytdlp_ready: true,
+                deno_ready: true,
+                comfy_ready: true,
+                free_download_bytes: Some(100_000_000_000),
+                active_downloads: 0,
+                active_upscale: false,
+                queued_count: 0,
+                default_mode: IngestMode::Queue,
+            }
+        }
+        fn link_info(&self, url: &str) -> Result<crate::fetch::LinkInfo> {
+            Ok(crate::fetch::LinkInfo { site: "Test".into(), title: format!("Video for {url}"), ..Default::default() })
+        }
+        fn items(&self) -> Vec<ItemSnapshot> {
+            self.items.lock().unwrap().clone()
+        }
+        fn ingest_link(&self, url: String, mode: IngestMode) -> Result<ItemSnapshot> {
+            let mut items = self.items.lock().unwrap();
+            let id = items.len() as u64 + 1;
+            let snap = ItemSnapshot {
+                id,
+                name: url.clone(),
+                kind: None,
+                link: Some(url),
+                mode,
+                state: ItemState::DownloadWaiting,
+                stage: "Waiting".into(),
+                fraction: None,
+                fps: None,
+                speed: None,
+                eta_secs: None,
+                width: None,
+                height: None,
+                out_width: None,
+                out_height: None,
+                file_bytes: None,
+                out_bytes: None,
+                est_bytes: None,
+                est_secs: None,
+                summary: String::new(),
+                error: None,
+                has_thumbnail: false,
+                has_output: false,
+                output_name: None,
+                created_unix_ms: 1,
+            };
+            items.push(snap.clone());
+            Ok(snap)
+        }
+        fn ingest_file(&self, path: PathBuf, mode: IngestMode) -> Result<ItemSnapshot> {
+            self.uploaded.lock().unwrap().push(path.clone());
+            let mut items = self.items.lock().unwrap();
+            let id = items.len() as u64 + 1;
+            let snap = ItemSnapshot {
+                id,
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                kind: Some(crate::media::Kind::Image),
+                link: None,
+                mode,
+                state: ItemState::Done,
+                stage: "Done".into(),
+                fraction: Some(1.0),
+                fps: None,
+                speed: None,
+                eta_secs: None,
+                width: Some(100),
+                height: Some(100),
+                out_width: Some(100),
+                out_height: Some(100),
+                file_bytes: Some(11),
+                out_bytes: Some(11),
+                est_bytes: None,
+                est_secs: None,
+                summary: "Downloaded".into(),
+                error: None,
+                has_thumbnail: false,
+                has_output: true,
+                output_name: Some(path.file_name().unwrap().to_string_lossy().into_owned()),
+                created_unix_ms: 1,
+            };
+            items.push(snap.clone());
+            Ok(snap)
+        }
+        fn start_item(&self, id: u64) -> Result<ItemSnapshot> {
+            self.items.lock().unwrap().iter().find(|i| i.id == id).cloned().context("not found")
+        }
+        fn start_all(&self) -> usize {
+            0
+        }
+        fn cancel_item(&self, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn retry_item(&self, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn remove_item(&self, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn thumbnail_png(&self, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+        fn output_file(&self, id: u64) -> Option<PathBuf> {
+            self.uploaded.lock().unwrap().get((id - 1) as usize).cloned()
+        }
+        fn update_ytdlp(&self) -> Result<String> {
+            Ok("up to date".into())
+        }
+        fn subscribe(&self) -> Receiver<QueueEvent> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(QueueEvent::Snapshot { items: self.items() });
+            rx
+        }
+        fn download_dir(&self) -> PathBuf {
+            self.dir.clone()
+        }
+    }
+
+    fn raw_http(port: u16, req: &str) -> (u16, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        (status, body.to_string())
+    }
+
+    #[test]
+    fn token_and_filename_and_range_validation() {
+        assert!(token_matches("Bearer abc123", "abc123"));
+        assert!(!token_matches("Bearer abc124", "abc123"));
+        assert!(!token_matches("Basic abc123", "abc123"));
+        assert_eq!(sanitize_upload_name("../../evil/photo:1*.jpg"), "photo_1_.jpg");
+        assert_eq!(sanitize_upload_name("CON.png"), "file_CON.png");
+        assert_eq!(parse_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_range("bytes=50-", 100), Some((50, 99)));
+        assert_eq!(parse_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(parse_range("bytes=100-110", 100), None);
+        assert!(pairing_uri("My PC", "192.168.1.5", 7865, "tok").starts_with("upscaler://pair?v=1&name=My%20PC&host=192.168.1.5&port=7865&token=tok"));
+        let (size, rgba) = qr_rgba("upscaler://pair?v=1", 4).unwrap();
+        assert_eq!(rgba.len(), size as usize * size as usize * 4);
+    }
+
+    #[test]
+    fn server_auth_upload_and_range_download_work_over_loopback() {
+        let dir = std::env::temp_dir().join(format!("upscaler-srv-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Arc::new(DummyBackend { dir: dir.clone(), items: Mutex::new(Vec::new()), uploaded: Mutex::new(Vec::new()) });
+        let mut srv = start(backend, "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1024 * 1024, false).unwrap();
+
+        // Ping works without auth; health requires Bearer token.
+        let (code, _) = raw_http(srv.port, "GET /api/v1/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        assert_eq!(code, 200);
+        let (code, _) = raw_http(srv.port, "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        assert_eq!(code, 401);
+        let (code, body) = raw_http(srv.port, "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nConnection: close\r\n\r\n");
+        assert_eq!(code, 200);
+        assert!(body.contains("RTX 5070 Ti"), "{body}");
+
+        // Streaming upload + atomic rename + Range download.
+        let payload = "hello world";
+        let upload_req = format!(
+            "POST /api/v1/ingest/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nX-Filename: photo.jpg\r\nX-Mode: download_only\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (code, body) = raw_http(srv.port, &upload_req);
+        assert_eq!(code, 202, "{body}");
+        assert!(dir.join("photo.jpg").is_file());
+        assert!(!dir.join("photo.partial.jpg").exists());
+
+        let (code, body) = raw_http(
+            srv.port,
+            "GET /api/v1/items/1/output HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nRange: bytes=0-4\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(code, 206);
+        assert_eq!(body, "hello");
+
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

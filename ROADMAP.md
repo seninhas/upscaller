@@ -131,6 +131,13 @@ output.
 
 Issue: #4
 
+**Closed: superseded by SPAN in ONNX Runtime (item 9).** An outside review of the code
+(December 2026) came to the same view: SPAN on TensorRT-RTX already runs on the Tensor cores
+at about 40 fps from 720p to 4K, through a runtime the app loads without unsafe code, and its
+look is measured and documented. RTX VSR would add a C API behind `unsafe`, a separate SDK the
+user must fetch under NVIDIA's licence, and a model tuned for live playback rather than
+archiving. The notes below are kept for reference.
+
 **Why.** It is NVIDIA's own video upscaler, running on the Tensor cores that Real-ESRGAN
 (via Vulkan) leaves idle. It should be much faster, so AI upscaling of full films becomes
 practical on this card.
@@ -191,7 +198,7 @@ results.
 
 Issue: #6
 
-**Status: done.** Remembered choices in `%APPDATA%\Video Upscaler\settings.toml` (`src/bin/upscaler-gui/prefs.rs`); the queue, folders and "Use these settings for every video" in the window. The window title shows progress and the taskbar button flashes when the queue ends; a taskbar progress bar would need COM calls, so `unsafe`.
+**Status: done.** Remembered choices in `%APPDATA%\Upscaler\settings.toml` (`Video Upscaler` before the rename) (`src/bin/upscaler-gui/prefs.rs`); the queue, folders and "Use these settings for every video" in the window. The window title shows progress and the taskbar button flashes when the queue ends; a taskbar progress bar would need COM calls, so `unsafe`.
 
 **Why.** You usually upscale several files the same way, and the app forgets everything
 between launches.
@@ -330,3 +337,53 @@ so one file serves both runtimes. Sharp is offered up to 720p and suggested up t
 
 **Still open.** A lighter sharp model (x4plus is about 15 TFLOP a frame at 480p); a strength
 setting that blends Natural and Sharp.
+
+## 12. Pictures
+
+**Status: done.** `src/picture.rs`, `src/image.rs`, `job::run_picture`; the design and the
+measurements are in [docs/image-upscaling.md](docs/image-upscaling.md). The app is now called
+Upscaler.
+
+**Why.** Everything a picture needs was already in the app: FFmpeg reads and writes the
+formats, the AI models upscale single frames, and the queue, preview and estimates work the
+same way.
+
+**What was built.** Pictures join the queue beside videos, with their own options: 2×, 3×,
+4×, or 4K and 8K on the long side; Fast or AI (Natural or Sharp); PNG, JPEG, WebP or AVIF.
+The AI runs in 768-pixel tiles with blended overlaps, on a fixed shape so TensorRT-RTX and
+DirectML both stay fast, and returns RGB (a new `span4x-rgb.onnx`, and an `rgb24` output on
+x4plus) because the video models' YUV loses levels. The preview is the finished picture, and
+Start saves it. Orientation, transparency and (for PNG and JPEG) colour profiles are kept.
+Direct links to pictures, `upscaler run photo.jpg`, `info` and `watch` work too.
+
+**Results.** A 12 MP photo to 2×: Fast 0.4 s, Natural 3.4 s, Sharp 13 s on TensorRT-RTX.
+
+**Still open.** Gallery pages (`gallery-dl`); a quick crop preview for very large pictures;
+more picture models; HEIC and JPEG XR, which FFmpeg can't read.
+
+## 13. AI editing of pictures by text prompt
+
+**Status: built.** The findings and how it runs are in [docs/ai-editing.md](docs/ai-editing.md).
+
+**Why.** After upscaling, the next thing to want is changing a picture: "make the sky
+stormy", "remove the car". Locally, with no service in between.
+
+**What was found.** Qwen-Image-2.1, an open-weight 7B model that edits from an instruction,
+is already on this PC in ComfyUI (Comfy Desktop), with its Qwen3-VL-8B encoder and an
+official 9B prompt rewriter. Run headless, an edit at about 1 MP took 5–9 s at 8 steps and
+39 s at 40 steps, and both test edits were clean. Its licence is for research and personal
+use, so the app uses the user's copy and never ships it. stable-diffusion.cpp (one exe)
+generates with 2.1 but doesn't edit with it yet.
+
+**What was built.** "Edit with AI" on a picture, and `upscaler edit`: a prompt, Fast (8 steps)
+or Best (40), a size, and the edit run through ComfyUI's local HTTP API on a thread with
+progress and Cancel. ComfyUI is started on a free port with its folders in the scratch folder,
+kept running between edits so the model stays loaded, and stopped when the app closes. The
+result is shown in the before/after viewer and kept as `name (edited).png`, added to the queue
+ready to upscale. The workflow is built in one tested function (`edit::workflow`), so the
+runtime can change to stable-diffusion.cpp later. LoRAs from ComfyUI's loras folder can be
+applied at a chosen strength; ones made for other models are recognised from their headers. No filter is added by the app; it has no
+features aimed at sexual edits of real, identifiable people or anything involving minors.
+
+**Still open.** Whether the prompt rewriter helps; a mask brush; stable-diffusion.cpp once it
+edits with 2.1.

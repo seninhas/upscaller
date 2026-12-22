@@ -39,6 +39,10 @@ pub struct Gpu {
     pub software: Vec<Codec>,
     /// `av1_nvenc` takes `-tune uhq` (RTX 50 series and later).
     pub av1_uhq: bool,
+    /// Codecs whose NVENC took `-split_encode_mode 2` (each frame split across two encoders)
+    /// in the test. FFmpeg documents it as splitting only on cards with more than one NVENC;
+    /// testing it means a driver that refuses it never fails a job.
+    pub split_encode: Vec<Codec>,
 }
 
 impl Gpu {
@@ -139,6 +143,11 @@ pub fn detect(tools: &Tools) -> Gpu {
     if gpu.nvenc.contains(&Codec::Av1) {
         gpu.av1_uhq = try_encoder(tools, Codec::Av1.nvenc(), true, &["-tune", "uhq"]).is_ok();
     }
+    for codec in [Codec::Av1, Codec::Hevc] {
+        if gpu.nvenc.contains(&codec) && try_encoder(tools, codec.nvenc(), true, &["-split_encode_mode", "2"]).is_ok() {
+            gpu.split_encode.push(codec);
+        }
+    }
     if gpu.has_nvenc() {
         gpu.nvenc_error = None;
     } else {
@@ -148,7 +157,7 @@ pub fn detect(tools: &Tools) -> Gpu {
             }
         }
     }
-    tracing::info!(card = %gpu.summary(), nvenc = ?gpu.nvenc, av1_uhq = gpu.av1_uhq, software = ?gpu.software, "graphics checked");
+    tracing::info!(card = %gpu.summary(), nvenc = ?gpu.nvenc, av1_uhq = gpu.av1_uhq, split_encode = ?gpu.split_encode, software = ?gpu.software, "graphics checked");
     gpu
 }
 

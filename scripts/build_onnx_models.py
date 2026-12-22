@@ -2,6 +2,7 @@
 
     python -m venv .venv && .venv\\Scripts\\pip install onnx numpy
     .venv\\Scripts\\python scripts\\build_onnx_models.py <4xNomosUni_span_multijpg_fp16_opset17.onnx>
+    .venv\\Scripts\\python scripts\\build_onnx_models.py span2x <2x_span.onnx> [out_dir]
     .venv\\Scripts\\python scripts\\build_onnx_models.py x4plus <RealESRGAN_x4plus.pth> assets\\onnx\\realesrgan-x4plus.onnx
 
 The second makes the Sharp style's model from Real-ESRGAN's x4plus weights (BSD-3,
@@ -33,9 +34,20 @@ SENTINEL_H, SENTINEL_W = 7_777_001, 7_777_002
 OUT = Path(__file__).resolve().parent.parent / "assets" / "onnx"
 
 
-def pipeline(span: onnx.ModelProto, resize: dict | None) -> onnx.ModelProto:
-    """`span` wrapped to take rgb24 and give yuv444p. With `resize` None, the output stays at
-    the model's own scale (FFmpeg resizes it), and the size needs no placeholder."""
+OUTPUT_INFO = {
+    "yuv": helper.make_tensor_value_info("yuv", TensorProto.UINT8, [3, "oh", "ow"]),
+    "rgb24": helper.make_tensor_value_info("rgb24", TensorProto.UINT8, ["oh", "ow", 3]),
+}
+
+
+def pipeline(span: onnx.ModelProto, resize: dict | None, outputs=("yuv",)) -> onnx.ModelProto:
+    """`span` wrapped to take rgb24 and give yuv444p ("yuv"), rgb24 ("rgb24"), or both. With
+    `resize` None, the output stays at the model's own scale (FFmpeg resizes it), and the size
+    needs no placeholder.
+
+    Images use rgb24, because 8-bit limited-range YUV keeps only about 220 of the 256 grey
+    levels, which bands in smooth skies. Each output costs time even when a run doesn't ask for
+    it (SPAN at 4K: about 2 ms a frame, 15%), so video models have only "yuv"."""
     g = span.graph
     fp16 = g.input[0].type.tensor_type.elem_type == TensorProto.FLOAT16
     ft, npf = (TensorProto.FLOAT16, np.float16) if fp16 else (TensorProto.FLOAT, np.float32)
@@ -60,23 +72,34 @@ def pipeline(span: onnx.ModelProto, resize: dict | None) -> onnx.ModelProto:
     i.append(numpy_helper.from_array(np.array(0, npf), "zero"))
     i.append(numpy_helper.from_array(np.array(1, npf), "one"))
     n.append(helper.make_node("Clip", ["sized", "zero", "one"], ["rgb_out"]))
-    # BT.709 limited range as a 1x1 convolution; +0.5 rounds on the cast to uint8.
-    kr, kb = 0.2126, 0.0722
-    kg = 1 - kr - kb
-    m = np.array([
-        [kr, kg, kb],
-        [-kr / (2 * (1 - kb)), -kg / (2 * (1 - kb)), 0.5],
-        [0.5, -kg / (2 * (1 - kr)), -kb / (2 * (1 - kr))],
-    ]) * np.array([[219], [224], [224]])
-    i.append(numpy_helper.from_array(m.reshape(3, 3, 1, 1).astype(npf), "yuv_w"))
-    i.append(numpy_helper.from_array(np.array([16.5, 128.5, 128.5]).astype(npf), "yuv_b"))
-    n.append(helper.make_node("Conv", ["rgb_out", "yuv_w", "yuv_b"], ["yuv_f"]))
-    n.append(helper.make_node("Squeeze", ["yuv_f", "axis0"], ["yuv3"]))
-    n.append(helper.make_node("Cast", ["yuv3"], ["yuv"], to=TensorProto.UINT8))
+    if "yuv" in outputs:
+        # BT.709 limited range as a 1x1 convolution; +0.5 rounds on the cast to uint8.
+        kr, kb = 0.2126, 0.0722
+        kg = 1 - kr - kb
+        m = np.array([
+            [kr, kg, kb],
+            [-kr / (2 * (1 - kb)), -kg / (2 * (1 - kb)), 0.5],
+            [0.5, -kg / (2 * (1 - kr)), -kb / (2 * (1 - kr))],
+        ]) * np.array([[219], [224], [224]])
+        i.append(numpy_helper.from_array(m.reshape(3, 3, 1, 1).astype(npf), "yuv_w"))
+        i.append(numpy_helper.from_array(np.array([16.5, 128.5, 128.5]).astype(npf), "yuv_b"))
+        n.append(helper.make_node("Conv", ["rgb_out", "yuv_w", "yuv_b"], ["yuv_f"]))
+        n.append(helper.make_node("Squeeze", ["yuv_f", "axis0"], ["yuv3"]))
+        n.append(helper.make_node("Cast", ["yuv3"], ["yuv"], to=TensorProto.UINT8))
+    if "rgb24" in outputs:
+        # Round explicitly and clip again: runtimes differ on how a cast to uint8 rounds, and
+        # TensorRT's turned 255.5 into 0 (white became black).
+        i.append(numpy_helper.from_array(np.array(255, npf), "c255"))
+        n.append(helper.make_node("Mul", ["rgb_out", "c255"], ["rgb_255"]))
+        n.append(helper.make_node("Round", ["rgb_255"], ["rgb_r"]))
+        n.append(helper.make_node("Clip", ["rgb_r", "zero", "c255"], ["rgb_round"]))
+        n.append(helper.make_node("Squeeze", ["rgb_round", "axis0"], ["rgb_chw"]))
+        n.append(helper.make_node("Transpose", ["rgb_chw"], ["rgb_hwc"], perm=[1, 2, 0]))
+        n.append(helper.make_node("Cast", ["rgb_hwc"], ["rgb24"], to=TensorProto.UINT8))
     graph = helper.make_graph(
         n, g.name + "_pipeline",
         [helper.make_tensor_value_info("rgb", TensorProto.UINT8, ["h", "w", 3])],
-        [helper.make_tensor_value_info("yuv", TensorProto.UINT8, [3, "oh", "ow"])],
+        [OUTPUT_INFO[o] for o in outputs],
         i,
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], producer_name="video-upscaler")
@@ -209,10 +232,26 @@ def rrdbnet(sd: dict) -> onnx.ModelProto:
 def main():
     if sys.argv[1] == "x4plus":
         # The Sharp style: Real-ESRGAN x4plus, one file for both runtimes (no resize inside).
-        model = pipeline(rrdbnet(load_pth(Path(sys.argv[2]))), None)
+        model = pipeline(rrdbnet(load_pth(Path(sys.argv[2]))), None, ("yuv", "rgb24"))
         onnx.checker.check_model(model)
         Path(sys.argv[3]).write_bytes(model.SerializeToString())
         print(sys.argv[3], Path(sys.argv[3]).stat().st_size)
+        return
+    if sys.argv[1] == "span2x":
+        # Optional native 2x SPAN models for <=2x upscales (placed in models/ next to x4plus).
+        span = Path(sys.argv[2])
+        out_dir = Path(sys.argv[3]) if len(sys.argv) > 3 else OUT
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for name, resize in [
+            ("span2x-tensorrt.onnx", dict(mode="cubic", cubic_coeff_a=-0.5)),
+            ("span2x-directml.onnx", dict(mode="linear", antialias=1)),
+        ]:
+            model = pipeline(onnx.load(span), resize)
+            raw = model.SerializeToString()
+            sentinel = np.array([1, 3, SENTINEL_H, SENTINEL_W], "<i8").tobytes()
+            assert raw.count(sentinel) == 1, "the output-size placeholder must appear exactly once"
+            (out_dir / name).write_bytes(raw)
+            print(out_dir / name, len(raw))
         return
     span = Path(sys.argv[1])
     OUT.mkdir(parents=True, exist_ok=True)
@@ -226,6 +265,10 @@ def main():
         assert raw.count(sentinel) == 1, "the output-size placeholder must appear exactly once"
         (OUT / name).write_bytes(raw)
         print(name, len(raw))
+    # For images: no resize (FFmpeg does it), rgb24 out, one file for both runtimes.
+    raw = pipeline(onnx.load(span), None, ("rgb24",)).SerializeToString()
+    (OUT / "span4x-rgb.onnx").write_bytes(raw)
+    print("span4x-rgb.onnx", len(raw))
 
 
 if __name__ == "__main__":

@@ -11,11 +11,13 @@ use upscaler::config::Config;
 use upscaler::job::{self, Cancel, Settings};
 use upscaler::media::Media;
 use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, UPSCALED_MARK};
+use upscaler::picture;
+use upscaler::queue::{IngestMode, Queue};
 use upscaler::tools::Tools;
-use upscaler::{fetch, gpu, units, watch};
+use upscaler::{edit, fetch, gpu, server, units, watch};
 
 #[derive(Parser)]
-#[command(version, about = "GPU video upscaling for the RTX 5070 Ti (FFmpeg + NVENC, optional Real-ESRGAN)")]
+#[command(version, about = "GPU video and picture upscaling for the RTX 5070 Ti (FFmpeg + NVENC, AI models in ONNX Runtime)")]
 struct Cli {
     /// Settings file (default: UPSCALER_CONFIG, then upscaler.toml next to the app or here).
     #[arg(long, global = true)]
@@ -47,30 +49,84 @@ struct Picks {
     sharp: bool,
     #[arg(long)]
     natural: bool,
+    /// Pictures: times the original size, 2 to 4. Default: the recommendation.
+    #[arg(long, conflicts_with = "long")]
+    scale: Option<u32>,
+    /// Pictures: the long side of the output, 3840 (4K) or 7680 (8K).
+    #[arg(long)]
+    long: Option<u32>,
+    /// Pictures: the output format. Default: the original's (PNG for BMP, TIFF and GIF).
+    #[arg(long, value_enum)]
+    format: Option<picture::Format>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
     /// Show the graphics card and which encoders work.
     Check,
-    /// Describe a video and what the app would offer for it.
+    /// Describe a video or picture and what the app would offer for it.
     Info { input: PathBuf },
-    /// Upscale one video (the recommended settings unless told otherwise). A web link is
-    /// downloaded first (see `download`).
+    /// Upscale one video or picture (the recommended settings unless told otherwise). A web
+    /// link is downloaded first (see `download`).
     Run {
         input: PathBuf,
         /// Output file (default: next to the input).
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Video: trim start time (SS, MM:SS, or HH:MM:SS, with optional fractional seconds).
+        #[arg(long, value_name = "TIME")]
+        start: Option<String>,
+        /// Video: trim end time (SS, MM:SS, or HH:MM:SS, with optional fractional seconds).
+        #[arg(long, value_name = "TIME")]
+        end: Option<String>,
+        /// Expand a playlist link (up to 50 videos) instead of downloading just one video.
+        #[arg(long)]
+        playlist: bool,
         #[command(flatten)]
         picks: Picks,
     },
-    /// Download a video from a web link into the download folder: direct links to video files
-    /// and streams with FFmpeg, web pages (YouTube, Vimeo, ...) with yt-dlp.
-    Download { url: String },
+    /// Download a video or picture from a web link into the download folder: direct links to
+    /// video files, streams and pictures with FFmpeg, web pages (YouTube, Vimeo, ...) with yt-dlp.
+    Download {
+        url: String,
+        /// Expand a playlist link (up to 50 videos) instead of downloading just one video.
+        #[arg(long)]
+        playlist: bool,
+    },
     /// Update yt-dlp to its latest release; sites change often, and an old yt-dlp stops working.
     UpdateYtdlp,
-    /// Upscale every video that settles in a folder, until stopped (settings from [watch]).
+    /// Edit a picture by text prompt with Qwen-Image-2.1 in your ComfyUI, e.g.
+    /// `upscaler edit photo.jpg "make the sky stormy"`. Saves "name (edited).png".
+    Edit {
+        input: PathBuf,
+        /// What to change, in plain words.
+        prompt: String,
+        /// Output file (default: "name (edited).png" next to the input).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Fast (8 steps, a few seconds) or best (40 steps, about 40 s).
+        #[arg(long, value_enum, default_value_t = edit::Quality::Fast)]
+        quality: edit::Quality,
+        /// The size the edit is made at: about this many pixels square (1024, 1536 or 2048).
+        #[arg(long, default_value_t = 1024)]
+        size: u32,
+        /// Another seed gives another take on the same edit.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// A LoRA from ComfyUI's loras folder, by file name (see `upscaler loras`).
+        #[arg(long)]
+        lora: Option<String>,
+        /// How strongly the LoRA applies: 1 as trained, 0 to 2.
+        #[arg(long, default_value_t = 1.0)]
+        lora_strength: f32,
+        /// Optional grayscale mask image (white = edited area, black = keep original pixels).
+        #[arg(long, value_name = "FILE")]
+        mask: Option<PathBuf>,
+    },
+    /// List the LoRAs in ComfyUI's loras folder, and whether each fits Qwen-Image-2.1.
+    Loras,
+    /// Upscale every video and picture that settles in a folder, until stopped (settings from
+    /// [watch]; pictures get the recommended size and keep their format).
     Watch {
         #[arg(long)]
         input: Option<PathBuf>,
@@ -83,6 +139,30 @@ enum Cmd {
         path: PathBuf,
         #[arg(long)]
         force: bool,
+    },
+    /// Run the low-energy Wi-Fi LAN companion server for the Android companion app.
+    Serve {
+        /// Port to listen on (default: 7865 or [companion].port).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Bind address (default: 0.0.0.0 or [companion].bind).
+        #[arg(long)]
+        bind: Option<String>,
+        /// Default action for ingested links and uploads: download-only, queue, or upscale.
+        #[arg(long, value_enum)]
+        mode: Option<IngestMode>,
+        /// Print the pairing QR code and exit without running the server.
+        #[arg(long)]
+        pair_only: bool,
+        /// Generate a fresh pairing token before starting (invalidates previous phone pairings).
+        #[arg(long)]
+        rotate_token: bool,
+        /// Register the windowless background daemon (`upscaler-daemon.exe`) to start on Windows login.
+        #[arg(long)]
+        install_startup: bool,
+        /// Remove the Windows login startup entry for the background daemon.
+        #[arg(long)]
+        uninstall_startup: bool,
     },
 }
 
@@ -109,6 +189,47 @@ fn run(cli: Cli) -> Result<()> {
             println!("wrote {}", path.display());
             Ok(())
         }
+        Cmd::Serve { port, bind, mode, pair_only, rotate_token, install_startup, uninstall_startup } => {
+            if uninstall_startup {
+                if server::uninstall_startup()? {
+                    println!("removed Upscaler Companion from Windows Startup");
+                } else {
+                    println!("Upscaler Companion was not registered in Windows Startup");
+                }
+                return Ok(());
+            }
+            if install_startup {
+                let exe = std::env::current_exe()?.with_file_name(if cfg!(windows) { "upscaler-daemon.exe" } else { "upscaler-daemon" });
+                let link = server::install_startup(&exe)?;
+                println!("registered {} in Windows Startup ({})", exe.display(), link.display());
+                return Ok(());
+            }
+            let token = if rotate_token { server::rotate_token()? } else { server::resolve_token(&config.companion)? };
+            let bind = bind.unwrap_or_else(|| config.companion.bind.clone());
+            let port = port.unwrap_or(config.companion.port);
+            let mode = mode.unwrap_or(config.companion.default_mode);
+            let lan_ip = server::local_lan_ip();
+            let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Upscaler PC".into());
+            let uri = server::pairing_uri(&host, &lan_ip, port, &token);
+            println!("Upscaler Companion Server");
+            println!("  LAN URL:   http://{lan_ip}:{port}");
+            println!("  Mode:      {}", mode.as_str());
+            println!("  Pair URI:  {uri}\n");
+            if let Ok(qr) = server::qr_terminal(&uri) {
+                println!("{qr}");
+            }
+            if pair_only {
+                return Ok(());
+            }
+            let tools = Tools::find(&config)?;
+            let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
+            let queue = Queue::new(config.clone(), tools, None, sign_in, Preferred::default(), picture::Preferred::default());
+            let _srv = server::start(std::sync::Arc::new(queue), &bind, port, token, mode, config.companion.max_upload_bytes, config.companion.advertise_mdns)?;
+            println!("Listening on http://{bind}:{port} (Ctrl+C to stop)...");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
         Cmd::Check => {
             let tools = Tools::find(&config)?;
             println!("FFmpeg:      {}", tools.ffmpeg_version());
@@ -119,10 +240,13 @@ fn run(cli: Cli) -> Result<()> {
                 "yt-dlp:      {}",
                 fetch::ytdlp_version(&tools).map_or_else(|| "not installed (only direct links to video files can be downloaded)".to_string(), |v| format!("{v}, Deno {}", if tools.deno.is_some() { "found" } else { "not found (needed for YouTube)" }))
             );
+            println!("AI editing:  {}", edit::Comfy::find(&config.comfyui, &config.comfyui_models).map_or_else(|e| format!("unavailable ({e:#})"), |c| c.describe()));
             let g = gpu::detect(&tools);
             println!("Card:        {}", g.summary());
             if g.has_nvenc() {
                 println!("NVENC:       {}", g.nvenc.iter().map(|c| c.label()).collect::<Vec<_>>().join(", "));
+                let split: Vec<_> = g.split_encode.iter().map(|c| c.label()).collect();
+                println!("Split frames: {}", if split.is_empty() { "no (one encoder at a time)".to_string() } else { format!("{} across both encoders", split.join(", ")) });
             } else {
                 println!("NVENC:       not working ({})", g.nvenc_error.as_deref().unwrap_or("unknown"));
                 println!("CPU encoders: {}", g.software.iter().map(|c| c.label()).collect::<Vec<_>>().join(", "));
@@ -130,19 +254,117 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Info { input } => {
-            if fetch::is_link(&input.to_string_lossy()) {
-                bail!("download it first with `upscaler download <link>`, then run `upscaler info` on the file");
-            }
             let tools = Tools::find(&config)?;
+            let link = input.to_string_lossy().trim().to_string();
+            if fetch::is_link(&link) && !fetch::is_direct(&link) {
+                if let Some(why) = fetch::why_not(&tools, &link) {
+                    bail!("{why}");
+                }
+                let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
+                describe_link(&fetch::link_info(&tools, &link, sign_in.as_ref())?);
+                return Ok(());
+            }
+            // FFmpeg reads direct links to files itself.
             let media = Media::probe(&tools, &input)?;
-            let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?;
+            if media.is_image() {
+                describe_picture(&picture::Offer::new(&media, tools.ai)?.with_sharp_model(tools.x4plus.is_some()));
+                return Ok(());
+            }
+            let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?
+                .with_sharp_model(tools.x4plus.is_some())
+                .with_span2x_model(tools.span2x.is_some());
             describe(&offer);
             Ok(())
         }
-        Cmd::Download { url } => {
+        Cmd::Download { url, playlist } => {
             let tools = Tools::find(&config)?;
+            if playlist {
+                let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
+                let urls = fetch::expand_playlist(&tools, &url, sign_in.as_ref(), fetch::MAX_PLAYLIST_ENTRIES)?;
+                if urls.is_empty() {
+                    bail!("no videos were found in that playlist");
+                }
+                eprintln!("playlist: {} video(s)", urls.len());
+                let mut failures = 0usize;
+                for (i, entry_url) in urls.iter().enumerate() {
+                    eprintln!("[{}/{}] {entry_url}", i + 1, urls.len());
+                    match download(&config, &tools, entry_url) {
+                        Ok(file) => println!("{}", file.display()),
+                        Err(e) => {
+                            eprintln!("error ({}/{}): {e:#}", i + 1, urls.len());
+                            failures += 1;
+                        }
+                    }
+                }
+                if failures > 0 {
+                    bail!("{failures} of {} playlist downloads failed", urls.len());
+                }
+                return Ok(());
+            }
             let file = download(&config, &tools, &url)?;
             println!("{}", file.display());
+            Ok(())
+        }
+        Cmd::Edit { input, prompt, output, quality, size, seed, lora, lora_strength, mask } => {
+            if !edit::SIZES.contains(&size) {
+                bail!("--size must be one of {:?}", edit::SIZES);
+            }
+            if !edit::LORA_STRENGTH.contains(&lora_strength) {
+                bail!("--lora-strength must be from {} to {}", edit::LORA_STRENGTH.start(), edit::LORA_STRENGTH.end());
+            }
+            let tools = Tools::find(&config)?;
+            let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models)?;
+            let lora = match lora {
+                Some(wanted) => {
+                    let all = comfy.loras();
+                    let found = all.iter().find(|f| f.name.eq_ignore_ascii_case(&wanted) || f.label().eq_ignore_ascii_case(&wanted));
+                    let Some(found) = found else {
+                        bail!("no LoRA called {wanted} in {}; `upscaler loras` lists them", comfy.models.join("loras").display());
+                    };
+                    if !found.fit.usable() {
+                        bail!("{}: {}", found.name, found.fit.note().unwrap_or_default());
+                    }
+                    Some(edit::Lora { name: found.name.clone(), strength: lora_strength })
+                }
+                None => None,
+            };
+            let output = output.unwrap_or_else(|| edit::default_output(&input, Path::exists));
+            let with = lora.as_ref().map(|l| format!(", LoRA {} at {}", l.name, l.strength)).unwrap_or_default();
+            let with_mask = mask.as_ref().map(|m| format!(", mask {}", m.display())).unwrap_or_default();
+            let choices = edit::Choices { prompt, quality, side: size, seed, lora, mask };
+            eprintln!("{} -> {} ({}{with}{with_mask})", input.display(), output.display(), quality.label());
+            let mut last = String::new();
+            let made = edit::run(&tools, &comfy, &job::scratch_dir(&config.work_dir), &input, &choices, &Cancel::default(), &mut |p| {
+                if p.stage != last {
+                    eprintln!("{}", p.stage);
+                    last = p.stage;
+                }
+            });
+            let saved = made.and_then(|m| {
+                if let Some(w) = &m.warning {
+                    eprintln!("warning: {w}");
+                }
+                edit::save(&m.path, &output)
+            });
+            edit::stop_server();
+            saved?;
+            eprintln!("done: {}", output.display());
+            Ok(())
+        }
+        Cmd::Loras => {
+            let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models)?;
+            let all = comfy.loras();
+            if all.is_empty() {
+                println!("no LoRAs in {}", comfy.models.join("loras").display());
+            }
+            for f in all {
+                let how = match f.fit.note() {
+                    None => "fits".to_string(),
+                    Some(_) if f.fit.usable() => format!("{} of {} layers fit", f.fit.fits, f.fit.layers),
+                    Some(_) => "made for another model".to_string(),
+                };
+                println!("{}  ({how})", f.name);
+            }
             Ok(())
         }
         Cmd::UpdateYtdlp => {
@@ -150,32 +372,43 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", fetch::update_ytdlp(&tools)?);
             Ok(())
         }
-        Cmd::Run { input, output, picks } => {
+        Cmd::Run { input, output, start, end, playlist, picks } => {
+            let trim_start = start.as_deref().map(units::parse_timestamp).transpose().context("invalid --start time")?;
+            let trim_end = end.as_deref().map(units::parse_timestamp).transpose().context("invalid --end time")?;
             let tools = Tools::find(&config)?;
-            let input = if fetch::is_link(&input.to_string_lossy()) { download(&config, &tools, &input.to_string_lossy())? } else { input };
+            let raw = input.to_string_lossy().into_owned();
+            if playlist {
+                if !fetch::is_link(&raw) {
+                    bail!("--playlist requires a web link");
+                }
+                if output.is_some() {
+                    bail!("--output can't be used with --playlist");
+                }
+                let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
+                let urls = fetch::expand_playlist(&tools, &raw, sign_in.as_ref(), fetch::MAX_PLAYLIST_ENTRIES)?;
+                if urls.is_empty() {
+                    bail!("no videos were found in that playlist");
+                }
+                eprintln!("playlist: {} video(s)", urls.len());
+                let g = gpu::detect(&tools);
+                let mut failures = 0usize;
+                for (i, entry_url) in urls.iter().enumerate() {
+                    eprintln!("[{}/{}] {entry_url}", i + 1, urls.len());
+                    let step = download(&config, &tools, entry_url)
+                        .and_then(|file| run_one_file(&config, &tools, &g, file, None, trim_start, trim_end, &picks));
+                    if let Err(e) = step {
+                        eprintln!("error ({}/{}): {e:#}", i + 1, urls.len());
+                        failures += 1;
+                    }
+                }
+                if failures > 0 {
+                    bail!("{failures} of {} playlist items failed", urls.len());
+                }
+                return Ok(());
+            }
+            let input = if fetch::is_link(&raw) { download(&config, &tools, &raw)? } else { input };
             let g = gpu::detect(&tools);
-            let media = Media::probe(&tools, &input)?;
-            let offer = Offer::new(&media, &g, tools.ai)?;
-            let mut c = offer.recommended;
-            c.resolution = picks.resolution.unwrap_or(c.resolution);
-            c.method = picks.method.unwrap_or(c.method);
-            c.codec = picks.codec.unwrap_or(c.codec);
-            c.quality = picks.quality.unwrap_or(c.quality);
-            c.container = picks.container.unwrap_or(c.container);
-            if picks.smaller && (!offer.smaller_ok || c.codec != options::Codec::Av1) {
-                bail!("--smaller needs AV1 on an RTX 50 series card (av1_nvenc with -tune uhq)");
-            }
-            c.smaller = picks.smaller;
-            if picks.sharp && !offer.sharp_ok {
-                bail!("--sharp needs the built-in AI engine (SPAN, not ai_engine = \"realesrgan\") and a video of at most 720p");
-            }
-            if picks.sharp || picks.natural {
-                c.sharp = picks.sharp;
-            }
-            let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
-            let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container));
-            let plan = offer.plan(&c, output, &config.realesrgan_model)?;
-            upscale(&config, &tools, &plan)
+            run_one_file(&config, &tools, &g, input, output, trim_start, trim_end, &picks)
         }
         Cmd::Watch { input, output } => {
             let input = input.unwrap_or_else(|| config.watch.input.clone());
@@ -190,6 +423,144 @@ fn run(cli: Cli) -> Result<()> {
             watch_loop(&config, &input, &output)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one_file(
+    config: &Config,
+    tools: &Tools,
+    g: &gpu::Gpu,
+    input: PathBuf,
+    output: Option<PathBuf>,
+    trim_start: Option<f64>,
+    trim_end: Option<f64>,
+    picks: &Picks,
+) -> Result<()> {
+    let media = Media::probe(tools, &input)?;
+    if media.is_image() {
+        if trim_start.is_some() || trim_end.is_some() {
+            bail!("--start and --end are for videos; this is a picture");
+        }
+        return run_picture(config, tools, &media, output, picks);
+    }
+    if picks.scale.is_some() || picks.long.is_some() || picks.format.is_some() {
+        bail!("--scale, --long and --format are for pictures; this is a video");
+    }
+    let offer = Offer::new(&media, g, tools.ai)?
+        .with_sharp_model(tools.x4plus.is_some())
+        .with_span2x_model(tools.span2x.is_some());
+    let mut c = offer.recommended;
+    c.resolution = picks.resolution.unwrap_or(c.resolution);
+    c.method = picks.method.unwrap_or(c.method);
+    c.codec = picks.codec.unwrap_or(c.codec);
+    c.quality = picks.quality.unwrap_or(c.quality);
+    c.container = picks.container.unwrap_or(c.container);
+    if picks.smaller && (!offer.smaller_ok || c.codec != options::Codec::Av1) {
+        bail!("--smaller needs AV1 on an RTX 50 series card (av1_nvenc with -tune uhq)");
+    }
+    c.smaller = picks.smaller;
+    if picks.sharp && !offer.sharp_ok {
+        bail!("--sharp needs the built-in AI engine (SPAN, not ai_engine = \"realesrgan\") and a video of at most 720p");
+    }
+    if picks.sharp
+        && let Err(why) = &offer.sharp_model
+    {
+        bail!("{why}");
+    }
+    if picks.sharp || picks.natural {
+        c.sharp = picks.sharp;
+    }
+    c.trim_start = trim_start;
+    c.trim_end = trim_end;
+    let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
+    let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container));
+    let plan = offer.plan(&c, output, &config.realesrgan_model)?;
+    upscale(config, tools, &plan)
+}
+
+fn describe_link(i: &fetch::LinkInfo) {
+    println!("{}  ({})", i.title, if i.site.is_empty() { "web page" } else { &i.site });
+    if let Some(s) = i.seconds {
+        println!("Length:      {}", units::duration(s));
+    }
+    if let (Some(w), Some(h)) = (i.width, i.height) {
+        let fps = i.fps.map_or(String::new(), |f| format!(", {} fps", format!("{f:.3}").trim_end_matches('0').trim_end_matches('.')));
+        println!("Best copy:   {w}×{h}{fps}, {}{}", i.video_codec.as_deref().unwrap_or("unknown codec"), i.audio_codec.as_deref().map_or(String::new(), |a| format!(" + {a} audio")));
+    }
+    if let Some(b) = i.size {
+        println!("Download:    about {}", units::bytes(b));
+    }
+    println!("Download it with `upscaler download <link>` (or `upscaler run <link>`) for the upscaling choices.");
+}
+
+fn describe_picture(o: &picture::Offer) {
+    let m = &o.media;
+    let v = &m.video;
+    println!("{}", m.path.display());
+    println!("  picture, {} × {}, {} {}-bit {}{}, {}", v.width, v.height, v.codec, v.bit_depth, v.pix_fmt, if v.alpha { " with transparency" } else { "" }, units::bytes(m.file_size));
+    for n in &o.notes {
+        println!("  note: {n}");
+    }
+    println!("Sizes on offer:");
+    for s in &o.sizes {
+        let (w, h) = s.of(v.width, v.height);
+        let star = if *s == o.recommended.size { "  (recommended)" } else { "" };
+        println!("  {} · {w} × {h}{star}", s.label());
+    }
+    let r = &o.recommended;
+    let style = if !o.styles { "" } else if r.sharp { " (Sharp style)" } else { " (Natural style)" };
+    let method = if r.method == Method::Ai { format!("{}{style}", r.method.label()) } else { r.method.label().to_string() };
+    println!("Recommended: {method}, {}", r.format.label());
+    if let Err(why) = &o.ai {
+        println!("AI method: {why}");
+    }
+}
+
+fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<PathBuf>, picks: &Picks) -> Result<()> {
+    if picks.resolution.is_some() || picks.codec.is_some() || picks.quality.is_some() || picks.container.is_some() || picks.smaller {
+        bail!("--resolution, --codec, --quality, --container and --smaller are for videos; pictures take --scale or --long, and --format");
+    }
+    let offer = picture::Offer::new(media, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
+    let mut c = offer.recommended;
+    if let Some(k) = picks.scale {
+        c.size = picture::Size::Times(k);
+    }
+    if let Some(l) = picks.long {
+        c.size = picture::Size::Long(l);
+    }
+    c.method = picks.method.unwrap_or(c.method);
+    c.format = picks.format.unwrap_or(c.format);
+    if picks.sharp && !offer.styles {
+        bail!("--sharp needs the built-in AI engine (not ai_engine = \"realesrgan\") and a picture AI can take");
+    }
+    if picks.sharp || picks.natural {
+        c.sharp = picks.sharp;
+    }
+    if !offer.sizes.contains(&c.size) {
+        bail!("that size is not on offer for this picture; see `upscaler info`");
+    }
+    let (w, h) = c.size.of(media.video.width, media.video.height);
+    let output = output.unwrap_or_else(|| picture::default_output(&media.path, w, h, c.format));
+    upscale_picture(config, tools, &offer.plan(&c, output)?)
+}
+
+fn upscale_picture(config: &Config, tools: &Tools, plan: &picture::Plan) -> Result<()> {
+    let settings = Settings { tools, realesrgan_model: &config.realesrgan_model, work_dir: &config.work_dir };
+    let how = if plan.sharp() { "AI, Sharp" } else if plan.ai() { "AI" } else { "Fast" };
+    eprintln!("{} -> {} ({} × {}, {how})", plan.input.display(), plan.output.display(), plan.width, plan.height);
+    let mut last = String::new();
+    let out = job::run_picture(&settings, plan, &Cancel::default(), &mut |p| {
+        let line = match p.fraction {
+            Some(f) => format!("{}: {}%", p.stage, (f * 10.0) as i32 * 10),
+            None => p.stage.clone(),
+        };
+        if line != last {
+            eprintln!("{line}");
+            last = line;
+        }
+    })?;
+    eprintln!("done: {}", out.display());
+    Ok(())
 }
 
 fn describe(o: &Offer) {
@@ -226,12 +597,9 @@ fn describe(o: &Offer) {
 /// Downloads `url` into the download folder, printing progress, and returns the file.
 fn download(config: &Config, tools: &Tools, url: &str) -> Result<PathBuf> {
     let dir = fetch::download_dir(config);
-    let sign_in = match config.sign_in_browser.trim() {
-        "" => None,
-        name => Some(fetch::Browser::parse(name).with_context(|| format!("sign_in_browser = \"{name}\" is not one of firefox, edge, chrome, brave"))?),
-    };
+    let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
     let mut last = (String::new(), -1i32);
-    let file = fetch::download(tools, url, &dir, sign_in, &Cancel::default(), &mut |p| {
+    let file = fetch::download(tools, url, &dir, sign_in.as_ref(), &Cancel::default(), &mut |p| {
         let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
         let what = p.stage.split(" · ").next().unwrap_or("").to_string();
         if what != last.0 || pct / 10 != last.1 / 10 {
@@ -285,7 +653,20 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
         for file in ready.into_iter().filter(|f| !already_done(f, output)) {
             let result = (|| -> Result<()> {
                 let media = Media::probe(&tools, &file)?;
-                let offer = Offer::new(&media, &g, tools.ai)?;
+                if media.is_image() {
+                    let offer = picture::Offer::new(&media, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
+                    let mut c = offer.recommended;
+                    if offer.ai.is_ok() {
+                        c.method = w.method;
+                    }
+                    let (pw, ph) = c.size.of(media.video.width, media.video.height);
+                    let name = picture::default_output(&file, pw, ph, c.format);
+                    let target = output.join(name.file_name().context("output name")?);
+                    return upscale_picture(config, &tools, &offer.plan(&c, target)?);
+                }
+                let offer = Offer::new(&media, &g, tools.ai)?
+                    .with_sharp_model(tools.x4plus.is_some())
+                    .with_span2x_model(tools.span2x.is_some());
                 // The configured size and codec when this file allows them, else the recommendation.
                 let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None };
                 let mut c = offer.choices_for(&preferred);

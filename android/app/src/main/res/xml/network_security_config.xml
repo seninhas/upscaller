@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Allows LAN HTTP to arbitrary user-paired RFC-1918 Wi-Fi IPs.
+    Defense-in-depth: LanGuard.isPrivateLanHost() strictly blocks sending Bearer tokens
+    or requests to any non-RFC-1918 / non-local host in Kotlin before OkHttp executes.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

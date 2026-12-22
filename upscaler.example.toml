@@ -21,9 +21,14 @@ realesrgan = ""
 realesrgan_model = "realesr-animevideov3"
 
 # Where the AI method keeps its work while it runs: the finished parts of the video (about
-# the size of the output), and with Real-ESRGAN also frames as PNG. Use a big, fast drive.
-# Empty: %TEMP%.
+# the size of the output), and with Real-ESRGAN also frames as PNG. A stopped job carries on
+# from them. Empty: a folder beside the output ("upscaler-work-..."), and %TEMP% for
+# Real-ESRGAN's frames.
 work_dir = ""
+
+# The folder with realesrgan-x4plus.onnx (assets\onnx in the source), the Sharp AI style's
+# model. Empty: a "models" folder next to the app. Without it, Sharp is greyed out.
+models = ""
 
 # For videos from web pages (YouTube, Vimeo, ...): yt-dlp.exe, and deno.exe, which yt-dlp
 # needs for YouTube. Empty: next to the app, then PATH. Direct links to video files and
@@ -32,15 +37,34 @@ ytdlp = ""
 deno = ""
 # Where videos from links are saved. Empty: a "Downloaded" folder in your Videos folder.
 download_dir = ""
+# For videos a site shows only to signed-in viewers: "firefox", "edge", "chrome" or "brave",
+# or the path of a cookies.txt file exported from your browser. Empty: as a guest.
+sign_in_browser = ""
+
+# For AI editing of pictures (`upscaler edit`, and Edit in the window): ComfyUI's folder (the
+# one with main.py) and its models folder, with Qwen-Image-2.1 in it. Empty: what Comfy
+# Desktop installed.
+comfyui = ""
+comfyui_models = ""
 
 # Only for `upscaler watch` (the command line), which upscales whatever lands in a folder.
 [watch]
 input = 'D:\Videos\to-upscale'
 output = 'D:\Videos\upscaled'
 poll_seconds = 10
-extensions = ["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "wmv"]
+extensions = ["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "wmv", "png", "jpg", "jpeg", "webp", "avif"]
 resolution = 2160      # short side: 1080, 1440 or 2160 (4K)
 method = "fast"        # fast | ai
 codec = "av1"          # av1 | hevc | h264
 quality = "high"       # balanced | high | maximum
 container = "mkv"      # mkv | mp4
+
+# LAN companion server for the Android companion app (`upscaler serve`, `upscaler-daemon`,
+# and "Phone Companion" in the window app).
+[companion]
+enabled = false
+bind = "0.0.0.0"
+port = 7865
+token = ""             # empty: auto-generated in %APPDATA%\Upscaler\companion.toml
+default_mode = "queue" # download_only | queue | upscale
+advertise_mdns = true
