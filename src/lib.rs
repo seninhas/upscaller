@@ -30,5 +30,6 @@ pub mod queue;
 pub mod server;
 pub mod tools;
 pub mod units;
+pub mod video_edit;
 pub mod vram;
 pub mod watch;

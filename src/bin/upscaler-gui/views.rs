@@ -38,6 +38,20 @@ fn set_picture_tab(ctx: &egui::Context, id: u64, tab: PictureTab) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoTab {
+    Upscale,
+    Edit,
+}
+
+fn video_tab(ctx: &egui::Context, id: u64) -> VideoTab {
+    ctx.data(|d| d.get_temp(egui::Id::unique(("vid-tab", id))).unwrap_or(VideoTab::Upscale))
+}
+
+fn set_video_tab(ctx: &egui::Context, id: u64, tab: VideoTab) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("vid-tab", id)), tab));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EngineChoice {
     Fast,
     AiNatural,
@@ -375,6 +389,8 @@ pub fn inspector_panel(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Actio
     let loras = app.loras.clone();
     let wan = app.wan.clone();
     let wan_loras = app.wan_loras.clone();
+    let v2v = app.v2v.clone();
+    let v2v_loras = app.v2v_loras.clone();
     let item = &mut app.items[index];
 
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(0)).stroke(Stroke::new(1.0, BORDER));
@@ -382,31 +398,58 @@ pub fn inspector_panel(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Actio
         if item.is_picture() {
             picture_inspector(ui, item, &config, (&comfy, &loras), (&comfy_base, &wan, &wan_loras), item_count, actions);
         } else {
-            video_inspector(ui, item, &config, item_count, actions);
+            video_inspector(ui, item, &config, (&comfy_base, &v2v, &v2v_loras), item_count, actions);
         }
     });
 }
 
-fn video_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable_items: usize, actions: &mut Vec<Action>) {
+type V2vCtx<'a> = (&'a Result<upscaler::comfy::Comfy, String>, &'a upscaler::video_edit::V2vInventory, &'a [upscaler::comfy::LoraFile]);
+
+fn video_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, v2v_ctx: V2vCtx<'_>, editable_items: usize, actions: &mut Vec<Action>) {
+    let id = item.id;
+    let active_tab = video_tab(ui.ctx(), id);
+
+    // Tabbed Header: UPSCALE | AI EDIT
+    egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(0)).stroke(Stroke::new(1.0, DIVIDER)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let tab_w = ui.available_width() / 2.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (tab, label) in [(VideoTab::Upscale, "UPSCALE"), (VideoTab::Edit, "AI EDIT")] {
+                let on = active_tab == tab;
+                let (rect, r) = ui.allocate_exact_size(Vec2::new(tab_w, 34.0), egui::Sense::click());
+                if on {
+                    ui.painter().rect_filled(rect, 0, RAISED);
+                    let line = egui::Rect::from_min_max(egui::Pos2::new(rect.left(), rect.bottom() - 2.0), rect.max);
+                    ui.painter().rect_filled(line, 0, ACCENT);
+                } else if r.hovered() {
+                    ui.painter().rect_filled(rect, 0, theme::HOVER.gamma_multiply(0.5));
+                }
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::new(11.0, egui::FontFamily::Monospace),
+                    if on { TEXT } else { WEAK },
+                );
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    set_video_tab(ui.ctx(), id, tab);
+                }
+            }
+        });
+    });
+
+    match active_tab {
+        VideoTab::Upscale => video_upscale_inspector(ui, item, config, editable_items, actions),
+        VideoTab::Edit => video_edit_inspector(ui, item, v2v_ctx, actions),
+    }
+}
+
+fn video_upscale_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable_items: usize, actions: &mut Vec<Action>) {
     let Some(offer) = item.offer.clone() else { return };
     let rec = offer.recommended;
     let editable = item.editable();
     let mut changed = false;
-
-    // Header
-    egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(12, 8)).stroke(Stroke::new(1.0, DIVIDER)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(theme::mono("VIDEO PARAMETERS", 11.5, TEXT));
-            if editable && editable_items > 1 {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::micro_btn(ui, "SYNC ALL").on_hover_text("Apply these settings to every queued video").clicked() {
-                        actions.push(Action::ApplyToAll(item.id));
-                    }
-                });
-            }
-        });
-    });
 
     // Reserve anchored telemetry footer at bottom of inspector
     let footer_h = if item.blocker(config).is_some() || item.output.exists() || item.free_output.is_some_and(|f| item.estimate.is_some_and(|e| f < e.bytes)) {
@@ -683,6 +726,18 @@ fn video_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable
                             }
                         }
                     });
+
+                if editable && editable_items > 1 {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(theme::mono("APPLY TO ALL VIDEOS", 10.5, WEAK));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::micro_btn(ui, "SYNC").clicked() {
+                                actions.push(Action::ApplyToAll(item.id));
+                            }
+                        });
+                    });
+                }
             });
         });
     });
@@ -693,6 +748,343 @@ fn video_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable
     if changed {
         actions.push(Action::Changed(item.id));
     }
+}
+
+fn video_edit_inspector(ui: &mut egui::Ui, item: &mut Item, (comfy_base, v2v, v2v_loras): V2vCtx<'_>, actions: &mut Vec<Action>) {
+    use upscaler::animate::{self, Quality as V2vQuality, Resolution};
+    use upscaler::comfy::{LORA_STRENGTH, Lora};
+    use upscaler::video_edit::{self, MAX_CLIP_SECONDS, MIN_CLIP_SECONDS, STRENGTH_RANGE};
+
+    let Some(offer) = item.offer.clone() else { return };
+    let id = item.id;
+    let busy = matches!(item.status, Status::Working(_));
+    let item_parent = item.path.parent().map(std::path::Path::to_path_buf);
+    let (src_w, src_h) = (offer.media.video.width, offer.media.video.height);
+    let total_dur = offer.media.duration.filter(|&d| d > 0.0);
+    let preview_at = upscaler::preview::moment(&offer.media, f64::from(item.preview.at));
+    let trim_span = match (item.choices.trim_start, item.choices.trim_end) {
+        (Some(s), Some(e)) if e > s => Some((s, (e - s).clamp(MIN_CLIP_SECONDS, MAX_CLIP_SECONDS))),
+        (Some(s), None) => Some((s, MAX_CLIP_SECONDS)),
+        _ => None,
+    };
+
+    let ve = &mut item.video_edit;
+    let selected_backend = v2v.pick(ve.choices.backend_id.as_deref()).cloned();
+
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(theme::mono("WAN 2.2 · V2V", 10.5, WEAK));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::micro_btn(ui, "↻").on_hover_text("Rescan ComfyUI models folder for Wan 2.2 VACE / Lucy Edit checkpoints & LoRAs").clicked() {
+                        actions.push(Action::RefreshV2v);
+                    }
+                    if comfy_base.is_err() {
+                        ui.label(theme::mono("● NO COMFYUI", 10.5, WEAK));
+                    } else if v2v.is_ready() {
+                        ui.label(theme::mono("● READY", 10.5, GOOD));
+                    } else {
+                        ui.label(theme::mono("● NO MODELS", 10.5, WARN));
+                    }
+                });
+            });
+
+            if let Err(why) = comfy_base {
+                ui.label(RichText::new(why).color(WARN).size(11.5));
+            } else if !v2v.is_ready() {
+                egui::Frame::new().fill(theme::BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(RADIUS).inner_margin(Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(theme::mono("DROP VACE / LUCY MODELS IN COMFYUI:", 10.5, WARN));
+                    for m in &v2v.missing {
+                        ui.label(RichText::new(format!("• {m}")).color(WEAK).size(11.0));
+                    }
+                    ui.label(RichText::new("Uses 100% stock ComfyUI WanVaceToVideo + your 4-step LightX2V LoRAs. Press ↻ once downloaded.").color(WEAK).size(10.5));
+                });
+                ui.add_space(6.0);
+            }
+
+            let running = ve.running.is_some();
+            ui.add_enabled_ui(!running, |ui| {
+                if v2v.backends.len() > 1
+                    && let Some(cur) = &selected_backend
+                {
+                    theme::spec_header(ui, "Model", &format!("{:.0} FPS", cur.fps()));
+                    egui::ComboBox::from_id_salt(("v2v-backend", id)).selected_text(cur.label()).width(ui.available_width()).show_ui(ui, |ui| {
+                        for b in &v2v.backends {
+                            let on = b.id() == cur.id();
+                            if ui.selectable_label(on, b.label()).clicked() {
+                                ve.choices.backend_id = Some(b.id().to_string());
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                } else if let Some(cur) = &selected_backend {
+                    ui.label(theme::mono(cur.label(), 10.5, TEXT));
+                    ui.add_space(4.0);
+                }
+
+                // CLIP SPAN (1–5s guardrail)
+                let fps = selected_backend.as_ref().map_or(16.0, video_edit::V2vBackend::fps);
+                let (eff_start, eff_dur) = video_edit::clip_window(ve.choices.start, ve.choices.duration, total_dur);
+                let frames = video_edit::frame_count_f64(eff_dur, fps);
+                theme::spec_header(ui, "Clip Span (1–5s)", &format!("{frames}F · {fps:.0} FPS"));
+                let max_start = total_dur.map_or(3600.0, |t| (t - MIN_CLIP_SECONDS).max(0.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(theme::mono("IN", 10.0, WEAK));
+                    ui.add(egui::DragValue::new(&mut ve.choices.start).range(0.0..=max_start).speed(0.1).fixed_decimals(1).suffix("s"));
+                    ui.label(theme::mono("DUR", 10.0, WEAK));
+                    ui.add(egui::DragValue::new(&mut ve.choices.duration).range(MIN_CLIP_SECONDS..=MAX_CLIP_SECONDS).speed(0.1).fixed_decimals(1).suffix("s"));
+                    if theme::micro_btn(ui, "PREVIEW").on_hover_text(format!("Start clip at preview scrubber ({})", units::duration(preview_at))).clicked() {
+                        ve.choices.start = preview_at.min(max_start);
+                    }
+                    if let Some((ts, td)) = trim_span
+                        && theme::micro_btn(ui, "TRIM").on_hover_text("Copy In/Out span from Upscale tab (clamped to 5s)").clicked()
+                    {
+                        ve.choices.start = ts.min(max_start);
+                        ve.choices.duration = td;
+                    }
+                });
+                let span_note = match total_dur {
+                    Some(t) => format!("{} → {} ({:.1}S OF {})", units::duration(eff_start), units::duration(eff_start + eff_dur), eff_dur, units::duration(t)),
+                    None => format!("{} → {} ({:.1}S)", units::duration(eff_start), units::duration(eff_start + eff_dur), eff_dur),
+                };
+                ui.label(theme::mono(span_note, 10.0, WEAK));
+
+                // EDIT PROMPT
+                ui.add_space(6.0);
+                theme::spec_header(ui, "Edit Prompt", "VERBATIM");
+                ui.add(
+                    egui::TextEdit::multiline(&mut ve.choices.prompt)
+                        .hint_text("Describe video edit (e.g. \"neon cyberpunk rain at night\", \"replace jacket with red leather\")")
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                );
+
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(theme::mono("NEGATIVE PROMPT", 10.5, WEAK))
+                    .id_salt(("v2v-neg", id))
+                    .show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut ve.choices.negative_prompt).desired_rows(2).desired_width(f32::INFINITY));
+                    });
+
+                // SIZE
+                ui.add_space(6.0);
+                let step = selected_backend.as_ref().map_or(16, video_edit::V2vBackend::spatial_step);
+                let (tw, th) = animate::target_size(src_w, src_h, ve.choices.resolution.short_side(), step);
+                theme::spec_header(ui, "Size", &format!("{tw}×{th}"));
+                let res_segs: Vec<theme::Segment<Resolution>> = Resolution::ALL
+                    .into_iter()
+                    .map(|r| {
+                        let (rw, rh) = animate::target_size(src_w, src_h, r.short_side(), step);
+                        theme::Segment {
+                            value: r,
+                            label: r.label().into(),
+                            enabled: Ok(()),
+                            hover: format!("{rw} × {rh} — upscale to 4K afterwards with SPAN."),
+                            recommended: r == Resolution::P480,
+                        }
+                    })
+                    .collect();
+                theme::segmented(ui, &mut ve.choices.resolution, &res_segs);
+
+                // QUALITY
+                ui.add_space(6.0);
+                let q_tag = if ve.choices.quality == V2vQuality::Fast && selected_backend.as_ref().is_some_and(video_edit::V2vBackend::has_fast_accel) {
+                    "4-STEP ACCEL"
+                } else {
+                    ve.choices.quality.label()
+                };
+                theme::spec_header(ui, "Quality", &q_tag.to_uppercase());
+                let q_segs: Vec<theme::Segment<V2vQuality>> = [V2vQuality::Fast, V2vQuality::Best]
+                    .into_iter()
+                    .map(|q| theme::Segment { value: q, label: q.label().to_uppercase(), enabled: Ok(()), hover: q.blurb().into(), recommended: q == V2vQuality::Fast })
+                    .collect();
+                theme::segmented(ui, &mut ve.choices.quality, &q_segs);
+
+                // VACE CONTROLS: STRENGTH, REFERENCE IMAGE, REGION MASK
+                if selected_backend.as_ref().is_none_or(video_edit::V2vBackend::supports_vace_controls) {
+                    ui.add_space(6.0);
+                    theme::spec_header(ui, "Strength", &format!("{:.2}", ve.choices.strength));
+                    ui.add(egui::Slider::new(&mut ve.choices.strength, STRENGTH_RANGE).step_by(0.05).show_value(false));
+
+                    ui.add_space(6.0);
+                    theme::spec_header(ui, "Ref Image", if ve.choices.ref_image.is_some() { "ANCHORED" } else { "OPTIONAL" });
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::micro_btn(ui, "REF IMAGE…")
+                            .on_hover_text("Optional reference subject/style image (e.g. a Qwen-edited keyframe)")
+                            .clicked()
+                        {
+                            let mut dialog = rfd::FileDialog::new()
+                                .set_title("Choose optional reference image")
+                                .add_filter("Pictures", upscaler::media::IMAGE_EXTENSIONS)
+                                .add_filter("All files", &["*"]);
+                            if let Some(dir) = &item_parent {
+                                dialog = dialog.set_directory(dir);
+                            }
+                            if let Some(path) = dialog.pick_file() {
+                                ve.choices.ref_image = Some(path);
+                            }
+                        }
+                        if theme::micro_btn(ui, "GRAB FRAME")
+                            .on_hover_text("Save current preview frame as PNG and open it in Queue (edit with Qwen, then pick as Ref Image)")
+                            .clicked()
+                        {
+                            actions.push(Action::CaptureFrame(id));
+                        }
+                        if let Some(ref_img) = &ve.choices.ref_image {
+                            let name = ref_img.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| ref_img.display().to_string());
+                            theme::pill(ui, name, ACCENT_HI).on_hover_text(ref_img.display().to_string());
+                            if theme::micro_btn(ui, "×").on_hover_text("Clear reference image").clicked() {
+                                ve.choices.ref_image = None;
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    theme::spec_header(ui, "Mask", if ve.choices.mask.is_some() { "INPAINT" } else { "FULL FRAME" });
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::micro_btn(ui, "MASK FILE…")
+                            .on_hover_text("Grayscale mask: white = edit region, black = keep original")
+                            .clicked()
+                        {
+                            let mut dialog = rfd::FileDialog::new()
+                                .set_title("Choose mask image (white = edit, black = keep)")
+                                .add_filter("Pictures", upscaler::media::IMAGE_EXTENSIONS)
+                                .add_filter("All files", &["*"]);
+                            if let Some(dir) = &item_parent {
+                                dialog = dialog.set_directory(dir);
+                            }
+                            if let Some(path) = dialog.pick_file() {
+                                ve.choices.mask = Some(path);
+                            }
+                        }
+                        if let Some(mask) = &ve.choices.mask {
+                            let name = mask.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| mask.display().to_string());
+                            theme::pill(ui, name, ACCENT_HI).on_hover_text(mask.display().to_string());
+                            if theme::micro_btn(ui, "×").on_hover_text("Clear mask").clicked() {
+                                ve.choices.mask = None;
+                            }
+                        }
+                    });
+                }
+
+                // OPTIONAL LORA
+                if !v2v_loras.is_empty() {
+                    ui.add_space(6.0);
+                    theme::spec_header(ui, "LoRA", "");
+                    let shown = ve.choices.lora.as_ref().map_or_else(
+                        || "None".to_string(),
+                        |l| v2v_loras.iter().find(|f| f.name == l.name).map_or_else(|| l.name.clone(), |f| f.label()),
+                    );
+                    egui::ComboBox::from_id_salt(("v2v-lora", id)).selected_text(shown).width(ui.available_width()).show_ui(ui, |ui| {
+                        if ui.selectable_label(ve.choices.lora.is_none(), "None").clicked() {
+                            ve.choices.lora = None;
+                        }
+                        for f in v2v_loras {
+                            let picked = ve.choices.lora.as_ref().is_some_and(|l| l.name == f.name);
+                            let mut text = RichText::new(f.label());
+                            if f.fit.note_for("Wan 2.2 VACE").is_some() && f.fit.usable() {
+                                text = text.color(WARN);
+                            }
+                            let r = ui.add_enabled(f.fit.usable(), egui::Button::selectable(picked, text));
+                            let r = match f.fit.note_for("Wan 2.2 VACE") {
+                                Some(n) => r.on_hover_text(&n).on_disabled_hover_text(n),
+                                None => r.on_hover_text(&f.name),
+                            };
+                            if r.clicked() {
+                                let strength = ve.choices.lora.as_ref().map_or(1.0, |l| l.strength);
+                                ve.choices.lora = Some(Lora { name: f.name.clone(), strength });
+                            }
+                        }
+                    });
+                    if let Some(l) = ve.choices.lora.as_mut() {
+                        ui.add(egui::Slider::new(&mut l.strength, LORA_STRENGTH).step_by(0.05).text("str"));
+                    }
+                }
+            });
+
+            // RUN / CANCEL
+            ui.add_space(10.0);
+            if let Some((_, progress)) = &ve.running {
+                theme::progress(ui, progress.fraction, 4.0);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let eta = progress.eta.map(|t| format!(" · {}", units::duration(t.as_secs_f64()))).unwrap_or_default();
+                    ui.label(theme::mono(format!("{}{eta}", progress.stage), 11.0, TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::micro_btn(ui, "CANCEL").clicked() {
+                            actions.push(Action::CancelVideoEdit(id));
+                        }
+                    });
+                });
+            } else {
+                let ready = v2v.is_ready() && !ve.choices.prompt.trim().is_empty() && !busy;
+                let lbl = if ve.result.is_some() { "EDIT AGAIN" } else { "EDIT VIDEO" };
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            ready,
+                            egui::Button::new(theme::mono(lbl, 11.5, if ready { Color32::WHITE } else { WEAK }))
+                                .fill(if ready { ACCENT } else { RAISED })
+                                .stroke(Stroke::new(1.0, if ready { ACCENT_HI } else { BORDER }))
+                                .corner_radius(RADIUS)
+                                .min_size(Vec2::new(if ve.result.is_some() { 180.0 } else { ui.available_width() }, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::EditVideo(id));
+                    }
+                    if ve.result.is_some() && theme::secondary(ui, "SEED+1").on_hover_text("Same prompt with next seed").clicked() {
+                        ve.choices.seed = ve.choices.seed.wrapping_add(1);
+                        actions.push(Action::EditVideo(id));
+                    }
+                });
+            }
+
+            if let Some(why) = &ve.error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(why).color(BAD).size(11.5));
+            }
+            if let Some(r) = &ve.result {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(theme::mono(format!("EDITED · {}×{} · {:.1}S · {}", r.size.0, r.size.1, r.duration, units::bytes(r.bytes)), 11.0, GOOD));
+                if let Some(w) = &r.warning {
+                    ui.label(RichText::new(w).color(WARN).size(11.5));
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if theme::primary(ui, "Keep & Queue", !ve.splicing)
+                        .on_hover_text("Saves \"name (edited).mp4\" and adds it to the queue ready for 4K upscaling")
+                        .clicked()
+                    {
+                        actions.push(Action::KeepVideoEdit(id));
+                    }
+                    if total_dur.is_some_and(|t| t > r.duration + 0.15) {
+                        if ve.splicing {
+                            ui.spinner();
+                            ui.label(theme::mono("SPLICING…", 10.5, WEAK));
+                        } else if theme::secondary(ui, "Splice")
+                            .on_hover_text("Splices this edited clip back into the full original video as \"name (spliced).mp4\"")
+                            .clicked()
+                        {
+                            actions.push(Action::SpliceVideoEdit(id));
+                        }
+                    }
+                    if theme::secondary(ui, "Play").clicked() {
+                        crate::play(&r.made);
+                    }
+                    if theme::secondary(ui, "Discard").clicked() {
+                        actions.push(Action::DiscardVideoEdit(id));
+                    }
+                });
+            }
+        });
+    });
 }
 
 type WanCtx<'a> = (&'a Result<upscaler::comfy::Comfy, String>, &'a upscaler::animate::WanInventory, &'a [upscaler::comfy::LoraFile]);
@@ -1734,10 +2126,52 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
 }
 
 fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
+    let tab = video_tab(ui.ctx(), item.id);
     let Some(offer) = item.offer.clone() else { return };
-    let wanted = item.preview_key();
     let footer_h = 34.0;
     let canvas_h = (ui.available_height() - footer_h).max(200.0);
+
+    // If on AI EDIT tab and an edited clip exists, show its preview frame + Play overlay!
+    if tab == VideoTab::Edit
+        && let Some(r) = &item.video_edit.result
+    {
+        let avail_w = ui.available_width().max(120.0);
+        let (outer, resp) = ui.allocate_exact_size(Vec2::new(avail_w, canvas_h), egui::Sense::click());
+        let painter = ui.painter_at(outer);
+        painter.rect_filled(outer, RADIUS, Color32::from_rgb(10, 11, 13));
+        if let Some(tex) = &r.preview_frame {
+            let sz = tex.size_vec2();
+            let k = (avail_w / sz.x.max(1.0)).min(canvas_h / sz.y.max(1.0));
+            let img_rect = egui::Rect::from_center_size(outer.center(), sz * k);
+            painter.image(tex.id(), img_rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+        painter.rect_stroke(outer, RADIUS, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+        let play_rect = egui::Rect::from_center_size(outer.center(), Vec2::new(112.0, 36.0));
+        painter.rect_filled(play_rect, RADIUS, if resp.hovered() { ACCENT } else { Color32::from_rgba_unmultiplied(15, 16, 18, 215) });
+        painter.rect_stroke(play_rect, RADIUS, Stroke::new(1.0, if resp.hovered() { Color32::WHITE } else { ACCENT }), egui::StrokeKind::Inside);
+        painter.text(play_rect.center(), egui::Align2::CENTER_CENTER, "▶ PLAY CLIP", egui::FontId::new(12.0, egui::FontFamily::Monospace), Color32::WHITE);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            crate::play(&r.made);
+        }
+        ui.add_space(6.0);
+        ui.label(theme::mono(
+            format!(
+                "{} · {}×{} · {:.0} FPS · {}→{} · {} · CLICK TO PLAY",
+                r.backend_label.to_uppercase(),
+                r.size.0,
+                r.size.1,
+                r.fps,
+                units::duration(r.start),
+                units::duration(r.start + r.duration),
+                units::bytes(r.bytes)
+            ),
+            11.0,
+            WEAK,
+        ));
+        return;
+    }
+
+    let wanted = item.preview_key();
 
     match &item.preview.shown {
         Some((key, before, after)) => {
