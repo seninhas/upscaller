@@ -12,6 +12,8 @@
 /// It was "Video Upscaler" before it did images; settings are still read from there once.
 pub const APP_NAME: &str = "Upscaler";
 
+pub mod animate;
+pub mod comfy;
 pub mod config;
 pub mod edit;
 pub mod estimate;
