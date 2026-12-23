@@ -85,6 +85,8 @@ pub struct SavedItem {
     pub path: Option<PathBuf>,
     pub link: Option<String>,
     pub custom_output: Option<PathBuf>,
+    /// Only the original is wanted.
+    pub download_only: bool,
 }
 
 fn queue_path() -> Option<PathBuf> {
@@ -134,8 +136,8 @@ mod tests {
     fn saved_queue_round_trips() {
         let q = SavedQueue {
             items: vec![
-                SavedItem { path: Some(PathBuf::from(r"D:\Videos\clip.mp4")), link: None, custom_output: Some(PathBuf::from(r"D:\Out\clip.mkv")) },
-                SavedItem { path: None, link: Some("https://example.com/a.mp4".into()), custom_output: None },
+                SavedItem { path: Some(PathBuf::from(r"D:\Videos\clip.mp4")), link: None, custom_output: Some(PathBuf::from(r"D:\Out\clip.mkv")), download_only: false },
+                SavedItem { path: None, link: Some("https://example.com/a.mp4".into()), custom_output: None, download_only: true },
             ],
         };
         let back: SavedQueue = toml::from_str(&toml::to_string_pretty(&q).unwrap()).unwrap();

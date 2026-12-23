@@ -201,7 +201,7 @@ impl Offer {
         sizes.sort_by_key(|s| s.of(w, h).0);
         sizes.dedup_by_key(|s| s.of(w, h));
         if sizes.is_empty() {
-            bail!("this picture is already {w} × {h}; {MAX_SIDE} pixels is the largest side this app makes");
+            bail!("this picture is already {w} × {h}; {MAX_SIDE} pixels is {}", crate::options::LARGEST_MADE);
         }
 
         let ai = if ai_engine.is_none() {

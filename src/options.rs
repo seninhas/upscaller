@@ -174,6 +174,15 @@ impl Resolution {
     }
 }
 
+/// In the message for a video or picture that is as big as the app makes them already.
+pub const LARGEST_MADE: &str = "the largest size this app makes";
+
+/// Is `why` (from an `Offer::new`) that there is nothing to upscale? A link's original is
+/// kept then, as finished.
+pub fn is_largest_already(why: &str) -> bool {
+    why.contains(LARGEST_MADE)
+}
+
 const PRESETS: [(u32, &str); 4] = [(720, "720p HD"), (1080, "1080p Full HD"), (1440, "1440p QHD"), (2160, "4K UHD")];
 
 /// Output size with the short side at `short`, keeping the aspect ratio, in even numbers.
@@ -326,7 +335,7 @@ impl Offer {
             .filter(|r| r.long_side() <= 8192)
             .collect();
         if resolutions.is_empty() {
-            bail!("this video is already {w} × {h}; 4K is the largest size this app makes");
+            bail!("this video is already {w} × {h}; 4K is {LARGEST_MADE}");
         }
         let engine = if gpu.has_nvenc() { Engine::Nvidia } else { Engine::Cpu };
         let codecs = gpu.codecs().to_vec();
@@ -1247,7 +1256,7 @@ pub(crate) mod tests {
     fn nothing_above_4k_is_offered() {
         let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
         assert!(o.resolution(4320).is_none());
-        assert!(Offer::new(&media(3840, 2160), &rtx(), None).is_err());
+        assert!(is_largest_already(&Offer::new(&media(3840, 2160), &rtx(), None).unwrap_err().to_string()));
     }
 
     #[test]

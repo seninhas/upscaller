@@ -1703,13 +1703,14 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
             {
                 facts.push(format!("{:.1}× RT", len / secs));
             }
-            ui.label(theme::mono(format!("● DONE · {}", facts.join(" · ")), 11.5, GOOD));
+            let text = if d.output == item.path { format!("● ORIGINAL SAVED · {}", units::bytes(d.bytes)) } else { format!("● DONE · {}", facts.join(" · ")) };
+            ui.label(theme::mono(text, 11.5, GOOD));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if !d.original_gone && !d.deleting && d.output.is_file() && theme::micro_btn(ui, "TRASH ORIG").on_hover_text("Move original to Recycle Bin").clicked() {
+                if !d.original_gone && !d.deleting && d.output != item.path && d.output.is_file() && theme::micro_btn(ui, "TRASH ORIG").on_hover_text("Move original to Recycle Bin").clicked() {
                     actions.push(Action::AskDeleteOriginal(item.id));
                 }
-                if !d.original_gone && !d.deleting && theme::micro_btn(ui, "REDO").clicked() {
+                if !d.original_gone && !d.deleting && (item.offer.is_some() || item.pic.is_some()) && theme::micro_btn(ui, "REDO").clicked() {
                     actions.push(Action::Redo(item.id));
                 }
                 if theme::micro_btn(ui, "FOLDER").clicked() {

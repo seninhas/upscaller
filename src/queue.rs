@@ -180,6 +180,14 @@ struct Entry {
 }
 
 impl Entry {
+    /// Finished with the original as it is: that was all that was wanted, or it can't get bigger.
+    fn keep_original(&mut self) {
+        self.output = self.path.clone();
+        self.out_bytes = std::fs::metadata(&self.path).ok().map(|m| m.len());
+        self.state = ItemState::Done;
+        self.progress = Progress { stage: "Downloaded".into(), fraction: Some(1.0), ..Progress::default() };
+    }
+
     fn name(&self) -> String {
         if self.path.as_os_str().is_empty()
             && let Some(link) = &self.link
@@ -413,10 +421,7 @@ impl Queue {
                 match probed {
                     Err(e) => {
                         if mode == IngestMode::DownloadOnly && path.is_file() {
-                            item.output = path.clone();
-                            item.out_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
-                            item.state = ItemState::Done;
-                            item.progress = Progress { stage: "Downloaded".into(), fraction: Some(1.0), ..Progress::default() };
+                            item.keep_original();
                         } else {
                             item.state = ItemState::Unusable;
                             item.error = Some(format!("{e:#}"));
@@ -437,10 +442,7 @@ impl Queue {
                                     item.offer = Some(o.with_sharp_model(q.tools.x4plus.is_some()));
                                 }
                             }
-                            item.output = path.clone();
-                            item.out_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
-                            item.state = ItemState::Done;
-                            item.progress = Progress { stage: "Downloaded".into(), fraction: Some(1.0), ..Progress::default() };
+                            item.keep_original();
                         } else if media.is_image() {
                             match picture::Offer::new(&media, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some())) {
                                 Ok(offer) => {
@@ -455,6 +457,7 @@ impl Queue {
                                     item.progress = Progress::default();
                                     kick_gpu = mode == IngestMode::Upscale;
                                 }
+                                Err(e) if item.link.is_some() && options::is_largest_already(&e.to_string()) => item.keep_original(),
                                 Err(e) => {
                                     item.state = ItemState::Unusable;
                                     item.error = Some(format!("{e:#}"));
@@ -475,6 +478,7 @@ impl Queue {
                                     item.progress = Progress::default();
                                     kick_gpu = mode == IngestMode::Upscale;
                                 }
+                                Err(e) if item.link.is_some() && options::is_largest_already(&e.to_string()) => item.keep_original(),
                                 Err(e) => {
                                     item.state = ItemState::Unusable;
                                     item.error = Some(format!("{e:#}"));
@@ -686,8 +690,17 @@ impl CompanionBackend for Arc<Queue> {
         }
         let snap = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = st.items.iter().find(|i| i.link.as_deref() == Some(url.as_str()) && i.state != ItemState::Done) {
-                return Ok(existing.snapshot());
+            if let Some(existing) = st.items.iter_mut().find(|i| i.link.as_deref() == Some(url.as_str()) && i.state != ItemState::Done) {
+                if existing.state != ItemState::DownloadFailed {
+                    return Ok(existing.snapshot());
+                }
+                // Sent again after it failed: try again, the way it is asked for now.
+                let id = existing.id;
+                existing.mode = mode;
+                drop(st);
+                self.retry_item(id)?;
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                return st.items.iter().find(|i| i.id == id).map(|i| i.snapshot()).context("the item is gone");
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             st.items.push(Entry {
