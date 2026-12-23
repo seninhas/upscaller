@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -66,6 +67,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -121,12 +123,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    /** From a link that opened the app. Any web page can hold one, so it needs the user's OK. */
+    private var askToPair by mutableStateOf<PairingUri?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handlePairingIntent(intent)
         setContent {
             UpscalerTheme {
                 CompanionCommandDeck(app = application as UpscalerApp)
+                askToPair?.let { pc ->
+                    PairDialog(pc, onPair = { answered(); pair(pc) }, onDismiss = { answered() })
+                }
             }
         }
     }
@@ -138,12 +146,22 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handlePairingIntent(intent)
     }
 
     private fun handlePairingIntent(intent: Intent?) {
         val data = intent?.dataString ?: return
-        val parsed = PairingUri.parse(data) ?: return
+        askToPair = PairingUri.parse(data) ?: return
+    }
+
+    /** The link stays until then, so that the question survives the screen turning. */
+    private fun answered() {
+        askToPair = null
+        setIntent(Intent(this, MainActivity::class.java))
+    }
+
+    private fun pair(parsed: PairingUri) {
         val app = application as UpscalerApp
         app.vault.save(
             ServerConfig(
@@ -154,9 +172,27 @@ class MainActivity : ComponentActivity() {
                 defaultMode = app.vault.current().defaultMode,
             )
         )
-        IngestWorker.enqueue(this)
+        app.syncNow()
         Toast.makeText(this, "Paired with ${parsed.name}", Toast.LENGTH_SHORT).show()
     }
+}
+
+@Composable
+private fun PairDialog(pc: PairingUri, onPair: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = UpscalerColors.Panel,
+        titleContentColor = UpscalerColors.Text,
+        textContentColor = UpscalerColors.Weak,
+        title = { Text(stringResource(R.string.pair_ask_title, pc.name)) },
+        text = { Text(stringResource(R.string.pair_ask_text, "${pc.host}:${pc.port}")) },
+        confirmButton = {
+            TextButton(onClick = onPair) { Text(stringResource(R.string.pair_ask_yes), color = UpscalerColors.Accent) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.pair_ask_no), color = UpscalerColors.Text) }
+        },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -202,7 +238,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
                     defaultMode = config.defaultMode,
                 )
             )
-            IngestWorker.enqueue(context)
+            app.syncNow()
             sheetNote = "PAIRED · ${parsed.name} (${parsed.host}:${parsed.port})"
             Toast.makeText(context, "Paired with ${parsed.name}", Toast.LENGTH_SHORT).show()
         } else {
@@ -234,9 +270,11 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
     DisposableEffect(config.pcName, config.isPaired) {
         app.discovery.start { pc ->
             val cur = app.vault.current()
-            if (cur.isPaired && cur.pcName.equals(pc.name, ignoreCase = true) && (cur.host != pc.host || cur.port != pc.port)) {
-                app.vault.updateHost(pc.host, pc.port)
-                IngestWorker.enqueue(context)
+            if (cur.isPaired && (cur.host != pc.host || cur.port != pc.port)) {
+                scope.launch {
+                    // Only if the PC at the old address is gone: it may have more than one.
+                    if (!app.api.ping(cur) && app.finder.follow(pc)) IngestWorker.enqueue(context)
+                }
             }
         }
         onDispose { app.discovery.stop() }
@@ -422,7 +460,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
                                 CompactActionButton(
                                     label = "SYNC",
                                     accent = false,
-                                    onClick = { IngestWorker.enqueue(context) },
+                                    onClick = { app.syncNow() },
                                 )
                             }
                         }
@@ -1023,7 +1061,11 @@ private fun OfflineStagedRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusTag(text = "STAGED", color = UpscalerColors.Warn)
+            if (item.refused) {
+                StatusTag(text = "REFUSED", color = UpscalerColors.Bad)
+            } else {
+                StatusTag(text = "STAGED", color = UpscalerColors.Warn)
+            }
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp),

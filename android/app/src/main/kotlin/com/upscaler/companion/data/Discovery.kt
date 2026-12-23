@@ -3,6 +3,8 @@ package com.upscaler.companion.data
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,12 +23,16 @@ class LanDiscovery(context: Context) {
     private val nsd = context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val _found = MutableStateFlow<List<DiscoveredPc>>(emptyList())
     val found: StateFlow<List<DiscoveredPc>> = _found.asStateFlow()
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile
     private var listener: NsdManager.DiscoveryListener? = null
 
     fun start(onResolved: (DiscoveredPc) -> Unit = {}) {
         val mgr = nsd ?: return
         if (listener != null) return
         val dl = object : NsdManager.DiscoveryListener {
+            private val self = this
+
             override fun onDiscoveryStarted(serviceType: String) {}
             override fun onDiscoveryStopped(serviceType: String) {}
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
@@ -38,10 +44,19 @@ class LanDiscovery(context: Context) {
             }
 
             override fun onServiceFound(service: NsdServiceInfo) {
-                if (!service.serviceType.contains("_upscaler._tcp")) return
+                if (service.serviceType.contains("_upscaler._tcp")) resolve(service)
+            }
+
+            private fun resolve(service: NsdServiceInfo) {
                 @Suppress("DEPRECATION")
                 mgr.resolveService(service, object : NsdManager.ResolveListener {
-                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
+                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                        // Older Android looks up one PC at a time: wait for the turn.
+                        if (errorCode == NsdManager.FAILURE_ALREADY_ACTIVE) {
+                            main.postDelayed({ if (listener === self) resolve(service) }, 300)
+                        }
+                    }
+
                     override fun onServiceResolved(info: NsdServiceInfo) {
                         @Suppress("DEPRECATION")
                         val host = info.host?.hostAddress ?: return

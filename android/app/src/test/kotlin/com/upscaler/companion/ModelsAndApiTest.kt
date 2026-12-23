@@ -1,6 +1,7 @@
 package com.upscaler.companion
 
 import com.upscaler.companion.data.ApiClient
+import com.upscaler.companion.data.IdentityProof
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.LanGuard
 import com.upscaler.companion.data.PairingUri
@@ -9,6 +10,7 @@ import com.upscaler.companion.data.ShareTextParser
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -17,6 +19,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 
 class ModelsAndApiTest {
 
@@ -48,6 +54,70 @@ class ModelsAndApiTest {
             PairingUri.parse("upscaler://pair?v=1&name=Evil&host=8.8.8.8&port=7865&token=0123456789abcdef0123456789abcdef")
         )
         assertNull(PairingUri.parse("https://example.com"))
+    }
+
+    @Test
+    fun identityProofMatchesThePcs() {
+        // The same values are in the tests of server.rs.
+        assertEquals(
+            "420999b51038ccb6c53445278e2dce2ecd28d8fd3880b00670c2ae6ecd8163cd",
+            IdentityProof.of("0123456789abcdef0123456789abcdef", "00112233445566778899aabbccddeeff"),
+        )
+    }
+
+    @Test
+    fun aPcThatCannotProveItselfNeverSeesTheToken() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val cfg = ServerConfig(host = "127.0.0.1", port = server.port, token = "0123456789abcdef0123456789abcdef", pcName = "PC")
+            val answers = listOf(MockResponse().setBody("""{"proof":"${"0".repeat(64)}"}"""), MockResponse().setResponseCode(404), MockResponse().setBody("hello"))
+            for (answer in answers) {
+                server.enqueue(answer)
+                assertFalse(ApiClient().isPairedPc(cfg))
+                val req = server.takeRequest()
+                assertNull(req.getHeader("Authorization"))
+                assertFalse(req.path!!.contains(cfg.token))
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun aRefusedFileIsNotSent() = runTest {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
+            val bodyBytes = CompletableFuture.supplyAsync {
+                listener.accept().use { socket ->
+                    val input = socket.getInputStream()
+                    val head = StringBuilder()
+                    while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+                    val answer = """{"error":"too large"}"""
+                    socket.getOutputStream().write(
+                        "HTTP/1.1 413 Too Large\r\nContent-Length: ${answer.length}\r\nConnection: close\r\n\r\n$answer".toByteArray()
+                    )
+                    socket.soTimeout = 5_000
+                    input.readBytes().size
+                }
+            }
+            val file = File.createTempFile("upscaler-test-", ".mp4").apply {
+                writeText("a video")
+                deleteOnExit()
+            }
+            val cfg = ServerConfig(host = "127.0.0.1", port = listener.localPort, token = "0123456789abcdef0123456789abcdef", pcName = "PC")
+            val refusal = runCatching { ApiClient().ingestFile(cfg, file, "a.mp4", IngestMode.QUEUE) }.exceptionOrNull()
+            assertTrue("$refusal", refusal is ApiClient.PcException && refusal.isFinal)
+            assertEquals("too large", refusal!!.message)
+            assertEquals(0, bodyBytes.get(6, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
+    fun refusalsAreToldApartFromPassingTrouble() {
+        val pc = { code: Int -> ApiClient.PcException(code, "") }
+        assertTrue(listOf(400, 413, 415, 422).all { pc(it).isFinal })
+        assertTrue(listOf(401, 403, 404, 429, 500, 503).none { pc(it).isFinal })
+        assertTrue(pc(401).isPairingRefused && !pc(422).isPairingRefused)
     }
 
     @Test
@@ -91,7 +161,7 @@ class ModelsAndApiTest {
                 deleteOnExit()
             }
             server.enqueue(
-                MockResponse().setResponseCode(202).setBody(
+                MockResponse().setSocketPolicy(SocketPolicy.EXPECT_CONTINUE).setResponseCode(202).setBody(
                     """{"id":7,"name":"photo.jpg","kind":"image","mode":"upscale","state":"analysing","stage":"Reading","summary":"","has_thumbnail":false,"has_output":false}"""
                 )
             )

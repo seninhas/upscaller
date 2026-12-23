@@ -17,6 +17,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.upscaler.companion.UpscalerApp
+import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.MediaStager
 import com.upscaler.companion.data.PendingIngestEntity
@@ -38,7 +39,7 @@ import java.util.concurrent.TimeUnit
  * Links and files are separate jobs, so sending a link never waits for, or restarts, a long
  * video upload.
  *
- * Uses WorkManager with [NetworkType.UNMETERED] (Wi-Fi) and exponential backoff so items
+ * Uses WorkManager with [NetworkType.UNMETERED] (Wi-Fi) and growing pauses between tries so items
  * queued while away from home automatically flush when the phone reconnects to home Wi-Fi.
  */
 class IngestWorker(
@@ -57,17 +58,18 @@ class IngestWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as UpscalerApp
         val dao = app.db.dao()
-        val pending = dao.getAll().filter { it.kind == kind.entityKind }
+        val pending = dao.getAll().filter { it.kind == kind.entityKind && !it.refused }
         if (pending.isEmpty()) return Result.success()
 
-        val cfg = app.vault.current()
-        if (!cfg.isPaired) return Result.success()
+        if (!app.vault.current().isPaired) return Result.success()
 
         // Fast LAN reachability check before attempting uploads; retry quietly if PC is asleep/away.
-        if (!app.api.ping(cfg)) {
+        // It may also just have a new address.
+        if (!app.api.ping(app.vault.current()) && !app.finder.find()) {
             app.diag.add("${pending.size} ${kind.name.lowercase()} waiting: no answer from the PC, attempt ${runAttemptCount + 1}")
             return Result.retry()
         }
+        val cfg = app.vault.current()
 
         setForegroundSafely(buildNotification("Syncing ${pending.size} item(s) to ${cfg.pcName}…", -1))
 
@@ -115,6 +117,19 @@ class IngestWorker(
                 return Result.failure()
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: ApiClient.PcException) {
+                app.diag.add("The PC answered ${e.code}: ${e.message.orEmpty()}")
+                if (e.isPairingRefused) {
+                    // Every item would get the same answer until the phone is paired again.
+                    dao.recordFailure(item.id, "The PC doesn't accept this phone any more. Pair again.")
+                    return Result.failure()
+                }
+                if (e.isFinal) {
+                    dao.recordRefusal(item.id, e.message ?: "Refused by the PC")
+                } else {
+                    dao.recordFailure(item.id, e.message ?: "The PC could not take it")
+                    hadTransientFailure = true
+                }
             } catch (e: Exception) {
                 dao.recordFailure(item.id, e.message ?: "Upload failed")
                 app.diag.add("Sending failed: ${e.javaClass.simpleName} ${e.message.orEmpty()}")
@@ -179,7 +194,8 @@ class IngestWorker(
         private fun request(kind: Kind) = OneTimeWorkRequestBuilder<IngestWorker>()
             .setInputData(workDataOf(KEY_KIND to kind.name))
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+            // Linear: doubling would soon mean hours between tries, long after the PC is back.
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.SECONDS)
             .build()
     }
 }

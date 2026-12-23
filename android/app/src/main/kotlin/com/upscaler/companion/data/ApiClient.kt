@@ -52,6 +52,24 @@ class ApiClient(
         }.getOrDefault(false)
     }
 
+    /** Whether the server at [cfg]'s address knows [cfg]'s token. The token itself isn't sent. */
+    suspend fun isPairedPc(cfg: ServerConfig): Boolean = withContext(Dispatchers.IO) {
+        if (!cfg.isPaired || !LanGuard.isPrivateLanHost(cfg.host)) return@withContext false
+        val quick = client.newBuilder()
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(2, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .build()
+        val nonce = IdentityProof.nonce()
+        runCatching {
+            val req = Request.Builder().url("${cfg.baseUrl}/api/v1/verify?nonce=$nonce").get().build()
+            quick.newCall(req).execute().use { resp ->
+                resp.isSuccessful &&
+                    JSONObject(resp.body?.string().orEmpty()).optString("proof") == IdentityProof.of(cfg.token, nonce)
+            }
+        }.getOrDefault(false)
+    }
+
     suspend fun health(cfg: ServerConfig): PcHealth = withContext(Dispatchers.IO) {
         val req = authedRequest(cfg, "/api/v1/health").get().build()
         client.newCall(req).execute().use { resp ->
@@ -132,12 +150,23 @@ class ApiClient(
         val req = authedRequest(cfg, "/api/v1/ingest/upload")
             .header("X-Filename", filename)
             .header("X-Mode", mode.wire)
+            // Hear about a refusal (too large, wrong token) before sending the file, not after.
+            .header("Expect", "100-continue")
             .post(body)
             .build()
         uploadClient.newCall(req).execute().use { resp ->
             val text = requireOkBody(resp)
             parseItem(JSONObject(text))
         }
+    }
+
+    /** The PC answered with an error. */
+    class PcException(val code: Int, message: String) : IOException(message) {
+        /** It would say the same to the same item again. */
+        val isFinal: Boolean get() = code == 400 || code == 413 || code == 415 || code == 422
+
+        /** It doesn't know this phone's token (any more). */
+        val isPairingRefused: Boolean get() = code == 401 || code == 403
     }
 
     /** The PC runs a version from before phone checks. */
@@ -257,7 +286,7 @@ class ApiClient(
         val text = resp.body?.string().orEmpty()
         if (!resp.isSuccessful) {
             val err = runCatching { JSONObject(text).optString("error") }.getOrNull()
-            throw IOException(err?.takeIf { it.isNotBlank() } ?: "Server returned HTTP ${resp.code}")
+            throw PcException(resp.code, err?.takeIf { it.isNotBlank() } ?: "Server returned HTTP ${resp.code}")
         }
         return text
     }

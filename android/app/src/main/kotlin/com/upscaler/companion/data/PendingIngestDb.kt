@@ -3,6 +3,7 @@ package com.upscaler.companion.data
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -11,6 +12,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -37,6 +40,8 @@ data class PendingIngestEntity(
     val createdAtMs: Long = System.currentTimeMillis(),
     val attempts: Int = 0,
     val lastError: String? = null,
+    /** The PC refused it for good. It waits for the user: sync by hand, or remove it. */
+    @ColumnInfo(defaultValue = "0") val refused: Boolean = false,
 ) {
     val mode: IngestMode get() = IngestMode.fromWire(modeWire)
     val isLink: Boolean get() = kind == KIND_LINK
@@ -68,15 +73,31 @@ interface PendingIngestDao {
     @Query("UPDATE pending_ingest SET attempts = attempts + 1, lastError = :error WHERE id = :id")
     suspend fun recordFailure(id: Long, error: String)
 
+    @Query("UPDATE pending_ingest SET attempts = attempts + 1, lastError = :error, refused = 1 WHERE id = :id")
+    suspend fun recordRefusal(id: Long, error: String)
+
+    /** Gives refused items another go. */
+    @Query("UPDATE pending_ingest SET refused = 0, lastError = NULL WHERE refused = 1")
+    suspend fun clearRefusals()
+
+    @Query("UPDATE pending_ingest SET modeWire = :mode, refused = 0, lastError = NULL WHERE id = :id")
+    suspend fun askAgain(id: Long, mode: String)
+
     @Query("DELETE FROM pending_ingest WHERE id = :id")
     suspend fun deleteById(id: Long)
 }
 
-@Database(entities = [PendingIngestEntity::class], version = 1, exportSchema = false)
+@Database(entities = [PendingIngestEntity::class], version = 2, exportSchema = false)
 abstract class PendingIngestDb : RoomDatabase() {
     abstract fun dao(): PendingIngestDao
 
     companion object {
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN refused INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var instance: PendingIngestDb? = null
 
@@ -86,7 +107,7 @@ abstract class PendingIngestDb : RoomDatabase() {
                     context.applicationContext,
                     PendingIngestDb::class.java,
                     "pending_ingest.db"
-                ).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2).build().also { instance = it }
             }
     }
 }

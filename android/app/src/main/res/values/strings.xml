@@ -29,4 +29,9 @@
     <string name="check_run">Run check</string>
     <string name="check_again">Run again</string>
     <string name="check_share">Share</string>
+
+    <string name="pair_ask_title">Pair with %1$s?</string>
+    <string name="pair_ask_text">A link asked to pair this phone with the PC at %1$s. Links and files you send, and any still waiting, will go to that PC.\n\nOnly pair if you just scanned the code in Upscaler on your own PC.</string>
+    <string name="pair_ask_yes">Pair</string>
+    <string name="pair_ask_no">Cancel</string>
 </resources>

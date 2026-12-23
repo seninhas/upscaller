@@ -14,6 +14,7 @@ import com.upscaler.companion.data.DiagLog
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.LanDiscovery
 import com.upscaler.companion.data.PendingIngestDb
+import com.upscaler.companion.data.PcFinder
 import com.upscaler.companion.data.PendingIngestEntity
 import com.upscaler.companion.data.TokenVault
 import com.upscaler.companion.work.IngestWorker
@@ -32,6 +33,9 @@ class UpscalerApp : Application() {
     lateinit var api: ApiClient
         private set
     lateinit var discovery: LanDiscovery
+        private set
+
+    lateinit var finder: PcFinder
         private set
 
     lateinit var bubble: BubblePrefs
@@ -57,6 +61,7 @@ class UpscalerApp : Application() {
         db = PendingIngestDb.get(this)
         api = ApiClient()
         discovery = LanDiscovery(this)
+        finder = PcFinder(this, vault, api, diag)
         createNotificationChannels()
         registerWifiSyncTrigger()
     }
@@ -66,12 +71,15 @@ class UpscalerApp : Application() {
         appScope.launch { phoneCheck.run() }
     }
 
-    /** Queues links for the PC, skipping any already waiting, and starts sending them. */
+    /** Queues links for the PC, once each, and starts sending them. */
     suspend fun queueLinks(urls: List<String>, mode: IngestMode) {
         if (urls.isEmpty()) return
         val dao = db.dao()
         for (url in urls) {
-            if (dao.findByUrl(url) == null) {
+            val waiting = dao.findByUrl(url)
+            if (waiting != null) {
+                dao.askAgain(waiting.id, mode.wire)
+            } else {
                 dao.insert(
                     PendingIngestEntity(
                         kind = PendingIngestEntity.KIND_LINK,
@@ -83,6 +91,14 @@ class UpscalerApp : Application() {
             }
         }
         IngestWorker.enqueue(this, IngestWorker.Kind.LINKS)
+    }
+
+    /** The user asked to send what waits: that includes items the PC refused before. */
+    fun syncNow() {
+        appScope.launch {
+            db.dao().clearRefusals()
+            IngestWorker.enqueue(this@UpscalerApp)
+        }
     }
 
     private fun createNotificationChannels() {
