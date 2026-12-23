@@ -21,6 +21,7 @@ use crate::image;
 use crate::onnx::{self, Upscaler};
 use crate::options::{AiEngine, Method, Plan, Provider};
 use crate::picture::{self, AiPicture};
+use crate::smooth;
 use crate::tools::{self, Tools};
 use crate::units;
 
@@ -91,6 +92,23 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
     let partial = partial_path(&plan.output);
     let started = Instant::now();
     tracing::info!(input = %plan.input.display(), output = %plan.output.display(), encoder = plan.encoder_name(), "starting");
+    // Smoother motion comes first, into a video of its own that is then upscaled.
+    let smoothed = match &plan.smoother {
+        Some(smoother) => {
+            let upscale = plan.smoothed(plan.smoothed_media());
+            let (first, then) = (smooth::time(plan), estimate::estimate(&upscale).map_or(Duration::ZERO, |e| e.time));
+            let share = first.as_secs_f32() / (first + then).as_secs_f32();
+            let made = smooth::run(settings, plan, smoother, cancel, &mut |p| {
+                report(Progress { fraction: p.fraction.map(|f| f * share), eta: p.eta.map(|e| e + then), ..p });
+            });
+            Some((made?, share))
+        }
+        None => None,
+    };
+    let upscale = smoothed.as_ref().map(|(made, _)| plan.smoothed(made.media.clone()));
+    let done = smoothed.as_ref().map_or(0.0, |(_, share)| *share);
+    let plan = upscale.as_ref().unwrap_or(plan);
+    let report: &mut dyn FnMut(Progress) = &mut |p: Progress| report(Progress { fraction: p.fraction.map(|f| done + f * (1.0 - done)), ..p });
     let result = match plan.choices.method {
         Method::Fast => {
             let total = plan.out_frames();
@@ -107,6 +125,9 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
         return Err(e);
     }
     std::fs::rename(&partial, &plan.output).with_context(|| format!("renaming {} into place", partial.display()))?;
+    if let Some((made, _)) = smoothed {
+        made.finish();
+    }
     tracing::info!(output = %plan.output.display(), seconds = started.elapsed().as_secs(), "done");
     Ok(plan.output.clone())
 }
@@ -444,7 +465,7 @@ fn ai(settings: &Settings, plan: &Plan, output: &Path, cancel: &Cancel, report: 
 }
 
 /// The last AI step: the finished segments joined, with the source's audio and subtitles.
-fn join_segments(settings: &Settings, plan: &Plan, work: &Path, chunks: u64, output: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
+pub(crate) fn join_segments(settings: &Settings, plan: &Plan, work: &Path, chunks: u64, output: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
     let segment = |k: u64| work.join(format!("seg-{k:05}.mkv"));
     let list = work.join("segments.txt");
     let names: String = (0..chunks).filter(|&k| segment(k).exists()).map(|k| format!("file 'seg-{k:05}.mkv'\n")).collect();
@@ -633,7 +654,7 @@ fn job_key(plan: &Plan, model: &str) -> u64 {
 }
 
 /// Scratch folders left by jobs that died and were not started again within three days.
-fn remove_stale_work_dirs(base: &Path, keep: &str) {
+pub(crate) fn remove_stale_work_dirs(base: &Path, keep: &str) {
     let Ok(entries) = std::fs::read_dir(base) else { return };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -727,7 +748,7 @@ pub fn clean_incomplete_work(work: &Path) {
     }
 }
 
-struct RemoveOnDrop {
+pub(crate) struct RemoveOnDrop {
     path: PathBuf,
     remove_all: bool,
 }
@@ -737,11 +758,11 @@ impl RemoveOnDrop {
         Self { path, remove_all: true }
     }
 
-    fn resumable(path: PathBuf) -> Self {
+    pub(crate) fn resumable(path: PathBuf) -> Self {
         Self { path, remove_all: false }
     }
 
-    fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         self.remove_all = true;
     }
 }

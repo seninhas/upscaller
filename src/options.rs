@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::gpu::Gpu;
 use crate::media::{Dynamic, Media};
+use crate::smooth::Smoother;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -215,6 +216,8 @@ pub struct Choices {
     pub trim_end: Option<f64>,
     /// A place the user marked in their own video, filled in from what is around it.
     pub clean: Option<Area>,
+    /// Twice the frame rate, with frames made in between (see [`crate::smooth`]).
+    pub smooth: bool,
 }
 
 /// A box in the source's pixels.
@@ -339,6 +342,8 @@ pub struct Offer {
     /// Whether the optional native 2× SPAN model for the active provider was found (see
     /// [`Offer::with_span2x_model`]).
     pub span2x_model: bool,
+    /// What makes smoother motion, or `Err(reason)` (see [`Offer::with_smoother`]).
+    pub smoother: Result<Smoother, String>,
     pub recommended: Choices,
     /// Things worth telling the user about this file, in plain words.
     pub notes: Vec<String>,
@@ -440,6 +445,7 @@ impl Offer {
             sharp_ok,
             sharp_model: Ok(()),
             span2x_model: false,
+            smoother: Err("Smoother motion needs ComfyUI.".into()),
             recommended: Choices {
                 resolution,
                 method,
@@ -452,6 +458,7 @@ impl Offer {
                 trim_start: None,
                 trim_end: None,
                 clean: None,
+                smooth: false,
             },
             notes,
         })
@@ -534,6 +541,34 @@ impl Offer {
     }
 
 
+    /// Says what makes smoother motion on this PC, if anything ([`crate::smooth::find`]).
+    pub fn with_smoother(mut self, found: Result<Smoother, String>) -> Self {
+        self.smoother = found;
+        self
+    }
+
+    /// Whether this video's frame rate can be doubled, here.
+    pub fn can_smooth(&self) -> Result<(), String> {
+        let v = &self.media.video;
+        let fps = if self.recommended.deinterlace { v.fps * 2.0 } else { v.fps };
+        if self.engine != Engine::Nvidia {
+            return Err("Needs an NVIDIA graphics card.".into());
+        }
+        if self.media.dynamic() != Dynamic::Sdr {
+            return Err("Not for HDR video.".into());
+        }
+        if fps > 30.5 {
+            return Err(format!("This video is smooth already, at {} frames a second.", crate::units::fps(fps)));
+        }
+        if v.width.min(v.height) > 1088 || v.width.max(v.height) > 2048 {
+            return Err("For video up to 1080p.".into());
+        }
+        if v.width.min(v.height) < 160 {
+            return Err("This video is too small.".into());
+        }
+        self.smoother.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+
     /// Whether an area of this video can be filled in: FFmpeg's `delogo` knows 8-bit YUV only.
     pub fn can_clean(&self) -> Result<(), String> {
         let v = &self.media.video;
@@ -580,6 +615,11 @@ impl Offer {
                 bail!("the area to clean up must lie inside the video, a pixel from its edges");
             }
         }
+        if choices.smooth
+            && let Err(why) = self.can_smooth()
+        {
+            bail!("{why}");
+        }
         let use_span2x = choices.method == Method::Ai
             && !choices.sharp
             && matches!(self.ai_engine, Some(AiEngine::Span(_)))
@@ -603,6 +643,7 @@ impl Offer {
             ai_engine: self.ai_engine,
             split_encode: self.engine == Engine::Nvidia && self.split_encode.contains(&choices.codec),
             span2x_model: self.span2x_model,
+            smoother: self.smoother.as_ref().ok().filter(|_| choices.smooth).cloned(),
         })
     }
 }
@@ -697,6 +738,16 @@ pub struct Plan {
     pub split_encode: bool,
     /// Optional 2× SPAN model is available for the active provider.
     pub span2x_model: bool,
+    /// Set when the frame rate is to be doubled first.
+    pub smoother: Option<Smoother>,
+}
+
+/// `rate` times two, in the same form.
+fn doubled(rate: &str) -> String {
+    match rate.split_once('/').and_then(|(n, d)| Some((n.trim().parse::<u64>().ok()?, d.trim()))) {
+        Some((n, d)) => format!("{}/{d}", n * 2),
+        None => format!("{:.6}", crate::units::rate(rate) * 2.0),
+    }
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -903,6 +954,11 @@ impl Plan {
             Container::Mkv => {
                 a.extend(["-map".into(), format!("{n}:s?"), "-map".into(), format!("{n}:t?")]);
                 a.extend(s(&["-c:a", "copy", "-c:s", "copy", "-c:t", "copy"]));
+                // Copied sound starts where the file was entered, which can be seconds before
+                // the trim; Matroska would play that first, without a picture.
+                if self.choices.trim_start.is_some_and(|s| s > 0.0) {
+                    a.extend(s(&["-copypriorss:a", "0", "-copypriorss:s", "0"]));
+                }
                 // MP4's text subtitles have no Matroska form; SubRip carries the same text.
                 for (i, sub) in self.media.subtitles.iter().enumerate() {
                     if sub.codec == "mov_text" {
@@ -995,16 +1051,7 @@ impl Plan {
     /// stays as smooth as on a TV.
     pub fn out_frame_rate(&self) -> String {
         let r = &self.media.video.frame_rate;
-        if !self.choices.deinterlace {
-            return r.clone();
-        }
-        match r.split_once('/') {
-            Some((n, d)) => match n.trim().parse::<u64>() {
-                Ok(n) => format!("{}/{}", n * 2, d.trim()),
-                Err(_) => format!("{:.6}", crate::units::rate(r) * 2.0),
-            },
-            None => format!("{:.6}", crate::units::rate(r) * 2.0),
-        }
+        if self.choices.deinterlace { doubled(r) } else { r.clone() }
     }
 
     /// Frames in the output, when the source says how many it has (or from the trimmed length).
@@ -1019,7 +1066,7 @@ impl Plan {
     }
 
     /// The frame rate the AI method works at: the output's.
-    fn ai_rate(&self) -> f64 {
+    pub(crate) fn ai_rate(&self) -> f64 {
         let r = crate::units::rate(&self.out_frame_rate());
         if r > 0.0 { r } else { 30.0 }
     }
@@ -1066,6 +1113,55 @@ impl Plan {
         }
         a.extend(s(&["-f", "rawvideo", "pipe:1"]));
         a
+    }
+
+    /// The frames smoother motion starts from: [`Plan::pipe_read_args`], with 16 bits per
+    /// colour when the source has more than 8.
+    pub fn smooth_read_args(&self, first: u64, count: u64) -> Vec<String> {
+        let mut a = self.pipe_read_args(first, count);
+        if self.media.video.bit_depth > 8 {
+            a.iter_mut().for_each(|x| *x = x.replace("format=rgb24", "format=rgb48le"));
+        }
+        a
+    }
+
+    /// Twice as many of those on standard input, to a segment at the source's size that is as
+    /// good as the source, for upscaling next.
+    pub fn smooth_write_args(&self, segment: &Path) -> Vec<String> {
+        let v = &self.media.video;
+        let (from, to) = if v.bit_depth > 8 { ("rgb48le", "p010le") } else { ("rgb24", "nv12") };
+        // The matrix is BT.709 from here on; the rest stays what the source says it is.
+        let sd = self.sd_tags();
+        let primaries = v.color.primaries.as_deref().or(sd.map(|t| t.0)).unwrap_or("bt709");
+        let trc = v.color.transfer.as_deref().or(sd.map(|t| t.1)).unwrap_or("bt709");
+        let mut a = Self::common();
+        a.extend(s(&["-f", "rawvideo", "-pix_fmt", from, "-s", &format!("{}x{}", v.width, v.height), "-framerate", &doubled(&self.out_frame_rate()), "-i", "pipe:0"]));
+        a.extend(["-map".into(), "0:v:0".into(), "-vf".into()]);
+        a.push(format!("scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=limited,format={to},setparams=color_primaries={primaries}:color_trc={trc}:colorspace=bt709:range=tv"));
+        a.extend(s(&["-c:v", "hevc_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "16", "-b:v", "0", "-tier", "high", "-maxrate", "160M", "-bufsize", "160M"]));
+        a.extend(s(&["-color_primaries", primaries, "-color_trc", trc, "-colorspace", "bt709", "-color_range", "tv"]));
+        a.push(segment.display().to_string());
+        a
+    }
+
+    /// What the smoothed video will be like, before there is one.
+    pub fn smoothed_media(&self) -> Media {
+        let mut m = self.media.clone();
+        let rate = doubled(&self.out_frame_rate());
+        m.video.fps = crate::units::rate(&rate);
+        m.video.frame_rate = rate;
+        m.video.frames = self.out_frames().map(|f| f * 2);
+        (m.duration, m.start_time) = (self.trimmed_duration(), 0.0);
+        (m.video.interlaced, m.video.rotated) = (false, false);
+        m.video.codec = "hevc".into();
+        m
+    }
+
+    /// The upscaling that is left once `media`, the smoothed video, is there: trimming,
+    /// deinterlacing and cleaning up are done.
+    pub fn smoothed(&self, media: Media) -> Plan {
+        let choices = Choices { smooth: false, deinterlace: false, trim_start: None, trim_end: None, clean: None, ..self.choices };
+        Plan { input: media.path.clone(), media, choices, gpu_decode: self.engine == Engine::Nvidia, smoother: None, ..self.clone() }
     }
 
     /// Frames `first..first + count` on the constant-rate grid, as full-range rgb24, up to
@@ -1649,7 +1745,7 @@ pub(crate) mod tests {
         let base = o.plan(&o.recommended, PathBuf::from("o.mkv"), "").unwrap();
         assert_eq!(base.trimmed_duration(), Some(10.0));
         let base_args = base.fast_args(Path::new("o.mkv")).join(" ");
-        assert!(!base_args.contains("-ss") && !base_args.contains("-to"), "{base_args}");
+        assert!(!base_args.contains("-ss") && !base_args.contains("-to") && !base_args.contains("-copypriorss"), "{base_args}");
 
         // Valid start + end.
         let c = Choices { trim_start: Some(2.0), trim_end: Some(7.5), ..o.recommended };
@@ -1659,6 +1755,9 @@ pub(crate) mod tests {
         assert!(args.contains("-ss 2.000 -to 7.500 -i in/clip.mkv"), "{args}");
 
         // End clamped to source duration.
+        let mkv = o.plan(&Choices { container: Container::Mkv, ..c }, PathBuf::from("o.mkv"), "").unwrap().fast_args(Path::new("o.mkv")).join(" ");
+        assert!(mkv.contains("-copypriorss:a 0"), "{mkv}");
+
         let clamped = o.plan(&Choices { trim_start: Some(3.0), trim_end: Some(25.0), ..o.recommended }, PathBuf::from("o.mkv"), "").unwrap();
         assert_eq!(clamped.trimmed_duration(), Some(7.0));
 

@@ -341,7 +341,7 @@ impl Server {
     pub fn start(comfy: &Comfy, scratch: &Path, cancel: &Cancel) -> Result<Server> {
         let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let dir = scratch.join(format!("upscaler-comfy-{}", std::process::id()));
-        for sub in ["in", "out", "user"] {
+        for sub in ["in", "out", "user", "nodes"] {
             std::fs::create_dir_all(dir.join(sub)).with_context(|| format!("creating {}", dir.display()))?;
         }
         let paths = dir.join("models.yaml");
@@ -349,9 +349,11 @@ impl Server {
         std::fs::write(
             &paths,
             format!(
-                "upscaler:\n  base_path: \"{models}\"\n  checkpoints: checkpoints\n  diffusion_models: diffusion_models\n  text_encoders: text_encoders\n  clip_vision: clip_vision\n  vae: vae\n  loras: loras\n"
+                "upscaler:\n  base_path: \"{models}\"\n  checkpoints: checkpoints\n  diffusion_models: diffusion_models\n  text_encoders: text_encoders\n  clip_vision: clip_vision\n  vae: vae\n  loras: loras\n  frame_interpolation: frame_interpolation\nupscaler_nodes:\n  base_path: \"{}\"\n  custom_nodes: nodes\n",
+                dir.to_string_lossy().replace('\\', "/")
             ),
         )?;
+        std::fs::write(dir.join("nodes").join("upscaler_smooth.py"), crate::smooth::NODE)?;
         let mut cmd = tools::command(&comfy.python);
         cmd.current_dir(&comfy.root)
             .args(["-s", "main.py", "--listen", "127.0.0.1", "--port", &port.to_string(), "--disable-auto-launch", "--extra-model-paths-config"])
@@ -365,6 +367,7 @@ impl Server {
             .arg("--temp-directory")
             .arg(&dir)
             .env("PYTHONUTF8", "1")
+            .env("UPSCALER_PID", std::process::id().to_string())
             .env("PYTHONIOENCODING", "utf-8")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -397,6 +400,11 @@ impl Server {
 
     pub fn input_dir(&self) -> PathBuf {
         self.dir.join("in")
+    }
+
+    /// Where the app's own node looks for what to do.
+    pub fn node_dir(&self) -> PathBuf {
+        self.dir.join("nodes")
     }
 
     pub fn output_dir(&self) -> PathBuf {

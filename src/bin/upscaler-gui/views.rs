@@ -158,7 +158,8 @@ fn summary(item: &Item) -> String {
         (Method::Ai, true) => "AI SHARP",
         (Method::Ai, false) => "AI",
     };
-    format!("→ {to} · {method} · {}", codec_short(item.choices.codec))
+    let smooth = if item.choices.smooth { " · SMOOTH" } else { "" };
+    format!("→ {to} · {method} · {}{smooth}", codec_short(item.choices.codec))
 }
 
 fn short_name(short: u32) -> String {
@@ -627,6 +628,16 @@ fn video_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable
                     d.insert_temp(start_id, start_text);
                     d.insert_temp(end_id, end_text);
                 });
+
+                // MOTION
+                ui.add_space(6.0);
+                let fps = offer.media.video.fps * if item.choices.deinterlace { 2.0 } else { 1.0 };
+                theme::spec_header(ui, "Motion", &format!("{} FPS", units::fps(if item.choices.smooth { fps * 2.0 } else { fps })));
+                let motion = [
+                    theme::Segment { value: false, label: "AS IT IS".into(), enabled: Ok(()), hover: "Keeps the original's frame rate.".into(), recommended: true },
+                    theme::Segment { value: true, label: "SMOOTHER".into(), enabled: offer.can_smooth(), hover: "Twice the frames: your ComfyUI makes one between every two. Takes longer, and films lose some of their film look.".into(), recommended: false },
+                ];
+                changed |= theme::segmented(ui, &mut item.choices.smooth, &motion);
 
                 if item.own_file() {
                     ui.add_space(6.0);

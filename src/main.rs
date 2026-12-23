@@ -15,7 +15,7 @@ use upscaler::picture;
 use upscaler::prefs::Prefs;
 use upscaler::queue::{IngestMode, Queue};
 use upscaler::tools::Tools;
-use upscaler::{animate, edit, fetch, gpu, server, share, units, watch};
+use upscaler::{animate, edit, fetch, gpu, server, share, smooth, units, watch};
 
 #[derive(Parser)]
 #[command(version, about = "GPU video and picture upscaling for the RTX 5070 Ti (FFmpeg + NVENC, AI models in ONNX Runtime)")]
@@ -60,6 +60,10 @@ struct Picks {
     /// as x,y,width,height in the original's pixels.
     #[arg(long, value_name = "X,Y,W,H")]
     clean: Option<options::Area>,
+    /// Video up to 1080p and 30 fps: twice the frame rate, with frames made in between by your
+    /// ComfyUI.
+    #[arg(long)]
+    smooth: bool,
     /// Pictures: the output format. Default: the original's (PNG for BMP, TIFF and GIF).
     #[arg(long, value_enum)]
     format: Option<picture::Format>,
@@ -220,7 +224,10 @@ enum Cmd {
 fn main() -> ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "warn".into());
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
-    match run(Cli::parse()) {
+    let result = run(Cli::parse());
+    // A ComfyUI started on the way would outlive this program.
+    upscaler::comfy::stop_server();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -331,7 +338,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?
                 .with_sharp_model(tools.x4plus.is_some())
-                .with_span2x_model(tools.span2x.is_some());
+                .with_span2x_model(tools.span2x.is_some())
+                .with_smoother(smooth::find(&config.comfyui, &config.comfyui_models));
             describe(&offer);
             Ok(())
         }
@@ -577,7 +585,8 @@ fn run_one_file(
     }
     let offer = Offer::new(&media, g, tools.ai)?
         .with_sharp_model(tools.x4plus.is_some())
-        .with_span2x_model(tools.span2x.is_some());
+        .with_span2x_model(tools.span2x.is_some())
+        .with_smoother(if picks.smooth { smooth::find(&config.comfyui, &config.comfyui_models) } else { Err(String::new()) });
     let mut c = offer.recommended;
     c.resolution = picks.resolution.unwrap_or(c.resolution);
     c.method = picks.method.unwrap_or(c.method);
@@ -589,6 +598,7 @@ fn run_one_file(
     }
     c.smaller = picks.smaller;
     c.clean = picks.clean;
+    c.smooth = picks.smooth;
     if picks.sharp && !offer.sharp_ok {
         bail!("--sharp needs the built-in AI engine (SPAN, not ai_engine = \"realesrgan\") and a video of at most 720p");
     }
@@ -647,8 +657,8 @@ fn describe_picture(o: &picture::Offer) {
 }
 
 fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<PathBuf>, picks: &Picks) -> Result<()> {
-    if picks.resolution.is_some() || picks.codec.is_some() || picks.quality.is_some() || picks.container.is_some() || picks.smaller {
-        bail!("--resolution, --codec, --quality, --container and --smaller are for videos; pictures take --scale or --long, and --format");
+    if picks.resolution.is_some() || picks.codec.is_some() || picks.quality.is_some() || picks.container.is_some() || picks.smaller || picks.smooth {
+        bail!("--resolution, --codec, --quality, --container, --smaller and --smooth are for videos; pictures take --scale or --long, and --format");
     }
     let offer = picture::Offer::new(media, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
     let mut c = offer.recommended;
@@ -721,6 +731,10 @@ fn describe(o: &Offer) {
     println!("Recommended: {method}, {}, {} quality, {}", r.codec.label(), r.quality.label(), r.container.ext());
     if let Err(why) = &o.ai {
         println!("AI method: {why}");
+    }
+    match o.can_smooth() {
+        Ok(()) => println!("Smoother motion: --smooth makes it {} fps", units::fps(v.fps * if r.deinterlace { 4.0 } else { 2.0 })),
+        Err(why) => println!("Smoother motion: {why}"),
     }
 }
 

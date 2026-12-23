@@ -64,6 +64,10 @@ pub struct Estimate {
 
 /// Size and time for `plan`, or `None` when the length of the video is unknown.
 pub fn estimate(plan: &Plan) -> Option<Estimate> {
+    if plan.choices.smooth {
+        let upscale = estimate(&plan.smoothed(plan.smoothed_media()))?;
+        return Some(Estimate { time: upscale.time + crate::smooth::time(plan), ..upscale });
+    }
     let v = &plan.media.video;
     let seconds = plan.trimmed_duration().filter(|d| *d > 0.0)?;
     let src_fps = if v.fps > 0.0 { v.fps } else { 30.0 };

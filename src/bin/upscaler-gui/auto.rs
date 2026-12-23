@@ -928,6 +928,7 @@ mod tests {
             let off = |got: u32, want: u32| got.abs_diff(want) <= 12;
             assert!(off(a.x, 256) && off(a.y, 192) && off(a.w, 128) && off(a.h, 96), "{a:?}");
         };
+        let estimate_of = |i: &crate::Item| upscaler::estimate::estimate(&i.plan("").unwrap()).unwrap().time;
         let mut s = Screen::new();
         s.frame(Vec::new(), false);
         while s.app.setup.is_none() {
@@ -953,6 +954,14 @@ mod tests {
             s.frame(Vec::new(), false);
         }
         assert!(!s.app.items[0].plan("").unwrap().gpu_decode);
+
+        // Twice the frame rate, done first, together with the box.
+        let before = estimate_of(&s.app.items[0]);
+        s.click("SMOOTHER");
+        assert!(s.app.items[0].choices.smooth && s.app.items[0].plan("").unwrap().smoother.is_some());
+        assert!(estimate_of(&s.app.items[0]) > before);
+        s.click("AS IT IS");
+        assert!(!s.app.items[0].choices.smooth);
 
         // Not for what came from a link or a phone.
         s.app.items[0].link = Some("https://example.com/v".into());

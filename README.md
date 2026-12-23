@@ -208,6 +208,16 @@ background; over detail it leaves a soft patch. It is for 8-bit SDR video you ad
 at a time: it isn't offered for downloads, files from a phone or the watched folder, and it
 never looks for marks on its own. Pictures have the same button under **AI edit**.
 
+**Smoother motion.** Under **Motion**, **Smoother** doubles the frame rate before upscaling: 24
+frames a second become 48, and 30 become 60. An AI model (RIFE) in your own ComfyUI makes a
+frame between every two. Where the scene changes or nothing moves, a frame is shown twice
+instead. It is for SDR video up to 1080p and 30 fps, on an NVIDIA card. Two hours of 1080p at 24
+fps take about 80 minutes on the RTX 5070 Ti, before the upscaling. A stopped job carries on from
+its last finished half minute. Films lose some of their film look, and very fast movement can
+smear. It needs ComfyUI 0.43 or later and `rife_v4.26.safetensors` (22.7 MB, from
+[Comfy-Org/frame_interpolation](https://huggingface.co/Comfy-Org/frame_interpolation)) in
+ComfyUI's `models/frame_interpolation` folder.
+
 **Playlists and channels.** Paste a playlist or channel link and the app lists its videos (up
 to 200) with a tick box each. If the link also names one video, **Just this video** downloads
 only that. **Follow** looks for new videos every 6 hours, and downloads, queues or upscales
@@ -301,6 +311,7 @@ upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3
 upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft video (--natural for SPAN)
 upscaler run   movie.mkv --start 0:15 --end 1:30  # upscale only a trimmed clip
 upscaler run   movie.mp4 --clean 440,400,160,40  # fill in a date stamp: x,y,width,height in pixels
+upscaler run   movie.mkv --smooth   # twice the frame rate, made in your ComfyUI
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
 upscaler run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
 upscaler run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale or --long, --format
@@ -368,6 +379,8 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/job.rs` | running a job: progress, cancel, partial-then-rename, the chunked AI pipeline, pictures |
 | `src/onnx.rs` | the AI model in ONNX Runtime (TensorRT-RTX or DirectML) |
 | `assets/onnx/` | the AI model, with its licence (`scripts/build_onnx_models.py` makes it) |
+| `src/smooth.rs` | smoother motion: the pieces, resuming, and joining them for upscaling |
+| `assets/comfy/` | the small ComfyUI node that makes the frames, streaming them through FFmpeg |
 | `src/preview.rs` | thumbnails and the before/after frames |
 | `src/estimate.rs` | output size and time, from the measurements above |
 | `src/tools.rs` | finding FFmpeg, yt-dlp, and what runs the AI method |

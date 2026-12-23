@@ -800,6 +800,7 @@ impl App {
                     trim_start: None,
                     trim_end: None,
                     clean: None,
+                    smooth: false,
                 },
                 pic: None,
                 output: PathBuf::new(),
@@ -837,6 +838,7 @@ impl App {
         }
         for (id, path) in jobs {
             let (tools, gpu) = (tools.clone(), gpu.clone());
+            let (comfyui, models) = (self.config.comfyui.clone(), self.config.comfyui_models.clone());
             self.spawn("upscaler-probe", move |tx| {
                 let result = Media::probe(&tools, &path)
                     .and_then(|m| {
@@ -844,7 +846,8 @@ impl App {
                             picture::Offer::new(&m, tools.ai).map(|o| Analysis::Picture(Box::new(o.with_sharp_model(tools.x4plus.is_some()))))
                         } else {
                             Offer::new(&m, &gpu, tools.ai).map(|o| {
-                                Analysis::Video(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_span2x_model(tools.span2x.is_some())))
+                                let smoother = upscaler::smooth::find(&comfyui, &models);
+                                Analysis::Video(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_span2x_model(tools.span2x.is_some()).with_smoother(smoother)))
                             })
                         }
                     })
@@ -898,6 +901,7 @@ impl App {
                 trim_start: None,
                 trim_end: None,
                 clean: None,
+                smooth: false,
             },
             pic: None,
             output: PathBuf::new(),
@@ -1848,7 +1852,7 @@ impl App {
                     }
                     return;
                 }
-                let Some((preferred, method)) = self.item(id).map(|i| (Preferred::from(&i.choices), i.choices.method)) else { return };
+                let Some((preferred, method, smooth)) = self.item(id).map(|i| (Preferred::from(&i.choices), i.choices.method, i.choices.smooth)) else { return };
                 for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
                     if let Some(offer) = &i.offer {
                         let mut c = offer.choices_for(&preferred);
@@ -1857,6 +1861,7 @@ impl App {
                         c.trim_start = i.choices.trim_start;
                         c.trim_end = i.choices.trim_end;
                         c.clean = i.choices.clean;
+                        c.smooth = smooth && offer.can_smooth().is_ok();
                         i.choices = c;
                         i.refresh(&config);
                     }

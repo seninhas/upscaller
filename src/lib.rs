@@ -37,6 +37,7 @@ pub mod queue;
 pub mod report;
 pub mod server;
 pub mod share;
+pub mod smooth;
 pub mod tools;
 pub mod units;
 pub mod vram;
