@@ -630,6 +630,7 @@ impl App {
         app.pending_links = restore_links;
         if open_pair {
             app.companion.open = true;
+            app.companion.load_report();
             app.companion.host_ip = upscaler::server::local_lan_ip();
             app.companion.rebuild_qr(ctx);
         }
@@ -1155,6 +1156,10 @@ impl App {
                 }
             }
             RemoteCmd::StartAll => self.handle(Action::Start),
+            RemoteCmd::PhoneReport(report) => {
+                self.companion.report = Some(report);
+                self.companion.open = true;
+            }
             RemoteCmd::Cancel(id) => {
                 if let Some(Item { status: Status::Working(w) | Status::Downloading(w), .. }) = self.item_mut(id) {
                     w.cancel.cancel();
@@ -1729,6 +1734,7 @@ impl App {
             Action::ToggleCompanionModal => {
                 self.companion.open = !self.companion.open;
                 if self.companion.open {
+                    self.companion.load_report();
                     self.companion.host_ip = upscaler::server::local_lan_ip();
                     self.companion.rebuild_qr(&self.ctx);
                 }

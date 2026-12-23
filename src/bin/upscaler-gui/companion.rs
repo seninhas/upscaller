@@ -13,6 +13,7 @@ use upscaler::config::Config;
 use upscaler::fetch::{self, SignIn};
 use upscaler::media::Media;
 use upscaler::queue::{CompanionBackend, HealthSnapshot, IngestMode, ItemSnapshot, ItemState, QueueEvent};
+use upscaler::report::{self, PhoneReport};
 use upscaler::server::{self, RunningServer};
 use upscaler::tools::Tools;
 
@@ -27,6 +28,7 @@ pub enum RemoteCmd {
     Cancel(u64),
     Retry(u64),
     Remove(u64),
+    PhoneReport(PhoneReport),
 }
 
 struct SharedState {
@@ -240,6 +242,10 @@ impl CompanionBackend for GuiBridge {
     fn download_dir(&self) -> PathBuf {
         fetch::download_dir(&self.config)
     }
+
+    fn phone_report(&self, report: PhoneReport) {
+        self.send_cmd(RemoteCmd::PhoneReport(report));
+    }
 }
 
 fn placeholder_snapshot(id: u64, name: String, mode: Option<IngestMode>) -> ItemSnapshot {
@@ -340,6 +346,8 @@ pub struct CompanionState {
     pub qr: Option<egui::TextureHandle>,
     pub error: Option<String>,
     pub startup_note: Option<String>,
+    /// The latest self-check a phone sent.
+    pub report: Option<PhoneReport>,
 }
 
 impl CompanionState {
@@ -361,6 +369,7 @@ impl CompanionState {
             qr: None,
             error: None,
             startup_note: None,
+            report: None,
         };
         if server::probe_local(port, &st.token).is_some() {
             st.external_daemon = true;
@@ -369,6 +378,11 @@ impl CompanionState {
         }
         st.rebuild_qr(ctx);
         st
+    }
+
+    /// Reads the latest report again, as the daemon may have received one.
+    pub fn load_report(&mut self) {
+        self.report = report::dir().and_then(|d| report::latest(&d));
     }
 
     pub fn active(&self) -> bool {

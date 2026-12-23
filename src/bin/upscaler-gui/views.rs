@@ -14,6 +14,7 @@ use upscaler::fetch::Browser;
 use upscaler::media::Dynamic;
 use upscaler::options::{AiEngine, Codec, Container, Engine, Method, Provider, Quality};
 use upscaler::picture::{self, Format};
+use upscaler::report::{CheckStatus, PhoneReport};
 use upscaler::units;
 
 use crate::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, DIVIDER, GOOD, RAISED, RADIUS, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
@@ -2147,6 +2148,9 @@ pub fn companion_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) 
             ui.add_space(6.0);
             ui.label(theme::mono(note, 11.0, GOOD));
         }
+        if let Some(report) = &c.report {
+            phone_report(ui, report);
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(4.0);
@@ -2167,4 +2171,54 @@ pub fn companion_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) 
     if modal.should_close() {
         actions.push(Action::ToggleCompanionModal);
     }
+}
+
+/// The self-check a phone sent, problems first.
+fn phone_report(ui: &mut egui::Ui, report: &PhoneReport) {
+    let colour = |s: CheckStatus| match s {
+        CheckStatus::Fail => BAD,
+        CheckStatus::Warn => WARN,
+        CheckStatus::Ok => GOOD,
+        CheckStatus::Info => WEAK,
+    };
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(theme::mono("PHONE CHECK", 12.0, TEXT));
+        let worst = if report.count(CheckStatus::Fail) > 0 {
+            BAD
+        } else if report.count(CheckStatus::Warn) > 0 {
+            WARN
+        } else {
+            GOOD
+        };
+        ui.label(theme::mono(report.summary(), 11.0, worst));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::micro_btn(ui, "COPY REPORT").clicked() {
+                ui.ctx().copy_text(report.to_text());
+            }
+        });
+    });
+    ui.label(theme::mono(format!("{} · {} · {}", report.device, report.android, report.made_at), 10.5, WEAK));
+    ui.add_space(4.0);
+    let mut checks: Vec<_> = report.checks.iter().collect();
+    checks.sort_by_key(|c| c.status as u8);
+    egui::ScrollArea::vertical().id_salt("phone-report").max_height(190.0).auto_shrink([false, true]).show(ui, |ui| {
+        for c in checks {
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui(Vec2::new(36.0, 14.0), |ui| {
+                    ui.set_min_width(36.0);
+                    ui.label(theme::mono(c.status.label(), 10.5, colour(c.status)));
+                });
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&c.title).size(12.0).color(TEXT));
+                    if !c.detail.is_empty() {
+                        ui.label(RichText::new(&c.detail).size(11.0).color(WEAK));
+                    }
+                });
+            });
+            ui.add_space(3.0);
+        }
+    });
 }

@@ -152,6 +152,9 @@ object ShareTextParser {
             .distinct()
             .toList()
     }
+
+    /** Just the links in copied [text], one per line; empty when it has none. */
+    fun linksOnly(text: String?): String = extractUrls(text).joinToString("\n")
 }
 
 object Formatters {

@@ -21,6 +21,7 @@ use tiny_http::{Header, Method, Request, Response, Server as HttpServer, StatusC
 use crate::config::Companion;
 use crate::job::partial_path;
 use crate::queue::{CompanionBackend, IngestMode};
+use crate::report::{self, PhoneReport};
 
 /// mDNS service type advertised on the local Wi-Fi network.
 pub const MDNS_SERVICE_TYPE: &str = "_upscaler._tcp.local.";
@@ -440,6 +441,7 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 }
             }
         }
+        (Method::Post, "/api/v1/diagnostics") => handle_diagnostics(req, ctx),
         (Method::Post, "/api/v1/ingest/upload") => handle_upload(req, ctx),
         (Method::Get, "/api/v1/events") => handle_sse(req, ctx),
         (Method::Post, "/api/v1/items/start-all") => {
@@ -588,6 +590,37 @@ fn handle_item_route(req: Request, method: Method, rest: &str, ctx: &ServerCtx) 
         (Method::Get, Some("output")) => handle_output_download(req, id, ctx),
         _ => {
             let _ = req.respond(error_response(404, "Not found"));
+        }
+    }
+}
+
+/// Keeps a self-check report from the phone and hands it to the window, if there is one.
+fn handle_diagnostics(mut req: Request, ctx: &ServerCtx) {
+    let mut body = String::new();
+    if req.as_reader().take(report::MAX_BYTES + 1).read_to_string(&mut body).is_err() {
+        let _ = req.respond(error_response(400, "Could not read the report"));
+        return;
+    }
+    if body.len() as u64 > report::MAX_BYTES {
+        let _ = req.respond(error_response(413, "The report is too large"));
+        return;
+    }
+    let parsed = match PhoneReport::parse(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = req.respond(error_response(400, format!("{e:#}")));
+            return;
+        }
+    };
+    let saved = ctx.backend.report_dir().context("APPDATA is not set").and_then(|dir| report::save(&dir, &parsed));
+    match saved {
+        Ok(path) => {
+            tracing::info!(summary = %parsed.summary(), path = %path.display(), "phone check received");
+            ctx.backend.phone_report(parsed);
+            let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true })));
+        }
+        Err(e) => {
+            let _ = req.respond(error_response(500, format!("{e:#}")));
         }
     }
 }
@@ -874,6 +907,9 @@ mod tests {
         fn download_dir(&self) -> PathBuf {
             self.dir.clone()
         }
+        fn report_dir(&self) -> Option<PathBuf> {
+            Some(self.dir.join("reports"))
+        }
     }
 
     fn raw_http(port: u16, req: &str) -> (u16, String) {
@@ -937,6 +973,18 @@ mod tests {
         );
         assert_eq!(code, 206);
         assert_eq!(body, "hello");
+
+        // Phone reports need the token, must parse, and are kept.
+        let post = |auth: &str, body: &str| {
+            let len = body.len();
+            raw_http(srv.port, &format!("POST /api/v1/diagnostics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {auth}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}")).0
+        };
+        let good = r#"{"device":"Phone","android":"16","app_version":"1","made_at":"now","checks":[{"title":"Wi-Fi","status":"ok"}]}"#;
+        assert_eq!(post("wrong", good), 401);
+        assert_eq!(post("secret-token-value", "{}"), 400);
+        assert_eq!(report::latest(&dir.join("reports")), None);
+        assert_eq!(post("secret-token-value", good), 200);
+        assert_eq!(report::latest(&dir.join("reports")).unwrap().device, "Phone");
 
         srv.stop();
         let _ = std::fs::remove_dir_all(&dir);

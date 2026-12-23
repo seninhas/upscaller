@@ -134,6 +134,12 @@ pub trait CompanionBackend: Send + Sync {
     fn update_ytdlp(&self) -> Result<String>;
     fn subscribe(&self) -> Receiver<QueueEvent>;
     fn download_dir(&self) -> PathBuf;
+    /// Where self-check reports from the phone are kept.
+    fn report_dir(&self) -> Option<PathBuf> {
+        crate::report::dir()
+    }
+    /// A self-check report from the phone has been saved.
+    fn phone_report(&self, _report: crate::report::PhoneReport) {}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
