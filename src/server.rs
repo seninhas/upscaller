@@ -1322,7 +1322,8 @@ mod tests {
         assert!(client.items().unwrap().items.is_empty());
         backend.ingest_file(dir.join("a.png"), IngestMode::Queue, None).unwrap();
         let seen = client.items().unwrap();
-        assert_eq!((seen.items.len(), seen.receiving), (1, 0));
+        // Not `receiving`: another test may be uploading just now.
+        assert_eq!(seen.items.len(), 1);
         assert_eq!(client.output(1).unwrap(), dir.join("a.png"));
         client.act(1, crate::client::Do::Start).unwrap();
         assert_eq!(client.act(7, crate::client::Do::Start).unwrap_err().to_string(), "not found");
