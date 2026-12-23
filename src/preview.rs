@@ -112,7 +112,7 @@ fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider) -> Result
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss", &format!("{at:.3}"), "-i"]);
     cmd.arg(&m.path);
     let deint = if plan.choices.deinterlace { "bwdif=mode=send_frame," } else { "" };
-    let vf = format!("{deint}scale=in_color_matrix={}:out_range=full,format=rgb24", plan.source_matrix());
+    let vf = format!("{}{deint}scale=in_color_matrix={}:out_range=full,format=rgb24", plan.clean_filter(), plan.source_matrix());
     cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "pipe:1"]);
     let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
     let need = sw as usize * sh as usize * 3;
@@ -164,7 +164,9 @@ pub fn after(tools: &Tools, plan: &Plan, at: f64, model: &str, scratch: &Path, c
     let (w, h) = (plan.width, plan.height);
     let lanczos = format!("scale={w}:{h}:flags=lanczos:in_color_matrix={}:out_range=full", matrix(m));
     if plan.choices.method == Method::Fast {
-        return grab(tools, &m.path, at, &to_screen(m, plan.choices.deinterlace), &lanczos, w, h);
+        let clean = plan.clean_filter();
+        let filter = format!("{clean}{}", to_screen(m, plan.choices.deinterlace));
+        return grab(tools, &m.path, at, filter.trim_end_matches(','), &lanczos, w, h);
     }
     crate::vram::claim_picture_ai();
     if let Some(AiEngine::Span(provider)) = plan.ai_engine {
@@ -181,7 +183,7 @@ pub fn after(tools: &Tools, plan: &Plan, at: f64, model: &str, scratch: &Path, c
         cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-ss", &format!("{at:.3}"), "-i"]);
         cmd.arg(&m.path);
         let deint = if plan.choices.deinterlace { "bwdif=mode=send_frame," } else { "" };
-        let vf = format!("{deint}scale=in_color_matrix={}:out_range=full,format=rgb24", plan.source_matrix());
+        let vf = format!("{}{deint}scale=in_color_matrix={}:out_range=full,format=rgb24", plan.clean_filter(), plan.source_matrix());
         cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", &vf]);
         cmd.arg(&src);
         let out = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
@@ -372,17 +374,24 @@ pub fn picture_crop_pair(tools: &Tools, plan: &crate::picture::Plan, scratch: &P
 /// Before and after for a picture: the original enlarged (bicubic, as a viewer would) and the
 /// finished result in `made`, both at the output size or shrunk to fit
 /// [`PICTURE_PREVIEW_MAX`].
-pub fn picture_pair(tools: &Tools, original: &Path, made: &Path, (w, h): (u32, u32)) -> Result<(Picture, Picture)> {
+pub fn picture_pair(tools: &Tools, original: &Path, made: &Path, size: (u32, u32)) -> Result<(Picture, Picture)> {
+    let shrunk = size.0.max(size.1) > PICTURE_PREVIEW_MAX;
+    Ok((picture_at(tools, original, size, "bicubic")?, picture_at(tools, made, size, if shrunk { "area" } else { "neighbor" })?))
+}
+
+/// A picture as it is, `size` being its own size, shrunk like [`picture_pair`]'s.
+pub fn original_picture(tools: &Tools, path: &Path, size: (u32, u32)) -> Result<Picture> {
+    picture_at(tools, path, size, "area")
+}
+
+fn picture_at(tools: &Tools, input: &Path, (w, h): (u32, u32), flags: &str) -> Result<Picture> {
     let k = (f64::from(PICTURE_PREVIEW_MAX) / f64::from(w.max(h).max(1))).min(1.0);
     let (dw, dh) = (((f64::from(w) * k).round() as u32).max(1), ((f64::from(h) * k).round() as u32).max(1));
-    let show = |input: &Path, flags: &str| {
-        let mut cmd = tools.ffmpeg();
-        cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
-        cmd.arg(input);
-        cmd.args(["-frames:v", "1", "-vf", &format!("scale={dw}:{dh}:flags={flags}:out_range=full,format=rgba"), "-f", "rawvideo", "pipe:1"]);
-        run_raw(cmd, dw, dh)
-    };
-    Ok((show(original, "bicubic")?, show(made, if k < 1.0 { "area" } else { "neighbor" })?))
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
+    cmd.arg(input);
+    cmd.args(["-frames:v", "1", "-vf", &format!("scale={dw}:{dh}:flags={flags}:out_range=full,format=rgba"), "-f", "rawvideo", "pipe:1"]);
+    run_raw(cmd, dw, dh)
 }
 
 /// Size of a picture `media` would show at, fitting a box, for laying out a preview.

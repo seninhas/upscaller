@@ -12,7 +12,7 @@ use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 use upscaler::config::Config;
 use upscaler::fetch::Browser;
 use upscaler::media::Dynamic;
-use upscaler::options::{AiEngine, Codec, Container, Engine, Method, Provider, Quality};
+use upscaler::options::{AiEngine, Area, Codec, Container, Engine, Method, Provider, Quality};
 use upscaler::picture::{self, Format};
 use upscaler::report::{CheckStatus, PhoneReport};
 use upscaler::share;
@@ -628,6 +628,19 @@ fn video_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable
                     d.insert_temp(end_id, end_text);
                 });
 
+                if item.own_file() {
+                    ui.add_space(6.0);
+                    if let Some(mark) = mark_row(ui, item.choices.clean, item.preview.view.marking, offer.can_clean()) {
+                        item.preview.view.marking = mark;
+                        if !mark {
+                            changed |= item.choices.clean.take().is_some();
+                        }
+                    }
+                    if item.choices.clean.is_some() {
+                        ui.label(RichText::new("Best for small marks on a plain background; over detail it leaves a soft patch.").color(WEAK).size(11.0));
+                    }
+                }
+
                 // MORE (Container, Deinterlace, Smaller, Output Path)
                 ui.add_space(6.0);
                 let mut more_tags: Vec<&str> = Vec::new();
@@ -917,6 +930,7 @@ fn picture_edit_inspector(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai
     let id = item.id;
     let busy = matches!(item.status, Status::Working(_));
     let item_parent = item.path.parent().map(std::path::Path::to_path_buf);
+    let own_file = item.own_file();
     let Some(p) = item.pic.as_mut() else { return };
     let e = &mut p.edit;
 
@@ -1031,6 +1045,7 @@ fn picture_edit_inspector(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai
                         }
                         if let Some(path) = dialog.pick_file() {
                             e.choices.mask = Some(path);
+                            e.choices.area = None;
                         }
                     }
                     if let Some(mask) = &e.choices.mask {
@@ -1041,6 +1056,21 @@ fn picture_edit_inspector(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai
                         }
                     }
                 });
+
+                if own_file {
+                    ui.add_space(6.0);
+                    match mark_row(ui, e.choices.area, e.view.marking, comfy.as_ref().map(|_| ()).map_err(Clone::clone)) {
+                        Some(true) => actions.push(Action::MarkPlace(id)),
+                        Some(false) => {
+                            e.view.marking = false;
+                            e.choices.area = None;
+                        }
+                        None => {}
+                    }
+                    if e.choices.area.is_some() {
+                        ui.label(RichText::new("The AI fills in the box. The prompt can stay empty, or say what should be there.").color(WEAK).size(11.0));
+                    }
+                }
             });
 
             ui.add_space(10.0);
@@ -1058,7 +1088,7 @@ fn picture_edit_inspector(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai
                     });
                 });
             } else {
-                let ready = !e.choices.prompt.trim().is_empty() && !busy;
+                let ready = (!e.choices.prompt.trim().is_empty() || e.choices.area.is_some()) && !busy;
                 let lbl = if e.result.is_some() { "RUN EDIT AGAIN" } else { "RUN AI EDIT" };
                 ui.horizontal(|ui| {
                     if ui
@@ -1770,6 +1800,36 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
     });
 }
 
+/// The comparison, with the marked place outlined. Some when the user has just marked another
+/// one (none if the box was too small to be meant).
+fn show_marking(ui: &mut egui::Ui, view: &mut compare::View, pair: &compare::Pair, max_height: f32, area: Option<Area>, size: (u32, u32)) -> Option<Option<Area>> {
+    if !view.marking {
+        let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+        view.marked = area.map(|a| egui::Rect::from_min_size(egui::pos2(a.x as f32 / w, a.y as f32 / h), Vec2::new(a.w as f32 / w, a.h as f32 / h)));
+    }
+    let marked = compare::show(ui, view, pair, max_height);
+    marked.then(|| view.marked.and_then(|r| Area::between(r.min.into(), r.max.into(), size)))
+}
+
+/// The row that marks a place and forgets it. Some(true) to mark one, Some(false) to forget.
+fn mark_row(ui: &mut egui::Ui, area: Option<Area>, marking: bool, usable: Result<(), String>) -> Option<bool> {
+    let readout = area.map_or_else(|| "OFF".to_string(), |a| format!("{}×{} PX", a.w, a.h));
+    theme::spec_header(ui, "Clean up an area", &readout);
+    let mut asked = None;
+    ui.horizontal(|ui| {
+        let label = if marking { "DRAW ON THE PREVIEW…" } else if area.is_some() { "DRAW AGAIN" } else { "DRAW A BOX" };
+        let r = ui.add_enabled(usable.is_ok() && !marking, theme::micro_button(label));
+        let hover = "Fills in a place you mark, such as a date stamp or a scratch, from what is around it. Your original isn't changed.";
+        if r.on_hover_text(hover).on_disabled_hover_text(usable.err().unwrap_or_else(|| "Drag over the place in the preview.".into())).clicked() {
+            asked = Some(true);
+        }
+        if (area.is_some() || marking) && theme::micro_btn(ui, "×").on_hover_text("Leave it as it is").clicked() {
+            asked = Some(false);
+        }
+    });
+    asked
+}
+
 fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
     let Some(offer) = item.offer.clone() else { return };
     let wanted = item.preview_key();
@@ -1786,7 +1846,12 @@ fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
             };
             let after_label = format!("{method} · {}", short_name(key.resolution));
             let pair = compare::Pair { before: before.id(), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("SRC", &after_label) };
-            compare::show(ui, &mut item.preview.view, &pair, canvas_h);
+            let v = &offer.media.video;
+            item.preview.view.marking &= item.editable();
+            if let Some(area) = show_marking(ui, &mut item.preview.view, &pair, canvas_h, item.choices.clean, (v.width, v.height)) {
+                item.choices.clean = area;
+                actions.push(Action::Changed(item.id));
+            }
         }
         None => {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), canvas_h), egui::Sense::hover());
@@ -1887,9 +1952,34 @@ fn picture_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) 
         let aspect = r.size.0 as f32 / r.size.1.max(1) as f32;
         let after_lbl = format!("EDITED · {}×{}", r.size.0, r.size.1);
         let pair = compare::Pair { before: r.before.id(), after: r.after.id(), aspect, after_px: r.after.size()[0] as u32, labels: ("SRC", &after_lbl) };
-        compare::show(ui, &mut p.edit.view, &pair, canvas_h);
+        let v = &p.offer.media.video;
+        if let Some(area) = show_marking(ui, &mut p.edit.view, &pair, canvas_h, p.edit.choices.area, (v.width, v.height)) {
+            p.edit.choices.area = area;
+            p.edit.choices.mask = None;
+        }
         ui.add_space(4.0);
-        ui.label(theme::mono(format!("QWEN-IMAGE-2.1 · \"{}\" · {}", r.choices.prompt.trim(), r.choices.quality.label().to_uppercase()), 11.0, WEAK));
+        let what = match r.choices.prompt.trim() {
+            "" => "AREA FILLED IN".to_string(),
+            prompt => format!("\"{prompt}\""),
+        };
+        ui.label(theme::mono(format!("QWEN-IMAGE-2.1 · {what} · {}", r.choices.quality.label().to_uppercase()), 11.0, WEAK));
+        return;
+    }
+    // Marking a place needs the whole picture, not the upscale preview's crop.
+    if tab == PictureTab::Edit
+        && let Some(p) = item.pic.as_mut()
+        && (p.edit.view.marking || p.edit.choices.area.is_some())
+        && let Some(original) = &p.edit.original
+    {
+        let v = &p.offer.media.video;
+        let size = (v.width, v.height);
+        let pair = compare::Pair { before: original.id(), after: original.id(), aspect: size.0 as f32 / size.1.max(1) as f32, after_px: original.size()[0] as u32, labels: ("SRC", "SRC") };
+        if let Some(area) = show_marking(ui, &mut p.edit.view, &pair, canvas_h, p.edit.choices.area, size) {
+            p.edit.choices.area = area;
+            p.edit.choices.mask = None;
+        }
+        ui.add_space(4.0);
+        ui.label(theme::mono("MARK THE PLACE, THEN RUN AI EDIT", 11.0, WEAK));
         return;
     }
 

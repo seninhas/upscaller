@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 pub use crate::comfy::{Comfy, Fit, LORA_STRENGTH, Lora, LoraFile, free_vram, lora_fit, parse_step, server_running, stop_server, with_server};
 use crate::comfy::Server;
 use crate::job::{Cancel, Progress};
+use crate::options::Area;
 use crate::tools::Tools;
 
 /// The files Qwen-Image-2.1 needs, by ComfyUI's model folder.
@@ -72,11 +73,13 @@ pub struct Choices {
     pub lora: Option<Lora>,
     /// Optional grayscale mask image (white = edited area, black = keep original pixels).
     pub mask: Option<PathBuf>,
+    /// A place the user marked to be filled in; everything around it stays as it is.
+    pub area: Option<Area>,
 }
 
 impl Default for Choices {
     fn default() -> Self {
-        Self { prompt: String::new(), quality: Quality::Fast, side: 1024, seed: 42, lora: None, mask: None }
+        Self { prompt: String::new(), quality: Quality::Fast, side: 1024, seed: 42, lora: None, mask: None, area: None }
     }
 }
 
@@ -220,6 +223,46 @@ pub fn mask_composite_args(original: &Path, edited: &Path, mask: &Path, out: &Pa
     ]
 }
 
+/// What the model is asked for a marked area. It sees the place covered in one colour, so that
+/// it can't keep what was there and knows where it is without being told.
+const FILL_IN: &str = "Remove the solid magenta rectangle. Replace it with what would naturally be behind it, continuing the surroundings seamlessly. Keep everything else exactly the same.";
+
+/// The picture with `area` covered, and the mask for it, from one FFmpeg run.
+fn cover_args(picture: &Path, a: Area, covered: &Path, mask: &Path) -> Vec<String> {
+    let rect = format!("x={}:y={}:w={}:h={}", a.x, a.y, a.w, a.h);
+    let filter = format!("[0:v]format=rgba,split[p][q];[p]drawbox={rect}:color=magenta:t=fill[c];[q]drawbox=color=black:t=fill,drawbox={rect}:color=white:t=fill,format=gray[m]");
+    let mut v: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"].map(String::from).into();
+    v.push(picture.display().to_string());
+    v.extend(["-filter_complex".to_string(), filter]);
+    for (label, file) in [("[c]", covered), ("[m]", mask)] {
+        v.extend(["-map", label, "-frames:v", "1", "-update", "1"].map(String::from));
+        v.push(file.display().to_string());
+    }
+    v
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Fills in the marked area: covers it, has the model edit that, and puts only the marked
+/// place of the result into the original.
+fn fill_in(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, area: Area, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let dir = scratch.join(format!("upscaler-fill-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let result = (|| {
+        let (covered, mask) = (dir.join("covered.png"), dir.join("mask.png"));
+        let out = tools.ffmpeg().args(cover_args(picture, area, &covered, &mask)).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+        if !out.status.success() {
+            bail!("FFmpeg could not mark the area: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let extra = choices.prompt.trim();
+        let prompt = if extra.is_empty() { FILL_IN.to_string() } else { format!("{FILL_IN} {extra}") };
+        let c = Choices { prompt, mask: Some(mask), area: None, ..choices.clone() };
+        edit_with(tools, comfy, scratch, &covered, picture, &c, cancel, report)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
 /// Edits `picture` with the kept ComfyUI server.
 pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
     let _gpu = crate::vram::claim_edit();
@@ -227,7 +270,6 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices
     if !missing.is_empty() {
         bail!("ComfyUI is missing Qwen-Image-2.1's files in {}: {}. Download them in ComfyUI (the Qwen Image 2.1 edit template lists them).", comfy.models.display(), missing.join(", "));
     }
-    let alpha = crate::media::Media::probe(tools, picture)?.video.alpha;
     if let Some(lora) = &choices.lora
         && !comfy.models.join("loras").join(&lora.name).is_file()
     {
@@ -238,7 +280,17 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices
     {
         bail!("The mask image {} isn't there.", mask.display());
     }
-    let Edited { path: mut made, warning } = with_server(comfy, scratch, cancel, report, |server, report| run_on_server(server, tools, picture, choices, cancel, report))?;
+    if let Some(area) = choices.area {
+        return fill_in(tools, comfy, scratch, picture, area, choices, cancel, report);
+    }
+    edit_with(tools, comfy, scratch, picture, picture, choices, cancel, report)
+}
+
+/// Edits what the model is `shown`. With a mask, the rest comes from `picture`.
+#[allow(clippy::too_many_arguments)]
+fn edit_with(tools: &Tools, comfy: &Comfy, scratch: &Path, shown: &Path, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
+    let alpha = crate::media::Media::probe(tools, picture)?.video.alpha;
+    let Edited { path: mut made, warning } = with_server(comfy, scratch, cancel, report, |server, report| run_on_server(server, tools, shown, choices, cancel, report))?;
     if let Some(mask) = &choices.mask {
         report(Progress { stage: "Compositing mask".into(), fraction: Some(1.0), ..Progress::default() });
         let composited = made.with_extension("masked.png");
@@ -301,7 +353,7 @@ mod tests {
 
     #[test]
     fn the_workflow_wires_the_picture_into_the_edit() {
-        let c = Choices { prompt: "make the sky stormy".into(), quality: Quality::Best, side: 1536, seed: 7, lora: None, mask: None };
+        let c = Choices { prompt: "make the sky stormy".into(), quality: Quality::Best, side: 1536, seed: 7, lora: None, mask: None, area: None };
         let w = workflow("in.png", &c, "edited-1");
         assert!(w.get("9").is_none(), "no LoRA node without a LoRA");
         assert_eq!(w["6"]["inputs"]["model"], json!(["1", 0]));
@@ -407,6 +459,13 @@ mod tests {
         assert!(e.contains("out of memory in KSampler"), "{e}");
         let ok = json!({"status": {"status_str": "success"}, "outputs": {"8": {"images": [{"filename": "edited-1_00001_.png", "subfolder": "", "type": "output"}]}}});
         assert_eq!(finished_media(&ok, Path::new("out"), "").unwrap(), Path::new("out").join("").join("edited-1_00001_.png"));
+    }
+
+    #[test]
+    fn a_marked_area_is_covered_and_masked() {
+        let joined = cover_args(Path::new("a.jpg"), Area { x: 3, y: 4, w: 50, h: 60 }, Path::new("c.png"), Path::new("m.png")).join(" ");
+        assert!(joined.contains("[p]drawbox=x=3:y=4:w=50:h=60:color=magenta:t=fill[c]") && joined.contains("drawbox=x=3:y=4:w=50:h=60:color=white:t=fill,format=gray[m]"), "{joined}");
+        assert!(joined.contains("-map [c] -frames:v 1 -update 1 c.png -map [m]") && joined.ends_with("m.png"), "{joined}");
     }
 
     #[test]

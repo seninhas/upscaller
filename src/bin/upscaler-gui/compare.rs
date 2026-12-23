@@ -3,6 +3,7 @@
 //!
 //! - Drag the divider to move it.
 //! - Scroll to zoom in around the pointer; drag to move around when zoomed in.
+//! - While a place is being marked, a drag draws a box instead.
 //! - Double-click or use the bottom-right quick zoom controls (`FIT`, `1:1`, `2×`) to inspect pixels.
 
 use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Sense, Stroke, Vec2};
@@ -18,11 +19,17 @@ pub struct View {
     /// Centre of what is shown, in picture coordinates (0 to 1).
     pub center: Vec2,
     dragging_split: bool,
+    /// The next drag marks a place.
+    pub marking: bool,
+    /// Where that drag began, in picture coordinates.
+    mark_from: Option<Pos2>,
+    /// The marked place, in picture coordinates.
+    pub marked: Option<Rect>,
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self { split: 0.5, zoom: 1.0, center: Vec2::splat(0.5), dragging_split: false }
+        Self { split: 0.5, zoom: 1.0, center: Vec2::splat(0.5), dragging_split: false, marking: false, mark_from: None, marked: None }
     }
 }
 
@@ -52,7 +59,8 @@ pub struct Pair<'a> {
 }
 
 /// Draws the viewer centered inside the available canvas box, at most `max_height` tall.
-pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) {
+/// True when the user has just marked a place (`view.marked`).
+pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) -> bool {
     let Pair { before, after, aspect, after_px, labels } = *pair;
     let avail_w = ui.available_width().max(120.0);
     let max_h = max_height.max(160.0);
@@ -80,15 +88,32 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) {
         vis.min + (p - rect.min) / rect.size() * vis.size()
     };
 
+    // Marking a place: the drag draws a box, from where the button went down.
+    let mut just_marked = false;
+    if view.marking {
+        let at = |p: Pos2, v: &View| to_picture(p, v).clamp(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        if response.drag_started() && !over_toolbar {
+            view.mark_from = ui.input(|i| i.pointer.press_origin()).map(|p| at(p, view));
+        }
+        if let (Some(from), Some(p)) = (view.mark_from, response.interact_pointer_pos()) {
+            view.marked = Some(Rect::from_two_pos(from, at(p, view)));
+        }
+        if response.drag_stopped() {
+            just_marked = view.mark_from.take().is_some();
+            view.marking = !just_marked;
+        }
+    }
+
     // Divider or pan.
     let split_x = rect.left() + view.split * rect.width();
-    if !over_toolbar
+    let free = !over_toolbar && !view.marking && !just_marked;
+    if free
         && response.drag_started()
         && let Some(p) = response.interact_pointer_pos()
     {
         view.dragging_split = (p.x - split_x).abs() < 16.0 || view.zoom <= 1.0;
     }
-    if response.dragged() && !over_toolbar {
+    if response.dragged() && free {
         if view.dragging_split {
             if let Some(p) = response.interact_pointer_pos() {
                 view.split = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
@@ -115,7 +140,7 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) {
             ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
         }
     }
-    if !over_toolbar && response.double_clicked() {
+    if free && response.double_clicked() {
         if view.zoom > 1.01 {
             view.zoom = 1.0;
             view.center = Vec2::splat(0.5);
@@ -126,9 +151,11 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) {
     }
     view.clamp();
 
-    let near_divider = !over_toolbar && response.hover_pos().is_some_and(|p| (p.x - split_x).abs() < 16.0);
+    let near_divider = free && response.hover_pos().is_some_and(|p| (p.x - split_x).abs() < 16.0);
     if response.hovered() && !over_toolbar {
-        let icon = if near_divider || view.dragging_split {
+        let icon = if view.marking {
+            egui::CursorIcon::Crosshair
+        } else if near_divider || view.dragging_split {
             egui::CursorIcon::ResizeHorizontal
         } else if view.zoom > 1.0 {
             if response.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab }
@@ -176,6 +203,20 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) {
         badge(rect.left_bottom() + Vec2::new(8.0, -8.0), egui::Align2::LEFT_BOTTOM, &format!("{:.1}×", view.zoom), false);
     }
 
+    if let Some(m) = view.marked {
+        let on_screen = |p: Pos2| rect.min + (p - uv.min) / uv.size() * rect.size();
+        let r = Rect::from_min_max(on_screen(m.min), on_screen(m.max));
+        painter.rect_stroke(r, 0, Stroke::new(3.5, Color32::from_black_alpha(150)), egui::StrokeKind::Outside);
+        painter.rect_stroke(r, 0, Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Outside);
+    }
+    if view.marking {
+        badge(rect.center_top() + Vec2::new(0.0, 8.0), egui::Align2::CENTER_TOP, "DRAW A BOX · ESC TO STOP", true);
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.marking = false;
+            view.mark_from = None;
+        }
+    }
+
     // Bottom-right quick zoom strip (FIT | 1:1 | 2x).
     if rect.width() >= 200.0 && rect.height() >= 90.0 {
         let btns = [
@@ -221,4 +262,5 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) {
             }
         }
     }
+    just_marked
 }

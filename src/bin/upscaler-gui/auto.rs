@@ -883,6 +883,22 @@ mod tests {
             }
         }
 
+        /// Drags over the middle of the preview, from 40% to 60% of it each way.
+        fn drag_over_preview(&mut self) {
+            let find = |s: &Self, t: &str| s.texts.iter().find(|(x, _)| x == t).unwrap_or_else(|| panic!("no {t:?} on the preview")).1;
+            let (left, right) = (find(self, "SRC").left() - 14.0, find(self, "2×").right() + 24.0);
+            let (top, bottom) = (find(self, "SRC").top() - 11.0, find(self, "2×").bottom() + 14.0);
+            let at = |f: f32| egui::pos2(left + (right - left) * f, top + (bottom - top) * f);
+            let button = |f: f32, pressed: bool| egui::Event::PointerButton { pos: at(f), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            self.frame(vec![egui::Event::PointerMoved(at(0.4))], false);
+            self.frame(vec![button(0.4, true)], false);
+            for f in [0.45, 0.5, 0.55, 0.6] {
+                self.frame(vec![egui::Event::PointerMoved(at(f))], false);
+            }
+            self.frame(vec![button(0.6, false)], false);
+            self.frame(Vec::new(), false);
+        }
+
         /// Clicks the last (topmost) thing that says exactly `text`.
         fn click(&mut self, text: &str) {
             self.wait(text);
@@ -898,6 +914,65 @@ mod tests {
             self.frame(Vec::new(), false);
             self.frame(Vec::new(), false);
         }
+    }
+
+    /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, ComfyUI, and a video and a
+    /// picture, both 640 × 480, in UPSCALER_TEST_CLIP and UPSCALER_TEST_PICTURE.
+    #[test]
+    #[ignore]
+    fn whole_window_marks_a_place_to_clean_up() {
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
+        assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
+        let near = |a: Option<upscaler::options::Area>| {
+            let a = a.expect("a marked place");
+            let off = |got: u32, want: u32| got.abs_diff(want) <= 12;
+            assert!(off(a.x, 256) && off(a.y, 192) && off(a.w, 128) && off(a.h, 96), "{a:?}");
+        };
+        let mut s = Screen::new();
+        s.frame(Vec::new(), false);
+        while s.app.setup.is_none() {
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+        }
+        s.app.items.clear();
+        s.app.selected = None;
+
+        s.app.add(vec![var("UPSCALER_TEST_CLIP").into()]);
+        s.wait("1 READY");
+        s.click("FAST");
+        s.wait("2×");
+        s.click("DRAW A BOX");
+        s.wait("DRAW A BOX · ESC TO STOP");
+        s.drag_over_preview();
+        near(s.app.items[0].choices.clean);
+        assert!(s.shows("DRAW AGAIN") && !s.app.items[0].preview.view.marking);
+        let since = Instant::now();
+        while s.app.items[0].preview.shown.as_ref().is_none_or(|(k, _, _)| k.clean.is_none()) {
+            assert!(since.elapsed() < Duration::from_secs(20) && s.app.items[0].preview.error.is_none(), "{:?}", s.app.items[0].preview.error);
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+        }
+        assert!(!s.app.items[0].plan("").unwrap().gpu_decode);
+
+        // Not for what came from a link or a phone.
+        s.app.items[0].link = Some("https://example.com/v".into());
+        s.frame(Vec::new(), false);
+        assert!(!s.shows("CLEAN UP AN AREA"));
+
+        s.app.items.clear();
+        s.app.selected = None;
+        s.app.add(vec![var("UPSCALER_TEST_PICTURE").into()]);
+        s.wait("1 READY");
+        s.click("AI EDIT");
+        s.click("DRAW A BOX");
+        s.wait("MARK THE PLACE, THEN RUN AI EDIT");
+        s.drag_over_preview();
+        near(s.app.items[0].pic.as_ref().unwrap().edit.choices.area);
+        assert!(s.shows("DRAW AGAIN"));
+        s.click("DRAW AGAIN");
+        s.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], false);
+        s.wait("DRAW AGAIN");
+        near(s.app.items[0].pic.as_ref().unwrap().edit.choices.area);
     }
 
     /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg and yt-dlp, UPSCALER_POWER_DRY_RUN,

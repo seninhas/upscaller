@@ -73,6 +73,9 @@ pub struct Video {
     pub color: Color,
     /// The picture has a transparency channel (or a palette, which may have one).
     pub alpha: bool,
+    /// Stored on its side, as phones do for upright video. The size here is the upright one,
+    /// which is how FFmpeg hands frames over, unless they stay on the graphics card.
+    pub rotated: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -139,6 +142,7 @@ struct Stream {
     bit_rate: Option<String>,
     tags: Tags,
     disposition: Disposition,
+    side_data_list: Vec<SideData>,
 }
 
 #[derive(Deserialize, Default)]
@@ -267,7 +271,7 @@ impl Media {
         let kind = if format_name.ends_with("_pipe") || format_name == "image2" || one_frame { Kind::Image } else { Kind::Video };
         let alpha = has_alpha(&pix_fmt);
 
-        Ok(Self {
+        let mut media = Self {
             path: PathBuf::new(),
             kind,
             file_size: format.size.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
@@ -294,6 +298,7 @@ impl Media {
                     range: known(&v.color_range),
                 },
                 alpha,
+                rotated: false,
             },
             audio: probe
                 .streams
@@ -316,7 +321,14 @@ impl Media {
                     Subtitle { bitmap: BITMAP_SUBTITLES.contains(&codec.as_str()), codec, language: known(&s.tags.language).filter(|l| l != "und") }
                 })
                 .collect(),
-        })
+        };
+        // A picture's is on its first frame (see `probe`).
+        if kind == Kind::Video
+            && let Some(degrees) = v.side_data_list.iter().find_map(|s| s.rotation)
+        {
+            media.turn(degrees.round() as i32);
+        }
+        Ok(media)
     }
 
     pub fn dynamic(&self) -> Dynamic {
@@ -332,6 +344,7 @@ impl Media {
     pub fn turn(&mut self, degrees: i32) {
         if degrees.rem_euclid(180) == 90 {
             std::mem::swap(&mut self.video.width, &mut self.video.height);
+            self.video.rotated = !self.video.rotated;
         }
     }
 
@@ -437,6 +450,19 @@ mod tests {
         assert_eq!((m.video.width, m.video.height), (360, 640));
         m.turn(180);
         assert_eq!((m.video.width, m.video.height), (360, 640));
+    }
+
+    #[test]
+    fn upright_phone_video_has_its_upright_size() {
+        let phone = |degrees: i32| {
+            let json = format!(
+                r#"{{"streams":[{{"codec_type":"video","codec_name":"hevc","width":1920,"height":1080,"nb_frames":"90","side_data_list":[{{"side_data_type":"Display Matrix","rotation":{degrees}}}]}}],"format":{{"format_name":"mov,mp4"}}}}"#
+            );
+            let v = Media::parse(json.as_bytes()).unwrap().video;
+            (v.width, v.height, v.rotated)
+        };
+        assert_eq!(phone(-90), (1080, 1920, true));
+        assert_eq!(phone(180), (1920, 1080, false));
     }
 
     #[test]

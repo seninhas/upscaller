@@ -201,6 +201,13 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    hibernation, so your phone can still wake the PC. Closing the window while something is
    running asks first.
 
+**Clean up an area.** Under **Trim**, **Draw a box** marks a place in your own video, such as a
+date stamp or a scratch, and fills it in from what is around it, before upscaling. The preview
+shows it before and after, and the original is never changed. It suits small marks on a plain
+background; over detail it leaves a soft patch. It is for 8-bit SDR video you add yourself, one
+at a time: it isn't offered for downloads, files from a phone or the watched folder, and it
+never looks for marks on its own. Pictures have the same button under **AI edit**.
+
 **Playlists and channels.** Paste a playlist or channel link and the app lists its videos (up
 to 200) with a tick box each. If the link also names one video, **Just this video** downloads
 only that. **Follow** looks for new videos every 6 hours, and downloads, queues or upscales
@@ -263,6 +270,8 @@ in ComfyUI from the Qwen Image 2.1 edit template. `upscaler check` says whether 
   0 to 2, to add a style, a subject or a kind of content the base model doesn't do well. The
   app reads each file's header and greys out LoRAs made for other models; if ComfyUI still
   can't use some of a LoRA's layers, the edit says so. The last LoRA used is remembered.
+- **Clean up an area**: draw a box, and the AI fills it in; the prompt can stay empty. Only the
+  box changes. For pictures you add yourself, like the one for video above.
 - **Try another** gives another take on the same request. **Keep** saves it as
   `name (edited).png` next to the original (which is never changed) and adds it to the queue,
   ready to upscale. **Discard** throws it away.
@@ -291,12 +300,14 @@ upscaler run   movie.mkv --resolution 2160 --codec hevc --quality maximum --cont
 upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
 upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft video (--natural for SPAN)
 upscaler run   movie.mkv --start 0:15 --end 1:30  # upscale only a trimmed clip
+upscaler run   movie.mp4 --clean 440,400,160,40  # fill in a date stamp: x,y,width,height in pixels
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
 upscaler run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
 upscaler run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale or --long, --format
 upscaler run   https://example.com/photo.png   # a direct link to a picture works too
 upscaler edit  photo.jpg "make the sky stormy"   # AI edit in your ComfyUI: "photo (edited).png"
 upscaler edit  photo.jpg "remove the tent" --quality best --size 1536 --seed 7 --mask mask.png
+upscaler edit  photo.jpg "" --area 812,632,276,86   # fill in a marked place
 upscaler edit  photo.jpg "..." --lora my-style --lora-strength 0.8   # a LoRA from ComfyUI's loras folder
 upscaler loras                      # the LoRAs there, and whether each fits Qwen-Image-2.1
 upscaler download <link>            # only download, into the download folder

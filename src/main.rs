@@ -56,6 +56,10 @@ struct Picks {
     /// Pictures: the long side of the output, 3840 (4K) or 7680 (8K).
     #[arg(long)]
     long: Option<u32>,
+    /// Video of your own: fill in this area (a date stamp, a scratch) from what is around it,
+    /// as x,y,width,height in the original's pixels.
+    #[arg(long, value_name = "X,Y,W,H")]
+    clean: Option<options::Area>,
     /// Pictures: the output format. Default: the original's (PNG for BMP, TIFF and GIF).
     #[arg(long, value_enum)]
     format: Option<picture::Format>,
@@ -131,6 +135,10 @@ enum Cmd {
         /// Optional grayscale mask image (white = edited area, black = keep original pixels).
         #[arg(long, value_name = "FILE")]
         mask: Option<PathBuf>,
+        /// Picture of your own: fill in this area (a date stamp, a scratch) from what is around
+        /// it, as x,y,width,height in pixels. The prompt may then be empty ("").
+        #[arg(long, value_name = "X,Y,W,H", conflicts_with = "mask")]
+        area: Option<options::Area>,
     },
     /// Convert a picture into a video clip with Wan 2.2 in your ComfyUI, e.g.
     /// `upscaler animate photo.jpg "slow camera push-in, wind blowing hair"`.
@@ -356,7 +364,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", file.display());
             Ok(())
         }
-        Cmd::Edit { input, prompt, output, quality, size, seed, lora, lora_strength, mask } => {
+        Cmd::Edit { input, prompt, output, quality, size, seed, lora, lora_strength, mask, area } => {
             if !edit::SIZES.contains(&size) {
                 bail!("--size must be one of {:?}", edit::SIZES);
             }
@@ -382,7 +390,7 @@ fn run(cli: Cli) -> Result<()> {
             let output = output.unwrap_or_else(|| edit::default_output(&input, Path::exists));
             let with = lora.as_ref().map(|l| format!(", LoRA {} at {}", l.name, l.strength)).unwrap_or_default();
             let with_mask = mask.as_ref().map(|m| format!(", mask {}", m.display())).unwrap_or_default();
-            let choices = edit::Choices { prompt, quality, side: size, seed, lora, mask };
+            let choices = edit::Choices { prompt, quality, side: size, seed, lora, mask, area };
             eprintln!("{} -> {} ({}{with}{with_mask})", input.display(), output.display(), quality.label());
             let mut last = String::new();
             let made = edit::run(&tools, &comfy, &job::scratch_dir(&config.work_dir), &input, &choices, &Cancel::default(), &mut |p| {
@@ -491,6 +499,9 @@ fn run(cli: Cli) -> Result<()> {
             let trim_end = end.as_deref().map(units::parse_timestamp).transpose().context("invalid --end time")?;
             let tools = Tools::find(&config)?;
             let raw = input.to_string_lossy().into_owned();
+            if picks.clean.is_some() && fetch::is_link(&raw) {
+                bail!("--clean is for your own files, not for links");
+            }
             if playlist {
                 if !fetch::is_link(&raw) {
                     bail!("--playlist requires a web link");
@@ -556,6 +567,9 @@ fn run_one_file(
         if trim_start.is_some() || trim_end.is_some() {
             bail!("--start and --end are for videos; this is a picture");
         }
+        if picks.clean.is_some() {
+            bail!("--clean is for videos; for a picture use `upscaler edit --area`");
+        }
         return run_picture(config, tools, &media, output, picks);
     }
     if picks.scale.is_some() || picks.long.is_some() || picks.format.is_some() {
@@ -574,6 +588,7 @@ fn run_one_file(
         bail!("--smaller needs AV1 on an RTX 50 series card (av1_nvenc with -tune uhq)");
     }
     c.smaller = picks.smaller;
+    c.clean = picks.clean;
     if picks.sharp && !offer.sharp_ok {
         bail!("--sharp needs the built-in AI engine (SPAN, not ai_engine = \"realesrgan\") and a video of at most 720p");
     }

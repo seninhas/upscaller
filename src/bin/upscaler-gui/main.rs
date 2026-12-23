@@ -88,6 +88,8 @@ pub enum Msg {
     OriginalRecycled(u64, Result<(), String>),
     EditProgress(u64, Progress),
     Edited(u64, Result<EditDone, String>),
+    /// A picture as it is, to mark a place in.
+    Original(u64, Result<Picture, String>),
     AnimateProgress(u64, Progress),
     Animated(u64, Result<AnimateDone, String>),
     CopyProgress(u64, Option<f32>),
@@ -160,6 +162,8 @@ pub struct EditState {
     pub result: Option<EditResult>,
     pub error: Option<String>,
     pub view: compare::View,
+    /// The picture as it is, once a place is to be marked in it.
+    pub original: Option<egui::TextureHandle>,
 }
 
 pub struct EditResult {
@@ -209,6 +213,7 @@ pub struct PreviewKey {
     /// Picture only: fast single-tile 1:1 center-crop preview instead of full-picture preview.
     pub quick_crop: bool,
     pub at_ms: u64,
+    pub clean: Option<options::Area>,
 }
 
 /// A picture's offer and choices.
@@ -394,6 +399,12 @@ impl Item {
         self.offer.as_ref()?.resolution(self.choices.resolution).map(|r| (r.width, r.height))
     }
 
+    /// A file the user added here themselves: not from a link, a phone or the watched folder.
+    /// Only these can have a place in them cleaned up.
+    pub fn own_file(&self) -> bool {
+        self.link.is_none() && self.from.is_none() && self.remote_mode.is_none() && self.out_dir.is_none()
+    }
+
     pub fn editable(&self) -> bool {
         matches!(self.status, Status::Ready | Status::Queued | Status::Failed(_))
     }
@@ -467,10 +478,11 @@ impl Item {
                 format: if quick_crop { None } else { Some(p.choices.format) },
                 quick_crop,
                 at_ms: 0,
+                clean: None,
             };
         }
         let at = self.offer.as_ref().map_or(0.0, |o| preview::moment(&o.media, f64::from(self.preview.at)));
-        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64 }
+        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64, clean: self.choices.clean }
     }
 
     /// Why this item can't start as it is, if it can't.
@@ -528,6 +540,8 @@ pub enum Action {
     /// Runs the AI edit of a picture with its prompt.
     Edit(u64),
     CancelEdit(u64),
+    /// Mark a place to fill in on the picture.
+    MarkPlace(u64),
     /// Saves the edit as "name (edited).png" and adds it to the queue.
     KeepEdit(u64),
     DiscardEdit(u64),
@@ -785,6 +799,7 @@ impl App {
                     sharp: false,
                     trim_start: None,
                     trim_end: None,
+                    clean: None,
                 },
                 pic: None,
                 output: PathBuf::new(),
@@ -882,6 +897,7 @@ impl App {
                 sharp: false,
                 trim_start: None,
                 trim_end: None,
+                clean: None,
             },
             pic: None,
             output: PathBuf::new(),
@@ -1125,6 +1141,18 @@ impl App {
                         }
                         (Err(why), _) => e.error = (why != CANCELLED).then_some(why),
                         (Ok(_), None) => {}
+                    }
+                }
+                Msg::Original(id, result) => {
+                    let texture = result.map(|p| self.texture(format!("edit-original-{id}"), &p));
+                    if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
+                        match texture {
+                            Ok(t) => p.edit.original = Some(t),
+                            Err(why) => {
+                                p.edit.view.marking = false;
+                                p.edit.error = Some(why);
+                            }
+                        }
                     }
                 }
                 Msg::AnimateProgress(id, p) => {
@@ -1530,6 +1558,25 @@ impl App {
         });
     }
 
+    /// The next drag on picture `id` marks the place to fill in. That needs the whole picture
+    /// on show, which is read the first time.
+    fn mark_place(&mut self, id: u64) {
+        let Some(tools) = self.tools().cloned() else { return };
+        let Some(item) = self.item_mut(id) else { return };
+        let path = item.path.clone();
+        let Some(p) = item.pic.as_mut() else { return };
+        p.edit.view.marking = true;
+        p.edit.error = None;
+        if p.edit.original.is_some() || p.edit.result.is_some() {
+            return;
+        }
+        let v = &p.offer.media.video;
+        let size = (v.width, v.height);
+        self.spawn("upscaler-original", move |tx| {
+            let _ = tx.send(Msg::Original(id, preview::original_picture(&tools, &path, size).map_err(|e| format!("{e:#}"))));
+        });
+    }
+
     /// Lists ComfyUI's LoRAs again (reading each file's header, which is quick).
     fn refresh_loras(&mut self) {
         self.loras = self.comfy.as_ref().map(|c| c.loras()).unwrap_or_default();
@@ -1809,6 +1856,7 @@ impl App {
                         c.deinterlace = i.choices.deinterlace;
                         c.trim_start = i.choices.trim_start;
                         c.trim_end = i.choices.trim_end;
+                        c.clean = i.choices.clean;
                         i.choices = c;
                         i.refresh(&config);
                     }
@@ -1850,6 +1898,7 @@ impl App {
                 }
             }
             Action::KeepEdit(id) => self.keep_edit(id),
+            Action::MarkPlace(id) => self.mark_place(id),
             Action::EditLoraChanged(id) => {
                 let lora = self.item(id).and_then(|i| i.pic.as_ref()).map(|p| p.edit.choices.lora.clone());
                 if let Some(lora) = lora {
