@@ -47,6 +47,7 @@ arboard = "3"
 # features that `default-features = false` above turns off.
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "links"] }
 ort = { version = "=2.0.0-rc.15", features = ["directml"] }
+tauri-winrt-notification = "0.7"
 tray-icon = "0.21"
 winit = "0.30"
 

@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::job::{Cancel, Cancelled, Progress};
+use crate::media::Media;
 use crate::tools::{self, Tools};
 
 /// Where yt-dlp comes from.
@@ -165,13 +166,17 @@ pub fn download(tools: &Tools, url: &str, dir: &Path, sign_in: Option<&SignIn>, 
         bail!("{why}");
     }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    if is_picture_link(url) {
-        direct_picture(tools, url.trim(), dir, cancel, report)
-    } else if is_direct(url) {
-        direct(tools, url.trim(), dir, cancel, report)
-    } else {
-        site(tools, url.trim(), dir, sign_in, cancel, report)
+    if !is_direct(url) {
+        return site(tools, url.trim(), dir, sign_in, cancel, report);
     }
+    let file = if is_picture_link(url) { direct_picture(tools, url.trim(), dir, cancel, report) } else { direct(tools, url.trim(), dir, cancel, report) }?;
+    // Some servers send a page or half a file, and FFmpeg is content with that.
+    if let Err(e) = Media::probe(tools, &file) {
+        tracing::warn!("{}: {e:#}", file.display());
+        let _ = std::fs::remove_file(&file);
+        bail!("The link didn't give a complete video or picture. Try again, or open it in a browser to see what is there.");
+    }
+    Ok(file)
 }
 
 // ---------------------------------------------------------------------------------------------

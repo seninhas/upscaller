@@ -11,6 +11,7 @@ use eframe::egui;
 
 use upscaler::config::Config;
 use upscaler::fetch::{self, SignIn};
+use upscaler::library::Origin;
 use upscaler::media::Media;
 use upscaler::queue::{CompanionBackend, HealthSnapshot, IngestMode, ItemSnapshot, ItemState, QueueEvent};
 use upscaler::report::{self, PhoneReport};
@@ -21,8 +22,8 @@ use crate::{Item, Msg, Status};
 
 /// Commands arriving from the Android companion app into the live GUI queue.
 pub enum RemoteCmd {
-    IngestLink(String, IngestMode),
-    IngestFile(PathBuf, IngestMode),
+    IngestLink(String, IngestMode, Option<Origin>),
+    IngestFile(PathBuf, IngestMode, Option<Origin>),
     Start(u64),
     StartAll,
     Cancel(u64),
@@ -175,24 +176,27 @@ impl CompanionBackend for GuiBridge {
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).items.clone()
     }
 
-    fn ingest_link(&self, url: String, mode: IngestMode) -> Result<ItemSnapshot> {
+    fn ingest_link(&self, url: String, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot> {
         let url = url.trim().to_string();
         if !fetch::is_link(&url) {
             bail!("That is not a web link.");
         }
-        self.send_cmd(RemoteCmd::IngestLink(url.clone(), mode));
-        Ok(placeholder_snapshot(0, url, Some(mode)))
+        // In the queue already, perhaps from another phone: then it keeps the name it has.
+        let there = self.items().into_iter().find(|i| i.link.as_deref() == Some(&url) && i.state != ItemState::Done && i.key.is_some());
+        self.send_cmd(RemoteCmd::IngestLink(url.clone(), mode, from.clone()));
+        Ok(there.unwrap_or_else(|| placeholder(url, mode, from.as_ref())))
     }
 
-    fn ingest_file(&self, path: PathBuf, mode: IngestMode) -> Result<ItemSnapshot> {
+    fn ingest_file(&self, path: PathBuf, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.send_cmd(RemoteCmd::IngestFile(path, mode));
-        Ok(placeholder_snapshot(0, name, Some(mode)))
+        let snap = placeholder(name, mode, from.as_ref());
+        self.send_cmd(RemoteCmd::IngestFile(path, mode, from));
+        Ok(snap)
     }
 
     fn start_item(&self, id: u64) -> Result<ItemSnapshot> {
         self.send_cmd(RemoteCmd::Start(id));
-        Ok(self.items().into_iter().find(|i| i.id == id).unwrap_or_else(|| placeholder_snapshot(id, String::new(), None)))
+        Ok(self.items().into_iter().find(|i| i.id == id).unwrap_or_else(|| ItemSnapshot::placeholder(id, String::new(), IngestMode::Queue)))
     }
 
     fn start_all(&self) -> usize {
@@ -243,38 +247,32 @@ impl CompanionBackend for GuiBridge {
         fetch::download_dir(&self.config)
     }
 
+    fn tools(&self) -> Option<Tools> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).tools.clone()
+    }
+
     fn phone_report(&self, report: PhoneReport) {
         self.send_cmd(RemoteCmd::PhoneReport(report));
     }
 }
 
-fn placeholder_snapshot(id: u64, name: String, mode: Option<IngestMode>) -> ItemSnapshot {
-    ItemSnapshot {
-        id,
-        name,
-        kind: None,
-        link: None,
-        mode: mode.unwrap_or(IngestMode::Queue),
-        state: ItemState::DownloadWaiting,
-        stage: "Queued".into(),
-        fraction: None,
-        fps: None,
-        speed: None,
-        eta_secs: None,
-        width: None,
-        height: None,
-        out_width: None,
-        out_height: None,
-        file_bytes: None,
-        out_bytes: None,
-        est_bytes: None,
-        est_secs: None,
-        summary: String::new(),
-        error: None,
-        has_thumbnail: false,
-        has_output: false,
-        output_name: None,
-        created_unix_ms: 0,
+/// The answer for an item the window hasn't taken up yet.
+fn placeholder(name: String, mode: IngestMode, from: Option<&Origin>) -> ItemSnapshot {
+    ItemSnapshot { key: from.map(|f| f.key.clone()), phone: from.map(Origin::tag), ..ItemSnapshot::placeholder(0, name, mode) }
+}
+
+pub fn state_of(status: &Status) -> ItemState {
+    match status {
+        Status::DownloadWaiting => ItemState::DownloadWaiting,
+        Status::Downloading(_) => ItemState::Downloading,
+        Status::DownloadFailed(_) => ItemState::DownloadFailed,
+        Status::Analysing => ItemState::Analysing,
+        Status::Unusable(_) => ItemState::Unusable,
+        Status::Ready => ItemState::Ready,
+        Status::Queued => ItemState::Queued,
+        Status::Working(_) => ItemState::Working,
+        Status::Done(_) => ItemState::Done,
+        Status::Failed(_) => ItemState::Failed,
     }
 }
 
@@ -330,6 +328,8 @@ fn snapshot_of(item: &Item) -> ItemSnapshot {
         has_output,
         output_name,
         created_unix_ms: 0,
+        key: item.from.as_ref().map(|f| f.key.clone()),
+        phone: item.from.as_ref().map(Origin::tag),
     }
 }
 

@@ -88,6 +88,8 @@ pub struct SavedItem {
     pub custom_output: Option<PathBuf>,
     /// Only the original is wanted.
     pub download_only: bool,
+    /// The phone that sent it.
+    pub from: Option<crate::library::Origin>,
 }
 
 fn queue_path() -> Option<PathBuf> {
@@ -137,8 +139,8 @@ mod tests {
     fn saved_queue_round_trips() {
         let q = SavedQueue {
             items: vec![
-                SavedItem { path: Some(PathBuf::from(r"D:\Videos\clip.mp4")), link: None, custom_output: Some(PathBuf::from(r"D:\Out\clip.mkv")), download_only: false },
-                SavedItem { path: None, link: Some("https://example.com/a.mp4".into()), custom_output: None, download_only: true },
+                SavedItem { path: Some(PathBuf::from(r"D:\Videos\clip.mp4")), link: None, custom_output: Some(PathBuf::from(r"D:\Out\clip.mkv")), download_only: false, from: None },
+                SavedItem { path: None, link: Some("https://example.com/a.mp4".into()), custom_output: None, download_only: true, from: crate::library::Origin::parse("0123456789abcdef", "fedcba9876543210") },
             ],
         };
         let back: SavedQueue = toml::from_str(&toml::to_string_pretty(&q).unwrap()).unwrap();

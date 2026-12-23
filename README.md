@@ -189,7 +189,11 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
 5. **Start all** runs the queue one video at a time. The window title shows the progress, and
    the taskbar button flashes when the queue is done. **Cancel current** stops one video;
    **Stop all** stops the queue. Finished videos show their size, time and speed, with
-   **Play** and **Show in folder**.
+   **Play** and **Show in folder**. If the window isn't in front, Windows shows a
+   notification when the queue is done or an item fails.
+6. **Small copy** on a finished video makes an MP4 that plays nearly anywhere, next to the
+   original: **For phone and TV** (H.264, up to 1080p), **Under 25 MB** or **Under 10 MB**. If
+   a video is too long to look good at that size, the app says so instead.
 
 Your last choices and folder are saved in `%APPDATA%\Upscaler\settings.toml` (read from
 the old `%APPDATA%\Video Upscaler` folder until the first save).
@@ -270,6 +274,7 @@ upscaler edit  photo.jpg "remove the tent" --quality best --size 1536 --seed 7 -
 upscaler edit  photo.jpg "..." --lora my-style --lora-strength 0.8   # a LoRA from ComfyUI's loras folder
 upscaler loras                      # the LoRAs there, and whether each fits Qwen-Image-2.1
 upscaler download <link>            # only download, into the download folder
+upscaler copy  movie.mkv --for phone   # a small MP4: phone, 25mb or 10mb
 upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
 upscaler serve                      # run the Wi-Fi LAN companion server + print QR pairing code
 upscaler serve --install-startup    # start the windowless background daemon (upscaler-daemon.exe) on login
@@ -287,6 +292,9 @@ The `android/` folder contains a native Kotlin + Jetpack Compose companion app (
 - **Dual offline queue:** When you are away from home Wi-Fi or the PC is asleep, shared URLs and staged copies of local images/videos queue safely on-device in Room and flush automatically over Wi-Fi via `WorkManager` as soon as the PC (or its low-energy background `upscaler-daemon.exe`) is reachable. If the router gave the PC a new address, the phone finds it again by itself, and sends nothing until that PC has proved it knows the pairing token. Items the PC refuses, such as a file over its size limit, stay in the list with the reason and are sent again only when you tap SYNC.
 - **Background server:** `upscaler serve` and the daemon use the sign-in and preferred format and quality set in the window, and keep unfinished items in `%APPDATA%\Upscaler\server-queue.toml`, so they carry on after a restart.
 - **Live progress & Gallery round-trip:** Streams live progress over Server-Sent Events (SSE) and saves finished upscaled files straight into Android Gallery (`Pictures/Upscaler` or `Movies/Upscaler`).
+- **Finished notifications:** While something you sent is unfinished, a quiet notification shows its progress. Then the phone says it's finished, with **Play** and **Save**, or why it failed. Android allows about 6 hours of this a day; after that the phone checks every 15 minutes. **Save finished files to this phone** in the PC sheet saves them by itself (off by default).
+- **Library:** Everything this phone sent that has finished, kept in `%APPDATA%\Upscaler\phone-library.toml`. Play it without saving it first, save, share, or have the PC make a small copy, which also helps when the phone can't play the format. **Remove** only takes it off the list; the file stays on the PC. A phone sees only what it sent.
+- **Wake the PC:** A switch in the PC sheet, with a **Test** button (off by default). When you send something, tap SYNC or open the Library and the PC is asleep, the phone wakes it and waits up to 45 seconds. Automatic retries never wake it. It works from sleep, not after a shutdown, and the PC needs a wired connection and a network card that Windows allows to wake it. The PC then stays awake until your items are done, plus 5 minutes.
 - **Build:** `cd android && .\gradlew.bat testDebugUnitTest lintDebug assembleDebug` (also built automatically by `.github/workflows/android.yml`).
 
 Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
@@ -322,6 +330,10 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/tools.rs` | finding FFmpeg, yt-dlp, and what runs the AI method |
 | `src/edit.rs` | AI editing: finding ComfyUI, starting it, the Qwen-Image-2.1 workflow, its progress |
 | `src/fetch.rs` | downloading from a link (FFmpeg for direct links to videos and pictures, yt-dlp for web pages) |
+| `src/library.rs` | what each phone sent and where the finished file is |
+| `src/share.rs` | small copies: sizes, bitrates and the FFmpeg arguments |
+| `src/notify.rs` | Windows notifications |
+| `src/wake.rs` | the address a phone needs to wake this PC, and staying awake for its items |
 | `src/watch.rs` | detecting when a file in the watched folder has finished copying |
 
 `cargo test` runs without a GPU or FFmpeg. `cargo test -- --ignored` also runs the AI model

@@ -20,7 +20,9 @@ import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.MediaStager
+import com.upscaler.companion.data.PcQueueItem
 import com.upscaler.companion.data.PendingIngestEntity
+import com.upscaler.companion.data.SentItemEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -65,7 +67,9 @@ class IngestWorker(
 
         // Fast LAN reachability check before attempting uploads; retry quietly if PC is asleep/away.
         // It may also just have a new address.
-        if (!app.api.ping(app.vault.current()) && !app.finder.find()) {
+        // A PC that sleeps is woken only for something the user just did, not again and again.
+        val wake = inputData.getBoolean(KEY_BY_USER, false) && runAttemptCount == 0
+        if (!app.reachPc(wake) { setForegroundSafely(buildNotification("Waking ${app.vault.current().pcName}…", -1)) }) {
             app.diag.add("${pending.size} ${kind.name.lowercase()} waiting: no answer from the PC, attempt ${runAttemptCount + 1}")
             return Result.retry()
         }
@@ -84,8 +88,9 @@ class IngestWorker(
                     // Not cancellable halfway: a link the PC has but the queue still holds
                     // would be sent again.
                     withContext(NonCancellable) {
-                        app.api.ingestLink(cfg, url, item.mode)
+                        val taken = app.api.ingestLink(cfg, url, item.mode, item.itemKey)
                         dao.deleteById(item.id)
+                        follow(app, taken, item)
                     }
                     app.linkSent.tryEmit(Unit)
                     app.diag.add("Link accepted by the PC")
@@ -97,7 +102,7 @@ class IngestWorker(
                         continue
                     }
                     var lastPct = -1
-                    app.api.ingestFile(cfg, file, item.displayName, item.mode) { sent, total ->
+                    val taken = app.api.ingestFile(cfg, file, item.displayName, item.mode, item.itemKey) { sent, total ->
                         val pct = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else -1
                         if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
                             lastPct = pct
@@ -111,6 +116,7 @@ class IngestWorker(
                     }
                     MediaStager.deleteStagedFile(item)
                     dao.deleteById(item.id)
+                    follow(app, taken, item)
                 }
             } catch (sec: SecurityException) {
                 dao.recordFailure(item.id, sec.message ?: "Blocked non-LAN host")
@@ -144,6 +150,12 @@ class IngestWorker(
         return if (hadTransientFailure) Result.retry() else Result.success()
     }
 
+    /** An older PC says nothing about whose item it is; then there is nothing to follow it by. */
+    private suspend fun follow(app: UpscalerApp, taken: PcQueueItem, item: PendingIngestEntity) {
+        val key = taken.key?.takeIf { taken.phone == app.prefs.phoneTag } ?: return
+        app.follow(listOf(SentItemEntity(key, item.displayName)))
+    }
+
     private suspend fun setForegroundSafely(notification: Notification) {
         runCatching { setForeground(foregroundInfo(notification)) }
     }
@@ -174,10 +186,14 @@ class IngestWorker(
 
     companion object {
         private const val KEY_KIND = "kind"
+        private const val KEY_BY_USER = "by_user"
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        /** Starts sending what waits, both links and files unless [kinds] says otherwise. */
-        fun enqueue(context: Context, vararg kinds: Kind = Kind.entries.toTypedArray()) {
+        /**
+         * Starts sending what waits, both links and files unless [kinds] says otherwise. If the
+         * user asked for it just now ([byUser]), the PC may be woken for it.
+         */
+        fun enqueue(context: Context, vararg kinds: Kind = Kind.entries.toTypedArray(), byUser: Boolean = false) {
             val wm = WorkManager.getInstance(context.applicationContext)
             scope.launch {
                 for (kind in kinds) {
@@ -186,13 +202,13 @@ class IngestWorker(
                     val running = wm.getWorkInfosForUniqueWorkFlow(kind.workName).first()
                         .any { it.state == WorkInfo.State.RUNNING }
                     val policy = if (running) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.REPLACE
-                    wm.enqueueUniqueWork(kind.workName, policy, request(kind))
+                    wm.enqueueUniqueWork(kind.workName, policy, request(kind, byUser))
                 }
             }
         }
 
-        private fun request(kind: Kind) = OneTimeWorkRequestBuilder<IngestWorker>()
-            .setInputData(workDataOf(KEY_KIND to kind.name))
+        private fun request(kind: Kind, byUser: Boolean) = OneTimeWorkRequestBuilder<IngestWorker>()
+            .setInputData(workDataOf(KEY_KIND to kind.name, KEY_BY_USER to byUser))
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
             // Linear: doubling would soon mean hours between tries, long after the PC is back.
             .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.SECONDS)

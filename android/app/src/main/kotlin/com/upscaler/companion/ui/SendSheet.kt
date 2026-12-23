@@ -306,7 +306,7 @@ fun SendSheet(
                                     if (uris.isNotEmpty()) {
                                         val dao = app.db.dao()
                                         for (uri in uris) dao.insert(MediaStager.stageUri(context, uri, mode))
-                                        IngestWorker.enqueue(context, IngestWorker.Kind.FILES)
+                                        IngestWorker.enqueue(context, IngestWorker.Kind.FILES, byUser = true)
                                     }
                                     val total = urls.size + uris.size
                                     val msg = if (pcOnline == true) {

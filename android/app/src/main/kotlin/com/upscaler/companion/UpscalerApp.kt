@@ -10,13 +10,19 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import com.upscaler.companion.bubble.BubblePrefs
 import com.upscaler.companion.data.ApiClient
+import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.DiagLog
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.LanDiscovery
 import com.upscaler.companion.data.PendingIngestDb
 import com.upscaler.companion.data.PcFinder
+import com.upscaler.companion.data.PcHealth
+import com.upscaler.companion.data.PcWaker
 import com.upscaler.companion.data.PendingIngestEntity
+import com.upscaler.companion.data.SentItemEntity
+import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.TokenVault
+import com.upscaler.companion.work.FollowWorker
 import com.upscaler.companion.work.IngestWorker
 import com.upscaler.companion.work.PhoneCheck
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +49,12 @@ class UpscalerApp : Application() {
 
     lateinit var diag: DiagLog
         private set
+
+    lateinit var prefs: AppPrefs
+        private set
+
+    lateinit var waker: PcWaker
+        private set
     val phoneCheck by lazy { PhoneCheck(this) }
 
     /** Fires each time the PC accepts a link. */
@@ -59,7 +71,9 @@ class UpscalerApp : Application() {
         vault = TokenVault(this)
         bubble = BubblePrefs(this)
         db = PendingIngestDb.get(this)
-        api = ApiClient()
+        prefs = AppPrefs(this)
+        api = ApiClient(phoneId = prefs.phoneId)
+        waker = PcWaker(api, diag)
         discovery = LanDiscovery(this)
         finder = PcFinder(this, vault, api, diag)
         createNotificationChannels()
@@ -90,14 +104,52 @@ class UpscalerApp : Application() {
                 )
             }
         }
-        IngestWorker.enqueue(this, IngestWorker.Kind.LINKS)
+        IngestWorker.enqueue(this, IngestWorker.Kind.LINKS, byUser = true)
+    }
+
+    /** The PC's state, keeping what is worth knowing while it is away. */
+    suspend fun health(cfg: ServerConfig): PcHealth = api.health(cfg).also {
+        if (cfg.token == vault.current().token) prefs.remember(it)
+    }
+
+    /**
+     * Whether the paired PC answers, also at a new address. With [wake], and if the user turned
+     * that on, it is woken from sleep; [onWaking] is called when that starts.
+     */
+    suspend fun reachPc(wake: Boolean, onWaking: suspend () -> Unit = {}): Boolean {
+        if (!vault.current().isPaired) return false
+        if (api.ping(vault.current())) return true
+        val target = prefs.wakeTarget.value
+        if (wake && prefs.wakePc.value && target != null) {
+            onWaking()
+            if (waker.wake(vault.current(), target)) return true
+        }
+        return finder.find()
+    }
+
+    /** Pairs with a PC, and forgets what was known about another one. */
+    fun pairWith(cfg: ServerConfig) {
+        val other = vault.current().token != cfg.token
+        vault.save(cfg)
+        if (other) {
+            prefs.forgetPc()
+            appScope.launch { db.dao().forgetSent() }
+        }
+        syncNow()
+    }
+
+    /** Follows items on the PC that this phone sent, to tell when they are finished. */
+    suspend fun follow(items: List<SentItemEntity>) {
+        if (items.isEmpty()) return
+        items.forEach { db.dao().insertSent(it) }
+        FollowWorker.enqueue(this)
     }
 
     /** The user asked to send what waits: that includes items the PC refused before. */
     fun syncNow() {
         appScope.launch {
             db.dao().clearRefusals()
-            IngestWorker.enqueue(this@UpscalerApp)
+            IngestWorker.enqueue(this@UpscalerApp, byUser = true)
         }
     }
 
@@ -110,6 +162,17 @@ class UpscalerApp : Application() {
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Shows upload and download progress with your Upscaler PC over Wi-Fi."
+            }
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_FOLLOW, "Progress on your PC", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Shown while your PC works on something you sent."
+                setShowBadge(false)
+            }
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_DONE, "Finished", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "When something you sent is ready, or didn't work."
             }
         )
         nm.createNotificationChannel(
@@ -149,5 +212,7 @@ class UpscalerApp : Application() {
     companion object {
         const val CHANNEL_SYNC = "upscaler_sync"
         const val CHANNEL_BUBBLE = "upscaler_bubble"
+        const val CHANNEL_FOLLOW = "upscaler_follow"
+        const val CHANNEL_DONE = "upscaler_done"
     }
 }

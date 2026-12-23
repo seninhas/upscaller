@@ -1,12 +1,15 @@
 package com.upscaler.companion
 
 import com.upscaler.companion.data.ApiClient
+import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.IdentityProof
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.LanGuard
 import com.upscaler.companion.data.PairingUri
+import com.upscaler.companion.data.PcWaker
 import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.ShareTextParser
+import com.upscaler.companion.work.Outcome
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -54,6 +57,55 @@ class ModelsAndApiTest {
             PairingUri.parse("upscaler://pair?v=1&name=Evil&host=8.8.8.8&port=7865&token=0123456789abcdef0123456789abcdef")
         )
         assertNull(PairingUri.parse("https://example.com"))
+    }
+
+    @Test
+    fun phoneTagMatchesThePcs() {
+        // The same value is in library.rs.
+        assertEquals("c812e1edb64417d6", AppPrefs.phoneTagOf("0f8fad5b-d9cb-469f-a165-70867728950e"))
+    }
+
+    @Test
+    fun wakeSignalIsSixTimesFfThenTheAddressSixteenTimes() {
+        val p = PcWaker.magicPacket("D8:43:AE:01:02:0F")!!
+        assertEquals(102, p.size)
+        assertTrue(p.take(6).all { it == 0xFF.toByte() })
+        assertEquals(listOf(0xD8, 0x43, 0xAE, 0x01, 0x02, 0x0F), p.takeLast(6).map { it.toInt() and 0xFF })
+        assertNull(PcWaker.magicPacket("D8:43"))
+        assertNull(PcWaker.magicPacket("not:an:ad:dr:es:s!"))
+    }
+
+    @Test
+    fun everyStateOnThePcMeansSomethingToTheSender() {
+        assertEquals(Outcome.FINISHED, Outcome.of("done"))
+        assertEquals(Outcome.WAITING, Outcome.of("ready"))
+        listOf("failed", "download_failed", "unusable").forEach { assertEquals(it, Outcome.FAILED, Outcome.of(it)) }
+        listOf("download_waiting", "downloading", "analysing", "queued", "working").forEach { assertEquals(it, Outcome.BUSY, Outcome.of(it)) }
+    }
+
+    @Test
+    fun libraryRequestsCarryThePhoneAndReadTheAnswer() = runTest {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val cfg = ServerConfig(host = "127.0.0.1", port = server.port, token = "0123456789abcdef")
+        val api = ApiClient(phoneId = "phone-0123456789ab")
+        server.enqueue(MockResponse().setBody("""{"items":[{"key":"c1","name":"a (small).mp4","state":"making","fraction":0.5,"error":null,"copy_of":"k1","preset":"phone"},{"key":"k1","name":"a.mkv","state":"ready","kind":"video","width":3840,"height":2160,"seconds":12.5,"bytes":1000,"copy_of":null,"preset":null}]}"""))
+        val items = api.library(cfg)
+        assertEquals(listOf("c1", "k1"), items.map { it.key })
+        assertEquals(0.5f, items[0].fraction)
+        assertTrue(items[1].isReady && items[1].copyOf == null && items[1].error == null)
+        assertEquals("phone-0123456789ab", server.takeRequest().getHeader("X-Phone-Id"))
+
+        server.enqueue(MockResponse().setResponseCode(202).setBody("""{"id":0,"name":"x","key":"item-key","phone":"tag"}"""))
+        assertEquals("item-key", api.ingestLink(cfg, "https://example.com/a.mp4", IngestMode.QUEUE, "item-key").key)
+        assertEquals("item-key", server.takeRequest().getHeader("X-Item-Key"))
+
+        // From a PC with the version before: no features, no key.
+        server.enqueue(MockResponse().setBody("""{"app":"Upscaler","host_name":"PC"}"""))
+        assertTrue(api.health(cfg).run { features.isEmpty() && wake == null })
+        server.enqueue(MockResponse().setBody("""{"app":"Upscaler","features":["library"],"wake":{"mac":"D8:43:AE:01:02:0F","broadcast":"192.168.1.255"}}"""))
+        assertEquals("192.168.1.255", api.health(cfg).wake?.broadcast)
+        server.shutdown()
     }
 
     @Test

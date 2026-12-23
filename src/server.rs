@@ -12,7 +12,7 @@ use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,12 @@ use tiny_http::{Header, Method, Request, Response, Server as HttpServer, StatusC
 
 use crate::config::Companion;
 use crate::job::partial_path;
-use crate::queue::{CompanionBackend, IngestMode};
+use crate::library::{self, Library, Origin, Record};
+use crate::media::Media;
+use crate::queue::{CompanionBackend, IngestMode, ItemSnapshot, ItemState};
 use crate::report::{self, PhoneReport};
+use crate::share::{self, Copies};
+use crate::wake::{self, KeepAwake};
 
 /// mDNS service type advertised on the local Wi-Fi network.
 pub const MDNS_SERVICE_TYPE: &str = "_upscaler._tcp.local.";
@@ -308,15 +312,28 @@ pub fn start(backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: S
     let announced = mdns.is_some();
     let (mdns_name, mut mdns_ip) = (host_name.clone(), host_ip.clone());
     let stop = Arc::new(AtomicBool::new(false));
-    let ctx = Arc::new(ServerCtx { backend, token: token.clone(), default_mode, max_upload_bytes, stop: Arc::clone(&stop) });
+    let ctx = Arc::new(ServerCtx {
+        backend,
+        token: token.clone(),
+        default_mode,
+        max_upload_bytes,
+        stop: Arc::clone(&stop),
+        copies: Arc::default(),
+        last_request: Mutex::new(None),
+        wake: Mutex::new(None),
+    });
+    if advertise_mdns {
+        ctx.look_up_wake(&host_ip);
+    }
     let http_loop = Arc::clone(&http);
     let stop_loop = Arc::clone(&stop);
     let accept_thread = std::thread::Builder::new().name("upscaler-http-accept".into()).spawn(move || {
-        let mut checked = std::time::Instant::now();
+        let mut checked = Instant::now();
+        let mut awake = KeepAwake::new();
         while !stop_loop.load(Ordering::Acquire) {
             // The router may hand out a new address, or the network come up after this started.
             if advertise_mdns && checked.elapsed() >= ADDRESS_CHECK {
-                checked = std::time::Instant::now();
+                checked = Instant::now();
                 let now = local_lan_ip();
                 if address_moved(&mdns_ip, &now) {
                     tracing::info!(from = %mdns_ip, to = %now, "this PC's address changed; announcing it again");
@@ -324,9 +341,12 @@ pub fn start(backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: S
                         let _ = old.shutdown();
                     }
                     mdns = start_mdns(&mdns_name, &now, actual_port);
+                    ctx.look_up_wake(&now);
                     mdns_ip = now;
                 }
             }
+            let last = *ctx.last_request.lock().unwrap_or_else(|e| e.into_inner());
+            awake.update(last, || ctx.copies.busy() || ctx.backend.items().iter().any(|i| i.phone.is_some() && i.busy()));
             match http_loop.recv_timeout(Duration::from_millis(500)) {
                 Ok(Some(req)) => {
                     let c = Arc::clone(&ctx);
@@ -368,6 +388,40 @@ struct ServerCtx {
     default_mode: IngestMode,
     max_upload_bytes: u64,
     stop: Arc<AtomicBool>,
+    copies: Arc<Copies>,
+    /// When a paired phone last asked for something.
+    last_request: Mutex<Option<Instant>>,
+    wake: Mutex<Option<wake::Target>>,
+}
+
+impl ServerCtx {
+    /// Finds out how to wake this PC at address `ip`, on a thread of its own as it is slow.
+    fn look_up_wake(self: &Arc<Self>, ip: &str) {
+        let (ctx, ip) = (Arc::clone(self), ip.to_string());
+        let _ = std::thread::Builder::new().name("upscaler-wake".into()).spawn(move || {
+            let found = wake::target(&ip);
+            *ctx.wake.lock().unwrap_or_else(|e| e.into_inner()) = found;
+        });
+    }
+}
+
+/// Which phone asks, and for an item it sends, the item's name.
+fn origin(req: &Request) -> Option<Origin> {
+    Origin::parse(header_val(req, "X-Phone-Id")?, header_val(req, "X-Item-Key")?)
+}
+
+/// The item, if this phone sent it before and only missed the answer.
+fn sent_before(ctx: &ServerCtx, from: Option<&Origin>) -> Option<ItemSnapshot> {
+    let from = from?;
+    if let Some(i) = ctx.backend.items().into_iter().find(|i| i.key.as_deref() == Some(&from.key)) {
+        return Some(i);
+    }
+    let r = ctx.backend.library()?.get(&from.phone, &from.key).ok()??;
+    let mut i = ItemSnapshot::placeholder(0, r.name, IngestMode::Queue);
+    i.state = ItemState::Done;
+    i.key = Some(from.key.clone());
+    i.phone = Some(from.tag());
+    Some(i)
 }
 
 fn header_val<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
@@ -425,9 +479,15 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
         return;
     }
 
+    *ctx.last_request.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+
     match (method, path) {
         (Method::Get, "/api/v1/health") => {
-            let _ = req.respond(json_response(200, &ctx.backend.health()));
+            let mut health = serde_json::to_value(ctx.backend.health()).unwrap_or_default();
+            health["wake"] = serde_json::to_value(ctx.wake.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
+            // What an app can count on here, as it may be newer than this program.
+            health["features"] = serde_json::json!(["library", "copy"]);
+            let _ = req.respond(json_response(200, &health));
         }
         (Method::Get, "/api/v1/items") => {
             let _ = req.respond(json_response(200, &serde_json::json!({ "items": ctx.backend.items() })));
@@ -475,7 +535,12 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 return;
             };
             let mode = parsed.mode.unwrap_or(ctx.default_mode);
-            match ctx.backend.ingest_link(parsed.url, mode) {
+            let from = origin(&req);
+            let result = match sent_before(ctx, from.as_ref()) {
+                Some(item) => Ok(item),
+                None => ctx.backend.ingest_link(parsed.url, mode, from),
+            };
+            match result {
                 Ok(item) => {
                     let _ = req.respond(json_response(202, &item));
                 }
@@ -499,6 +564,10 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 let _ = req.respond(error_response(500, format!("{e:#}")));
             }
         },
+        (method, path) if path == "/api/v1/library" || path.starts_with("/api/v1/library/") => {
+            let rest = path["/api/v1/library".len()..].trim_start_matches('/').to_string();
+            handle_library(req, method, &rest, ctx);
+        }
         (method, path) if path.starts_with("/api/v1/items/") => handle_item_route(req, method, &path["/api/v1/items/".len()..], ctx),
         _ => {
             let _ = req.respond(error_response(404, "Not found"));
@@ -513,6 +582,11 @@ fn handle_upload(mut req: Request, ctx: &ServerCtx) {
         && len as u64 > ctx.max_upload_bytes
     {
         let _ = req.respond(error_response(413, format!("Upload exceeds limit of {} bytes", ctx.max_upload_bytes)));
+        return;
+    }
+    let from = origin(&req);
+    if let Some(item) = sent_before(ctx, from.as_ref()) {
+        let _ = req.respond(json_response(202, &item));
         return;
     }
     let dir = ctx.backend.download_dir();
@@ -570,7 +644,7 @@ fn handle_upload(mut req: Request, ctx: &ServerCtx) {
         let _ = req.respond(error_response(500, format!("finalizing upload: {e}")));
         return;
     }
-    match ctx.backend.ingest_file(target, mode) {
+    match ctx.backend.ingest_file(target, mode, from) {
         Ok(item) => {
             let _ = req.respond(json_response(202, &item));
         }
@@ -672,12 +746,140 @@ fn handle_diagnostics(mut req: Request, ctx: &ServerCtx) {
     }
 }
 
-fn handle_output_download(req: Request, id: u64, ctx: &ServerCtx) {
-    let Some(path) = ctx.backend.output_file(id) else {
-        let _ = req.respond(error_response(404, "No finished file available"));
+/// The finished items of the phone that asks, and small copies of them.
+fn handle_library(mut req: Request, method: Method, rest: &str, ctx: &ServerCtx) {
+    let phone = match header_val(&req, "X-Phone-Id") {
+        Some(p) if library::is_id(p) => p.to_string(),
+        _ => {
+            let _ = req.respond(error_response(400, "Expected the phone's id in X-Phone-Id"));
+            return;
+        }
+    };
+    let Some(lib) = ctx.backend.library() else {
+        let _ = req.respond(error_response(500, "APPDATA is not set"));
         return;
     };
-    let Ok(mut file) = File::open(&path) else {
+    let (key, action) = rest.split_once('/').map_or((rest, None), |(k, a)| (k, Some(a)));
+    if key.is_empty() {
+        let _ = match lib.of(&phone) {
+            Ok(items) if method == Method::Get => req.respond(json_response(200, &serde_json::json!({ "items": library_json(&items, &ctx.copies.of(&phone)) }))),
+            Ok(_) => req.respond(error_response(404, "Not found")),
+            Err(e) => req.respond(error_response(500, format!("{e:#}"))),
+        };
+        return;
+    }
+    if method == Method::Delete && action.is_none() {
+        ctx.copies.remove(&phone, key);
+        let _ = match lib.remove(&phone, key) {
+            Ok(()) => req.respond(json_response(200, &serde_json::json!({ "ok": true }))),
+            Err(e) => req.respond(error_response(500, format!("{e:#}"))),
+        };
+        return;
+    }
+    let record = match lib.get(&phone, key) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            let _ = req.respond(error_response(404, "This file is no longer on the PC"));
+            return;
+        }
+        Err(e) => {
+            let _ = req.respond(error_response(500, format!("{e:#}")));
+            return;
+        }
+    };
+    match (method, action) {
+        (Method::Get, Some("file")) => send_file(req, &record.file),
+        (Method::Get, Some("thumbnail")) => {
+            let _ = match library_thumbnail(ctx, &lib, &record) {
+                Ok(png) => {
+                    let mut resp = Response::from_data(png);
+                    if let Ok(h) = Header::from_bytes("Content-Type", "image/png") {
+                        resp = resp.with_header(h);
+                    }
+                    req.respond(resp)
+                }
+                Err(e) => req.respond(error_response(404, format!("{e:#}"))),
+            };
+        }
+        (Method::Post, Some("copy")) => {
+            #[derive(Deserialize)]
+            struct CopyReq {
+                preset: share::Preset,
+            }
+            let mut body = String::new();
+            let read = req.as_reader().take(4096).read_to_string(&mut body);
+            let Some(wanted) = read.ok().and_then(|_| serde_json::from_str::<CopyReq>(&body).ok()) else {
+                let _ = req.respond(error_response(400, "Invalid JSON: expected { \"preset\": \"phone\" }"));
+                return;
+            };
+            // Asked for before, and still there.
+            let have = lib.of(&phone).ok().and_then(|all| all.into_iter().find(|r| r.copy_of.as_deref() == Some(key) && r.preset == Some(wanted.preset)));
+            if let Some(r) = have {
+                let _ = req.respond(json_response(200, &library_json(&[r], &[])[0]));
+                return;
+            }
+            let Some(tools) = ctx.backend.tools() else {
+                let _ = req.respond(error_response(503, "Upscaler is still starting up"));
+                return;
+            };
+            let _ = match ctx.copies.start(tools, lib, &record, wanted.preset) {
+                Ok(m) => req.respond(json_response(202, &library_json(&[], &[m])[0])),
+                Err(e) => req.respond(error_response(422, format!("{e:#}"))),
+            };
+        }
+        _ => {
+            let _ = req.respond(error_response(404, "Not found"));
+        }
+    }
+}
+
+/// The list as phones get it: copies being made first. Where files are on this PC stays here.
+fn library_json(items: &[Record], making: &[share::Making]) -> Vec<serde_json::Value> {
+    let copies = making.iter().map(|m| {
+        serde_json::json!({
+            "key": m.key, "name": m.name, "state": if m.error.is_some() { "failed" } else { "making" },
+            "fraction": m.fraction, "error": m.error, "width": m.width, "height": m.height,
+            "copy_of": m.copy_of, "preset": m.preset,
+        })
+    });
+    let done = items.iter().map(|r| {
+        serde_json::json!({
+            "key": r.key, "name": r.name, "state": "ready", "kind": r.kind, "width": r.width, "height": r.height,
+            "seconds": r.seconds, "bytes": r.bytes, "finished_unix_ms": r.finished_unix_ms,
+            "copy_of": r.copy_of, "preset": r.preset,
+        })
+    });
+    copies.chain(done).collect()
+}
+
+/// Made the first time it is asked for, then kept.
+fn library_thumbnail(ctx: &ServerCtx, lib: &Library, r: &Record) -> Result<Vec<u8>> {
+    let path = lib.thumb_path(r);
+    if let Ok(png) = std::fs::read(&path) {
+        return Ok(png);
+    }
+    let tools = ctx.backend.tools().context("Upscaler is still starting up")?;
+    let png = crate::queue::make_thumbnail_png(&tools, &Media::probe(&tools, &r.file)?)?;
+    if let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+    {
+        let _ = std::fs::write(&path, &png);
+    }
+    Ok(png)
+}
+
+fn handle_output_download(req: Request, id: u64, ctx: &ServerCtx) {
+    match ctx.backend.output_file(id) {
+        Some(path) => send_file(req, &path),
+        None => {
+            let _ = req.respond(error_response(404, "No finished file available"));
+        }
+    }
+}
+
+/// Sends a file, or the part of it that a player asks for.
+fn send_file(req: Request, path: &Path) {
+    let Ok(mut file) = File::open(path) else {
         let _ = req.respond(error_response(404, "File no longer exists"));
         return;
     };
@@ -687,7 +889,7 @@ fn handle_output_download(req: Request, id: u64, ctx: &ServerCtx) {
     };
     let total = meta.len();
     let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "output.bin".into());
-    let mime = mime_for(&path);
+    let mime = mime_for(path);
     let range = header_val(&req, "Range").map(str::to_string);
 
     let (status, start, len, content_range) = match range {
@@ -855,7 +1057,7 @@ mod tests {
         fn items(&self) -> Vec<ItemSnapshot> {
             self.items.lock().unwrap().clone()
         }
-        fn ingest_link(&self, url: String, mode: IngestMode) -> Result<ItemSnapshot> {
+        fn ingest_link(&self, url: String, mode: IngestMode, _: Option<Origin>) -> Result<ItemSnapshot> {
             let mut items = self.items.lock().unwrap();
             let id = items.len() as u64 + 1;
             let snap = ItemSnapshot {
@@ -884,11 +1086,13 @@ mod tests {
                 has_output: false,
                 output_name: None,
                 created_unix_ms: 1,
+                key: None,
+                phone: None,
             };
             items.push(snap.clone());
             Ok(snap)
         }
-        fn ingest_file(&self, path: PathBuf, mode: IngestMode) -> Result<ItemSnapshot> {
+        fn ingest_file(&self, path: PathBuf, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot> {
             self.uploaded.lock().unwrap().push(path.clone());
             let mut items = self.items.lock().unwrap();
             let id = items.len() as u64 + 1;
@@ -918,7 +1122,12 @@ mod tests {
                 has_output: true,
                 output_name: Some(path.file_name().unwrap().to_string_lossy().into_owned()),
                 created_unix_ms: 1,
+                key: from.as_ref().map(|f| f.key.clone()),
+                phone: from.as_ref().map(Origin::tag),
             };
+            if let Some(f) = &from {
+                self.library().unwrap().add(Record { phone: f.phone.clone(), key: f.key.clone(), name: snap.name.clone(), file: path.clone(), ..Record::default() })?;
+            }
             items.push(snap.clone());
             Ok(snap)
         }
@@ -956,6 +1165,12 @@ mod tests {
         }
         fn report_dir(&self) -> Option<PathBuf> {
             Some(self.dir.join("reports"))
+        }
+        fn library(&self) -> Option<Library> {
+            Some(Library::at(self.dir.join("library.toml")))
+        }
+        fn tools(&self) -> Option<crate::tools::Tools> {
+            None
         }
     }
 
@@ -1061,6 +1276,29 @@ mod tests {
         assert_eq!(report::latest(&dir.join("reports")), None);
         assert_eq!(post("secret-token-value", good), 200);
         assert_eq!(report::latest(&dir.join("reports")).unwrap().device, "Phone");
+
+        // A phone's library: its own items only, and sending one twice keeps one.
+        let (me, other, key) = ("phone-aaaaaaaaaaaa", "phone-bbbbbbbbbbbb", "key-1234567890abcdef");
+        let ask = |phone: &str, line: &str, extra: &str| {
+            raw_http(srv.port, &format!("{line} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nX-Phone-Id: {phone}\r\n{extra}Connection: close\r\n\r\n"))
+        };
+        let send = || ask(me, "POST /api/v1/ingest/upload", &format!("X-Item-Key: {key}\r\nX-Filename: mine.jpg\r\nContent-Length: 0\r\n"));
+        assert_eq!(send().0, 400, "empty, and not sent before");
+        let upload = format!("POST /api/v1/ingest/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nX-Phone-Id: {me}\r\nX-Item-Key: {key}\r\nX-Filename: mine.jpg\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{payload}");
+        assert_eq!(raw_http(srv.port, &upload).0, 202);
+        let (code, body) = send();
+        assert!(code == 202 && body.contains(key), "answered from what is there: {code} {body}");
+        let (code, body) = ask(me, "GET /api/v1/library", "");
+        assert!(code == 200 && body.contains("mine.jpg") && !body.contains("library.toml") && !body.contains(me), "{body}");
+        assert_eq!(ask(other, "GET /api/v1/library", "").1, r#"{"items":[]}"#);
+        assert_eq!(ask(me, &format!("GET /api/v1/library/{key}/file"), "Range: bytes=6-\r\n"), (206, "world".into()));
+        assert_eq!(ask(other, &format!("GET /api/v1/library/{key}/file"), "").0, 404);
+        assert_eq!(ask("bad id", "GET /api/v1/library", "").0, 400);
+        assert_eq!(ask(other, &format!("DELETE /api/v1/library/{key}"), "").0, 200);
+        assert_eq!(ask(me, &format!("GET /api/v1/library/{key}/file"), "").0, 200, "another phone can't remove it");
+        assert_eq!(ask(me, &format!("DELETE /api/v1/library/{key}"), "").0, 200);
+        assert_eq!(ask(me, &format!("GET /api/v1/library/{key}/file"), "").0, 404);
+        assert!(dir.join("mine.jpg").is_file(), "the file stays");
 
         srv.stop();
         let _ = std::fs::remove_dir_all(&dir);

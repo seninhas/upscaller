@@ -260,7 +260,7 @@ fn kill(child: &mut Child) {
 
 /// Runs FFmpeg started with `-progress pipe:1`, reporting after each progress block
 /// (FFmpeg writes one every half second).
-fn ffmpeg(cmd: &mut Command, stage: &str, total: Option<u64>, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
+pub(crate) fn ffmpeg(cmd: &mut Command, stage: &str, total: Option<u64>, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
     tracing::debug!("ffmpeg {}", cmd.get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
     // stderr on its own thread so a chatty FFmpeg cannot fill the pipe and stall.

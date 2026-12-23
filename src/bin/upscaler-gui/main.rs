@@ -39,12 +39,15 @@ use upscaler::fetch;
 use upscaler::gpu::{self, Gpu};
 use upscaler::job::{self, Cancel, Cancelled, Progress, Settings};
 use upscaler::edit;
+use upscaler::library::Origin;
 use upscaler::media::{self, IMAGE_EXTENSIONS, Media, VIDEO_EXTENSIONS};
 use upscaler::options::{self, Choices, Method, Offer, Plan, Preferred};
+use upscaler::notify;
 use upscaler::picture;
 use upscaler::prefs;
 use upscaler::preview::{self, Picture};
 use upscaler::queue::IngestMode;
+use upscaler::share;
 use upscaler::tools::{self, Tools};
 
 fn main() -> eframe::Result {
@@ -82,6 +85,8 @@ pub enum Msg {
     Edited(u64, Result<EditDone, String>),
     AnimateProgress(u64, Progress),
     Animated(u64, Result<AnimateDone, String>),
+    CopyProgress(u64, Option<f32>),
+    Copied(u64, Result<(PathBuf, u64), String>),
     Remote(companion::RemoteCmd),
 }
 
@@ -327,7 +332,22 @@ pub struct Item {
     pub preview: PreviewState,
     /// When added via the Android companion app, what to do once downloaded/probed.
     pub remote_mode: Option<IngestMode>,
+    /// The phone that sent it, if one did.
+    pub from: Option<Origin>,
+    /// That phone's library has it.
+    recorded: bool,
+    /// The last small copy asked for.
+    pub copy: Option<CopyState>,
     probing: bool,
+}
+
+/// A small copy of a finished item, being made or made.
+pub struct CopyState {
+    pub preset: share::Preset,
+    pub cancel: Cancel,
+    pub fraction: Option<f32>,
+    /// The copy and its size, once made.
+    pub result: Option<Result<(PathBuf, u64), String>>,
 }
 
 impl Item {
@@ -523,6 +543,9 @@ pub enum Action {
     RotateCompanionToken,
     /// Registers and starts the background `upscaler-daemon.exe` on Windows login.
     InstallCompanionDaemon,
+    /// Makes a small copy of a finished item.
+    Copy(u64, share::Preset),
+    CancelCopy(u64),
 }
 
 pub struct App {
@@ -541,7 +564,8 @@ pub struct App {
     /// A delete waiting for the user's yes.
     pub confirm: Option<u64>,
     /// Links given before the start-up check finished; they start once it has.
-    pending_links: Vec<(String, Option<IngestMode>)>,
+    pending_links: Vec<(String, Option<IngestMode>, Option<Origin>)>,
+    watcher: notify::Watcher,
     /// The ComfyUI that runs AI edits, or why there is none.
     pub comfy: Result<edit::Comfy, String>,
     /// Base ComfyUI install (usable for Wan 2.2 I2V even if Qwen-Image-2.1 is absent).
@@ -583,6 +607,7 @@ impl App {
             ytdlp_update: None,
             confirm: None,
             pending_links: Vec::new(),
+            watcher: notify::Watcher::default(),
             comfy: comfy_for(&config_for_comfy),
             comfy_base: comfy::Comfy::find(&config_for_comfy.comfyui, &config_for_comfy.comfyui_models).map_err(|e| format!("{e:#}")),
             loras: Vec::new(),
@@ -600,12 +625,16 @@ impl App {
         // Restore unfinished items from the previous run.
         let saved = prefs::SavedQueue::load();
         let mut restore_files = Vec::new();
+        let mut from_before = Vec::new();
         let mut restore_links = Vec::new();
         for s in saved.items {
             if let Some(p) = s.path.filter(|p| p.is_file()) {
+                if s.from.is_some() || s.download_only {
+                    from_before.push((p.clone(), s.download_only, s.from));
+                }
                 restore_files.push(p);
             } else if let Some(l) = s.link.filter(|l| fetch::is_link(l)) {
-                restore_links.push((l, s.download_only.then_some(IngestMode::DownloadOnly)));
+                restore_links.push((l, s.download_only.then_some(IngestMode::DownloadOnly), s.from));
             }
         }
         // Videos dropped on the .exe, or opened with "Open with", arrive as arguments.
@@ -626,7 +655,14 @@ impl App {
         let (links, files): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|a| fetch::is_link(&a.to_string_lossy()));
         restore_files.extend(files);
         app.add(restore_files);
-        restore_links.extend(links.iter().map(|l| (l.to_string_lossy().into_owned(), None)));
+        for (path, download_only, from) in from_before {
+            if let Some(i) = app.items.iter_mut().find(|i| i.path == path) {
+                i.remote_mode = download_only.then_some(IngestMode::DownloadOnly);
+                i.from = from;
+            }
+        }
+        app.save_queue();
+        restore_links.extend(links.iter().map(|l| (l.to_string_lossy().into_owned(), None, None)));
         app.pending_links = restore_links;
         if open_pair {
             app.companion.open = true;
@@ -647,6 +683,7 @@ impl App {
                 link: i.link.clone(),
                 custom_output: i.custom_output.then(|| i.output.clone()),
                 download_only: i.remote_mode == Some(IngestMode::DownloadOnly),
+                from: i.from.clone(),
             })
             .collect();
         prefs::SavedQueue { items }.save();
@@ -742,6 +779,9 @@ impl App {
                 free_output: None,
                 preview: PreviewState { at: 0.33, ..Default::default() },
                 remote_mode: None,
+                from: None,
+                recorded: false,
+                copy: None,
                 probing: false,
             });
             let current = self.selected.and_then(|s| self.item(s));
@@ -791,9 +831,12 @@ impl App {
 
     /// Adds a video from a web link: it is downloaded first, then read like a dropped file.
     /// `mode` is what the phone asked for, if it came from there.
-    fn add_link(&mut self, url: String, mode: Option<IngestMode>) {
+    fn add_link(&mut self, url: String, mode: Option<IngestMode>, from: Option<Origin>) {
         let url = url.trim().to_string();
         if let Some(item) = self.items.iter_mut().find(|i| i.link.as_deref() == Some(url.as_str()) && !matches!(i.status, Status::Done(_))) {
+            if item.from.is_none() {
+                item.from = from;
+            }
             // Sent again after it failed: try again, the way it is asked for now.
             if mode.is_some() && matches!(item.status, Status::DownloadFailed(_)) {
                 item.remote_mode = mode;
@@ -832,6 +875,9 @@ impl App {
             free_output: None,
             preview: PreviewState { at: 0.33, ..Default::default() },
             remote_mode: mode,
+            from,
+            recorded: false,
+            copy: None,
             probing: false,
         });
         self.selected = Some(id);
@@ -934,8 +980,8 @@ impl App {
                     for id in waiting {
                         self.download(id);
                     }
-                    for (link, mode) in std::mem::take(&mut self.pending_links) {
-                        self.add_link(link, mode);
+                    for (link, mode, from) in std::mem::take(&mut self.pending_links) {
+                        self.add_link(link, mode, from);
                     }
                 }
                 Msg::Downloaded(id, result) => {
@@ -1130,24 +1176,85 @@ impl App {
                         (Ok(_), None) => {}
                     }
                 }
+                Msg::CopyProgress(id, f) => {
+                    if let Some(c) = self.item_mut(id).and_then(|i| i.copy.as_mut()) {
+                        c.fraction = f;
+                    }
+                }
+                Msg::Copied(id, result) => {
+                    if let Some(i) = self.item_mut(id) {
+                        if result.as_ref().is_err_and(|e| e == CANCELLED) {
+                            i.copy = None;
+                        } else if let Some(c) = &mut i.copy {
+                            c.result = Some(result);
+                        }
+                    }
+                }
                 Msg::Remote(cmd) => self.handle_remote(cmd),
             }
         }
+        self.record_finished();
+        // Always asked, so that what happens in front of the user isn't told later.
+        let news = self.watcher.update(self.items.iter().map(|i| (i.id, companion::state_of(&i.status))));
+        if let Some((title, text)) = news
+            && !self.ctx.input(|i| i.focused)
+        {
+            self.spawn("upscaler-notify", move |_| notify::show(&title, &text));
+        }
+    }
+
+    /// Puts finished items that a phone sent into its library.
+    fn record_finished(&mut self) {
+        let Some(tools) = self.tools().cloned() else { return };
+        for i in &mut self.items {
+            let Status::Done(d) = &i.status else {
+                i.recorded = false;
+                continue;
+            };
+            if i.recorded {
+                continue;
+            }
+            i.recorded = true;
+            if let Some(from) = &i.from {
+                upscaler::library::record(from, i.link.clone(), &d.output, &tools);
+            }
+        }
+    }
+
+    fn start_copy(&mut self, id: u64, preset: share::Preset) {
+        let Some(tools) = self.tools().cloned() else { return };
+        let Some(item) = self.item_mut(id) else { return };
+        let Status::Done(d) = &item.status else { return };
+        let (file, cancel) = (d.output.clone(), Cancel::default());
+        item.copy = Some(CopyState { preset, cancel: cancel.clone(), fraction: None, result: None });
+        self.spawn("upscaler-copy", move |tx| {
+            let progress_tx = tx.clone();
+            let result = share::make(&tools, &file, preset, &cancel, &mut |p| {
+                let _ = progress_tx.send(Msg::CopyProgress(id, p.fraction));
+            });
+            let result = result.map(|f| {
+                let bytes = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+                (f, bytes)
+            });
+            let _ = tx.send(Msg::Copied(id, result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") })));
+        });
     }
 
     fn handle_remote(&mut self, cmd: companion::RemoteCmd) {
         use companion::RemoteCmd;
         match cmd {
-            RemoteCmd::IngestLink(url, mode) => {
-                self.add_link(url, Some(mode));
+            RemoteCmd::IngestLink(url, mode, from) => {
+                self.add_link(url, Some(mode), from);
             }
-            RemoteCmd::IngestFile(path, mode) => {
+            RemoteCmd::IngestFile(path, mode, from) => {
                 let before = self.items.len();
                 self.add(vec![path]);
                 if self.items.len() > before
                     && let Some(item) = self.items.last_mut()
                 {
                     item.remote_mode = Some(mode);
+                    item.from = from;
+                    self.save_queue();
                 }
             }
             RemoteCmd::Start(id) => {
@@ -1537,7 +1644,13 @@ impl App {
             }
             Action::Add(paths) => self.add(paths),
             Action::Select(id) => self.selected = Some(id),
-            Action::AddLink(url) => self.add_link(url, None),
+            Action::AddLink(url) => self.add_link(url, None, None),
+            Action::Copy(id, preset) => self.start_copy(id, preset),
+            Action::CancelCopy(id) => {
+                if let Some(c) = self.item_mut(id).and_then(|i| i.copy.as_mut()) {
+                    c.cancel.cancel();
+                }
+            }
             Action::RetryDownload(id) => self.download(id),
             Action::UpdateYtdlp => self.update_ytdlp(),
             Action::PickCookies => {
@@ -1564,6 +1677,9 @@ impl App {
                 let at = self.items.iter().position(|i| i.id == id);
                 if let Some(item) = self.item_mut(id) {
                     item.preview.cancel_pending();
+                    if let Some(c) = &item.copy {
+                        c.cancel.cancel();
+                    }
                     if let Some(p) = item.pic.as_mut() {
                         p.drop_made();
                     }
@@ -1912,6 +2028,7 @@ impl eframe::App for App {
             || self.items.iter().any(|i| {
                 matches!(i.status, Status::Analysing | Status::Working(_) | Status::Downloading(_))
                     || i.preview.pending.is_some()
+                    || i.copy.as_ref().is_some_and(|c| c.result.is_none())
                     || i.preview.debounce_until.is_some()
                     || i.pic.as_ref().is_some_and(|p| p.edit.running.is_some() || p.animate.running.is_some())
             })
@@ -1926,6 +2043,9 @@ impl eframe::App for App {
         self.save_queue();
         for i in &mut self.items {
             i.preview.cancel_pending();
+            if let Some(c) = &i.copy {
+                c.cancel.cancel();
+            }
             if let Some(p) = &mut i.pic {
                 p.drop_made();
             }

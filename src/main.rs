@@ -15,7 +15,7 @@ use upscaler::picture;
 use upscaler::prefs::Prefs;
 use upscaler::queue::{IngestMode, Queue};
 use upscaler::tools::Tools;
-use upscaler::{animate, edit, fetch, gpu, server, units, watch};
+use upscaler::{animate, edit, fetch, gpu, server, share, units, watch};
 
 #[derive(Parser)]
 #[command(version, about = "GPU video and picture upscaling for the RTX 5070 Ti (FFmpeg + NVENC, AI models in ONNX Runtime)")]
@@ -96,6 +96,14 @@ enum Cmd {
     },
     /// Update yt-dlp to its latest release; sites change often, and an old yt-dlp stops working.
     UpdateYtdlp,
+    /// Make a small copy of a video or picture for a phone, or under a size limit, e.g.
+    /// `upscaler copy movie.mkv --for 25mb`. Saves "name (under 25 MB).mp4".
+    Copy {
+        input: PathBuf,
+        /// phone: plays anywhere, up to 1080p. 25mb, 10mb: fits under that size.
+        #[arg(long = "for", value_enum, default_value_t = share::Preset::Phone)]
+        preset: share::Preset,
+    },
     /// Edit a picture by text prompt with Qwen-Image-2.1 in your ComfyUI, e.g.
     /// `upscaler edit photo.jpg "make the sky stormy"`. Saves "name (edited).png".
     Edit {
@@ -459,6 +467,17 @@ fn run(cli: Cli) -> Result<()> {
                 };
                 println!("{}  ({how})", f.name);
             }
+            Ok(())
+        }
+        Cmd::Copy { input, preset } => {
+            let tools = Tools::find(&config)?;
+            let out = share::make(&tools, &input, preset, &Cancel::default(), &mut |p| {
+                if let Some(f) = p.fraction {
+                    eprint!("\r{} {:3.0}%", p.stage, f * 100.0);
+                }
+            });
+            eprintln!();
+            println!("{}", out?.display());
             Ok(())
         }
         Cmd::UpdateYtdlp => {

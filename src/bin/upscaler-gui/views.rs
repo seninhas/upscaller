@@ -15,6 +15,7 @@ use upscaler::media::Dynamic;
 use upscaler::options::{AiEngine, Codec, Container, Engine, Method, Provider, Quality};
 use upscaler::picture::{self, Format};
 use upscaler::report::{CheckStatus, PhoneReport};
+use upscaler::share;
 use upscaler::units;
 
 use crate::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, DIVIDER, GOOD, RAISED, RADIUS, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
@@ -272,7 +273,7 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                         ui.painter().rect_filled(close, 3, ACCENT);
                     }
                     let col = if c.hovered() { Color32::WHITE } else { WEAK };
-                    ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(10.0), col);
+                    ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(10.0), col);
                     let tip = match item.status {
                         Status::Working(_) => "Cancel current job",
                         Status::Downloading(_) => "Stop download and remove",
@@ -1635,7 +1636,7 @@ fn spec_bar(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !matches!(item.status, Status::Working(_)) && theme::micro_btn(ui, "✕").on_hover_text("Remove (Delete)").clicked() {
+                if !matches!(item.status, Status::Working(_)) && theme::micro_btn(ui, "×").on_hover_text("Remove (Delete)").clicked() {
                     actions.push(Action::Remove(item.id));
                 }
                 if let Some(p) = &item.pic
@@ -1716,6 +1717,15 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
                 if theme::micro_btn(ui, "FOLDER").clicked() {
                     crate::reveal(&d.output);
                 }
+                if d.output.is_file() && item.copy.as_ref().is_none_or(|c| c.result.is_some()) {
+                    egui::containers::menu::MenuButton::from_button(theme::micro_button("SMALL COPY")).ui(ui, |ui| {
+                        for p in share::Preset::ALL {
+                            if ui.button(p.label()).clicked() {
+                                actions.push(Action::Copy(item.id, p));
+                            }
+                        }
+                    });
+                }
                 if ui
                     .add(egui::Button::new(theme::mono(if item.is_picture() { "OPEN" } else { "▶ PLAY" }, 11.0, Color32::WHITE)).fill(ACCENT).stroke(Stroke::NONE).corner_radius(RADIUS).min_size(Vec2::new(0.0, 24.0)))
                     .clicked()
@@ -1731,6 +1741,26 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
         }
         if let Some(e) = &d.delete_error {
             ui.label(theme::mono(e, 10.5, BAD));
+        }
+        if let Some(c) = &item.copy {
+            ui.horizontal_wrapped(|ui| match &c.result {
+                None => {
+                    let done = c.fraction.map(|f| format!(" {:.0}%", f * 100.0)).unwrap_or_default();
+                    ui.label(theme::mono(format!("MAKING A COPY · {}{done}", c.preset.label().to_uppercase()), 10.5, WEAK));
+                    if theme::micro_btn(ui, "CANCEL").clicked() {
+                        actions.push(Action::CancelCopy(item.id));
+                    }
+                }
+                Some(Ok((file, bytes))) => {
+                    ui.label(theme::mono(format!("COPY SAVED · {} · {}", c.preset.label().to_uppercase(), units::bytes(*bytes)), 10.5, GOOD));
+                    if theme::micro_btn(ui, "SHOW COPY").clicked() {
+                        crate::reveal(file);
+                    }
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(format!("No copy was made: {e}")).size(11.5).color(BAD));
+                }
+            });
         }
     });
 }

@@ -22,6 +22,7 @@ use crate::fetch::{self, SignIn};
 use crate::gpu::{self, Gpu};
 use crate::job::{self, Cancel, Cancelled, Progress, Settings};
 use crate::media::{Kind, Media};
+use crate::library::{self, Origin};
 use crate::options::{self, Choices, Offer};
 use crate::picture;
 use crate::prefs::Prefs;
@@ -107,6 +108,57 @@ pub struct ItemSnapshot {
     pub has_output: bool,
     pub output_name: Option<String>,
     pub created_unix_ms: u64,
+    /// For an item a phone sent: its lasting name, and the phone's public one.
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub phone: Option<String>,
+}
+
+impl ItemState {
+    /// Being worked on, or about to be without anyone doing anything.
+    pub fn is_busy(self) -> bool {
+        matches!(self, Self::DownloadWaiting | Self::Downloading | Self::Analysing | Self::Queued | Self::Working)
+    }
+}
+
+impl ItemSnapshot {
+    /// An item of which nothing is known yet.
+    pub fn placeholder(id: u64, name: String, mode: IngestMode) -> Self {
+        Self {
+            id,
+            name,
+            kind: None,
+            link: None,
+            mode,
+            state: ItemState::DownloadWaiting,
+            stage: "Queued".into(),
+            fraction: None,
+            fps: None,
+            speed: None,
+            eta_secs: None,
+            width: None,
+            height: None,
+            out_width: None,
+            out_height: None,
+            file_bytes: None,
+            out_bytes: None,
+            est_bytes: None,
+            est_secs: None,
+            summary: String::new(),
+            error: None,
+            has_thumbnail: false,
+            has_output: false,
+            output_name: None,
+            created_unix_ms: 0,
+            key: None,
+            phone: None,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.state.is_busy()
+    }
 }
 
 /// Events broadcast to SSE subscribers and UI listeners.
@@ -124,8 +176,9 @@ pub trait CompanionBackend: Send + Sync {
     fn health(&self) -> HealthSnapshot;
     fn link_info(&self, url: &str) -> Result<fetch::LinkInfo>;
     fn items(&self) -> Vec<ItemSnapshot>;
-    fn ingest_link(&self, url: String, mode: IngestMode) -> Result<ItemSnapshot>;
-    fn ingest_file(&self, path: PathBuf, mode: IngestMode) -> Result<ItemSnapshot>;
+    /// `from` is the phone that sent it, if it said so.
+    fn ingest_link(&self, url: String, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot>;
+    fn ingest_file(&self, path: PathBuf, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot>;
     fn start_item(&self, id: u64) -> Result<ItemSnapshot>;
     fn start_all(&self) -> usize;
     fn cancel_item(&self, id: u64) -> Result<()>;
@@ -136,6 +189,12 @@ pub trait CompanionBackend: Send + Sync {
     fn update_ytdlp(&self) -> Result<String>;
     fn subscribe(&self) -> Receiver<QueueEvent>;
     fn download_dir(&self) -> PathBuf;
+    /// For making small copies; none while the program is still starting.
+    fn tools(&self) -> Option<Tools>;
+    /// Where the phones' finished items are listed.
+    fn library(&self) -> Option<library::Library> {
+        library::Library::open()
+    }
     /// Where self-check reports from the phone are kept.
     fn report_dir(&self) -> Option<PathBuf> {
         crate::report::dir()
@@ -181,6 +240,9 @@ struct Entry {
     created_unix_ms: u64,
     /// Upscale it once it has been read: asked for with the mode, or started since.
     start: bool,
+    from: Option<Origin>,
+    /// Its phone's library has it.
+    recorded: bool,
 }
 
 /// An unfinished item as it is kept on disk. The phone deletes its own copy once the PC has
@@ -195,6 +257,7 @@ struct SavedEntry {
     /// Why its download failed. It then waits for Retry, as before.
     download_error: Option<String>,
     created_unix_ms: u64,
+    from: Option<Origin>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -252,7 +315,7 @@ impl Store {
 }
 
 impl Entry {
-    fn new(id: u64, link: Option<String>, path: PathBuf, mode: IngestMode) -> Self {
+    fn new(id: u64, link: Option<String>, path: PathBuf, mode: IngestMode, from: Option<Origin>) -> Self {
         let (state, stage) = if path.as_os_str().is_empty() { (ItemState::DownloadWaiting, "Waiting to download") } else { (ItemState::Analysing, "Reading file") };
         Self {
             id,
@@ -273,6 +336,8 @@ impl Entry {
             thumb_png: None,
             created_unix_ms: now_unix_ms(),
             start: mode == IngestMode::Upscale,
+            from,
+            recorded: false,
         }
     }
 
@@ -285,6 +350,7 @@ impl Entry {
             start: self.start,
             download_error: if self.state == ItemState::DownloadFailed { self.error.clone() } else { None },
             created_unix_ms: self.created_unix_ms,
+            from: self.from.clone(),
         })
     }
 
@@ -294,7 +360,7 @@ impl Entry {
         if path.as_os_str().is_empty() && s.link.is_none() {
             return None;
         }
-        let mut e = Self::new(id, s.link, path, s.mode);
+        let mut e = Self::new(id, s.link, path, s.mode, s.from);
         (e.start, e.created_unix_ms) = (s.start, s.created_unix_ms);
         if e.state == ItemState::DownloadWaiting && s.download_error.is_some() {
             (e.state, e.error, e.progress) = (ItemState::DownloadFailed, s.download_error, Progress::default());
@@ -378,6 +444,16 @@ impl Entry {
             has_output,
             output_name: has_output.then(|| self.output.file_name().map(|n| n.to_string_lossy().into_owned())).flatten(),
             created_unix_ms: self.created_unix_ms,
+            key: self.from.as_ref().map(|f| f.key.clone()),
+            phone: self.from.as_ref().map(Origin::tag),
+        }
+    }
+
+    /// Puts it in its phone's library once it is finished.
+    fn record(&mut self, tools: &Tools) {
+        if self.state == ItemState::Done && !self.recorded && let Some(from) = &self.from {
+            library::record(from, self.link.clone(), &self.output, tools);
+            self.recorded = true;
         }
     }
 }
@@ -490,6 +566,9 @@ impl Queue {
 
     /// Tells the listeners about a changed item, and keeps the change.
     fn broadcast_item(&self, st: &mut State, id: u64) {
+        if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
+            item.record(&self.tools);
+        }
         st.save();
         if let Some(snap) = st.items.iter().find(|i| i.id == id).map(Entry::snapshot) {
             st.listeners.retain(|tx| tx.send(QueueEvent::Updated { item: Box::new(snap.clone()) }).is_ok());
@@ -868,7 +947,7 @@ impl CompanionBackend for Arc<Queue> {
         st.items.iter().map(Entry::snapshot).collect()
     }
 
-    fn ingest_link(&self, url: String, mode: IngestMode) -> Result<ItemSnapshot> {
+    fn ingest_link(&self, url: String, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot> {
         let url = url.trim().to_string();
         if let Some(why) = fetch::why_not(&self.tools, &url) {
             bail!("{why}");
@@ -876,6 +955,9 @@ impl CompanionBackend for Arc<Queue> {
         let snap = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = st.items.iter_mut().find(|i| i.link.as_deref() == Some(url.as_str()) && i.state != ItemState::Done) {
+                if existing.from.is_none() {
+                    existing.from = from;
+                }
                 if existing.state != ItemState::DownloadFailed {
                     return Ok(existing.snapshot());
                 }
@@ -889,7 +971,7 @@ impl CompanionBackend for Arc<Queue> {
                 return st.items.iter().find(|i| i.id == id).map(|i| i.snapshot()).context("the item is gone");
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            st.items.push(Entry::new(id, Some(url), PathBuf::new(), mode));
+            st.items.push(Entry::new(id, Some(url), PathBuf::new(), mode, from));
             self.broadcast_item(&mut st, id);
             st.items.last().expect("just pushed").snapshot()
         };
@@ -897,14 +979,14 @@ impl CompanionBackend for Arc<Queue> {
         Ok(snap)
     }
 
-    fn ingest_file(&self, path: PathBuf, mode: IngestMode) -> Result<ItemSnapshot> {
+    fn ingest_file(&self, path: PathBuf, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot> {
         if !path.is_file() {
             bail!("{} does not exist", path.display());
         }
         let (id, snap) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            st.items.push(Entry::new(id, None, path.clone(), mode));
+            st.items.push(Entry::new(id, None, path.clone(), mode, from));
             self.broadcast_item(&mut st, id);
             (id, st.items.last().expect("just pushed").snapshot())
         };
@@ -1043,10 +1125,14 @@ impl CompanionBackend for Arc<Queue> {
     fn download_dir(&self) -> PathBuf {
         fetch::download_dir(&self.config)
     }
+
+    fn tools(&self) -> Option<Tools> {
+        Some(self.tools.clone())
+    }
 }
 
 /// Generates a compact JPEG thumbnail (320×180 max) via FFmpeg for serving to companion apps.
-fn make_thumbnail_png(tools: &Tools, media: &Media) -> Result<Vec<u8>> {
+pub(crate) fn make_thumbnail_png(tools: &Tools, media: &Media) -> Result<Vec<u8>> {
     let at = preview::moment(media, 0.1);
     let mut cmd = tools.ffmpeg();
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
@@ -1091,16 +1177,16 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         let link = |n: u8| Some(format!("https://example.com/{n}.mp4"));
 
-        let waiting = Entry::new(1, link(1), PathBuf::new(), IngestMode::DownloadOnly);
-        let mut failed = Entry::new(2, link(2), PathBuf::new(), IngestMode::Queue);
+        let waiting = Entry::new(1, link(1), PathBuf::new(), IngestMode::DownloadOnly, Some(Origin { phone: "p".into(), key: "k".into() }));
+        let mut failed = Entry::new(2, link(2), PathBuf::new(), IngestMode::Queue, None);
         (failed.state, failed.error) = (ItemState::DownloadFailed, Some("gone".into()));
-        let mut working = Entry::new(3, None, file.clone(), IngestMode::Queue);
+        let mut working = Entry::new(3, None, file.clone(), IngestMode::Queue, None);
         (working.state, working.start) = (ItemState::Working, true);
-        let mut stopped = Entry::new(4, None, file.clone(), IngestMode::Upscale);
+        let mut stopped = Entry::new(4, None, file.clone(), IngestMode::Upscale, None);
         (stopped.state, stopped.start) = (ItemState::Ready, false);
-        let mut done = Entry::new(5, link(5), file.clone(), IngestMode::Queue);
+        let mut done = Entry::new(5, link(5), file.clone(), IngestMode::Queue, None);
         done.state = ItemState::Done;
-        let deleted = Entry::new(6, None, dir.join("deleted.mp4"), IngestMode::Queue);
+        let deleted = Entry::new(6, None, dir.join("deleted.mp4"), IngestMode::Queue, None);
 
         let path = dir.join("server-queue.toml");
         let mut store = Store::open(&path).unwrap();
@@ -1119,6 +1205,7 @@ mod tests {
                 (ItemState::Analysing, IngestMode::Upscale, false),
             ]
         );
+        assert_eq!(back[0].from.as_ref().map(|f| f.key.as_str()), Some("k"));
         assert_eq!(back[1].error.as_deref(), Some("gone"));
 
         std::fs::write(&path, "not toml [").unwrap();

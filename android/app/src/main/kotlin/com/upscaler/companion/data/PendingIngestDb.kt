@@ -8,6 +8,7 @@ import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
@@ -42,6 +43,8 @@ data class PendingIngestEntity(
     val lastError: String? = null,
     /** The PC refused it for good. It waits for the user: sync by hand, or remove it. */
     @ColumnInfo(defaultValue = "0") val refused: Boolean = false,
+    /** Its name for good, also on the PC: an item sent twice by accident is one item there. */
+    @ColumnInfo(defaultValue = "") val itemKey: String = UUID.randomUUID().toString(),
 ) {
     val mode: IngestMode get() = IngestMode.fromWire(modeWire)
     val isLink: Boolean get() = kind == KIND_LINK
@@ -53,8 +56,31 @@ data class PendingIngestEntity(
     }
 }
 
+/** Something the PC took and hasn't finished yet, as far as this phone knows. */
+@Entity(tableName = "sent_item")
+data class SentItemEntity(
+    @PrimaryKey val itemKey: String,
+    val name: String,
+    val sentAtMs: Long = System.currentTimeMillis(),
+)
+
 @Dao
 interface PendingIngestDao {
+    @Query("SELECT * FROM sent_item ORDER BY sentAtMs ASC")
+    suspend fun sent(): List<SentItemEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSent(item: SentItemEntity)
+
+    @Query("DELETE FROM sent_item WHERE itemKey = :key")
+    suspend fun deleteSent(key: String)
+
+    @Query("DELETE FROM sent_item WHERE sentAtMs < :before")
+    suspend fun forgetSentBefore(before: Long)
+
+    @Query("DELETE FROM sent_item")
+    suspend fun forgetSent()
+
     @Query("SELECT * FROM pending_ingest ORDER BY createdAtMs ASC")
     fun observeAll(): Flow<List<PendingIngestEntity>>
 
@@ -87,7 +113,7 @@ interface PendingIngestDao {
     suspend fun deleteById(id: Long)
 }
 
-@Database(entities = [PendingIngestEntity::class], version = 2, exportSchema = false)
+@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 3, exportSchema = false)
 abstract class PendingIngestDb : RoomDatabase() {
     abstract fun dao(): PendingIngestDao
 
@@ -95,6 +121,14 @@ abstract class PendingIngestDb : RoomDatabase() {
         private val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE pending_ingest ADD COLUMN refused INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN itemKey TEXT NOT NULL DEFAULT ''")
+                db.execSQL("UPDATE pending_ingest SET itemKey = lower(hex(randomblob(16)))")
+                db.execSQL("CREATE TABLE IF NOT EXISTS sent_item (itemKey TEXT NOT NULL, name TEXT NOT NULL, sentAtMs INTEGER NOT NULL, PRIMARY KEY(itemKey))")
             }
         }
 
@@ -107,7 +141,7 @@ abstract class PendingIngestDb : RoomDatabase() {
                     context.applicationContext,
                     PendingIngestDb::class.java,
                     "pending_ingest.db"
-                ).addMigrations(MIGRATION_1_2).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { instance = it }
             }
     }
 }

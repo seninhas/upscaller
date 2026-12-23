@@ -1,0 +1,228 @@
+package com.upscaler.companion.ui
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.annotation.OptIn
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import com.upscaler.companion.UpscalerApp
+import com.upscaler.companion.data.ApiClient
+import com.upscaler.companion.data.CopyPreset
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/** Plays a finished file straight from the PC, without saving it first. */
+class PlayerActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(SystemBarStyle.dark(0), SystemBarStyle.dark(0))
+        super.onCreate(savedInstanceState)
+        val key = intent.getStringExtra(KEY)
+        if (key == null) {
+            finish()
+            return
+        }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        setContent {
+            UpscalerTheme {
+                Viewer(application as UpscalerApp, key, intent.getStringExtra(NAME).orEmpty(), intent.getStringExtra(KIND) == "image")
+            }
+        }
+    }
+
+    companion object {
+        private const val KEY = "key"
+        private const val NAME = "name"
+        private const val KIND = "kind"
+
+        fun intent(context: Context, key: String, name: String, kind: String?): Intent =
+            Intent(context, PlayerActivity::class.java).putExtra(KEY, key).putExtra(NAME, name).putExtra(KIND, kind)
+    }
+}
+
+/** What stands in the way of playing. */
+private enum class Trouble { NO_ANSWER, FORMAT, GONE }
+
+@Composable
+private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Boolean) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    // A copy may take the original's place.
+    var key by rememberSaveable { mutableStateOf(firstKey) }
+    var attempt by remember { mutableIntStateOf(0) }
+    var ready by remember { mutableStateOf(false) }
+    var trouble by remember { mutableStateOf<Trouble?>(null) }
+    var busy by remember { mutableStateOf<String?>("Connecting to your PC…") }
+    var note by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(attempt) {
+        trouble = null
+        busy = "Connecting to your PC…"
+        ready = app.reachPc(wake = true) { busy = "Waking your PC…" }
+        busy = null
+        if (!ready) trouble = Trouble.NO_ANSWER
+    }
+
+    fun makeCopy() {
+        scope.launch {
+            note = null
+            busy = "Making a copy this phone can play…"
+            runCatching {
+                val cfg = app.vault.current()
+                var copy = app.api.makeCopy(cfg, firstKey, CopyPreset.PHONE)
+                while (copy.state == "making") {
+                    delay(1_000)
+                    copy = app.api.library(cfg).firstOrNull { it.key == copy.key } ?: error("The copy was removed")
+                    copy.fraction?.let { busy = "Making a copy this phone can play… ${(it * 100).toInt()}%" }
+                }
+                if (!copy.isReady) error(copy.error ?: "The copy didn't work")
+                key = copy.key
+                trouble = null
+            }.onFailure { note = it.message }
+            busy = null
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+        when {
+            busy != null -> Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                CircularProgressIndicator(color = UpscalerColors.Accent)
+                Text(busy.orEmpty(), color = UpscalerColors.Text, fontSize = 14.sp)
+            }
+            trouble != null -> Column(
+                modifier = Modifier.padding(28.dp).navigationBarsPadding(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text(
+                    when (trouble) {
+                        Trouble.FORMAT -> "This phone can't play this format. Your PC can make a small copy that it can."
+                        Trouble.GONE -> "This file isn't on your PC any more."
+                        else -> "Your PC doesn't answer. Is it on, with Upscaler running?"
+                    },
+                    color = UpscalerColors.Text, fontSize = 15.sp, textAlign = TextAlign.Center,
+                )
+                note?.let { Text(it, color = UpscalerColors.Bad, fontSize = 13.sp, textAlign = TextAlign.Center) }
+                if (trouble != Trouble.GONE) {
+                    Button(
+                        shape = UpscalerRadii.Sharp,
+                        colors = ButtonDefaults.buttonColors(containerColor = UpscalerColors.Accent, contentColor = UpscalerColors.OnAccent),
+                        onClick = { if (trouble == Trouble.FORMAT) makeCopy() else attempt++ },
+                    ) { Text(if (trouble == Trouble.FORMAT) "Make a small copy" else "Try again") }
+                }
+            }
+            ready && image -> AsyncImage(
+                model = app.api.libraryUrl(app.vault.current(), key, "file"),
+                imageLoader = remember { rememberAuthedImageLoader(context, app.vault.current()) },
+                contentDescription = name,
+                contentScale = ContentScale.Fit,
+                onError = { if (key == firstKey) trouble = Trouble.FORMAT else trouble = Trouble.GONE },
+                modifier = Modifier.fillMaxSize(),
+            )
+            ready -> Video(app, key) { trouble = it }
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun Video(app: UpscalerApp, key: String, onTrouble: (Trouble) -> Unit) {
+    val context = LocalContext.current
+    var position by rememberSaveable(key) { mutableStateOf(0L) }
+    val player = remember(key) {
+        val cfg = app.vault.current()
+        val source = OkHttpDataSource.Factory(ApiClient.defaultHttpClient()).setDefaultRequestProperties(app.api.headers(cfg))
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(source))
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+            .apply {
+                setMediaItem(MediaItem.fromUri(app.api.libraryUrl(cfg, key, "file")))
+                seekTo(position)
+                playWhenReady = true
+                prepare()
+            }
+    }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                app.diag.add("Playing failed: ${error.errorCodeName}")
+                position = player.currentPosition
+                onTrouble(
+                    when (error.errorCode) {
+                        PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS, PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> Trouble.GONE
+                        in 2000..2999 -> Trouble.NO_ANSWER
+                        else -> Trouble.FORMAT
+                    }
+                )
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                // Without a decoder for the picture it would only play the sound.
+                val video = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+                if (video.isNotEmpty() && video.none { it.isSupported }) {
+                    app.diag.add("No decoder for ${video.first().getTrackFormat(0).sampleMimeType}")
+                    onTrouble(Trouble.FORMAT)
+                }
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            position = player.currentPosition
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+    androidx.lifecycle.compose.LifecycleStartEffect(player) {
+        onStopOrDispose { player.pause() }
+    }
+    AndroidView(
+        factory = { PlayerView(it).apply { setShowNextButton(false); setShowPreviousButton(false) } },
+        update = { it.player = player },
+        modifier = Modifier.fillMaxSize().navigationBarsPadding(),
+    )
+}

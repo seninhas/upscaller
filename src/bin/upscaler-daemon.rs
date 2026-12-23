@@ -279,6 +279,7 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
         idle_icon: Icon,
         active_icon: Icon,
         was_active: bool,
+        watcher: upscaler::notify::Watcher,
         status_item: MenuItem,
         queue_item: MenuItem,
         start_queued: MenuItem,
@@ -294,7 +295,11 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
 
     impl TrayApp {
         fn refresh(&mut self) {
-            let st = summarize_queue(&self.host_ip, self.port, &self.queue.items());
+            let items = self.queue.items();
+            if let Some((title, text)) = self.watcher.update(items.iter().filter(|i| i.error.as_deref() != Some("Cancelled")).map(|i| (i.id, i.state))) {
+                std::thread::spawn(move || upscaler::notify::show(&title, &text));
+            }
+            let st = summarize_queue(&self.host_ip, self.port, &items);
             self.status_item.set_text(&st.status_line);
             self.queue_item.set_text(&st.queue_line);
             self.start_queued.set_enabled(st.ready > 0);
@@ -383,6 +388,7 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
         idle_icon,
         active_icon,
         was_active: initial.active,
+        watcher: Default::default(),
         id_open_gui: open_gui.id().clone(),
         id_show_qr: show_qr.id().clone(),
         id_open_downloads: open_downloads.id().clone(),
@@ -439,6 +445,8 @@ mod tests {
             has_thumbnail: false,
             has_output: false,
             output_name: None,
+            key: None,
+            phone: None,
             created_unix_ms: 0,
         }
     }

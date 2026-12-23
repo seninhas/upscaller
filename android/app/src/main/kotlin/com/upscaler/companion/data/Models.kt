@@ -42,6 +42,9 @@ data class PcHealth(
     val activeUpscale: Boolean,
     val queuedCount: Int,
     val defaultMode: IngestMode,
+    /** What this version of the PC program can do. */
+    val features: Set<String> = emptySet(),
+    val wake: WakeTarget? = null,
 )
 
 data class LinkInfo(
@@ -79,7 +82,38 @@ data class PcQueueItem(
     val hasThumbnail: Boolean,
     val hasOutput: Boolean,
     val outputName: String?,
+    /** For an item a phone sent: its lasting name, and that phone's public one. */
+    val key: String? = null,
+    val phone: String? = null,
 )
+
+/** A finished item this phone sent, or a small copy of one. */
+data class LibraryItem(
+    val key: String,
+    val name: String,
+    /** "ready", or for a copy also "making" or "failed". */
+    val state: String,
+    val kind: String?,
+    val width: Int?,
+    val height: Int?,
+    val seconds: Double?,
+    val bytes: Long?,
+    val finishedAtMs: Long?,
+    val fraction: Float?,
+    val error: String?,
+    val copyOf: String?,
+    val preset: String?,
+) {
+    val isReady: Boolean get() = state == "ready"
+    val isImage: Boolean get() = kind == "image"
+}
+
+/** The small copies the PC can make. */
+enum class CopyPreset(val wire: String, val label: String) {
+    PHONE("phone", "For phone and TV"),
+    MB25("25mb", "Under 25 MB"),
+    MB10("10mb", "Under 10 MB"),
+}
 
 data class PairingUri(
     val name: String,
