@@ -248,6 +248,24 @@ pub fn probe_local(port: u16, token: &str) -> Option<crate::queue::HealthSnapsho
     serde_json::from_str(body).ok()
 }
 
+/// What this PC answers to a phone's `nonce`: proof that it knows the pairing token, without
+/// showing it. A phone that finds "its" PC at a new address asks for this before it sends the
+/// token there, as any device can announce any name.
+pub fn identity_proof(token: &str, nonce: &str) -> String {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(token.as_bytes()).expect("HMAC takes a key of any length");
+    mac.update(format!("upscaler-pc-v1:{nonce}").as_bytes());
+    mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// How often to look whether this PC's address has changed.
+const ADDRESS_CHECK: Duration = Duration::from_secs(30);
+
+/// Whether to announce `now` after `announced`: a new address, and not just being offline.
+fn address_moved(announced: &str, now: &str) -> bool {
+    now != announced && now != "127.0.0.1" && now != "0.0.0.0"
+}
+
 /// A running companion HTTP/1.1 + SSE server. Dropping it stops the server and unregisters mDNS.
 pub struct RunningServer {
     http: Arc<HttpServer>,
@@ -256,7 +274,6 @@ pub struct RunningServer {
     pub host_ip: String,
     pub token: String,
     pub host_name: String,
-    _mdns: Option<mdns_sd::ServiceDaemon>,
     accept_thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -270,9 +287,6 @@ impl RunningServer {
         self.http.unblock();
         if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
-        }
-        if let Some(mdns) = self._mdns.take() {
-            let _ = mdns.shutdown();
         }
     }
 }
@@ -290,13 +304,29 @@ pub fn start(backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: S
     let actual_port = http.server_addr().to_ip().map(|a| a.port()).unwrap_or(port);
     let host_ip = local_lan_ip();
     let host_name = backend.health().host_name;
-    let mdns = if advertise_mdns { start_mdns(&host_name, &host_ip, actual_port) } else { None };
+    let mut mdns = if advertise_mdns { start_mdns(&host_name, &host_ip, actual_port) } else { None };
+    let announced = mdns.is_some();
+    let (mdns_name, mut mdns_ip) = (host_name.clone(), host_ip.clone());
     let stop = Arc::new(AtomicBool::new(false));
     let ctx = Arc::new(ServerCtx { backend, token: token.clone(), default_mode, max_upload_bytes, stop: Arc::clone(&stop) });
     let http_loop = Arc::clone(&http);
     let stop_loop = Arc::clone(&stop);
     let accept_thread = std::thread::Builder::new().name("upscaler-http-accept".into()).spawn(move || {
+        let mut checked = std::time::Instant::now();
         while !stop_loop.load(Ordering::Acquire) {
+            // The router may hand out a new address, or the network come up after this started.
+            if advertise_mdns && checked.elapsed() >= ADDRESS_CHECK {
+                checked = std::time::Instant::now();
+                let now = local_lan_ip();
+                if address_moved(&mdns_ip, &now) {
+                    tracing::info!(from = %mdns_ip, to = %now, "this PC's address changed; announcing it again");
+                    if let Some(old) = mdns.take() {
+                        let _ = old.shutdown();
+                    }
+                    mdns = start_mdns(&mdns_name, &now, actual_port);
+                    mdns_ip = now;
+                }
+            }
             match http_loop.recv_timeout(Duration::from_millis(500)) {
                 Ok(Some(req)) => {
                     let c = Arc::clone(&ctx);
@@ -308,9 +338,12 @@ pub fn start(backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: S
                 Err(_) => break,
             }
         }
+        if let Some(mdns) = mdns {
+            let _ = mdns.shutdown();
+        }
     })?;
-    tracing::info!(bind, port = actual_port, lan_ip = %host_ip, mdns = mdns.is_some(), "companion server listening");
-    Ok(RunningServer { http, stop, port: actual_port, host_ip, token, host_name, _mdns: mdns, accept_thread: Some(accept_thread) })
+    tracing::info!(bind, port = actual_port, lan_ip = %host_ip, mdns = announced, "companion server listening");
+    Ok(RunningServer { http, stop, port: actual_port, host_ip, token, host_name, accept_thread: Some(accept_thread) })
 }
 
 fn start_mdns(host_name: &str, ip: &str, port: u16) -> Option<mdns_sd::ServiceDaemon> {
@@ -373,6 +406,16 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
     // Unauthenticated ping so the Android app can tell "server alive, wrong token" from "offline".
     if method == Method::Get && path == "/api/v1/ping" {
         let _ = req.respond(json_response(200, &serde_json::json!({ "app": crate::APP_NAME, "v": 1 })));
+        return;
+    }
+
+    if method == Method::Get && path == "/api/v1/verify" {
+        let nonce = raw_url.split_once("?nonce=").map_or("", |(_, n)| n);
+        let _ = if (32..=128).contains(&nonce.len()) && nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+            req.respond(json_response(200, &serde_json::json!({ "proof": identity_proof(&ctx.token, nonce) })))
+        } else {
+            req.respond(error_response(400, "Expected ?nonce= with 32 to 128 hex digits"))
+        };
         return;
     }
 
@@ -490,6 +533,8 @@ fn handle_upload(mut req: Request, ctx: &ServerCtx) {
         (target, partial)
     };
 
+    // The phone gives up on a 4xx, as the same file would be refused again, and retries a 5xx.
+    let mut refused = None;
     let write_res = (|| -> Result<u64> {
         let mut file = File::create(&partial).with_context(|| format!("opening {}", partial.display()))?;
         let mut buf = [0u8; 64 * 1024];
@@ -502,20 +547,22 @@ fn handle_upload(mut req: Request, ctx: &ServerCtx) {
             }
             total = total.saturating_add(n as u64);
             if total > ctx.max_upload_bytes {
-                bail!("upload exceeds max size");
+                refused = Some(413);
+                bail!("it is larger than the limit of {} bytes", ctx.max_upload_bytes);
             }
             file.write_all(&buf[..n])?;
         }
         file.flush()?;
         if total == 0 {
-            bail!("empty upload body");
+            refused = Some(400);
+            bail!("the file is empty");
         }
         Ok(total)
     })();
 
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&partial);
-        let _ = req.respond(error_response(400, format!("upload failed: {e:#}")));
+        let _ = req.respond(error_response(refused.unwrap_or(500), format!("upload failed: {e:#}")));
         return;
     }
     if let Err(e) = std::fs::rename(&partial, &target) {
@@ -941,6 +988,20 @@ mod tests {
     }
 
     #[test]
+    fn identity_proof_matches_the_phones() {
+        // The same values are in the Android app's tests.
+        assert_eq!(identity_proof("0123456789abcdef0123456789abcdef", "00112233445566778899aabbccddeeff"), "420999b51038ccb6c53445278e2dce2ecd28d8fd3880b00670c2ae6ecd8163cd");
+    }
+
+    #[test]
+    fn a_new_address_is_announced_but_going_offline_is_not() {
+        assert!(address_moved("192.168.1.5", "192.168.1.9"));
+        assert!(address_moved("127.0.0.1", "192.168.1.9"));
+        assert!(!address_moved("192.168.1.5", "192.168.1.5"));
+        assert!(!address_moved("192.168.1.5", "127.0.0.1"));
+    }
+
+    #[test]
     fn server_auth_upload_and_range_download_work_over_loopback() {
         let dir = std::env::temp_dir().join(format!("upscaler-srv-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -973,6 +1034,21 @@ mod tests {
         );
         assert_eq!(code, 206);
         assert_eq!(body, "hello");
+
+        // An upload the server refuses, and one it couldn't take, are told apart.
+        let (code, _) = raw_http(srv.port, "POST /api/v1/ingest/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nX-Filename: a.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert_eq!(code, 400);
+        // Refused by its size alone: the phone waits for the go-ahead before sending a body.
+        let (code, _) = raw_http(srv.port, "POST /api/v1/ingest/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nX-Filename: a.mp4\r\nExpect: 100-continue\r\nContent-Length: 9000000\r\nConnection: close\r\n\r\n");
+        assert_eq!(code, 413);
+
+        // Anyone may ask for proof that this is the paired PC; it doesn't give the token away.
+        let nonce = "00112233445566778899aabbccddeeff";
+        let (code, body) = raw_http(srv.port, &format!("GET /api/v1/verify?nonce={nonce} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"));
+        assert_eq!(code, 200);
+        assert!(body.contains(&identity_proof("secret-token-value", nonce)) && !body.contains("secret-token-value"), "{body}");
+        let (code, _) = raw_http(srv.port, "GET /api/v1/verify?nonce=short HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        assert_eq!(code, 400);
 
         // Phone reports need the token, must parse, and are kept.
         let post = |auth: &str, body: &str| {

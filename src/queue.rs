@@ -6,6 +6,7 @@
 //! than running sequentially). When idle, zero background polling threads or GPU sessions are
 //! held, so the daemon uses negligible CPU and zero VRAM.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,8 +22,9 @@ use crate::fetch::{self, SignIn};
 use crate::gpu::{self, Gpu};
 use crate::job::{self, Cancel, Cancelled, Progress, Settings};
 use crate::media::{Kind, Media};
-use crate::options::{self, Choices, Offer, Preferred};
+use crate::options::{self, Choices, Offer};
 use crate::picture;
+use crate::prefs::Prefs;
 use crate::preview;
 use crate::tools::Tools;
 
@@ -177,9 +179,129 @@ struct Entry {
     error: Option<String>,
     thumb_png: Option<Vec<u8>>,
     created_unix_ms: u64,
+    /// Upscale it once it has been read: asked for with the mode, or started since.
+    start: bool,
+}
+
+/// An unfinished item as it is kept on disk. The phone deletes its own copy once the PC has
+/// accepted an item, so this is the only one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedEntry {
+    link: Option<String>,
+    path: Option<PathBuf>,
+    mode: IngestMode,
+    start: bool,
+    /// Why its download failed. It then waits for Retry, as before.
+    download_error: Option<String>,
+    created_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedEntries {
+    items: Vec<SavedEntry>,
+}
+
+/// The file the unfinished items are kept in, locked for this process.
+struct Store {
+    path: PathBuf,
+    saved: SavedEntries,
+    _lock: File,
+}
+
+impl Store {
+    fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let lock_path = path.with_extension("lock");
+        let lock = File::options().create(true).truncate(false).write(true).open(&lock_path).with_context(|| format!("opening {}", lock_path.display()))?;
+        if lock.try_lock().is_err() {
+            bail!("another Upscaler server is using {}", path.display());
+        }
+        let saved = match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str(&text) {
+                Ok(s) => s,
+                Err(e) => {
+                    // Kept for a look by hand: it may be the only record of some links.
+                    let aside = path.with_extension("unreadable.toml");
+                    let _ = std::fs::rename(path, &aside);
+                    tracing::warn!("{}: {e}; moved to {}", path.display(), aside.display());
+                    SavedEntries::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SavedEntries::default(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        Ok(Self { path: path.to_path_buf(), saved, _lock: lock })
+    }
+
+    /// Written beside the file and renamed, so a crash leaves the old list or the new one.
+    fn save(&mut self, now: SavedEntries) {
+        if now == self.saved {
+            return;
+        }
+        let part = self.path.with_extension("partial.toml");
+        let done = toml::to_string_pretty(&now).map_err(std::io::Error::other).and_then(|text| std::fs::write(&part, text)).and_then(|()| std::fs::rename(&part, &self.path));
+        match done {
+            Ok(()) => self.saved = now,
+            Err(e) => tracing::warn!("could not save {}: {e}", self.path.display()),
+        }
+    }
 }
 
 impl Entry {
+    fn new(id: u64, link: Option<String>, path: PathBuf, mode: IngestMode) -> Self {
+        let (state, stage) = if path.as_os_str().is_empty() { (ItemState::DownloadWaiting, "Waiting to download") } else { (ItemState::Analysing, "Reading file") };
+        Self {
+            id,
+            path,
+            link,
+            mode,
+            state,
+            progress: Progress { stage: stage.into(), ..Progress::default() },
+            cancel: None,
+            offer: None,
+            video_choices: None,
+            pic_offer: None,
+            pic_choices: None,
+            output: PathBuf::new(),
+            estimate: None,
+            out_bytes: None,
+            error: None,
+            thumb_png: None,
+            created_unix_ms: now_unix_ms(),
+            start: mode == IngestMode::Upscale,
+        }
+    }
+
+    /// What to keep of it on disk; nothing once it is finished.
+    fn saved(&self) -> Option<SavedEntry> {
+        (self.state != ItemState::Done).then(|| SavedEntry {
+            link: self.link.clone(),
+            path: (!self.path.as_os_str().is_empty()).then(|| self.path.clone()),
+            mode: self.mode,
+            start: self.start,
+            download_error: if self.state == ItemState::DownloadFailed { self.error.clone() } else { None },
+            created_unix_ms: self.created_unix_ms,
+        })
+    }
+
+    /// The item again after a restart, or `None` if there is nothing left to do it with.
+    fn restore(id: u64, s: SavedEntry) -> Option<Self> {
+        let path = s.path.filter(|p| p.is_file()).unwrap_or_default();
+        if path.as_os_str().is_empty() && s.link.is_none() {
+            return None;
+        }
+        let mut e = Self::new(id, s.link, path, s.mode);
+        (e.start, e.created_unix_ms) = (s.start, s.created_unix_ms);
+        if e.state == ItemState::DownloadWaiting && s.download_error.is_some() {
+            (e.state, e.error, e.progress) = (ItemState::DownloadFailed, s.download_error, Progress::default());
+        }
+        Some(e)
+    }
+
     /// Finished with the original as it is: that was all that was wanted, or it can't get bigger.
     fn keep_original(&mut self) {
         self.output = self.path.clone();
@@ -263,6 +385,15 @@ impl Entry {
 struct State {
     items: Vec<Entry>,
     listeners: Vec<Sender<QueueEvent>>,
+    store: Option<Store>,
+}
+
+impl State {
+    fn save(&mut self) {
+        if let Some(store) = &mut self.store {
+            store.save(SavedEntries { items: self.items.iter().filter_map(Entry::saved).collect() });
+        }
+    }
 }
 
 /// Thread-safe headless ingestion and upscaling queue.
@@ -270,9 +401,9 @@ pub struct Queue {
     config: Config,
     tools: Tools,
     gpu: Mutex<Option<Gpu>>,
-    sign_in: Option<SignIn>,
-    preferred_video: Preferred,
-    preferred_picture: picture::Preferred,
+    /// The window app's choices and sign-in, read anew for each item, as they can change
+    /// while the server runs.
+    prefs: fn() -> Prefs,
     host_name: String,
     next_id: AtomicU64,
     state: Mutex<State>,
@@ -289,18 +420,57 @@ fn host_name() -> String {
 impl Queue {
     /// Creates a new headless queue. GPU detection is lazy so starting the background daemon
     /// uses zero GPU time and practically zero memory until a video actually needs probing/upscaling.
-    pub fn new(config: Config, tools: Tools, gpu: Option<Gpu>, sign_in: Option<SignIn>, preferred_video: Preferred, preferred_picture: picture::Preferred) -> Arc<Self> {
+    pub fn new(config: Config, tools: Tools, gpu: Option<Gpu>, prefs: fn() -> Prefs) -> Arc<Self> {
         Arc::new(Self {
             config,
             tools,
             gpu: Mutex::new(gpu),
-            sign_in,
-            preferred_video,
-            preferred_picture,
+            prefs,
             host_name: host_name(),
             next_id: AtomicU64::new(1),
-            state: Mutex::new(State { items: Vec::new(), listeners: Vec::new() }),
+            state: Mutex::new(State { items: Vec::new(), listeners: Vec::new(), store: None }),
         })
+    }
+
+    /// Where the background server keeps its unfinished items: apart from the window's queue.
+    pub fn store_path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join("server-queue.toml"))
+    }
+
+    /// Takes up the unfinished items kept in `path`, and keeps the queue there from now on.
+    pub fn keep_in(self: &Arc<Self>, path: &Path) -> Result<()> {
+        let mut store = Store::open(path)?;
+        let mut to_read = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for s in std::mem::take(&mut store.saved).items {
+                if s.link.is_some() && st.items.iter().any(|i| i.link == s.link) {
+                    continue;
+                }
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = Entry::restore(id, s) else { continue };
+                if item.state == ItemState::Analysing {
+                    to_read.push((id, item.path.clone()));
+                }
+                st.items.push(item);
+                self.broadcast_item(&mut st, id);
+            }
+            st.store = Some(store);
+            st.save();
+            if !st.items.is_empty() {
+                tracing::info!(items = st.items.len(), "carrying on with the queue from before");
+            }
+        }
+        for (id, path) in to_read {
+            self.spawn_probe(id, path);
+        }
+        self.kick_downloads();
+        Ok(())
+    }
+
+    /// `sign_in_browser` in upscaler.toml if it is set, else the window's.
+    fn sign_in(&self) -> Option<SignIn> {
+        SignIn::parse(&self.config.sign_in_browser).ok().flatten().or_else(|| (self.prefs)().sign_in())
     }
 
     fn gpu(&self) -> Gpu {
@@ -318,7 +488,9 @@ impl Queue {
         st.listeners.retain(|tx| tx.send(event.clone()).is_ok());
     }
 
+    /// Tells the listeners about a changed item, and keeps the change.
     fn broadcast_item(&self, st: &mut State, id: u64) {
+        st.save();
         if let Some(snap) = st.items.iter().find(|i| i.id == id).map(Entry::snapshot) {
             st.listeners.retain(|tx| tx.send(QueueEvent::Updated { item: Box::new(snap.clone()) }).is_ok());
         }
@@ -358,8 +530,9 @@ impl Queue {
             };
             let _ = std::thread::Builder::new().name(format!("upscaler-dl-{id}")).spawn(move || {
                 let dir = fetch::download_dir(&q.config);
+                let sign_in = q.sign_in();
                 let mut last_emit = Instant::now() - Duration::from_secs(1);
-                let result = fetch::download(&q.tools, &url, &dir, q.sign_in.as_ref(), &cancel, &mut |p| {
+                let result = fetch::download(&q.tools, &url, &dir, sign_in.as_ref(), &cancel, &mut |p| {
                     let now = Instant::now();
                     let throttle = now.duration_since(last_emit) >= Duration::from_millis(250);
                     let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -411,6 +584,7 @@ impl Queue {
                 let st = q.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.items.iter().find(|i| i.id == id).map(|i| i.mode).unwrap_or(IngestMode::Queue)
             };
+            let prefs = (q.prefs)();
             let probed = Media::probe(&q.tools, &path);
             let thumb_png = probed.as_ref().ok().and_then(|m| make_thumbnail_png(&q.tools, m).ok());
             let mut kick_gpu = false;
@@ -432,13 +606,13 @@ impl Queue {
                             // Still store basic Offer/media if possible so dimensions show in UI.
                             if media.is_image() {
                                 if let Ok(o) = picture::Offer::new(&media, q.tools.ai) {
-                                    item.pic_choices = Some(o.choices_for(&q.preferred_picture));
+                                    item.pic_choices = Some(o.choices_for(&prefs.picture));
                                     item.pic_offer = Some(o.with_sharp_model(q.tools.x4plus.is_some()));
                                 }
                             } else {
                                 let g = q.gpu();
                                 if let Ok(o) = Offer::new(&media, &g, q.tools.ai) {
-                                    item.video_choices = Some(o.choices_for(&q.preferred_video));
+                                    item.video_choices = Some(o.choices_for(&prefs.choices));
                                     item.offer = Some(o.with_sharp_model(q.tools.x4plus.is_some()));
                                 }
                             }
@@ -446,16 +620,16 @@ impl Queue {
                         } else if media.is_image() {
                             match picture::Offer::new(&media, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some())) {
                                 Ok(offer) => {
-                                    let c = offer.choices_for(&q.preferred_picture);
+                                    let c = offer.choices_for(&prefs.picture);
                                     let (w, h) = c.size.of(media.video.width, media.video.height);
                                     let out = picture::default_output(&media.path, w, h, c.format);
                                     item.estimate = offer.plan(&c, out.clone()).ok().map(|p| estimate::picture(&p));
                                     item.output = out;
                                     item.pic_choices = Some(c);
                                     item.pic_offer = Some(offer);
-                                    item.state = if mode == IngestMode::Upscale { ItemState::Queued } else { ItemState::Ready };
+                                    item.state = if item.start { ItemState::Queued } else { ItemState::Ready };
                                     item.progress = Progress::default();
-                                    kick_gpu = mode == IngestMode::Upscale;
+                                    kick_gpu = item.start;
                                 }
                                 Err(e) if item.link.is_some() && options::is_largest_already(&e.to_string()) => item.keep_original(),
                                 Err(e) => {
@@ -467,16 +641,16 @@ impl Queue {
                             let g = q.gpu();
                             match Offer::new(&media, &g, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some()).with_span2x_model(q.tools.span2x.is_some())) {
                                 Ok(offer) => {
-                                    let c = offer.choices_for(&q.preferred_video);
+                                    let c = offer.choices_for(&prefs.choices);
                                     let res = offer.resolution(c.resolution).cloned();
                                     let out = res.map(|r| options::default_output(&media.path, r.width, r.height, c.container)).unwrap_or_default();
                                     item.estimate = offer.plan(&c, out.clone(), &q.config.realesrgan_model).ok().and_then(|p| estimate::estimate(&p));
                                     item.output = out;
                                     item.video_choices = Some(c);
                                     item.offer = Some(offer);
-                                    item.state = if mode == IngestMode::Upscale { ItemState::Queued } else { ItemState::Ready };
+                                    item.state = if item.start { ItemState::Queued } else { ItemState::Ready };
                                     item.progress = Progress::default();
-                                    kick_gpu = mode == IngestMode::Upscale;
+                                    kick_gpu = item.start;
                                 }
                                 Err(e) if item.link.is_some() && options::is_largest_already(&e.to_string()) => item.keep_original(),
                                 Err(e) => {
@@ -607,10 +781,12 @@ impl Queue {
                         }
                         Err(e) if e.is::<Cancelled>() => {
                             item.state = ItemState::Ready;
+                            item.start = false;
                             item.progress = Progress::default();
                         }
                         Err(e) => {
                             item.state = ItemState::Failed;
+                            item.start = false;
                             item.error = Some(format!("{e:#}"));
                         }
                     }
@@ -621,13 +797,22 @@ impl Queue {
         });
     }
 
-    /// Cancels all running downloads and jobs cleanly before process shutdown.
+    /// Stops running downloads and jobs before the process ends, waiting a moment for them.
+    /// The queue on disk stays as it was, so they carry on after the next start.
     pub fn shutdown(&self) {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for item in &st.items {
-            if let Some(c) = &item.cancel {
-                c.cancel();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.save();
+            st.store = None;
+            for item in &st.items {
+                if let Some(c) = &item.cancel {
+                    c.cancel();
+                }
             }
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) && self.state.lock().unwrap_or_else(|e| e.into_inner()).items.iter().any(|i| i.cancel.is_some()) {
+            std::thread::sleep(Duration::from_millis(50));
         }
         crate::onnx::release_kept();
         crate::edit::stop_server();
@@ -675,7 +860,7 @@ impl CompanionBackend for Arc<Queue> {
                 size: (m.file_size > 0).then_some(m.file_size),
             });
         }
-        fetch::link_info(&self.tools, url, self.sign_in.as_ref())
+        fetch::link_info(&self.tools, url, self.sign_in().as_ref())
     }
 
     fn items(&self) -> Vec<ItemSnapshot> {
@@ -697,31 +882,14 @@ impl CompanionBackend for Arc<Queue> {
                 // Sent again after it failed: try again, the way it is asked for now.
                 let id = existing.id;
                 existing.mode = mode;
+                existing.start = mode == IngestMode::Upscale;
                 drop(st);
                 self.retry_item(id)?;
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 return st.items.iter().find(|i| i.id == id).map(|i| i.snapshot()).context("the item is gone");
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            st.items.push(Entry {
-                id,
-                path: PathBuf::new(),
-                link: Some(url),
-                mode,
-                state: ItemState::DownloadWaiting,
-                progress: Progress { stage: "Waiting to download".into(), ..Progress::default() },
-                cancel: None,
-                offer: None,
-                video_choices: None,
-                pic_offer: None,
-                pic_choices: None,
-                output: PathBuf::new(),
-                estimate: None,
-                out_bytes: None,
-                error: None,
-                thumb_png: None,
-                created_unix_ms: now_unix_ms(),
-            });
+            st.items.push(Entry::new(id, Some(url), PathBuf::new(), mode));
             self.broadcast_item(&mut st, id);
             st.items.last().expect("just pushed").snapshot()
         };
@@ -736,25 +904,7 @@ impl CompanionBackend for Arc<Queue> {
         let (id, snap) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            st.items.push(Entry {
-                id,
-                path: path.clone(),
-                link: None,
-                mode,
-                state: ItemState::Analysing,
-                progress: Progress { stage: "Reading file".into(), ..Progress::default() },
-                cancel: None,
-                offer: None,
-                video_choices: None,
-                pic_offer: None,
-                pic_choices: None,
-                output: PathBuf::new(),
-                estimate: None,
-                out_bytes: None,
-                error: None,
-                thumb_png: None,
-                created_unix_ms: now_unix_ms(),
-            });
+            st.items.push(Entry::new(id, None, path.clone(), mode));
             self.broadcast_item(&mut st, id);
             (id, st.items.last().expect("just pushed").snapshot())
         };
@@ -768,6 +918,7 @@ impl CompanionBackend for Arc<Queue> {
             let item = st.items.iter_mut().find(|i| i.id == id).context("item not found")?;
             if matches!(item.state, ItemState::Ready | ItemState::Failed) {
                 item.state = ItemState::Queued;
+                item.start = true;
                 item.error = None;
                 self.broadcast_item(&mut st, id);
             }
@@ -784,6 +935,7 @@ impl CompanionBackend for Arc<Queue> {
             for item in st.items.iter_mut() {
                 if item.state == ItemState::Ready {
                     item.state = ItemState::Queued;
+                    item.start = true;
                     ids.push(item.id);
                 }
             }
@@ -803,6 +955,7 @@ impl CompanionBackend for Arc<Queue> {
             c.cancel();
         } else if item.state == ItemState::Queued {
             item.state = ItemState::Ready;
+            item.start = false;
             self.broadcast_item(&mut st, id);
         }
         Ok(())
@@ -821,6 +974,7 @@ impl CompanionBackend for Arc<Queue> {
                 }
                 ItemState::Failed => {
                     item.state = ItemState::Queued;
+                    item.start = true;
                     item.error = None;
                     up = true;
                 }
@@ -850,6 +1004,7 @@ impl CompanionBackend for Arc<Queue> {
         if st.items.len() == before {
             bail!("item not found");
         }
+        st.save();
         drop(st);
         self.broadcast(QueueEvent::Removed { id });
         Ok(())
@@ -922,6 +1077,55 @@ fn make_thumbnail_png(tools: &Tools, media: &Media) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saved_items(list: &[Entry]) -> Vec<SavedEntry> {
+        list.iter().filter_map(Entry::saved).collect()
+    }
+
+    #[test]
+    fn unfinished_items_come_back_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("upscaler-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("phone.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        let link = |n: u8| Some(format!("https://example.com/{n}.mp4"));
+
+        let waiting = Entry::new(1, link(1), PathBuf::new(), IngestMode::DownloadOnly);
+        let mut failed = Entry::new(2, link(2), PathBuf::new(), IngestMode::Queue);
+        (failed.state, failed.error) = (ItemState::DownloadFailed, Some("gone".into()));
+        let mut working = Entry::new(3, None, file.clone(), IngestMode::Queue);
+        (working.state, working.start) = (ItemState::Working, true);
+        let mut stopped = Entry::new(4, None, file.clone(), IngestMode::Upscale);
+        (stopped.state, stopped.start) = (ItemState::Ready, false);
+        let mut done = Entry::new(5, link(5), file.clone(), IngestMode::Queue);
+        done.state = ItemState::Done;
+        let deleted = Entry::new(6, None, dir.join("deleted.mp4"), IngestMode::Queue);
+
+        let path = dir.join("server-queue.toml");
+        let mut store = Store::open(&path).unwrap();
+        assert!(Store::open(&path).is_err(), "one server at a time");
+        store.save(SavedEntries { items: saved_items(&[waiting, failed, working, stopped, done, deleted]) });
+        drop(store);
+
+        let back: Vec<Entry> = Store::open(&path).unwrap().saved.items.into_iter().filter_map(|s| Entry::restore(9, s)).collect();
+        let states: Vec<_> = back.iter().map(|e| (e.state, e.mode, e.start)).collect();
+        assert_eq!(
+            states,
+            [
+                (ItemState::DownloadWaiting, IngestMode::DownloadOnly, false),
+                (ItemState::DownloadFailed, IngestMode::Queue, false),
+                (ItemState::Analysing, IngestMode::Queue, true),
+                (ItemState::Analysing, IngestMode::Upscale, false),
+            ]
+        );
+        assert_eq!(back[1].error.as_deref(), Some("gone"));
+
+        std::fs::write(&path, "not toml [").unwrap();
+        assert!(Store::open(&path).unwrap().saved.items.is_empty());
+        assert!(dir.join("server-queue.unreadable.toml").is_file(), "a damaged list is kept aside");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn ingest_modes_parse_and_round_trip() {

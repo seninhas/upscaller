@@ -284,7 +284,8 @@ The `android/` folder contains a native Kotlin + Jetpack Compose companion app (
 - **Share Sheet proxy:** Share links (YouTube, X, Vimeo, direct video/image URLs) or local phone photos/videos straight to **Send to Upscaler PC** in *Queue*, *Auto-upscale*, or *Download only* mode.
 - **Floating bubble:** Turn it on in the app's PC sheet to keep a chat-style bubble over other apps. Copy a link anywhere, tap the bubble, check the link and mode, and send. A tick means the PC has it; a number means links are waiting for Wi-Fi. Drag it to either side, or onto the X to turn it off. It needs Android's "Display over other apps" permission, and after restarting the phone it returns once you open the app.
 - **Check this phone:** In the app's PC sheet. Tests the network, pairing, permissions and battery settings, then rehearses the bubble from the home screen, and sends the result to the PC, where it opens in the phone window (kept in `%APPDATA%\Upscaler\phone-reports`). No links, copied text or pairing token are included.
-- **Dual offline queue:** When you are away from home Wi-Fi or the PC is asleep, shared URLs and staged copies of local images/videos queue safely on-device in Room and flush automatically over Wi-Fi via `WorkManager` as soon as the PC (or its low-energy background `upscaler-daemon.exe`) is reachable.
+- **Dual offline queue:** When you are away from home Wi-Fi or the PC is asleep, shared URLs and staged copies of local images/videos queue safely on-device in Room and flush automatically over Wi-Fi via `WorkManager` as soon as the PC (or its low-energy background `upscaler-daemon.exe`) is reachable. If the router gave the PC a new address, the phone finds it again by itself, and sends nothing until that PC has proved it knows the pairing token. Items the PC refuses, such as a file over its size limit, stay in the list with the reason and are sent again only when you tap SYNC.
+- **Background server:** `upscaler serve` and the daemon use the sign-in and preferred format and quality set in the window, and keep unfinished items in `%APPDATA%\Upscaler\server-queue.toml`, so they carry on after a restart.
 - **Live progress & Gallery round-trip:** Streams live progress over Server-Sent Events (SSE) and saves finished upscaled files straight into Android Gallery (`Pictures/Upscaler` or `Movies/Upscaler`).
 - **Build:** `cd android && .\gradlew.bat testDebugUnitTest lintDebug assembleDebug` (also built automatically by `.github/workflows/android.yml`).
 
@@ -301,7 +302,7 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/bin/upscaler-gui/views.rs` | the window's screens and panels |
 | `src/bin/upscaler-gui/compare.rs` | the before/after viewer (divider, zoom, pan) |
 | `src/bin/upscaler-gui/theme.rs` | colours, fonts and the shared widgets |
-| `src/bin/upscaler-gui/prefs.rs` | remembered choices and unfinished queue persistence |
+| `src/prefs.rs` | remembered choices and unfinished queue persistence, shared by the window and the background server |
 | `src/main.rs` | the command line (`check`, `info`, `run`, `edit`, `serve`, `watch`, …) |
 | `src/queue.rs` | shared headless ingestion, download and upscaling queue |
 | `src/report.rs` | self-check reports sent by the phone |

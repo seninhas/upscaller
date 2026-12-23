@@ -19,9 +19,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use upscaler::config::Config;
-use upscaler::fetch::SignIn;
-use upscaler::options::Preferred;
-use upscaler::picture;
+use upscaler::prefs::Prefs;
 use upscaler::queue::{CompanionBackend, ItemSnapshot, ItemState, Queue};
 use upscaler::server;
 use upscaler::tools::Tools;
@@ -179,15 +177,22 @@ fn run() -> Result<()> {
 
     let config = Config::load(None).unwrap_or_default();
     let tools = Tools::find(&config)?;
-    let sign_in = SignIn::parse(&config.sign_in_browser).ok().flatten();
     let token = server::resolve_token(&config.companion)?;
 
     // Lazy GPU detection (None): keeps daemon VRAM at 0 MB and startup instant when idle.
-    let queue = Queue::new(config.clone(), tools, None, sign_in, Preferred::default(), picture::Preferred::default());
+    let queue = Queue::new(config.clone(), tools, None, Prefs::load);
     let c = &config.companion;
     let srv = server::start(Arc::new(queue.clone()), &c.bind, c.port, token, c.default_mode, c.max_upload_bytes, c.advertise_mdns)?;
 
-    run_loop(queue, srv)
+    if let Some(path) = Queue::store_path()
+        && let Err(e) = queue.keep_in(&path)
+    {
+        tracing::warn!("the queue won't be remembered: {e:#}");
+    }
+
+    run_loop(queue.clone(), srv)?;
+    queue.shutdown();
+    Ok(())
 }
 
 #[cfg(windows)]

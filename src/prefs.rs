@@ -1,5 +1,6 @@
 //! What the window app remembers between runs: the last choices, carried over to the next
-//! video where they fit it, and the folder videos were last chosen from.
+//! video where they fit it, and the folder videos were last chosen from. The background
+//! server reads the choices and the sign-in too, so an item turns out the same in both.
 //!
 //! Kept in `%APPDATA%\Upscaler\settings.toml`, apart from `upscaler.toml` (which is
 //! written by hand and never touched by the app). Settings saved under the app's old name,
@@ -8,9 +9,10 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use upscaler::fetch::Browser;
-use upscaler::options::Preferred;
-use upscaler::picture;
+
+use crate::fetch::{Browser, SignIn};
+use crate::options::Preferred;
+use crate::picture;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -35,13 +37,12 @@ fn path_in(folder: &str) -> Option<PathBuf> {
 }
 
 fn path() -> Option<PathBuf> {
-    path_in(upscaler::APP_NAME)
+    path_in(crate::APP_NAME)
 }
 
 impl Prefs {
     /// The sign-in for downloads: the cookies file if one is set, else the browser.
-    pub fn sign_in(&self) -> Option<upscaler::fetch::SignIn> {
-        use upscaler::fetch::SignIn;
+    pub fn sign_in(&self) -> Option<SignIn> {
         self.cookies_file.clone().map(SignIn::Cookies).or(self.sign_in.map(SignIn::Browser))
     }
 
@@ -90,7 +91,7 @@ pub struct SavedItem {
 }
 
 fn queue_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(upscaler::APP_NAME).join("queue.toml"))
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join("queue.toml"))
 }
 
 impl SavedQueue {
@@ -122,7 +123,7 @@ impl SavedQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use upscaler::options::{Codec, Quality};
+    use crate::options::{Codec, Quality};
 
     #[test]
     fn prefs_round_trip_and_tolerate_missing_keys() {

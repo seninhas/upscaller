@@ -25,6 +25,7 @@ pub mod media;
 pub mod onnx;
 pub mod options;
 pub mod picture;
+pub mod prefs;
 pub mod preview;
 pub mod queue;
 pub mod report;

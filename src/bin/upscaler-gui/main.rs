@@ -22,7 +22,6 @@
 
 mod companion;
 mod compare;
-mod prefs;
 mod theme;
 mod views;
 
@@ -43,6 +42,7 @@ use upscaler::edit;
 use upscaler::media::{self, IMAGE_EXTENSIONS, Media, VIDEO_EXTENSIONS};
 use upscaler::options::{self, Choices, Method, Offer, Plan, Preferred};
 use upscaler::picture;
+use upscaler::prefs;
 use upscaler::preview::{self, Picture};
 use upscaler::queue::IngestMode;
 use upscaler::tools::{self, Tools};

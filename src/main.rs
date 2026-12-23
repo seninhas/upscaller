@@ -12,6 +12,7 @@ use upscaler::job::{self, Cancel, Settings};
 use upscaler::media::Media;
 use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, UPSCALED_MARK};
 use upscaler::picture;
+use upscaler::prefs::Prefs;
 use upscaler::queue::{IngestMode, Queue};
 use upscaler::tools::Tools;
 use upscaler::{animate, edit, fetch, gpu, server, units, watch};
@@ -256,9 +257,14 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let tools = Tools::find(&config)?;
-            let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
-            let queue = Queue::new(config.clone(), tools, None, sign_in, Preferred::default(), picture::Preferred::default());
-            let _srv = server::start(std::sync::Arc::new(queue), &bind, port, token, mode, config.companion.max_upload_bytes, config.companion.advertise_mdns)?;
+            fetch::SignIn::parse(&config.sign_in_browser)?;
+            let queue = Queue::new(config.clone(), tools, None, Prefs::load);
+            let _srv = server::start(std::sync::Arc::new(queue.clone()), &bind, port, token, mode, config.companion.max_upload_bytes, config.companion.advertise_mdns)?;
+            if let Some(path) = Queue::store_path()
+                    && let Err(e) = queue.keep_in(&path)
+            {
+                    eprintln!("the queue won't be remembered: {e:#}");
+            }
             println!("Listening on http://{bind}:{port} (Ctrl+C to stop)...");
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(60));
