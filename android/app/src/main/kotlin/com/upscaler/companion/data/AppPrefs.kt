@@ -73,6 +73,8 @@ class AppPrefs(context: Context) {
 
     companion object {
         const val LIBRARY = "library"
+        const val PLAYLIST = "playlist"
+        const val FOLLOW = "follow"
 
         /** The same as `phone_tag` in library.rs. */
         fun phoneTagOf(id: String): String = MessageDigest.getInstance("SHA-256")

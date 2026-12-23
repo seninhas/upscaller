@@ -230,6 +230,41 @@ class ApiClient(
         }
     }
 
+    private fun patient(minutes: Long) = client.newBuilder().readTimeout(minutes, TimeUnit.MINUTES).build()
+
+    suspend fun playlist(cfg: ServerConfig, url: String): Playlist = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("url", url).toString().toRequestBody(jsonType)
+        patient(2).newCall(authedRequest(cfg, "/api/v1/playlist").post(body).build()).execute().use { resp ->
+            parsePlaylist(JSONObject(requireOkBody(resp)))
+        }
+    }
+
+    suspend fun follows(cfg: ServerConfig): List<Follow> = withContext(Dispatchers.IO) {
+        client.newCall(authedRequest(cfg, "/api/v1/follows").get().build()).execute().use { resp ->
+            val arr = JSONObject(requireOkBody(resp)).optJSONArray("follows") ?: JSONArray()
+            (0 until arr.length()).map { parseFollow(arr.getJSONObject(it)) }
+        }
+    }
+
+    /** Follows it, or changes what is done with its new videos. */
+    suspend fun follow(cfg: ServerConfig, url: String, mode: IngestMode): Follow = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("url", url).put("mode", mode.wire).toString().toRequestBody(jsonType)
+        patient(2).newCall(authedRequest(cfg, "/api/v1/follows").post(body).build()).execute().use { resp ->
+            parseFollow(JSONObject(requireOkBody(resp)))
+        }
+    }
+
+    suspend fun unfollow(cfg: ServerConfig, id: String) = withContext(Dispatchers.IO) {
+        client.newCall(authedRequest(cfg, "/api/v1/follows/$id").delete().build()).execute().use { requireOkBody(it) }
+        Unit
+    }
+
+    /** Looks for new videos now. Returns how many were added. */
+    suspend fun checkFollows(cfg: ServerConfig): Int = withContext(Dispatchers.IO) {
+        val req = authedRequest(cfg, "/api/v1/follows/check").post("{}".toRequestBody(jsonType)).build()
+        patient(10).newCall(req).execute().use { JSONObject(requireOkBody(it)).optInt("added") }
+    }
+
     /** Asks for a small copy; it is there already if the answer says so. */
     suspend fun makeCopy(cfg: ServerConfig, key: String, preset: CopyPreset): LibraryItem = withContext(Dispatchers.IO) {
         val body = JSONObject().put("preset", preset.wire).toString().toRequestBody(jsonType)
@@ -344,6 +379,29 @@ class ApiClient(
         private const val KEY_HEADER = "X-Item-Key"
 
         private fun JSONObject.text(name: String) = if (isNull(name)) null else optString(name).takeIf { it.isNotBlank() }
+
+        internal fun parsePlaylist(o: JSONObject): Playlist {
+            val arr = o.optJSONArray("entries") ?: JSONArray()
+            return Playlist(
+                title = o.optString("title", ""),
+                entries = (0 until arr.length()).map { arr.getJSONObject(it) }.map {
+                    PlaylistEntry(
+                        url = it.getString("url"),
+                        title = it.text("title") ?: it.getString("url"),
+                        seconds = if (it.isNull("seconds")) null else it.optDouble("seconds"),
+                        live = it.optBoolean("live", false),
+                    )
+                },
+            )
+        }
+
+        internal fun parseFollow(o: JSONObject): Follow = Follow(
+            id = o.getString("id"),
+            url = o.optString("url", ""),
+            title = o.text("title") ?: o.optString("url", ""),
+            mode = IngestMode.fromWire(o.optString("mode")),
+            error = o.text("error"),
+        )
 
         internal fun parseLibraryItem(o: JSONObject): LibraryItem = LibraryItem(
             key = o.getString("key"),

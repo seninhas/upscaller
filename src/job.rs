@@ -75,6 +75,7 @@ pub struct Settings<'a> {
 }
 
 pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    let _turn = crate::vram::turn(cancel, report)?;
     // Free cached picture/preview models and ask ComfyUI to unload VRAM so the video job gets
     // the full card.
     let _gpu = crate::vram::claim_video_upscale();
@@ -131,6 +132,7 @@ pub fn run_picture(settings: &Settings, plan: &picture::Plan, cancel: &Cancel, r
                 run_capture(settings.tools.ffmpeg().args(plan.encode_args(None, &partial)), None, cancel, "write the picture")?;
             }
             (true, Some(AiEngine::Span(provider))) => {
+                let _turn = crate::vram::turn(cancel, report)?;
                 crate::vram::claim_picture_ai();
                 report(stage("Reading the picture", None));
                 let (w, h) = (plan.media.video.width, plan.media.video.height);
@@ -149,6 +151,7 @@ pub fn run_picture(settings: &Settings, plan: &picture::Plan, cancel: &Cancel, r
                 run_capture(settings.tools.ffmpeg().args(plan.encode_args(Some(&ai), &partial)), Some(up.data), cancel, "write the picture")?;
             }
             (true, Some(AiEngine::RealEsrgan)) => {
+                let _turn = crate::vram::turn(cancel, report)?;
                 crate::vram::claim_picture_ai();
                 let esrgan = settings.tools.realesrgan.as_ref().context("Real-ESRGAN is not installed")?;
                 let work = scratch_dir(settings.work_dir).join(format!("upscaler-picture-{}-{}", std::process::id(), started.elapsed().as_nanos()));

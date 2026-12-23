@@ -15,11 +15,16 @@
 //!   changed until its turn comes. Cancel stops the current one; Stop all also unqueues the
 //!   rest.
 //!
+//! - **The background server's items** (`upscaler-daemon`, mostly from a phone) are shown under
+//!   the window's own, with controls (`auto.rs`, which also has playlists, followed channels,
+//!   the watched folder, and sleep when done).
+//!
 //! All slow work (finding the tools, testing the card, reading files, previews, jobs) runs
 //! on named threads and reports through a channel, so the window never freezes.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod auto;
 mod companion;
 mod compare;
 mod theme;
@@ -46,7 +51,7 @@ use upscaler::notify;
 use upscaler::picture;
 use upscaler::prefs;
 use upscaler::preview::{self, Picture};
-use upscaler::queue::IngestMode;
+use upscaler::queue::{IngestMode, placed};
 use upscaler::share;
 use upscaler::tools::{self, Tools};
 
@@ -88,6 +93,7 @@ pub enum Msg {
     CopyProgress(u64, Option<f32>),
     Copied(u64, Result<(PathBuf, u64), String>),
     Remote(companion::RemoteCmd),
+    Auto(auto::News),
 }
 
 /// A finished Wan 2.2 Image-to-Video clip in ComfyUI's output folder.
@@ -338,6 +344,8 @@ pub struct Item {
     recorded: bool,
     /// The last small copy asked for.
     pub copy: Option<CopyState>,
+    /// From the watched folder: where the result goes.
+    out_dir: Option<PathBuf>,
     probing: bool,
 }
 
@@ -404,7 +412,7 @@ impl Item {
             if self.custom_output {
                 self.output.set_extension(p.choices.format.ext());
             } else {
-                self.output = picture::default_output(&p.offer.media.path, w, h, p.choices.format);
+                self.output = placed(picture::default_output(&p.offer.media.path, w, h, p.choices.format), self.out_dir.as_deref());
             }
             self.estimate = self.picture_plan().map(|plan| estimate::picture(&plan));
             self.free_output = self.output.parent().and_then(job::free_space);
@@ -424,7 +432,7 @@ impl Item {
         if self.custom_output {
             self.output.set_extension(self.choices.container.ext());
         } else {
-            self.output = options::default_output(&offer.media.path, res.width, res.height, self.choices.container);
+            self.output = placed(options::default_output(&offer.media.path, res.width, res.height, self.choices.container), self.out_dir.as_deref());
         }
         let plan = self.plan(&config.realesrgan_model);
         self.estimate = plan.as_ref().and_then(estimate::estimate);
@@ -546,6 +554,8 @@ pub enum Action {
     /// Makes a small copy of a finished item.
     Copy(u64, share::Preset),
     CancelCopy(u64),
+    /// The background server's items, playlists, followed channels, the watched folder.
+    Auto(auto::Auto),
 }
 
 pub struct App {
@@ -577,6 +587,8 @@ pub struct App {
     /// LoRAs matched against the primary detected Wan 2.2 backend.
     pub wan_loras: Vec<comfy::LoraFile>,
     pub companion: companion::CompanionState,
+    pub auto: auto::AutoState,
+    _chores: upscaler::chores::Chores,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: egui::Context,
@@ -613,7 +625,9 @@ impl App {
             loras: Vec::new(),
             wan: animate::WanInventory::default(),
             wan_loras: Vec::new(),
+            _chores: upscaler::chores::start(companion.bridge.clone(), prefs::Prefs::load),
             companion,
+            auto: auto::AutoState::default(),
             tx,
             rx,
             ctx: ctx.clone(),
@@ -621,6 +635,7 @@ impl App {
         };
         app.refresh_loras();
         app.refresh_wan();
+        app.load_follows();
         app.check_setup();
         // Restore unfinished items from the previous run.
         let saved = prefs::SavedQueue::load();
@@ -677,7 +692,8 @@ impl App {
         let items = self
             .items
             .iter()
-            .filter(|i| !matches!(i.status, Status::Done(_) | Status::Unusable(_)))
+            // `upscaler::chores` brings the watched folder's again.
+            .filter(|i| !matches!(i.status, Status::Done(_) | Status::Unusable(_)) && i.out_dir.is_none())
             .map(|i| prefs::SavedItem {
                 path: (!i.path.as_os_str().is_empty()).then(|| i.path.clone()),
                 link: i.link.clone(),
@@ -782,6 +798,7 @@ impl App {
                 from: None,
                 recorded: false,
                 copy: None,
+                out_dir: None,
                 probing: false,
             });
             let current = self.selected.and_then(|s| self.item(s));
@@ -878,6 +895,7 @@ impl App {
             from,
             recorded: false,
             copy: None,
+            out_dir: None,
             probing: false,
         });
         self.selected = Some(id);
@@ -1191,6 +1209,7 @@ impl App {
                     }
                 }
                 Msg::Remote(cmd) => self.handle_remote(cmd),
+                Msg::Auto(news) => self.auto_news(news),
             }
         }
         self.record_finished();
@@ -1256,6 +1275,20 @@ impl App {
                     item.from = from;
                     self.save_queue();
                 }
+            }
+            RemoteCmd::IngestWatched(path, out_dir) => {
+                // In the queue already, from an earlier run or added by hand: that one goes there.
+                if !self.items.iter().any(|i| i.path == path && !matches!(i.status, Status::Done(_))) {
+                    self.add(vec![path.clone()]);
+                }
+                let config = self.config.clone();
+                let Some(item) = self.items.iter_mut().rfind(|i| i.path == path && !matches!(i.status, Status::Done(_))) else { return };
+                item.remote_mode = Some(IngestMode::Upscale);
+                item.out_dir = Some(out_dir);
+                item.refresh(&config);
+                let id = item.id;
+                self.save_queue();
+                self.handle_remote(RemoteCmd::Start(id));
             }
             RemoteCmd::Start(id) => {
                 let config = self.config.clone();
@@ -1644,7 +1677,8 @@ impl App {
             }
             Action::Add(paths) => self.add(paths),
             Action::Select(id) => self.selected = Some(id),
-            Action::AddLink(url) => self.add_link(url, None, None),
+            Action::AddLink(url) => self.link_given(url),
+            Action::Auto(a) => self.auto_do(a),
             Action::Copy(id, preset) => self.start_copy(id, preset),
             Action::CancelCopy(id) => {
                 if let Some(c) = self.item_mut(id).and_then(|i| i.copy.as_mut()) {
@@ -1720,6 +1754,8 @@ impl App {
                 }
             }
             Action::StopAll => {
+                // The user is here, and has other plans.
+                self.auto_do(auto::Auto::WhenDone(upscaler::power::WhenDone::Nothing));
                 self.running = false;
                 for i in self.items.iter_mut() {
                     match &mut i.status {
@@ -1948,6 +1984,7 @@ fn save_made(made: &Path, output: &Path) -> anyhow::Result<PathBuf> {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.receive();
+        self.auto_tick(ui);
         let mut actions = Vec::new();
 
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
@@ -1955,7 +1992,7 @@ impl eframe::App for App {
             actions.push(Action::Add(dropped));
         }
         // Ctrl+V of a web link anywhere, plus desktop keyboard shortcuts when no text box is focused.
-        let modal_open = self.confirm.is_some() || self.companion.open;
+        let modal_open = self.confirm.is_some() || self.companion.open || self.auto_modal_open();
         if !modal_open && ui.ctx().memory(|m| m.focused().is_none()) {
             let pasted: Vec<String> = ui.ctx().input(|i| {
                 i.events.iter().filter_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }).collect()
@@ -2006,13 +2043,14 @@ impl eframe::App for App {
 
         views::top_bar(ui, self, &mut actions);
         views::bottom_bar(ui, self, &mut actions);
-        if !self.items.is_empty() {
+        if !self.items.is_empty() || self.auto.server.as_ref().is_some_and(|s| !s.items.is_empty()) {
             views::queue_panel(ui, self, &mut actions);
         }
         views::inspector_panel(ui, self, &mut actions);
         views::central(ui, self, &mut actions);
         views::confirm_delete(ui, self, &mut actions);
         views::companion_modal(ui, self, &mut actions);
+        auto::modals(ui, self, &mut actions);
         views::drop_overlay(ui);
 
         for a in actions {

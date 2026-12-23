@@ -3,12 +3,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use eframe::egui;
 
+use upscaler::client::Client;
 use upscaler::config::Config;
 use upscaler::fetch::{self, SignIn};
 use upscaler::library::Origin;
@@ -24,6 +26,8 @@ use crate::{Item, Msg, Status};
 pub enum RemoteCmd {
     IngestLink(String, IngestMode, Option<Origin>),
     IngestFile(PathBuf, IngestMode, Option<Origin>),
+    /// From the watched folder, and where the result goes.
+    IngestWatched(PathBuf, PathBuf),
     Start(u64),
     StartAll,
     Cancel(u64),
@@ -194,6 +198,19 @@ impl CompanionBackend for GuiBridge {
         Ok(snap)
     }
 
+    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()> {
+        self.send_cmd(RemoteCmd::IngestWatched(path, out_dir));
+        Ok(())
+    }
+
+    fn playlist(&self, url: &str, max: usize) -> Result<fetch::Playlist> {
+        let (tools, sign_in) = {
+            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (st.tools.clone(), st.sign_in.clone())
+        };
+        fetch::playlist(&tools.context("Upscaler is still starting up")?, url, sign_in.as_ref(), max)
+    }
+
     fn start_item(&self, id: u64) -> Result<ItemSnapshot> {
         self.send_cmd(RemoteCmd::Start(id));
         Ok(self.items().into_iter().find(|i| i.id == id).unwrap_or_else(|| ItemSnapshot::placeholder(id, String::new(), IngestMode::Queue)))
@@ -330,6 +347,7 @@ fn snapshot_of(item: &Item) -> ItemSnapshot {
         created_unix_ms: 0,
         key: item.from.as_ref().map(|f| f.key.clone()),
         phone: item.from.as_ref().map(Origin::tag),
+        path: (!item.path.as_os_str().is_empty()).then(|| item.path.clone()),
     }
 }
 
@@ -339,6 +357,9 @@ pub struct CompanionState {
     pub bridge: Arc<GuiBridge>,
     pub server: Option<RunningServer>,
     pub external_daemon: bool,
+    /// Whether `server` runs, and how to reach the background server, for `auto::watch_server`.
+    own: Arc<AtomicBool>,
+    client: Arc<Mutex<Client>>,
     pub token: String,
     pub host_ip: String,
     pub host_name: String,
@@ -352,8 +373,9 @@ pub struct CompanionState {
 
 impl CompanionState {
     pub fn new(config: &Config, enabled: bool, tx: Sender<Msg>, ctx: &egui::Context) -> Self {
-        let bridge = GuiBridge::new(config.clone(), tx, ctx.clone());
+        let bridge = GuiBridge::new(config.clone(), tx.clone(), ctx.clone());
         let token = server::resolve_token(&config.companion).unwrap_or_default();
+        let client = Client { port: config.companion.port, token: token.clone() };
         let host_ip = server::local_lan_ip();
         let host_name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Upscaler PC".into());
         let port = config.companion.port;
@@ -362,6 +384,8 @@ impl CompanionState {
             bridge,
             server: None,
             external_daemon: false,
+            own: Arc::default(),
+            client: Arc::new(Mutex::new(client)),
             token,
             host_ip,
             host_name,
@@ -377,6 +401,7 @@ impl CompanionState {
             st.start(config, ctx);
         }
         st.rebuild_qr(ctx);
+        crate::auto::watch_server(st.client.clone(), st.own.clone(), tx, ctx.clone());
         st
     }
 
@@ -404,6 +429,7 @@ impl CompanionState {
         }
         self.external_daemon = false;
         let c = &config.companion;
+        self.own.store(true, Ordering::Release);
         match server::start(self.bridge.clone(), &c.bind, self.port, self.token.clone(), c.default_mode, c.max_upload_bytes, c.advertise_mdns) {
             Ok(srv) => {
                 self.host_ip = srv.host_ip.clone();
@@ -411,12 +437,16 @@ impl CompanionState {
                 self.server = Some(srv);
                 self.rebuild_qr(ctx);
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => {
+                self.own.store(false, Ordering::Release);
+                self.error = Some(format!("{e:#}"));
+            }
         }
     }
 
     pub fn stop(&mut self) {
         self.server = None;
+        self.own.store(false, Ordering::Release);
         self.error = None;
     }
 
@@ -424,6 +454,9 @@ impl CompanionState {
         match server::rotate_token() {
             Ok(tok) => {
                 self.token = tok;
+                if let Ok(mut c) = self.client.lock() {
+                    c.token = self.token.clone();
+                }
                 let was_running = self.server.is_some();
                 self.stop();
                 if was_running {

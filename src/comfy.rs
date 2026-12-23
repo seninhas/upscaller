@@ -226,7 +226,7 @@ impl Comfy {
 // HTTP & Server lifecycle
 
 fn http(port: u16, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, String)> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1))?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let body = body.map(Value::to_string).unwrap_or_default();
     write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
@@ -522,20 +522,72 @@ pub fn with_server<T>(
     report: &mut dyn FnMut(Progress),
     f: impl FnOnce(&mut Server, &mut dyn FnMut(Progress)) -> Result<T>,
 ) -> Result<T> {
+    let _turn = crate::vram::turn(cancel, report)?;
     let mut kept = SERVER.lock().map_err(|_| anyhow::anyhow!("the ComfyUI server is in a bad state"))?;
     if kept.as_mut().is_none_or(|s| !s.alive()) {
         *kept = None;
         report(Progress { stage: "Starting ComfyUI".into(), ..Progress::default() });
-        *kept = Some(Server::start(comfy, scratch, cancel)?);
+        let server = Server::start(comfy, scratch, cancel)?;
+        announce(server.port);
+        *kept = Some(server);
     }
     let server = kept.as_mut().context("no ComfyUI server")?;
     f(server, report)
 }
 
+/// Where a program writes down the port of the ComfyUI it keeps, for the others.
+fn announced(pid: u32) -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join(format!("comfyui-{pid}.port")))
+}
+
+fn announce(port: u16) {
+    if let Some(p) = announced(std::process::id()) {
+        let _ = p.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(&p, port.to_string());
+    }
+}
+
+/// Asks the ComfyUIs that the app's other programs keep to let go of the graphics memory.
+/// Called when this program gets its turn, so they are idle.
+pub(crate) fn free_others() {
+    let Some(own) = announced(std::process::id()) else { return };
+    let Some(files) = own.parent().and_then(|d| std::fs::read_dir(d).ok()) else { return };
+    for f in files.flatten().map(|e| e.path()) {
+        let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if f == own || !name.starts_with("comfyui-") || !name.ends_with(".port") {
+            continue;
+        }
+        let port = std::fs::read_to_string(&f).ok().and_then(|t| t.trim().parse::<u16>().ok());
+        // Nothing there any more, or something else took the port: forget it.
+        let alive = port.is_some_and(|p| http(p, "GET", "/system_stats", None).is_ok_and(|(s, body)| s == 200 && body.contains("comfyui_version")));
+        match port {
+            Some(p) if alive => {
+                let _ = http(p, "POST", "/free", Some(&json!({ "unload_models": true, "free_memory": true })));
+            }
+            _ => {
+                let _ = std::fs::remove_file(&f);
+            }
+        }
+    }
+}
+
+/// Whether the ComfyUI kept by this program is starting or working.
+pub fn working() -> bool {
+    matches!(SERVER.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// Whether the ComfyUI the user runs by themselves (at its usual addresses) is working.
+pub fn users_comfy_busy() -> bool {
+    [8188, 8000].iter().any(|&p| json_call(p, "GET", "/queue", None).is_ok_and(|q| ["queue_running", "queue_pending"].iter().any(|k| q[k].as_array().is_some_and(|a| !a.is_empty()))))
+}
+
 /// Stops the server, if running, freeing all VRAM and RAM.
 pub fn stop_server() {
-    if let Ok(mut kept) = SERVER.lock() {
-        *kept = None;
+    if let Ok(mut kept) = SERVER.lock()
+        && kept.take().is_some()
+        && let Some(p) = announced(std::process::id())
+    {
+        let _ = std::fs::remove_file(p);
     }
 }
 

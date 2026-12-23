@@ -273,6 +273,7 @@ fn run(cli: Cli) -> Result<()> {
             {
                     eprintln!("the queue won't be remembered: {e:#}");
             }
+            let _chores = upscaler::chores::start(std::sync::Arc::new(queue.clone()), Prefs::load);
             println!("Listening on http://{bind}:{port} (Ctrl+C to stop)...");
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(60));
@@ -744,6 +745,10 @@ fn upscale(config: &Config, tools: &Tools, plan: &options::Plan) -> Result<()> {
     eprintln!("{} -> {} ({} × {}, {})", plan.input.display(), plan.output.display(), plan.width, plan.height, plan.encoder_name());
     let mut last = -1i32;
     let out = job::run(&settings, plan, &Cancel::default(), &mut |p| {
+        if p.stage == upscaler::vram::WAITING {
+            eprintln!("{}", p.stage);
+            return;
+        }
         let pct = p.fraction.map_or(0, |f| (f * 100.0) as i32);
         if pct / 5 != last / 5 {
             last = pct;

@@ -195,6 +195,32 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    original: **For phone and TV** (H.264, up to 1080p), **Under 25 MB** or **Under 10 MB**. If
    a video is too long to look good at that size, the app says so instead.
 
+7. **When done** in the bottom bar can put the PC to **sleep** or **shut it down** once
+   everything is finished, this time only. It waits for downloads, your phone's items and
+   ComfyUI, then counts down 60 seconds with a **Cancel** button. It is normal sleep, not
+   hibernation, so your phone can still wake the PC. Closing the window while something is
+   running asks first.
+
+**Playlists and channels.** Paste a playlist or channel link and the app lists its videos (up
+to 200) with a tick box each. If the link also names one video, **Just this video** downloads
+only that. **Follow** looks for new videos every 6 hours, and downloads, queues or upscales
+them, as you choose for each. Videos already there when you start following are left alone. It
+adds at most 10 per check, and none when less than 20 GB is free. The list is under **Auto** in
+the top bar and in `%APPDATA%\Upscaler\follows.toml`.
+
+**Watched folder** (under **Auto**). Pick a folder, and new videos and pictures that land in it
+are upscaled with your usual settings into its `Upscaled` folder, or another one you pick.
+Files that were there already are left alone, and finished ones aren't done again after a
+restart. Following and watching work while the window or the background server is open.
+
+**The background server's items**, mostly from your phone, have their own section under the
+window's queue, with the same controls. The window, the background server and the command line
+use the graphics card one at a time, in the order they asked; the others show "Waiting for the
+other job".
+
+**yt-dlp** updates itself once a day when nothing is downloading, and when a download fails for
+an unclear reason, which is then tried once more. The switch is under **Auto**.
+
 Your last choices and folder are saved in `%APPDATA%\Upscaler\settings.toml` (read from
 the old `%APPDATA%\Video Upscaler` folder until the first save).
 
@@ -294,6 +320,7 @@ The `android/` folder contains a native Kotlin + Jetpack Compose companion app (
 - **Live progress & Gallery round-trip:** Streams live progress over Server-Sent Events (SSE) and saves finished upscaled files straight into Android Gallery (`Pictures/Upscaler` or `Movies/Upscaler`).
 - **Finished notifications:** While something you sent is unfinished, a quiet notification shows its progress. Then the phone says it's finished, with **Play** and **Save**, or why it failed. Android allows about 6 hours of this a day; after that the phone checks every 15 minutes. **Save finished files to this phone** in the PC sheet saves them by itself (off by default).
 - **Library:** Everything this phone sent that has finished, kept in `%APPDATA%\Upscaler\phone-library.toml`. Play it without saving it first, save, share, or have the PC make a small copy, which also helps when the phone can't play the format. **Remove** only takes it off the list; the file stays on the PC. A phone sees only what it sent.
+- **Playlists and followed channels:** Send a playlist or channel link and choose from its videos, or tap **FOLLOW** to have the PC look for new ones. The PC sheet lists what is followed. It needs the PC version that has this.
 - **Wake the PC:** A switch in the PC sheet, with a **Test** button (off by default). When you send something, tap SYNC or open the Library and the PC is asleep, the phone wakes it and waits up to 45 seconds. Automatic retries never wake it. It works from sleep, not after a shutdown, and the PC needs a wired connection and a network card that Windows allows to wake it. The PC then stays awake until your items are done, plus 5 minutes.
 - **Build:** `cd android && .\gradlew.bat testDebugUnitTest lintDebug assembleDebug` (also built automatically by `.github/workflows/android.yml`).
 
@@ -306,6 +333,7 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 |---|---|
 | `src/bin/upscaler-gui/main.rs` | the window app (egui): the queue, background work, messages |
 | `src/bin/upscaler-gui/companion.rs` | Phone Companion bridge and QR pairing state for the window app |
+| `src/bin/upscaler-gui/auto.rs` | the background server's items, playlists, followed channels, the watched folder's settings and "when done" |
 | `src/bin/upscaler-daemon.rs` | low-energy, windowless Windows background companion daemon |
 | `src/bin/upscaler-gui/views.rs` | the window's screens and panels |
 | `src/bin/upscaler-gui/compare.rs` | the before/after viewer (divider, zoom, pan) |
@@ -315,7 +343,11 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/queue.rs` | shared headless ingestion, download and upscaling queue |
 | `src/report.rs` | self-check reports sent by the phone |
 | `src/server.rs` | Wi-Fi LAN HTTP/1.1 + SSE + Range companion server, QR pairing, mDNS |
-| `src/vram.rs` | GPU/VRAM handoff coordinator between ONNX/NVENC and ComfyUI |
+| `src/client.rs` | how the window talks to the background server |
+| `src/chores.rs` | what goes on by itself: checking followed channels, the watched folder, yt-dlp updates |
+| `src/follow.rs` | followed channels and which of their videos are new |
+| `src/power.rs` | sleep or shut down |
+| `src/vram.rs` | GPU/VRAM handoff between ONNX/NVENC and ComfyUI, and the programs taking turns on the card |
 | `android/` | native Kotlin + Jetpack Compose Android Companion proxy app |
 | `src/media.rs` | reading a file with ffprobe |
 | `src/gpu.rs` | naming the card (`nvidia-smi`) and testing each NVENC encoder |

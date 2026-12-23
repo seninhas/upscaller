@@ -41,6 +41,7 @@ fun PcSwitches(app: UpscalerApp) {
         onChange = app.prefs::setAutoSave,
     )
     WakeSwitch(app)
+    if (AppPrefs.FOLLOW in features) FollowedChannels(app)
 }
 
 @Composable

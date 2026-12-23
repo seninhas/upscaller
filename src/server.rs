@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -446,6 +446,9 @@ struct InfoReq {
     url: String,
 }
 
+/// The most videos listed from one playlist.
+pub const MAX_LISTED: usize = 200;
+
 #[derive(Deserialize)]
 struct LinkReq {
     url: String,
@@ -486,11 +489,11 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
             let mut health = serde_json::to_value(ctx.backend.health()).unwrap_or_default();
             health["wake"] = serde_json::to_value(ctx.wake.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
             // What an app can count on here, as it may be newer than this program.
-            health["features"] = serde_json::json!(["library", "copy"]);
+            health["features"] = serde_json::json!(["library", "copy", "playlist", "follow"]);
             let _ = req.respond(json_response(200, &health));
         }
         (Method::Get, "/api/v1/items") => {
-            let _ = req.respond(json_response(200, &serde_json::json!({ "items": ctx.backend.items() })));
+            let _ = req.respond(json_response(200, &serde_json::json!({ "items": ctx.backend.items(), "receiving": receiving() })));
         }
         (Method::Post, "/api/v1/info") => {
             let mut body = String::new();
@@ -549,6 +552,20 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 }
             }
         }
+        (Method::Post, "/api/v1/playlist") => {
+            let Some(asked) = read_json::<InfoReq>(&mut req) else {
+                let _ = req.respond(error_response(400, "Invalid JSON: expected { \"url\": \"...\" }"));
+                return;
+            };
+            let _ = match ctx.backend.playlist(&asked.url, MAX_LISTED) {
+                Ok(p) => req.respond(json_response(200, &p)),
+                Err(e) => req.respond(error_response(422, format!("{e:#}"))),
+            };
+        }
+        (method, path) if path == "/api/v1/follows" || path.starts_with("/api/v1/follows/") => {
+            let rest = path["/api/v1/follows".len()..].trim_start_matches('/').to_string();
+            handle_follows(req, method, &rest, ctx);
+        }
         (Method::Post, "/api/v1/diagnostics") => handle_diagnostics(req, ctx),
         (Method::Post, "/api/v1/ingest/upload") => handle_upload(req, ctx),
         (Method::Get, "/api/v1/events") => handle_sse(req, ctx),
@@ -575,7 +592,64 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
     }
 }
 
+/// Files being uploaded to this program right now.
+static RECEIVING: AtomicUsize = AtomicUsize::new(0);
+
+pub fn receiving() -> usize {
+    RECEIVING.load(Ordering::Acquire)
+}
+
+struct Receiving;
+
+impl Receiving {
+    fn begin() -> Self {
+        RECEIVING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        RECEIVING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(req: &mut Request) -> Option<T> {
+    let mut body = String::new();
+    req.as_reader().take(64 * 1024).read_to_string(&mut body).ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+/// The followed channels: list, follow (or change the mode), stop following, look now.
+fn handle_follows(mut req: Request, method: Method, rest: &str, ctx: &ServerCtx) {
+    let Some(follows) = ctx.backend.follows() else {
+        let _ = req.respond(error_response(500, "This PC has no place to keep followed channels"));
+        return;
+    };
+    let answer = match (method, rest) {
+        (Method::Get, "") => follows.shown().map(|f| serde_json::json!({ "follows": f })),
+        (Method::Post, "") => {
+            let Some(asked) = read_json::<LinkReq>(&mut req) else {
+                let _ = req.respond(error_response(400, "Invalid JSON: expected { \"url\": \"...\" }"));
+                return;
+            };
+            follows.add(&*ctx.backend, &asked.url, asked.mode.unwrap_or(ctx.default_mode)).map(|f| serde_json::json!(f))
+        }
+        (Method::Post, "check") => follows.check(&*ctx.backend, true).map(|n| serde_json::json!({ "added": n })),
+        (Method::Delete, id) if library::is_id(id) => follows.remove(id).map(|gone| serde_json::json!({ "ok": gone })),
+        _ => {
+            let _ = req.respond(error_response(404, "Not found"));
+            return;
+        }
+    };
+    let _ = match answer {
+        Ok(v) => req.respond(json_response(200, &v)),
+        Err(e) => req.respond(error_response(422, format!("{e:#}"))),
+    };
+}
+
 fn handle_upload(mut req: Request, ctx: &ServerCtx) {
+    let _receiving = Receiving::begin();
     let filename = header_val(&req, "X-Filename").unwrap_or("upload.bin").to_string();
     let mode = header_val(&req, "X-Mode").and_then(IngestMode::parse).unwrap_or(ctx.default_mode);
     if let Some(len) = req.body_length()
@@ -672,6 +746,14 @@ fn handle_item_route(req: Request, method: Method, rest: &str, ctx: &ServerCtx) 
                 let _ = req.respond(error_response(404, format!("{e:#}")));
             }
         },
+        // The window on this PC asks, to play it or show its folder; a phone has no use for it.
+        (Method::Get, Some("path")) => {
+            let here = req.remote_addr().is_some_and(|a| a.ip().is_loopback());
+            let _ = match ctx.backend.output_file(id).filter(|_| here) {
+                Some(p) => req.respond(json_response(200, &serde_json::json!({ "path": p }))),
+                None => req.respond(error_response(404, "No finished file")),
+            };
+        }
         (Method::Post, Some("cancel")) => match ctx.backend.cancel_item(id) {
             Ok(()) => {
                 let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true })));
@@ -1088,6 +1170,7 @@ mod tests {
                 created_unix_ms: 1,
                 key: None,
                 phone: None,
+                path: None,
             };
             items.push(snap.clone());
             Ok(snap)
@@ -1124,12 +1207,24 @@ mod tests {
                 created_unix_ms: 1,
                 key: from.as_ref().map(|f| f.key.clone()),
                 phone: from.as_ref().map(Origin::tag),
+                path: None,
             };
             if let Some(f) = &from {
                 self.library().unwrap().add(Record { phone: f.phone.clone(), key: f.key.clone(), name: snap.name.clone(), file: path.clone(), ..Record::default() })?;
             }
             items.push(snap.clone());
             Ok(snap)
+        }
+        fn ingest_watched(&self, _: PathBuf, _: PathBuf) -> Result<()> {
+            Ok(())
+        }
+        fn playlist(&self, url: &str, max: usize) -> Result<crate::fetch::Playlist> {
+            assert_eq!(max, if url.contains("/@") { 30 } else { MAX_LISTED });
+            let one = crate::fetch::PlaylistEntry { id: "a".into(), url: "https://e.com/a".into(), title: "A".into(), seconds: Some(3.0), live: false };
+            Ok(crate::fetch::Playlist { title: "Mine".into(), entries: vec![one] })
+        }
+        fn follows(&self) -> Option<crate::follow::Follows> {
+            Some(crate::follow::Follows::at(&self.dir.join("follows.toml")))
         }
         fn start_item(&self, id: u64) -> Result<ItemSnapshot> {
             self.items.lock().unwrap().iter().find(|i| i.id == id).cloned().context("not found")
@@ -1200,6 +1295,41 @@ mod tests {
         assert!(pairing_uri("My PC", "192.168.1.5", 7865, "tok").starts_with("upscaler://pair?v=1&name=My%20PC&host=192.168.1.5&port=7865&token=tok"));
         let (size, rgba) = qr_rgba("upscaler://pair?v=1", 4).unwrap();
         assert_eq!(rgba.len(), size as usize * size as usize * 4);
+    }
+
+    #[test]
+    fn playlists_and_follows_over_http_and_the_windows_client() {
+        let dir = std::env::temp_dir().join(format!("upscaler-follows-http-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(DummyBackend { dir: dir.clone(), items: Mutex::default(), uploaded: Mutex::default() });
+        let srv = start(backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1000, false).unwrap();
+        let call = |method: &str, path: &str, body: &str| {
+            raw_http(srv.port, &format!("{method} /api/v1/{path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token-value\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+        };
+        let (status, body) = call("POST", "playlist", r#"{"url":"https://e.com/playlist?list=x"}"#);
+        assert!(status == 200 && body.contains(r#""title":"Mine""#) && body.contains(r#""url":"https://e.com/a""#), "{body}");
+        let (status, body) = call("POST", "follows", r#"{"url":"https://www.youtube.com/@name","mode":"upscale"}"#);
+        assert_eq!(status, 200, "{body}");
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+        let (_, body) = call("GET", "follows", "");
+        assert!(body.contains(&id) && body.contains(r#""mode":"upscale""#) && !body.contains("seen"), "{body}");
+        assert_eq!(call("POST", "follows", r#"{"url":"https://www.youtube.com/watch?v=1"}"#).0, 422);
+        assert_eq!(call("DELETE", &format!("follows/{id}"), "").0, 200);
+        assert_eq!(call("GET", "follows", "").1, r#"{"follows":[]}"#);
+
+        // The window sees the same items, and where their files are.
+        let client = crate::client::Client { port: srv.port, token: "secret-token-value".into() };
+        assert!(client.items().unwrap().items.is_empty());
+        backend.ingest_file(dir.join("a.png"), IngestMode::Queue, None).unwrap();
+        let seen = client.items().unwrap();
+        assert_eq!((seen.items.len(), seen.receiving), (1, 0));
+        assert_eq!(client.output(1).unwrap(), dir.join("a.png"));
+        client.act(1, crate::client::Do::Start).unwrap();
+        assert_eq!(client.act(7, crate::client::Do::Start).unwrap_err().to_string(), "not found");
+        assert!(client.thumbnail(1).is_err());
+        drop(srv);
+        assert!(client.items().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

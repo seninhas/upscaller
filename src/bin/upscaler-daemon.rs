@@ -190,6 +190,7 @@ fn run() -> Result<()> {
         tracing::warn!("the queue won't be remembered: {e:#}");
     }
 
+    let _chores = upscaler::chores::start(Arc::new(queue.clone()), Prefs::load);
     run_loop(queue.clone(), srv)?;
     queue.shutdown();
     Ok(())
@@ -447,6 +448,7 @@ mod tests {
             output_name: None,
             key: None,
             phone: None,
+            path: None,
             created_unix_ms: 0,
         }
     }

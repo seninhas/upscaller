@@ -5,6 +5,7 @@ import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.IdentityProof
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.LanGuard
+import com.upscaler.companion.data.LinkRules
 import com.upscaler.companion.data.PairingUri
 import com.upscaler.companion.data.PcWaker
 import com.upscaler.companion.data.ServerConfig
@@ -41,6 +42,43 @@ class ModelsAndApiTest {
         assertFalse(LanGuard.isPrivateLanHost("example.com"))
         assertFalse(LanGuard.isPrivateLanHost("172.32.0.1"))
         assertFalse(LanGuard.isPrivateLanHost(""))
+    }
+
+    @Test
+    fun channelsAndPlaylistsAreToldFromVideos() {
+        // The same links as in fetch.rs.
+        for (u in listOf("https://www.youtube.com/@name", "https://m.youtube.com/@name/shorts", "https://youtube.com/channel/UC123", "https://www.tiktok.com/@name", "https://www.twitch.tv/name/videos")) {
+            assertTrue(u, LinkRules.isChannel(u) && LinkRules.isCollection(u) && !LinkRules.namesOneVideo(u))
+        }
+        for (u in listOf("https://www.youtube.com/watch?v=abc", "https://youtu.be/abc", "https://www.tiktok.com/@name/video/1", "https://www.youtube.com/@", "https://x.com/name/status/1")) {
+            assertTrue(u, !LinkRules.isCollection(u) && LinkRules.namesOneVideo(u))
+        }
+        for (u in listOf("https://www.youtube.com/watch?v=abc&list=PL1", "https://youtu.be/abc?list=PL1")) {
+            assertTrue(u, LinkRules.isCollection(u) && LinkRules.namesOneVideo(u))
+        }
+        assertTrue(LinkRules.isCollection("https://www.youtube.com/playlist?list=PL1") && !LinkRules.namesOneVideo("https://www.youtube.com/playlist?list=PL1"))
+    }
+
+    @Test
+    fun playlistsAndFollowsAreReadAndAsked() = runTest {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setBody("""{"title":"Mine","entries":[{"id":"a","url":"https://e.com/a","title":"A","seconds":3.0,"live":false},{"id":"b","url":"https://e.com/b","title":"","seconds":null,"live":true}]}"""))
+        server.enqueue(MockResponse().setBody("""{"id":"0123456789abcdef","url":"https://e.com/@n","title":"N","mode":"upscale","checked":1,"error":null,"added":0}"""))
+        server.enqueue(MockResponse().setBody("""{"added":2}"""))
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val cfg = ServerConfig("127.0.0.1", server.port, "0123456789abcdef")
+        val api = ApiClient()
+        val list = api.playlist(cfg, "https://e.com/playlist")
+        assertEquals("Mine", list.title)
+        assertEquals(listOf("A", "https://e.com/b"), list.entries.map { it.title })
+        assertTrue(list.entries[1].live && list.entries[1].seconds == null)
+        val f = api.follow(cfg, "https://e.com/@n", IngestMode.UPSCALE)
+        assertEquals(IngestMode.UPSCALE to null, f.mode to f.error)
+        assertEquals(2, api.checkFollows(cfg))
+        assertEquals("/api/v1/playlist", server.takeRequest().path)
+        assertTrue(server.takeRequest().body.readUtf8().contains("\"mode\":\"upscale\""))
+        assertEquals("/api/v1/follows/check", server.takeRequest().path)
+        server.shutdown()
     }
 
     @Test

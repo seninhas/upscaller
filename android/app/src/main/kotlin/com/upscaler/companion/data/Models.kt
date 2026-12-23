@@ -115,6 +115,14 @@ enum class CopyPreset(val wire: String, val label: String) {
     MB10("10mb", "Under 10 MB"),
 }
 
+/** The videos of a playlist or channel. */
+data class Playlist(val title: String, val entries: List<PlaylistEntry>)
+
+data class PlaylistEntry(val url: String, val title: String, val seconds: Double?, val live: Boolean)
+
+/** A channel or playlist the PC looks at for new videos. */
+data class Follow(val id: String, val url: String, val title: String, val mode: IngestMode, val error: String?)
+
 data class PairingUri(
     val name: String,
     val host: String,
@@ -189,6 +197,46 @@ object ShareTextParser {
 
     /** Just the links in copied [text], one per line; empty when it has none. */
     fun linksOnly(text: String?): String = extractUrls(text).joinToString("\n")
+}
+
+/** What kind of link it is, by the same rules as `fetch.rs` on the PC. */
+object LinkRules {
+    private val listWords = setOf("playlist", "playlists", "sets", "album", "showcase", "collections")
+
+    private class Parts(val host: String, val path: List<String>, val query: List<String>)
+
+    private fun parts(url: String): Parts {
+        val rest = url.trim().substringBefore('#').substringAfter("://", "")
+        val pieces = rest.substringBefore('?').split('/')
+        return Parts(
+            host = pieces.first().lowercase().removePrefix("www.").removePrefix("m."),
+            path = pieces.drop(1).filter { it.isNotEmpty() },
+            query = rest.substringAfter('?', "").split('&'),
+        )
+    }
+
+    fun isChannel(url: String): Boolean {
+        val p = parts(url)
+        val first = p.path.firstOrNull().orEmpty()
+        return when (p.host) {
+            "youtube.com" -> (first.startsWith("@") && first.length > 1) || (first in setOf("channel", "c", "user") && p.path.size > 1)
+            "tiktok.com" -> first.startsWith("@") && p.path.size == 1
+            "twitch.tv", "vimeo.com" -> p.path.size == 2 && p.path[1] == "videos"
+            else -> false
+        }
+    }
+
+    private fun isPlaylist(p: Parts) = p.query.any { it.startsWith("list=") && it.length > 5 } || p.path.any { it in listWords }
+
+    /** A channel or a playlist: something with several videos. */
+    fun isCollection(url: String): Boolean = isChannel(url) || isPlaylist(parts(url))
+
+    /** Whether it also names one video, as YouTube's links do while a playlist plays. */
+    fun namesOneVideo(url: String): Boolean {
+        if (isChannel(url)) return false
+        val p = parts(url)
+        return !isPlaylist(p) || p.query.any { it.startsWith("v=") && it.length > 2 } || (p.host == "youtu.be" && p.path.isNotEmpty())
+    }
 }
 
 object Formatters {

@@ -113,6 +113,9 @@ pub struct ItemSnapshot {
     pub key: Option<String>,
     #[serde(default)]
     pub phone: Option<String>,
+    /// The file on this PC. Not told to anyone over the network.
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
 }
 
 impl ItemState {
@@ -153,6 +156,7 @@ impl ItemSnapshot {
             created_unix_ms: 0,
             key: None,
             phone: None,
+            path: None,
         }
     }
 
@@ -179,6 +183,10 @@ pub trait CompanionBackend: Send + Sync {
     /// `from` is the phone that sent it, if it said so.
     fn ingest_link(&self, url: String, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot>;
     fn ingest_file(&self, path: PathBuf, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot>;
+    /// Upscales a file from the watched folder into `out_dir`.
+    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()>;
+    /// The videos of a playlist or channel, at most `max`.
+    fn playlist(&self, url: &str, max: usize) -> Result<fetch::Playlist>;
     fn start_item(&self, id: u64) -> Result<ItemSnapshot>;
     fn start_all(&self) -> usize;
     fn cancel_item(&self, id: u64) -> Result<()>;
@@ -194,6 +202,10 @@ pub trait CompanionBackend: Send + Sync {
     /// Where the phones' finished items are listed.
     fn library(&self) -> Option<library::Library> {
         library::Library::open()
+    }
+    /// The followed channels.
+    fn follows(&self) -> Option<crate::follow::Follows> {
+        crate::follow::Follows::open()
     }
     /// Where self-check reports from the phone are kept.
     fn report_dir(&self) -> Option<PathBuf> {
@@ -243,6 +255,9 @@ struct Entry {
     from: Option<Origin>,
     /// Its phone's library has it.
     recorded: bool,
+    /// From the watched folder: where the result goes. `chores.rs` brings it again after a
+    /// restart, so it isn't kept on disk here.
+    out_dir: Option<PathBuf>,
 }
 
 /// An unfinished item as it is kept on disk. The phone deletes its own copy once the PC has
@@ -338,12 +353,18 @@ impl Entry {
             start: mode == IngestMode::Upscale,
             from,
             recorded: false,
+            out_dir: None,
         }
+    }
+
+    /// Where a result goes that would be saved as `beside`, next to the original.
+    fn place(&self, beside: PathBuf) -> PathBuf {
+        placed(beside, self.out_dir.as_deref())
     }
 
     /// What to keep of it on disk; nothing once it is finished.
     fn saved(&self) -> Option<SavedEntry> {
-        (self.state != ItemState::Done).then(|| SavedEntry {
+        (self.state != ItemState::Done && self.out_dir.is_none()).then(|| SavedEntry {
             link: self.link.clone(),
             path: (!self.path.as_os_str().is_empty()).then(|| self.path.clone()),
             mode: self.mode,
@@ -446,6 +467,7 @@ impl Entry {
             created_unix_ms: self.created_unix_ms,
             key: self.from.as_ref().map(|f| f.key.clone()),
             phone: self.from.as_ref().map(Origin::tag),
+            path: (!self.path.as_os_str().is_empty()).then(|| self.path.clone()),
         }
     }
 
@@ -455,6 +477,14 @@ impl Entry {
             library::record(from, self.link.clone(), &self.output, tools);
             self.recorded = true;
         }
+    }
+}
+
+/// `beside`, or the same name in `dir` if the result goes there.
+pub fn placed(beside: PathBuf, dir: Option<&Path>) -> PathBuf {
+    match (dir, beside.file_name()) {
+        (Some(d), Some(name)) => d.join(name),
+        _ => beside,
     }
 }
 
@@ -701,7 +731,7 @@ impl Queue {
                                 Ok(offer) => {
                                     let c = offer.choices_for(&prefs.picture);
                                     let (w, h) = c.size.of(media.video.width, media.video.height);
-                                    let out = picture::default_output(&media.path, w, h, c.format);
+                                    let out = item.place(picture::default_output(&media.path, w, h, c.format));
                                     item.estimate = offer.plan(&c, out.clone()).ok().map(|p| estimate::picture(&p));
                                     item.output = out;
                                     item.pic_choices = Some(c);
@@ -722,7 +752,7 @@ impl Queue {
                                 Ok(offer) => {
                                     let c = offer.choices_for(&prefs.choices);
                                     let res = offer.resolution(c.resolution).cloned();
-                                    let out = res.map(|r| options::default_output(&media.path, r.width, r.height, c.container)).unwrap_or_default();
+                                    let out = res.map(|r| item.place(options::default_output(&media.path, r.width, r.height, c.container))).unwrap_or_default();
                                     item.estimate = offer.plan(&c, out.clone(), &q.config.realesrgan_model).ok().and_then(|p| estimate::estimate(&p));
                                     item.output = out;
                                     item.video_choices = Some(c);
@@ -810,7 +840,11 @@ impl Queue {
             picked
         };
 
-        let Some(job) = next else { return };
+        let Some(job) = next else {
+            // Nothing left to do: give back the graphics memory kept for the next picture.
+            crate::onnx::release_kept();
+            return;
+        };
         let q = Arc::clone(self);
         let _ = std::thread::Builder::new().name("upscaler-queue-job".into()).spawn(move || {
             let settings = Settings { tools: &q.tools, realesrgan_model: &q.config.realesrgan_model, work_dir: &q.config.work_dir };
@@ -994,6 +1028,22 @@ impl CompanionBackend for Arc<Queue> {
         Ok(snap)
     }
 
+    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()> {
+        let id = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            st.items.push(Entry { out_dir: Some(out_dir), ..Entry::new(id, None, path.clone(), IngestMode::Upscale, None) });
+            self.broadcast_item(&mut st, id);
+            id
+        };
+        self.spawn_probe(id, path);
+        Ok(())
+    }
+
+    fn playlist(&self, url: &str, max: usize) -> Result<fetch::Playlist> {
+        fetch::playlist(&self.tools, url, self.sign_in().as_ref(), max)
+    }
+
     fn start_item(&self, id: u64) -> Result<ItemSnapshot> {
         let snap = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1161,8 +1211,81 @@ pub(crate) fn make_thumbnail_png(tools: &Tools, media: &Media) -> Result<Vec<u8>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A queue that only notes what it is given.
+    #[derive(Default)]
+    pub(crate) struct Fake {
+        pub items: Mutex<Vec<ItemSnapshot>>,
+        pub watched: Mutex<Vec<(PathBuf, PathBuf)>>,
+        pub links: Mutex<Vec<(String, IngestMode)>>,
+        pub playlist: Mutex<fetch::Playlist>,
+    }
+
+    impl CompanionBackend for Fake {
+        fn health(&self) -> HealthSnapshot {
+            unimplemented!()
+        }
+        fn link_info(&self, _: &str) -> Result<fetch::LinkInfo> {
+            unimplemented!()
+        }
+        fn items(&self) -> Vec<ItemSnapshot> {
+            self.items.lock().unwrap().clone()
+        }
+        fn ingest_link(&self, url: String, mode: IngestMode, _: Option<Origin>) -> Result<ItemSnapshot> {
+            if url.contains("refused") {
+                bail!("no");
+            }
+            self.links.lock().unwrap().push((url.clone(), mode));
+            Ok(ItemSnapshot::placeholder(0, url, mode))
+        }
+        fn ingest_file(&self, _: PathBuf, _: IngestMode, _: Option<Origin>) -> Result<ItemSnapshot> {
+            unimplemented!()
+        }
+        fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()> {
+            self.watched.lock().unwrap().push((path, out_dir));
+            Ok(())
+        }
+        fn playlist(&self, _: &str, max: usize) -> Result<fetch::Playlist> {
+            let mut p = self.playlist.lock().unwrap().clone();
+            p.entries.truncate(max);
+            Ok(p)
+        }
+        fn start_item(&self, _: u64) -> Result<ItemSnapshot> {
+            unimplemented!()
+        }
+        fn start_all(&self) -> usize {
+            0
+        }
+        fn cancel_item(&self, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn retry_item(&self, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn remove_item(&self, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn thumbnail_png(&self, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+        fn output_file(&self, _: u64) -> Option<PathBuf> {
+            None
+        }
+        fn update_ytdlp(&self) -> Result<String> {
+            unimplemented!()
+        }
+        fn subscribe(&self) -> Receiver<QueueEvent> {
+            mpsc::channel().1
+        }
+        fn download_dir(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+        fn tools(&self) -> Option<Tools> {
+            None
+        }
+    }
 
     fn saved_items(list: &[Entry]) -> Vec<SavedEntry> {
         list.iter().filter_map(Entry::saved).collect()

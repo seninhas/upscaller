@@ -13,11 +13,14 @@
 pub const APP_NAME: &str = "Upscaler";
 
 pub mod animate;
+pub mod chores;
+pub mod client;
 pub mod comfy;
 pub mod config;
 pub mod edit;
 pub mod estimate;
 pub mod fetch;
+pub mod follow;
 pub mod gpu;
 pub mod image;
 pub mod job;
@@ -27,6 +30,7 @@ pub mod notify;
 pub mod onnx;
 pub mod options;
 pub mod picture;
+pub mod power;
 pub mod prefs;
 pub mod preview;
 pub mod queue;

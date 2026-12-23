@@ -209,6 +209,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
     val pending by app.db.dao().observeAll().collectAsState(initial = emptyList())
     val discovered by app.discovery.found.collectAsState()
     val features by app.prefs.features.collectAsState()
+    var choosing by remember { mutableStateOf<String?>(null) }
 
     // Once, and only when there is a PC whose news they would be about.
     val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -337,12 +338,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
         onDispose { source?.cancel() }
     }
 
-    fun submitUrl() {
-        val urls = ShareTextParser.extractUrls(urlInput)
-        if (urls.isEmpty()) {
-            ingestError = "ENTER VALID HTTP(S) URL"
-            return
-        }
+    fun sendLinks(urls: List<String>) {
         scope.launch {
             ingestBusy = true
             ingestError = null
@@ -353,6 +349,19 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
             val msg = if (isOnline) "Sent link to ${config.pcName}" else "Staged link offline"
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         }
+    }
+
+    fun submitUrl() {
+        val urls = ShareTextParser.extractUrls(urlInput)
+        if (urls.isEmpty()) {
+            ingestError = "ENTER VALID HTTP(S) URL"
+            return
+        }
+        if (isOnline && canChoose(urls, features)) {
+            choosing = urls.first()
+            return
+        }
+        sendLinks(urls)
     }
 
     fun probeUrl() {
@@ -368,6 +377,14 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
             }
             inspecting = false
         }
+    }
+
+    choosing?.let {
+        PlaylistDialog(app, it, mode, onClose = { choosing = null }, onDone = {
+            choosing = null
+            urlInput = ""
+            inspected = null
+        })
     }
 
     Scaffold(

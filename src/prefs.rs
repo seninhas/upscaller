@@ -30,6 +30,10 @@ pub struct Prefs {
     pub edit_lora_strength: Option<f32>,
     /// Whether the Phone Companion LAN server runs while the window is open.
     pub companion_enabled: bool,
+    /// The user turned off yt-dlp's automatic updates.
+    pub no_ytdlp_updates: bool,
+    /// The watched folder.
+    pub watch: crate::chores::WatchPrefs,
 }
 
 fn path_in(folder: &str) -> Option<PathBuf> {
@@ -129,7 +133,7 @@ mod tests {
 
     #[test]
     fn prefs_round_trip_and_tolerate_missing_keys() {
-        let p = Prefs { choices: Preferred { resolution: Some(2160), codec: Some(Codec::Hevc), quality: Some(Quality::Maximum), container: None, smaller: Some(true) }, last_dir: Some("D:\\Videos".into()), sign_in: Some(Browser::Edge), picture: picture::Preferred { size: Some(picture::Size::Times(3)), format: None }, edit_lora: Some("styles\\film.safetensors".into()), edit_lora_strength: Some(0.8), cookies_file: Some(PathBuf::from(r"D:\keys\cookies.txt")), companion_enabled: true };
+        let p = Prefs { choices: Preferred { resolution: Some(2160), codec: Some(Codec::Hevc), quality: Some(Quality::Maximum), container: None, smaller: Some(true) }, last_dir: Some("D:\\Videos".into()), sign_in: Some(Browser::Edge), picture: picture::Preferred { size: Some(picture::Size::Times(3)), format: None }, edit_lora: Some("styles\\film.safetensors".into()), edit_lora_strength: Some(0.8), cookies_file: Some(PathBuf::from(r"D:\keys\cookies.txt")), companion_enabled: true, no_ytdlp_updates: true, watch: crate::chores::WatchPrefs { on: true, folder: Some("D:\\in".into()), output: None } };
         let back: Prefs = toml::from_str(&toml::to_string_pretty(&p).unwrap()).unwrap();
         assert_eq!(back, p);
         assert_eq!(toml::from_str::<Prefs>("").unwrap(), Prefs::default());

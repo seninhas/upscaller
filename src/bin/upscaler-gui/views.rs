@@ -19,7 +19,7 @@ use upscaler::share;
 use upscaler::units;
 
 use crate::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, DIVIDER, GOOD, RAISED, RADIUS, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
-use crate::{Action, App, Item, Status, compare};
+use crate::{Action, App, Item, Status, auto, compare};
 
 // ---------------------------------------------------------------------------------------
 // Shared UI temp state helpers
@@ -72,6 +72,9 @@ pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     .clicked()
                 {
                     actions.push(Action::ToggleCompanionModal);
+                }
+                if theme::pill_button(ui, "AUTO", ACCENT, auto::anything_on(app)).on_hover_text("Followed channels, watched folder and yt-dlp updates").clicked() {
+                    actions.push(Action::Auto(auto::Auto::TogglePanel));
                 }
                 match &app.setup {
                     None => {
@@ -288,6 +291,7 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     actions.push(Action::Select(item.id));
                 }
             }
+            auto::server_section(ui, app, actions);
         });
     });
 }
@@ -296,7 +300,7 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
 // Bottom action bar
 
 pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
-    if app.items.is_empty() {
+    if app.items.is_empty() && app.auto.server.as_ref().is_none_or(|s| s.items.is_empty()) {
         return;
     }
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(14, 8)).stroke(Stroke::new(1.0, BORDER));
@@ -348,6 +352,7 @@ pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                 if done > 0 && theme::secondary(ui, "Clear done").clicked() {
                     actions.push(Action::ClearFinished);
                 }
+                auto::when_done_menu(ui, app, actions);
             });
         });
     });

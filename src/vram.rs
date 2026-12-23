@@ -8,8 +8,19 @@
 //! loaded risks OOM or severe PCIe paging. Claiming a workload here unloads the competing
 //! resident models before starting, without restarting ComfyUI's Python process.
 
-use std::sync::Mutex;
+//!
+//! The window, the background server and the command line are separate programs, so they also
+//! take turns ([`turn`]): a file lock lets only one of them use the card for a job at a time.
+
+use std::fs::{File, TryLockError};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+
+use crate::job::{Cancel, Cancelled, Progress};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workload {
@@ -111,10 +122,153 @@ pub fn claim_edit() -> EditLease {
     EditLease
 }
 
-/// Whether a heavy video upscale or AI edit currently owns the GPU (used to defer automatic
-/// background AI previews until the card is free).
+/// Whether a heavy video upscale or AI edit currently owns the GPU, here or in another of the
+/// app's programs (used to defer automatic background AI previews until the card is free).
 pub fn is_busy() -> bool {
-    UPSCALE_ACTIVE.load(Ordering::Acquire) > 0 || EDIT_ACTIVE.load(Ordering::Acquire)
+    UPSCALE_ACTIVE.load(Ordering::Acquire) > 0 || EDIT_ACTIVE.load(Ordering::Acquire) || card().is_some_and(Card::busy_elsewhere)
+}
+
+/// What a job shows while another program has the card.
+pub const WAITING: &str = "Waiting for the other job";
+
+/// The graphics card, shared with the app's other programs through a locked file.
+struct Card {
+    path: PathBuf,
+    held: Mutex<Held>,
+    /// The last look at whether another program has it.
+    looked: Mutex<Option<(Instant, bool)>>,
+}
+
+#[derive(Default)]
+struct Held {
+    jobs: usize,
+    file: Option<File>,
+}
+
+/// This program's turn on the card. Jobs in the same program share it.
+pub struct Turn(Option<&'static Card>);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some(card) = self.0 {
+            card.give_back();
+        }
+    }
+}
+
+fn dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME))
+}
+
+fn card() -> Option<&'static Card> {
+    static CARD: OnceLock<Option<Card>> = OnceLock::new();
+    CARD.get_or_init(|| dir().map(|d| Card::at(&d.join("graphics-card.lock")))).as_ref()
+}
+
+impl Card {
+    fn at(path: &Path) -> Self {
+        Self { path: path.to_path_buf(), held: Mutex::default(), looked: Mutex::default() }
+    }
+
+    fn open(&self) -> std::io::Result<File> {
+        Self::open_at(&self.path)
+    }
+
+    fn open_at(path: &Path) -> std::io::Result<File> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        File::options().create(true).truncate(false).write(true).read(true).open(path)
+    }
+
+    /// Takes the card if no other program has it. `Some(true)`: it wasn't ours before.
+    ///
+    /// `place` is the first place in the line, a second locked file: without it, a program with
+    /// a long queue would take the card again each time before one that waits looks.
+    fn take(&self, place: &mut Option<File>) -> Option<bool> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.jobs > 0 {
+            held.jobs += 1;
+            return Some(false);
+        }
+        if place.is_none()
+            && let Ok(f) = Self::open_at(&self.path.with_extension("next"))
+        {
+            match f.try_lock() {
+                Ok(()) => *place = Some(f),
+                Err(TryLockError::WouldBlock) => return None,
+                Err(TryLockError::Error(_)) => {}
+            }
+        }
+        let file = match self.open() {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => Some(f),
+                Err(TryLockError::WouldBlock) => return None,
+                Err(TryLockError::Error(e)) => {
+                    tracing::warn!("{}: {e}; not taking turns", self.path.display());
+                    None
+                }
+            },
+            // Better two jobs at once than none.
+            Err(e) => {
+                tracing::warn!("{}: {e}; not taking turns", self.path.display());
+                None
+            }
+        };
+        (held.jobs, held.file) = (1, file);
+        *place = None;
+        Some(true)
+    }
+
+    fn give_back(&self) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.jobs = held.jobs.saturating_sub(1);
+        if held.jobs == 0 {
+            held.file = None;
+        }
+    }
+
+    /// Asked for every frame the window draws, so the file is looked at once a second.
+    fn busy_elsewhere(&self) -> bool {
+        if self.held.lock().unwrap_or_else(|e| e.into_inner()).jobs > 0 {
+            return false;
+        }
+        let mut looked = self.looked.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, busy)) = *looked
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return busy;
+        }
+        let busy = self.open().is_ok_and(|f| matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock)));
+        *looked = Some((Instant::now(), busy));
+        busy
+    }
+}
+
+/// Waits until no other of the app's programs uses the card, and keeps it until the answer is
+/// dropped.
+pub fn turn(cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Turn> {
+    let Some(card) = card() else { return Ok(Turn(None)) };
+    let mut told = false;
+    let mut place = None;
+    loop {
+        if let Some(new) = card.take(&mut place) {
+            let turn = Turn(Some(card));
+            if new {
+                crate::comfy::free_others();
+            }
+            return Ok(turn);
+        }
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        if !told {
+            told = true;
+            tracing::info!("another Upscaler program is using the graphics card; waiting");
+            report(Progress { stage: WAITING.into(), ..Progress::default() });
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
 }
 
 #[cfg(test)]
@@ -130,12 +284,37 @@ mod tests {
     }
 
     #[test]
+    fn programs_take_turns_and_jobs_in_one_program_share() {
+        let dir = std::env::temp_dir().join(format!("upscaler-card-{}", std::process::id()));
+        let path = dir.join("card.lock");
+        let (window, server) = (Card::at(&path), Card::at(&path));
+        assert!(!server.busy_elsewhere());
+        let (mut w, mut s) = (None, None);
+        assert_eq!((window.take(&mut w), window.take(&mut w)), (Some(true), Some(false)));
+        *server.looked.lock().unwrap() = None;
+        assert!(server.busy_elsewhere() && !window.busy_elsewhere());
+        assert_eq!(server.take(&mut s), None);
+        window.give_back();
+        assert_eq!(server.take(&mut s), None);
+        window.give_back();
+        assert_eq!(window.take(&mut w), None, "the server was waiting first");
+        assert_eq!(server.take(&mut s), Some(true));
+        assert_eq!(window.take(&mut w), None);
+        drop(server);
+        assert_eq!(window.take(&mut w), Some(true));
+        drop(window);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn upscale_lease_marks_gpu_busy_until_dropped() {
-        assert!(!is_busy());
+        // Not `is_busy`: the app itself may be using the card while the tests run.
+        let active = || UPSCALE_ACTIVE.load(Ordering::Acquire) > 0;
+        assert!(!active());
         {
             let _lease = claim_video_upscale();
-            assert!(is_busy());
+            assert!(active() && is_busy());
         }
-        assert!(!is_busy());
+        assert!(!active());
     }
 }
