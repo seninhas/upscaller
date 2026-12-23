@@ -618,33 +618,37 @@ pub fn mux_audio_args(edited_video: &Path, original: &Path, start: f64, duration
 
 /// FFmpeg arguments that splice `edited_clip` back into `original` at `[start, start+duration]`,
 /// scaling the edited segment to match `original`'s `(orig_w, orig_h)` & `orig_fps` while keeping
-/// the full original audio intact.
+/// the full original audio intact. Every part gets the original's `pixel_aspect` (square if
+/// `None`): scaling a snapped size such as 848×480 to 16:9 leaves its pixels slightly off
+/// square, and concat refuses parts that differ.
 pub fn splice_args(
     original: &Path,
     edited_clip: &Path,
     (start, duration): (f64, f64),
     ((orig_w, orig_h), orig_fps, total_duration): ((u32, u32), f64, f64),
+    pixel_aspect: Option<&str>,
     out: &Path,
 ) -> Vec<String> {
     let end = (start + duration).min(total_duration);
     let has_before = start > 0.05;
     let has_after = end < total_duration - 0.05;
+    let sar = pixel_aspect.unwrap_or("1");
     let mut filter = String::new();
     let mut concat_inputs = String::new();
     let mut n_segs = 0usize;
 
     if has_before {
-        filter.push_str(&format!("[0:v]trim=0:{start:.3},setpts=PTS-STARTPTS,fps={orig_fps:.4},format=yuv420p[vpre];"));
+        filter.push_str(&format!("[0:v]trim=0:{start:.3},setpts=PTS-STARTPTS,fps={orig_fps:.4},setsar={sar},format=yuv420p[vpre];"));
         concat_inputs.push_str("[vpre]");
         n_segs += 1;
     }
     filter.push_str(&format!(
-        "[1:v]scale={orig_w}:{orig_h}:flags=lanczos,fps={orig_fps:.4},setpts=PTS-STARTPTS,format=yuv420p[ved];"
+        "[1:v]scale={orig_w}:{orig_h}:flags=lanczos,fps={orig_fps:.4},setpts=PTS-STARTPTS,setsar={sar},format=yuv420p[ved];"
     ));
     concat_inputs.push_str("[ved]");
     n_segs += 1;
     if has_after {
-        filter.push_str(&format!("[0:v]trim=start={end:.3},setpts=PTS-STARTPTS,fps={orig_fps:.4},format=yuv420p[vpost];"));
+        filter.push_str(&format!("[0:v]trim=start={end:.3},setpts=PTS-STARTPTS,fps={orig_fps:.4},setsar={sar},format=yuv420p[vpost];"));
         concat_inputs.push_str("[vpost]");
         n_segs += 1;
     }
@@ -893,7 +897,7 @@ pub fn splice(tools: &Tools, original: &Path, edited_clip: &Path, start: f64, du
     let partial = crate::job::partial_path(output);
     let out = tools
         .ffmpeg()
-        .args(splice_args(original, edited_clip, (start, duration), ((media.video.width, media.video.height), media.video.fps.max(1.0), total), &partial))
+        .args(splice_args(original, edited_clip, (start, duration), ((media.video.width, media.video.height), media.video.fps.max(1.0), total), media.video.pixel_aspect.as_deref(), &partial))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -984,12 +988,42 @@ mod tests {
         let mux = mux_audio_args(Path::new("ed.mp4"), Path::new("a.mkv"), 10.0, 3.0, Path::new("out.mp4")).join(" ");
         assert!(mux.contains("-map 0:v:0 -map 1:a:0?"));
 
-        let sp = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((1920, 1080), 30.0, 25.0), Path::new("sp.mp4")).join(" ");
+        let sp = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((1920, 1080), 30.0, 25.0), None, Path::new("sp.mp4")).join(" ");
         assert!(sp.contains("concat=n=3:v=1:a=0[vout]"), "{sp}");
         assert!(sp.contains("-map 0:a?"));
+        assert_eq!(sp.matches("setsar=1,").count(), 3, "{sp}");
+        let dvd = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((720, 480), 30.0, 25.0), Some("8/9"), Path::new("sp.mp4")).join(" ");
+        assert_eq!(dvd.matches("setsar=8/9,").count(), 3, "{dvd}");
 
-        let sp_start = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (0.0, 3.0), ((1920, 1080), 30.0, 10.0), Path::new("sp.mp4")).join(" ");
+        let sp_start = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (0.0, 3.0), ((1920, 1080), 30.0, 10.0), None, Path::new("sp.mp4")).join(" ");
         assert!(sp_start.contains("concat=n=2:v=1:a=0[vout]"), "{sp_start}");
+    }
+
+    /// Splices generated clips for real: `UPSCALER_RELEASE=<folder with ffmpeg.exe> cargo test
+    /// --lib splices_at_every_size -- --ignored`
+    #[test]
+    #[ignore]
+    fn splices_at_every_size() {
+        let release = std::env::var_os("UPSCALER_RELEASE").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release"), PathBuf::from);
+        let config = crate::config::Config { ffmpeg: release.join("ffmpeg.exe"), ffprobe: release.join("ffprobe.exe"), ..Default::default() };
+        let tools = Tools::find(&config).unwrap();
+        let dir = std::env::temp_dir().join(format!("upscaler-splice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |vf: &str, secs: u32, out: &Path| {
+            let args = ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", vf, "-t", &secs.to_string(), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"];
+            assert!(tools.ffmpeg().args(args).arg(out).status().unwrap().success());
+        };
+        let clip = dir.join("clip.mp4");
+        make("testsrc2=s=848x480:r=16", 3, &clip);
+        for (size, sar) in [("1920x1080", "1"), ("1280x720", "1"), ("848x480", "1"), ("720x480", "8/9")] {
+            let (original, out) = (dir.join("original.mkv"), dir.join("out.mp4"));
+            make(&format!("testsrc2=s={size}:r=30,setsar={sar}"), 10, &original);
+            splice(&tools, &original, &clip, 2.0, 3.0, &out).unwrap_or_else(|e| panic!("{size}: {e:#}"));
+            let (a, b) = (crate::media::Media::probe(&tools, &original).unwrap(), crate::media::Media::probe(&tools, &out).unwrap());
+            assert_eq!((a.video.width, a.video.height, a.video.pixel_aspect), (b.video.width, b.video.height, b.video.pixel_aspect), "{size}");
+            assert!((b.duration.unwrap() - 10.0).abs() < 0.1, "{size}: {:?}", b.duration);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

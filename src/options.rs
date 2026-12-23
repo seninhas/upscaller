@@ -1152,6 +1152,7 @@ pub(crate) mod tests {
                 interlaced: false,
                 color: Color { primaries: Some("bt709".into()), transfer: Some("bt709".into()), space: Some("bt709".into()), range: Some("tv".into()) },
                 alpha: false,
+                pixel_aspect: None,
             },
             audio: vec![Audio { codec: "dts".into(), channels: 6, bit_rate: Some(1_509_000), language: None, title: None }, Audio { codec: "aac".into(), channels: 2, bit_rate: None, language: None, title: None }],
             subtitles: vec![Subtitle { codec: "subrip".into(), language: None, bitmap: false }],
