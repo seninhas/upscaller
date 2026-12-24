@@ -27,7 +27,7 @@ meta = json.loads(subprocess.run(
     ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", "x86_64-pc-windows-msvc"],
     check=True, capture_output=True).stdout)
 used = {n["id"] for n in meta["resolve"]["nodes"]}
-packages = sorted((p for p in meta["packages"] if p["id"] in used and p["source"]), key=lambda p: p["name"])
+packages = sorted((p for p in meta["packages"] if p["id"] in used and p["name"] != "upscaler"), key=lambda p: p["name"])
 
 out = ["The programs contain the open-source software below.",
        "The AI models and their licences are described in assets/onnx/README.md.",

@@ -370,6 +370,7 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/preview.rs` | thumbnails and the before/after frames |
 | `src/estimate.rs` | output size and time, from the measurements above |
 | `src/upload.rs` | uploads from the phone that go on after a lost connection |
+| `vendor/tiny_http/` | the web server library, with two fixes against crashes from the network |
 | `src/tools.rs` | finding FFmpeg, yt-dlp, and what runs the AI method |
 | `src/comfy.rs` | finding ComfyUI, starting it, its progress |
 | `src/handover.rs` | one window per app, and passing files to Cubiculum and back |
