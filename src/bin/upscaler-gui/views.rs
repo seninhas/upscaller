@@ -898,8 +898,8 @@ fn estimate_footer(ui: &mut egui::Ui, item: &Item, config: &Config) {
 pub fn central(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     let frame = egui::Frame::new().fill(theme::BG).inner_margin(Margin::same(12));
     egui::CentralPanel::default_margins().frame(frame).show(ui, |ui| {
-        if let Some(Err(message)) = &app.setup {
-            setup_needed(ui, message, actions);
+        if let Some(Err(_)) = &app.setup {
+            setup_needed(ui, &mut app.get_ffmpeg, actions);
             return;
         }
         let Some(index) = app.selected.and_then(|id| app.items.iter().position(|i| i.id == id)) else {
@@ -912,16 +912,14 @@ pub fn central(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     });
 }
 
-fn setup_needed(ui: &mut egui::Ui, message: &str, actions: &mut Vec<Action>) {
+fn setup_needed(ui: &mut egui::Ui, get: &mut upscaler::ui::ffmpeg::Getter, actions: &mut Vec<Action>) {
     ui.add_space(36.0);
     theme::card(ui, |ui| {
         ui.label(theme::mono("FFMPEG REQUIRED", 14.0, BAD));
         ui.add_space(4.0);
-        ui.label(theme::weak(message));
+        let here = get.show(ui);
         ui.add_space(8.0);
-        ui.hyperlink_to("Download FFmpeg (full build)", upscaler::tools::FFMPEG_DOWNLOAD);
-        ui.add_space(8.0);
-        if theme::primary(ui, "Check again", true).clicked() {
+        if theme::micro_btn(ui, "CHECK AGAIN").clicked() || here {
             actions.push(Action::RetrySetup);
         }
     });

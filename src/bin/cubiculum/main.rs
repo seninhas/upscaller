@@ -61,7 +61,7 @@ fn main() -> eframe::Result {
         None => None,
     };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title(studio::APP_NAME).with_inner_size([1360.0, 880.0]).with_min_inner_size([1040.0, 660.0]).with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_title(studio::APP_NAME).with_icon(upscaler::ui::icon(include_bytes!("../../../assets/icons/cubiculum.png"))).with_inner_size([1360.0, 880.0]).with_min_inner_size([1040.0, 660.0]).with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(
@@ -260,6 +260,7 @@ pub struct App {
     config: Config,
     window: Option<Window>,
     pub tools: Option<Result<Tools, String>>,
+    pub get_ffmpeg: upscaler::ui::ffmpeg::Getter,
     pub models: Option<Models>,
     /// The choices on the panels, and the settings proper.
     pub s: Settings,
@@ -321,6 +322,7 @@ impl App {
             config,
             window,
             tools: None,
+            get_ffmpeg: Default::default(),
             models: None,
             s,
             gallery: Gallery::open(),
