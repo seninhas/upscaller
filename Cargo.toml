@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
+license = "MIT"
 description = "GPU video and image upscaling for Windows 11, tuned for an RTX 5070 Ti: FFmpeg with NVDEC, CUDA and NVENC, and AI models in ONNX Runtime"
 default-run = "upscaler-gui"
 

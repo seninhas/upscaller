@@ -18,6 +18,7 @@ function New-Package([string] $Name, [string[]] $Programs, [hashtable] $Files) {
     New-Item -ItemType Directory $stage | Out-Null
     foreach ($p in $Programs) { Copy-Item "$Build/$p" $stage }
     Copy-Item (@("$Build/DirectML.dll") + $runtime + $licences + "upscaler.example.toml") $stage
+    Copy-Item "LICENSE" "$stage/LICENSE.txt"
     foreach ($to in $Files.Keys) {
         New-Item -ItemType Directory -Force (Split-Path "$stage/$to") | Out-Null
         Copy-Item $Files[$to] "$stage/$to"
