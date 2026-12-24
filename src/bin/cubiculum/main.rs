@@ -741,7 +741,7 @@ impl App {
         self.save_queue();
         if self.queue.waiting() == 0 || self.paused {
             let (done, failed) = std::mem::take(&mut self.unseen);
-            if !self.ctx.input(|i| i.focused)
+            if !self.ctx.input(|i| i.viewport().focused.unwrap_or(i.focused))
                 && let Some((title, text)) = notify::summary(done, failed)
                 && !cfg!(test)
             {
@@ -984,11 +984,15 @@ fn load(tools: &Tools, want: &Want) -> anyhow::Result<Vec<Picture>> {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// What goes on without anyone looking: while the window is minimized only this runs, and
+    /// not `ui`.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive();
         self.look_around();
         self.go_on();
+    }
 
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
             self.open(dropped);

@@ -1075,7 +1075,7 @@ impl App {
         // Always asked, so that what happens in front of the user isn't told later.
         let news = self.watcher.update(self.items.iter().map(|i| (i.id, companion::state_of(&i.status))));
         if let Some((title, text)) = news
-            && !self.ctx.input(|i| i.focused)
+            && !self.ctx.input(|i| i.viewport().focused.unwrap_or(i.focused))
         {
             self.spawn("upscaler-notify", move |_| notify::show(upscaler::APP_NAME, &title, &text));
         }
@@ -1670,11 +1670,40 @@ fn save_made(made: &Path, output: &Path) -> anyhow::Result<PathBuf> {
     Ok(output.to_path_buf())
 }
 
+impl App {
+    /// Tells the phone server and the title bar how things stand.
+    fn publish(&mut self) {
+        let gpu_info = match &self.setup {
+            Some(Ok((_, g))) => Some((g.summary(), g.has_nvenc())),
+            _ => None,
+        };
+        self.companion.bridge.sync_from_app(&self.items, self.tools(), gpu_info, self.comfy, self.prefs.sign_in());
+        self.update_title();
+    }
+}
+
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// What goes on without anyone looking. While the window is minimized only this runs, and
+    /// not `ui`: the queue, the phone and "when done" all depend on it.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive();
         self.take_mail();
-        self.auto_tick(ui);
+        self.auto_tick(ctx);
+        self.publish();
+        let busy = self.setup.is_none()
+            || self.items.iter().any(|i| {
+                matches!(i.status, Status::Analysing | Status::Working(_) | Status::Downloading(_))
+                    || i.preview.pending.is_some()
+                    || i.copy.as_ref().is_some_and(|c| c.result.is_none())
+                    || i.preview.debounce_until.is_some()
+            })
+            || self.ytdlp_update.as_ref().is_some_and(Option::is_none);
+        if busy {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut actions = Vec::new();
 
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
@@ -1744,25 +1773,13 @@ impl eframe::App for App {
         auto::modals(ui, self, &mut actions);
         views::drop_overlay(ui);
 
-        for a in actions {
-            self.handle(a);
-        }
-        let gpu_info = match &self.setup {
-            Some(Ok((_, g))) => Some((g.summary(), g.has_nvenc())),
-            _ => None,
-        };
-        self.companion.bridge.sync_from_app(&self.items, self.tools(), gpu_info, self.comfy, self.prefs.sign_in());
-        self.update_title();
-        let busy = self.setup.is_none()
-            || self.items.iter().any(|i| {
-                matches!(i.status, Status::Analysing | Status::Working(_) | Status::Downloading(_))
-                    || i.preview.pending.is_some()
-                    || i.copy.as_ref().is_some_and(|c| c.result.is_none())
-                    || i.preview.debounce_until.is_some()
-            })
-            || self.ytdlp_update.as_ref().is_some_and(Option::is_none);
-        if busy {
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        if !actions.is_empty() {
+            for a in actions {
+                self.handle(a);
+            }
+            self.publish();
+            // `logic` sees to what that started.
+            ui.ctx().request_repaint();
         }
     }
 

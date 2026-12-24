@@ -380,7 +380,7 @@ impl App {
     }
 
     /// Called for every frame, before drawing.
-    pub fn auto_tick(&mut self, ui: &egui::Ui) {
+    pub fn auto_tick(&mut self, ctx: &egui::Context) {
         // Playlists whose list hasn't been asked for yet.
         if let Some(tools) = self.tools().cloned() {
             let sign_in = self.prefs.sign_in();
@@ -396,8 +396,8 @@ impl App {
                 });
             }
         }
-        if ui.ctx().input(|i| i.viewport().close_requested()) && !self.auto.close_anyway && self.would_stop() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.auto.close_anyway && self.would_stop() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.auto.closing = true;
         }
         if self.auto.closing && !self.would_stop() {
@@ -419,7 +419,7 @@ impl App {
             self.auto.looked = Some(Instant::now());
             self.auto_spawn("upscaler-comfy-look", || Some(News::ComfyBusy(comfy::users_comfy_busy())));
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(if self.auto.countdown.is_some() { 250 } else { 1000 }));
+        ctx.request_repaint_after(Duration::from_millis(if self.auto.countdown.is_some() { 250 } else { 1000 }));
     }
 
     pub fn auto_modal_open(&self) -> bool {
@@ -858,7 +858,11 @@ mod tests {
                 input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
             }
             let app = &mut self.app;
-            let mut out = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
+            let mut out = self.ctx.run_ui(input, |ui| {
+                let mut frame = eframe::Frame::_new_kittest();
+                eframe::App::logic(app, ui.ctx(), &mut frame);
+                eframe::App::ui(app, ui, &mut frame);
+            });
             fn walk(s: &egui::Shape, clip: egui::Rect, texts: &mut Vec<(String, egui::Rect)>) {
                 match s {
                     egui::Shape::Text(t) if clip.intersects(t.visual_bounding_rect()) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
