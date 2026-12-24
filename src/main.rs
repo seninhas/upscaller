@@ -15,7 +15,7 @@ use upscaler::picture;
 use upscaler::prefs::Prefs;
 use upscaler::queue::{IngestMode, Queue};
 use upscaler::tools::Tools;
-use upscaler::{animate, edit, fetch, gpu, server, share, smooth, units, watch};
+use upscaler::{animate, edit, fetch, gpu, server, share, smooth, units, video_edit, watch};
 
 #[derive(Parser)]
 #[command(version, about = "GPU video and picture upscaling for the RTX 5070 Ti (FFmpeg + NVENC, AI models in ONNX Runtime)")]
@@ -178,6 +178,51 @@ enum Cmd {
         #[arg(long, default_value_t = 1.0)]
         lora_strength: f32,
     },
+    /// Edit a short video clip (1–5 s) by text prompt with Wan 2.2 Fun VACE or Lucy Edit in ComfyUI.
+    EditVideo {
+        input: PathBuf,
+        /// What to change in the video, passed verbatim to ComfyUI.
+        prompt: String,
+        /// Optional negative prompt.
+        #[arg(long, default_value = animate::DEFAULT_NEGATIVE)]
+        negative: String,
+        /// Output MP4 file (default: "name (edited).mp4" or "name (spliced).mp4").
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Start timestamp in the source video (SS, MM:SS, or HH:MM:SS; default 0).
+        #[arg(long, default_value = "0")]
+        start: String,
+        /// Length of clip to edit in seconds (1 to 5; default 3).
+        #[arg(long, default_value_t = 3.0)]
+        duration: f64,
+        /// Generation short side: 480 or 720 (upscale to 4K afterwards).
+        #[arg(long, value_enum, default_value_t = animate::Resolution::P480)]
+        size: animate::Resolution,
+        /// Fast (4-step LightX2V if installed) or best (full steps).
+        #[arg(long, value_enum, default_value_t = animate::Quality::Fast)]
+        quality: animate::Quality,
+        /// VACE control strength (0.2 to 1.0): higher preserves source motion/structure more strictly.
+        #[arg(long, default_value_t = 1.0)]
+        strength: f32,
+        /// Optional reference image for VACE subject/outfit/style anchoring.
+        #[arg(long, value_name = "FILE")]
+        ref_image: Option<PathBuf>,
+        /// Optional static grayscale mask image (white = edit, black = preserve original).
+        #[arg(long, value_name = "FILE")]
+        mask: Option<PathBuf>,
+        /// Optional LoRA from ComfyUI's loras folder.
+        #[arg(long)]
+        lora: Option<String>,
+        /// How strongly the LoRA applies (0 to 2).
+        #[arg(long, default_value_t = 1.0)]
+        lora_strength: f32,
+        /// Another seed gives another take on the edit.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Splice the edited 1–5 s segment back into the full original video instead of saving just the clip.
+        #[arg(long)]
+        splice: bool,
+    },
     /// List the LoRAs in ComfyUI's loras folder, and whether each fits Qwen-Image-2.1.
     Loras,
     /// Upscale every video and picture that settles in a folder, until stopped (settings from
@@ -307,6 +352,7 @@ fn run(cli: Cli) -> Result<()> {
             let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models);
             println!("AI editing:  {}", comfy.as_ref().map_or_else(|e| format!("unavailable ({e:#})"), edit::Comfy::describe));
             println!("AI video:    {}", comfy.as_ref().map_or_else(|e| format!("unavailable ({e:#})"), edit::Comfy::describe_wan));
+            println!("AI vid edit: {}", comfy.as_ref().map_or_else(|e| format!("unavailable ({e:#})"), edit::Comfy::describe_v2v));
             let g = gpu::detect(&tools);
             println!("Card:        {}", g.summary());
             if g.has_nvenc() {
@@ -464,6 +510,71 @@ fn run(cli: Cli) -> Result<()> {
                     eprintln!("warning: {w}");
                 }
                 animate::save(&m.path, &output)
+            });
+            edit::stop_server();
+            saved?;
+            eprintln!("done: {}", output.display());
+            Ok(())
+        }
+        Cmd::EditVideo { input, prompt, negative, output, start, duration, size, quality, strength, ref_image, mask, lora, lora_strength, seed, splice } => {
+            if !edit::LORA_STRENGTH.contains(&lora_strength) {
+                bail!("--lora-strength must be from {} to {}", edit::LORA_STRENGTH.start(), edit::LORA_STRENGTH.end());
+            }
+            let start_s = units::parse_timestamp(&start).map_err(|e| anyhow::anyhow!("invalid --start {start}: {e}"))?;
+            let tools = Tools::find(&config)?;
+            let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models)?;
+            let inv = comfy.v2v_inventory();
+            let Some(backend) = inv.backends.first() else {
+                bail!("AI video editing models missing in {}: {}", comfy.models.display(), inv.missing.join("; "));
+            };
+            let lora = match lora {
+                Some(wanted) => {
+                    let all = comfy.v2v_loras(backend);
+                    let found = all.iter().find(|f| f.name.eq_ignore_ascii_case(&wanted) || f.label().eq_ignore_ascii_case(&wanted));
+                    let Some(found) = found else {
+                        bail!("no LoRA called {wanted} in {}", comfy.models.join("loras").display());
+                    };
+                    Some(edit::Lora { name: found.name.clone(), strength: lora_strength })
+                }
+                None => None,
+            };
+            let output = output.unwrap_or_else(|| {
+                if splice { video_edit::default_spliced_output(&input, Path::exists) } else { video_edit::default_output(&input, Path::exists) }
+            });
+            let choices = video_edit::Choices {
+                prompt,
+                negative_prompt: negative,
+                start: start_s,
+                duration,
+                resolution: size,
+                quality,
+                strength,
+                ref_image,
+                mask,
+                lora,
+                seed,
+                backend_id: Some(backend.id().to_string()),
+            };
+            eprintln!("{} -> {} ({}, {}, {}, str={:.2})", input.display(), output.display(), backend.label(), size.label(), quality.label(), strength);
+            let mut last = String::new();
+            let made = video_edit::run(&tools, &comfy, &job::scratch_dir(&config.work_dir), &input, &choices, &Cancel::default(), &mut |p| {
+                if p.stage != last {
+                    eprintln!("{}", p.stage);
+                    last = p.stage;
+                }
+            });
+            let saved = made.and_then(|m| {
+                if let Some(w) = &m.warning {
+                    eprintln!("warning: {w}");
+                }
+                if splice {
+                    eprintln!("Splicing edited segment back into original video...");
+                    let r = video_edit::splice(&tools, &input, &m.path, m.start, m.duration, &output);
+                    let _ = std::fs::remove_file(&m.path);
+                    r
+                } else {
+                    video_edit::save(&m.path, &output)
+                }
             });
             edit::stop_server();
             saved?;
