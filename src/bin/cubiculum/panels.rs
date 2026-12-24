@@ -179,8 +179,8 @@ pub fn right(ui: &mut egui::Ui, app: &mut App) {
                 ui.horizontal(|ui| {
                     ui.label(theme::mono(app.mode.label(), 10.5, WEAK));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::micro_btn(ui, "↻").on_hover_text("Look at ComfyUI's models and LoRAs again").clicked() {
-                            app.find_models();
+                        if theme::micro_btn(ui, "↻").on_hover_text("Look for FFmpeg, ComfyUI and its models again").clicked() {
+                            app.find_programs();
                         }
                         ui.label(if ready.is_ok() { theme::mono("● READY", 10.5, GOOD) } else { theme::mono("● NOT READY", 10.5, WARN) });
                     });

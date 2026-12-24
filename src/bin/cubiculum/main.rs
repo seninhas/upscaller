@@ -351,11 +351,7 @@ impl App {
             looked_for_mail: Instant::now(),
         };
         app.read_gallery();
-        let config = app.config.clone();
-        app.spawn(move |tx| {
-            let _ = tx.send(Msg::Tools(Tools::find(&config).map_err(|e| format!("{e:#}"))));
-        });
-        app.find_models();
+        app.find_programs();
         app
     }
 
@@ -370,9 +366,11 @@ impl App {
         }
     }
 
-    pub fn find_models(&self) {
+    /// Looks for FFmpeg, and for ComfyUI with its models.
+    pub fn find_programs(&self) {
         let config = self.config.clone();
         self.spawn(move |tx| {
+            let _ = tx.send(Msg::Tools(Tools::find(&config).map_err(|e| format!("{e:#}"))));
             let _ = tx.send(Msg::Models(Box::new(Models::find(&config))));
         });
     }
