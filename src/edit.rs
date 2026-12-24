@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub use crate::comfy::{Comfy, Fit, LORA_STRENGTH, Lora, LoraFile, free_vram, lora_fit, parse_step, server_running, stop_server, with_server};
@@ -20,7 +21,7 @@ pub const TEXT_ENCODER: &str = "qwen3vl_8b_int8_convrot.safetensors";
 pub const VAE: &str = "qwen_image_2.1_vae_bf16.safetensors";
 
 /// Fast or careful.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize, Deserialize)]
 pub enum Quality {
     /// 8 steps without guidance: about 5–9 s for a 1 MP picture on an RTX 5070 Ti.
     #[default]
@@ -63,7 +64,8 @@ impl Quality {
 /// keeping its shape.
 pub const SIZES: [u32; 3] = [1024, 1536, 2048];
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Choices {
     pub prompt: String,
     pub quality: Quality,
@@ -75,11 +77,16 @@ pub struct Choices {
     pub mask: Option<PathBuf>,
     /// A place the user marked to be filled in; everything around it stays as it is.
     pub area: Option<Area>,
+    /// More pictures to take things from: "the jacket from the second picture".
+    pub refs: Vec<PathBuf>,
 }
+
+/// How many of those there can be.
+pub const MAX_REFS: usize = 9;
 
 impl Default for Choices {
     fn default() -> Self {
-        Self { prompt: String::new(), quality: Quality::Fast, side: 1024, seed: 42, lora: None, mask: None, area: None }
+        Self { prompt: String::new(), quality: Quality::Fast, side: 1024, seed: 42, lora: None, mask: None, area: None, refs: Vec::new() }
     }
 }
 
@@ -109,8 +116,24 @@ impl Comfy {
     }
 }
 
-/// The ComfyUI workflow (API form) for one Qwen-Image-2.1 edit of `input`.
-pub fn workflow(input: &str, c: &Choices, prefix: &str) -> Value {
+/// A mask in ComfyUI's input folder, and the size the edit is made at.
+pub struct Within {
+    pub name: String,
+    pub size: (u32, u32),
+    /// How far around the mask the model may also work, in its pixels.
+    pub grow: u32,
+}
+
+/// The size `TextEncodeQwenImage21` gives a picture: about `side` × `side`, in steps of 32.
+fn working_size((w, h): (u32, u32), side: u32) -> (u32, u32) {
+    let (area, ratio) = (f64::from(side).powi(2), f64::from(w.max(1)) / f64::from(h.max(1)));
+    let snap = |v: f64| ((v / 32.0).round_ties_even().max(1.0) as u32) * 32;
+    (snap((area * ratio).sqrt()), snap((area / ratio).sqrt()))
+}
+
+/// The ComfyUI workflow (API form) for one Qwen-Image-2.1 edit of `input`, all of it or what
+/// is `within` a mask.
+pub fn workflow(input: &str, refs: &[String], within: Option<&Within>, c: &Choices, prefix: &str) -> Value {
     let mut w = json!({
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": DIFFUSION_MODEL, "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": TEXT_ENCODER, "type": "qwen_image"}},
@@ -127,6 +150,22 @@ pub fn workflow(input: &str, c: &Choices, prefix: &str) -> Value {
         "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["3", 0]}},
         "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": prefix}},
     });
+    for (n, name) in refs.iter().enumerate() {
+        let node = format!("r{n}");
+        w["5"]["inputs"][format!("images.image_{}", n + 2)] = json!([node, 0]);
+        w[node] = json!({"class_type": "LoadImage", "inputs": {"image": name}});
+    }
+    if let Some(m) = within {
+        // The model starts from the picture itself and only gets to redo what is under the mask.
+        w["m1"] = json!({"class_type": "LoadImage", "inputs": {"image": m.name}});
+        w["m6"] = json!({"class_type": "ImageScale", "inputs": {"image": ["m1", 0], "upscale_method": "bilinear", "width": m.size.0, "height": m.size.1, "crop": "disabled"}});
+        w["m7"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["m6", 0], "channel": "red"}});
+        w["m2"] = json!({"class_type": "GrowMask", "inputs": {"mask": ["m7", 0], "expand": m.grow, "tapered_corners": true}});
+        w["m3"] = json!({"class_type": "ImageScale", "inputs": {"image": ["4", 0], "upscale_method": "lanczos", "width": m.size.0, "height": m.size.1, "crop": "disabled"}});
+        w["m4"] = json!({"class_type": "VAEEncode", "inputs": {"pixels": ["m3", 0], "vae": ["3", 0]}});
+        w["m5"] = json!({"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["m4", 0], "mask": ["m2", 0]}});
+        w["6"]["inputs"]["latent_image"] = json!(["m5", 0]);
+    }
     match &c.lora {
         Some(lora) => {
             w["9"]["inputs"]["lora_name"] = json!(lora.name);
@@ -138,16 +177,6 @@ pub fn workflow(input: &str, c: &Choices, prefix: &str) -> Value {
         }
     }
     w
-}
-
-/// `holiday.jpg` → `holiday (edited).png`, or `holiday (edited 2).png` and so on when taken.
-pub fn default_output(original: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
-    let stem = original.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "picture".into());
-    let dir = original.parent().unwrap_or(Path::new(""));
-    (1..)
-        .map(|n| dir.join(if n == 1 { format!("{stem} (edited).png") } else { format!("{stem} (edited {n}).png") }))
-        .find(|p| !taken(p))
-        .unwrap_or_default()
 }
 
 /// A finished edit: ComfyUI's PNG, and anything the user should know about how it went.
@@ -162,65 +191,142 @@ fn lora_warning(choices: &Choices, misses: usize) -> Option<String> {
     (misses > 0).then(|| format!("ComfyUI couldn't use {misses} layers of the LoRA {}: it may be made for another model, so it may have had little or no effect.", lora.name))
 }
 
-fn run_on_server(server: &mut Server, tools: &Tools, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
-    if choices.prompt.trim().is_empty() {
-        bail!("Say what to change first.");
-    }
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let name = format!("edit-{stamp}.png");
-    let input = server.input_dir().join(&name);
+fn to_png(tools: &Tools, picture: &Path, to: &Path) -> Result<()> {
     let out = tools
         .ffmpeg()
         .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
         .arg(picture)
         .args(["-frames:v", "1", "-update", "1"])
-        .arg(&input)
+        .arg(to)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
         .context("starting FFmpeg")?;
     if !out.status.success() {
-        bail!("FFmpeg could not read the picture: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("FFmpeg could not read {}: {}", picture.display(), String::from_utf8_lossy(&out.stderr).trim());
     }
+    Ok(())
+}
+
+/// An edit under a mask, made on the part of the picture around it and put back in place.
+#[allow(clippy::too_many_arguments)]
+fn edit_part(tools: &Tools, comfy: &Comfy, scratch: &Path, shown: &Path, (picture, size): (&Path, (u32, u32)), mask: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
+    let small = crate::preview::original_picture(tools, mask, (256, 256))?;
+    let levels: Vec<u8> = small.rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+    let part = around(&levels, (small.width, small.height), size).context("The mask is black all over, so there is nothing to change.")?;
+    let dir = scratch.join(format!("upscaler-part-{}", crate::library::new_key()));
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    // A covered place is redone with a rim around it, or the cover's colour shines through.
+    let grow = if shown == picture { 8 } else { 48 };
+    let result = (|| {
+        let file = |name: &str| dir.join(name);
+        ffmpeg(tools, cut_args(shown, part, None, &file("shown.png")), "cut out the part to edit")?;
+        ffmpeg(tools, cut_args(mask, part, Some(size), &file("mask.png")), "cut out the mask")?;
+        let made = with_server(comfy, scratch, cancel, report, |server, report| run_on_server(server, tools, &file("shown.png"), Some((&file("mask.png"), (part.w, part.h), grow)), choices, cancel, report))?;
+        report(Progress { stage: "Putting it in place".into(), fraction: Some(1.0), ..Progress::default() });
+        let whole = made.path.with_extension("masked.png");
+        let put = ffmpeg(tools, put_back_args(picture, &made.path, &file("mask.png"), part, &whole), "put the edit in place");
+        let _ = std::fs::remove_file(&made.path);
+        put.map(|()| Edited { path: whole, warning: made.warning })
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// The part of a picture to work on for a mask: around what is white, with as much again for
+/// the model to see where it is. A small place then gets all the detail the model has.
+/// `mask` is grey levels by row. None when nothing is white.
+fn around(mask: &[u8], (mw, mh): (u32, u32), (w, h): (u32, u32)) -> Option<Area> {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for (i, _) in mask.iter().enumerate().filter(|(_, v)| **v > 8) {
+        let (x, y) = (i as u32 % mw, i as u32 / mw);
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+    }
+    if x1 == 0 {
+        return None;
+    }
+    let span = |from: u32, to: u32, masked: u32, size: u32| {
+        let k = f64::from(size) / f64::from(masked);
+        let (a, b) = (f64::from(from) * k, f64::from(to) * k);
+        let room = ((b - a) * 0.6).max(f64::from(size) * 0.08).max(64.0);
+        // Even numbers: FFmpeg crops some formats only there.
+        let (a, b) = (((a - room).max(0.0) as u32) & !1, ((b + room).ceil() as u32).min(size));
+        (a, (b - a).max(2))
+    };
+    let ((x, aw), (y, ah)) = (span(x0, x1, mw, w), span(y0, y1, mh, h));
+    // Nothing is gained by cutting off a little.
+    if u64::from(aw) * u64::from(ah) * 10 > u64::from(w) * u64::from(h) * 7 {
+        return Some(Area { x: 0, y: 0, w, h });
+    }
+    Some(Area { x, y, w: aw, h: ah })
+}
+
+/// `picture`, `mask` and result of an edit of a part, cut out; [`put_back_args`] is the way back.
+fn cut_args(from: &Path, a: Area, scale_to: Option<(u32, u32)>, to: &Path) -> Vec<String> {
+    let scale = scale_to.map(|(w, h)| format!("scale={w}:{h}:flags=bilinear,format=gray,")).unwrap_or_default();
+    let mut v: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"].map(String::from).into();
+    v.push(from.display().to_string());
+    v.extend(["-vf".into(), format!("{scale}crop={}:{}:{}:{}:exact=1", a.w, a.h, a.x, a.y)]);
+    v.extend(["-frames:v", "1", "-update", "1"].map(String::from));
+    v.push(to.display().to_string());
+    v
+}
+
+fn ffmpeg(tools: &Tools, args: Vec<String>, what: &str) -> Result<()> {
+    let out = tools.ffmpeg().args(args).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+    if !out.status.success() {
+        bail!("FFmpeg could not {what}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+fn run_on_server(server: &mut Server, tools: &Tools, picture: &Path, mask: Option<(&Path, (u32, u32), u32)>, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
+    if choices.prompt.trim().is_empty() {
+        bail!("Say what to change first.");
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let mut names = Vec::new();
+    let mut sent = Ok(());
+    for (n, p) in std::iter::once(picture).chain(choices.refs.iter().take(MAX_REFS).map(PathBuf::as_path)).enumerate() {
+        let name = format!("edit-{stamp}-{n}.png");
+        sent = to_png(tools, p, &server.input_dir().join(&name));
+        names.push(name);
+        if sent.is_err() {
+            break;
+        }
+    }
+    let mut within = None;
+    if let (Some((mask, size, grow)), Ok(())) = (mask, &sent) {
+        let name = format!("edit-{stamp}-mask.png");
+        sent = to_png(tools, mask, &server.input_dir().join(&name));
+        names.push(name.clone());
+        within = Some(Within { name, size: working_size(size, choices.side), grow });
+    }
+    let pictures = names.len() - usize::from(within.is_some());
     let prefix = format!("edited-{stamp}");
-    let res = server.submit_and_wait("qwen-edit", workflow(&name, choices, &prefix), "Preparing the edit", "Editing", cancel, report);
-    let _ = std::fs::remove_file(&input);
+    let res = sent.and_then(|()| server.submit_and_wait("qwen-edit", workflow(&names[0], &names[1..pictures], within.as_ref(), choices, &prefix), "Preparing the edit", "Editing", cancel, report));
+    for n in &names {
+        let _ = std::fs::remove_file(server.input_dir().join(n));
+    }
     let res = res?;
     Ok(Edited { path: res.path, warning: lora_warning(choices, res.lora_misses) })
 }
 
-/// FFmpeg arguments that composite `edited` over `original` through grayscale `mask`
-/// (white = edited region, black = original pixels), with a slight soft feather (`gblur=sigma=2`).
-pub fn mask_composite_args(original: &Path, edited: &Path, mask: &Path, out: &Path) -> Vec<String> {
-    let filter = "[1:v][0:v]scale2ref=flags=lanczos[ed][orig1];\
-                  [2:v][orig1]scale2ref=flags=bilinear[ms][orig];\
-                  [ed]format=rgba[ed_rgba];\
-                  [ms]format=gray,gblur=sigma=2[mask];\
-                  [ed_rgba][mask]alphamerge[fg];\
-                  [orig]format=rgba[bg];\
-                  [bg][fg]overlay=0:0:format=rgb[out]";
-    vec![
-        "-hide_banner".into(),
-        "-nostdin".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-y".into(),
-        "-i".into(),
-        original.display().to_string(),
-        "-i".into(),
-        edited.display().to_string(),
-        "-i".into(),
-        mask.display().to_string(),
-        "-filter_complex".into(),
-        filter.into(),
-        "-map".into(),
-        "[out]".into(),
-        "-frames:v".into(),
-        "1".into(),
-        "-update".into(),
-        "1".into(),
-        out.display().to_string(),
-    ]
+/// Lays an edited part over the original at `part`, as far as the mask (the same part) is white.
+/// Everything else stays as it is, to the pixel.
+fn put_back_args(original: &Path, edited: &Path, mask: &Path, part: Area, out: &Path) -> Vec<String> {
+    let Area { x, y, w, h } = part;
+    let filter = format!(
+        "[1:v]scale={w}:{h}:flags=lanczos,format=rgba[ed];[2:v]format=gray,gblur=sigma=2[mask];[ed][mask]alphamerge[fg];[0:v]format=rgba[bg];[bg][fg]overlay={x}:{y}:format=rgb[out]"
+    );
+    let mut v: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y"].map(String::from).into();
+    for f in [original, edited, mask] {
+        v.extend(["-i".into(), f.display().to_string()]);
+    }
+    v.extend(["-filter_complex".into(), filter]);
+    v.extend(["-map", "[out]", "-frames:v", "1", "-update", "1"].map(String::from));
+    v.push(out.display().to_string());
+    v
 }
 
 /// What the model is asked for a marked area. It sees the place covered in one colour, so that
@@ -289,25 +395,12 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices
 /// Edits what the model is `shown`. With a mask, the rest comes from `picture`.
 #[allow(clippy::too_many_arguments)]
 fn edit_with(tools: &Tools, comfy: &Comfy, scratch: &Path, shown: &Path, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
-    let alpha = crate::media::Media::probe(tools, picture)?.video.alpha;
-    let Edited { path: mut made, warning } = with_server(comfy, scratch, cancel, report, |server, report| run_on_server(server, tools, shown, choices, cancel, report))?;
-    if let Some(mask) = &choices.mask {
-        report(Progress { stage: "Compositing mask".into(), fraction: Some(1.0), ..Progress::default() });
-        let composited = made.with_extension("masked.png");
-        let out = tools
-            .ffmpeg()
-            .args(mask_composite_args(picture, &made, mask, &composited))
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .context("starting FFmpeg")?;
-        let _ = std::fs::remove_file(&made);
-        if !out.status.success() {
-            let _ = std::fs::remove_file(&composited);
-            bail!("FFmpeg could not composite the mask: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        made = composited;
-    }
+    let video = crate::media::Media::probe(tools, picture)?.video;
+    let (alpha, size) = (video.alpha, (video.width, video.height));
+    let Edited { path: made, warning } = match &choices.mask {
+        None => with_server(comfy, scratch, cancel, report, |server, report| run_on_server(server, tools, shown, None, choices, cancel, report))?,
+        Some(mask) => edit_part(tools, comfy, scratch, shown, (picture, size), mask, choices, cancel, report)?,
+    };
     if alpha {
         return Ok(Edited { path: made, warning });
     }
@@ -329,11 +422,6 @@ fn edit_with(tools: &Tools, comfy: &Comfy, scratch: &Path, shown: &Path, picture
     Ok(Edited { path: opaque, warning })
 }
 
-/// Moves a finished edit to `output`, across drives if needed, through a partial file.
-pub fn save(made: &Path, output: &Path) -> Result<()> {
-    crate::comfy::save_file(made, output)
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::BufRead;
@@ -353,8 +441,8 @@ mod tests {
 
     #[test]
     fn the_workflow_wires_the_picture_into_the_edit() {
-        let c = Choices { prompt: "make the sky stormy".into(), quality: Quality::Best, side: 1536, seed: 7, lora: None, mask: None, area: None };
-        let w = workflow("in.png", &c, "edited-1");
+        let c = Choices { prompt: "make the sky stormy".into(), quality: Quality::Best, side: 1536, seed: 7, lora: None, mask: None, refs: Vec::new(), area: None };
+        let w = workflow("in.png", &[], None, &c, "edited-1");
         assert!(w.get("9").is_none(), "no LoRA node without a LoRA");
         assert_eq!(w["6"]["inputs"]["model"], json!(["1", 0]));
         assert_eq!(w["4"]["inputs"]["image"], "in.png");
@@ -366,14 +454,14 @@ mod tests {
         assert_eq!(w["6"]["inputs"]["seed"], 7);
         assert_eq!(w["6"]["inputs"]["latent_image"], json!(["5", 2]));
         assert_eq!(w["8"]["inputs"]["filename_prefix"], "edited-1");
-        let fast = workflow("in.png", &Choices::default(), "p");
+        let fast = workflow("in.png", &[], None, &Choices::default(), "p");
         assert_eq!((fast["6"]["inputs"]["steps"].as_u64(), fast["6"]["inputs"]["cfg"].as_f64()), (Some(8), Some(1.0)));
     }
 
     #[test]
     fn a_lora_goes_between_the_model_and_the_sampler() {
         let c = Choices { prompt: "x".into(), lora: Some(Lora { name: "styles\\film.safetensors".into(), strength: 0.75 }), ..Choices::default() };
-        let w = workflow("in.png", &c, "p");
+        let w = workflow("in.png", &[], None, &c, "p");
         assert_eq!(w["9"]["class_type"], "LoraLoaderModelOnly");
         assert_eq!(w["9"]["inputs"]["model"], json!(["1", 0]));
         assert_eq!(w["9"]["inputs"]["lora_name"], "styles\\film.safetensors");
@@ -428,14 +516,6 @@ mod tests {
     }
 
     #[test]
-    fn edits_are_named_after_the_original_without_replacing_others() {
-        let o = Path::new("D:/pics/holiday.jpg");
-        assert_eq!(default_output(o, |_| false), Path::new("D:/pics/holiday (edited).png"));
-        let taken = |p: &Path| p.ends_with("holiday (edited).png") || p.ends_with("holiday (edited 2).png");
-        assert_eq!(default_output(o, taken), Path::new("D:/pics/holiday (edited 3).png"));
-    }
-
-    #[test]
     fn step_counts_are_read_from_the_console() {
         assert_eq!(parse_step(" 38%|███▊      | 3/8 [00:01<00:02,  2.01it/s]"), Some((3, 8)));
         assert_eq!(parse_step("100%|██████████| 40/40 [00:38<00:00,  1.04it/s]"), Some((40, 40)));
@@ -469,16 +549,27 @@ mod tests {
     }
 
     #[test]
-    fn mask_composite_builds_feathered_alphamerge_overlay() {
-        let args = mask_composite_args(Path::new("orig.jpg"), Path::new("ed.png"), Path::new("mask.png"), Path::new("out.png"));
-        let joined = args.join(" ");
-        assert!(joined.contains("-i orig.jpg -i ed.png -i mask.png"), "{joined}");
-        assert!(joined.contains("-filter_complex"), "{joined}");
-        assert!(joined.contains("scale2ref"), "{joined}");
-        assert!(joined.contains("gblur=sigma=2"), "{joined}");
-        assert!(joined.contains("alphamerge"), "{joined}");
-        assert!(joined.contains("overlay=0:0:format=rgb"), "{joined}");
-        assert_eq!(args.last().map(String::as_str), Some("out.png"));
+    fn an_edit_under_a_mask_starts_from_the_picture() {
+        let within = Within { name: "m.png".into(), size: working_size((1000, 500), 1024), grow: 8 };
+        assert_eq!(within.size, (1440, 736));
+        let w = workflow("in.png", &["two.png".into()], Some(&within), &Choices::default(), "p");
+        assert_eq!(w["6"]["inputs"]["latent_image"], json!(["m5", 0]));
+        assert_eq!((&w["m3"]["inputs"]["width"], &w["m3"]["inputs"]["height"]), (&json!(1440), &json!(736)));
+        assert_eq!(w["5"]["inputs"]["images.image_2"], json!(["r0", 0]));
+        assert!(put_back_args(Path::new("o"), Path::new("e"), Path::new("m"), Area { x: 4, y: 6, w: 100, h: 50 }, Path::new("out")).join(" ").contains("overlay=4:6"));
+    }
+
+    #[test]
+    fn a_small_mask_is_worked_on_up_close() {
+        let mask = |x: std::ops::Range<u32>, y: std::ops::Range<u32>| (0..100 * 100).map(|i| if x.contains(&(i % 100)) && y.contains(&(i / 100)) { 255 } else { 0 }).collect::<Vec<u8>>();
+        let part = around(&mask(40..50, 60..70), (100, 100), (4000, 2000)).unwrap();
+        // The mask is 400 × 200 at 1600, 1200; there is room around it on each side.
+        assert!(part.x < 1400 && part.x + part.w > 2200 && part.y < 1100 && part.y + part.h > 1500, "{part:?}");
+        assert!(part.w < 1300 && part.h < 700 && part.x.is_multiple_of(2) && part.y.is_multiple_of(2), "{part:?}");
+        let corner = around(&mask(95..100, 0..5), (100, 100), (4000, 2000)).unwrap();
+        assert!(corner.x + corner.w == 4000 && corner.y == 0);
+        assert_eq!(around(&mask(5..90, 5..90), (100, 100), (4000, 2000)), Some(Area { x: 0, y: 0, w: 4000, h: 2000 }));
+        assert_eq!(around(&mask(0..0, 0..0), (100, 100), (4000, 2000)), None);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use upscaler::picture;
 use upscaler::prefs::Prefs;
 use upscaler::queue::{IngestMode, Queue};
 use upscaler::tools::Tools;
-use upscaler::{animate, edit, fetch, gpu, server, share, smooth, units, video_edit, watch};
+use upscaler::{fetch, gpu, server, share, smooth, units, watch};
 
 #[derive(Parser)]
 #[command(version, about = "GPU video and picture upscaling for the RTX 5070 Ti (FFmpeg + NVENC, AI models in ONNX Runtime)")]
@@ -69,6 +69,17 @@ struct Picks {
     format: Option<picture::Format>,
 }
 
+/// Whatever was asked of a command that moved to Cubiculum.
+#[derive(clap::Args)]
+struct Moved {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    _rest: Vec<std::ffi::OsString>,
+}
+
+fn moved(command: &str) -> String {
+    format!("Creating and editing moved to Cubiculum. Use the same command there: cubiculum-cli {command} … (cubiculum-cli {command} --help lists its options).")
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Show the graphics card and which encoders work.
@@ -112,119 +123,18 @@ enum Cmd {
         #[arg(long = "for", value_enum, default_value_t = share::Preset::Phone)]
         preset: share::Preset,
     },
-    /// Edit a picture by text prompt with Qwen-Image-2.1 in your ComfyUI, e.g.
-    /// `upscaler edit photo.jpg "make the sky stormy"`. Saves "name (edited).png".
-    Edit {
-        input: PathBuf,
-        /// What to change, in plain words.
-        prompt: String,
-        /// Output file (default: "name (edited).png" next to the input).
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Fast (8 steps, a few seconds) or best (40 steps, about 40 s).
-        #[arg(long, value_enum, default_value_t = edit::Quality::Fast)]
-        quality: edit::Quality,
-        /// The size the edit is made at: about this many pixels square (1024, 1536 or 2048).
-        #[arg(long, default_value_t = 1024)]
-        size: u32,
-        /// Another seed gives another take on the same edit.
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// A LoRA from ComfyUI's loras folder, by file name (see `upscaler loras`).
-        #[arg(long)]
-        lora: Option<String>,
-        /// How strongly the LoRA applies: 1 as trained, 0 to 2.
-        #[arg(long, default_value_t = 1.0)]
-        lora_strength: f32,
-        /// Optional grayscale mask image (white = edited area, black = keep original pixels).
-        #[arg(long, value_name = "FILE")]
-        mask: Option<PathBuf>,
-        /// Picture of your own: fill in this area (a date stamp, a scratch) from what is around
-        /// it, as x,y,width,height in pixels. The prompt may then be empty ("").
-        #[arg(long, value_name = "X,Y,W,H", conflicts_with = "mask")]
-        area: Option<options::Area>,
-    },
-    /// Convert a picture into a video clip with Wan 2.2 in your ComfyUI, e.g.
-    /// `upscaler animate photo.jpg "slow camera push-in, wind blowing hair"`.
-    Animate {
-        input: PathBuf,
-        /// Motion / scene prompt, passed verbatim to ComfyUI.
-        prompt: String,
-        /// Optional negative prompt.
-        #[arg(long, default_value = animate::DEFAULT_NEGATIVE)]
-        negative: String,
-        /// Output MP4 file (default: "name (animated).mp4" next to the input).
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Clip length in seconds: 2, 3, or 5.
-        #[arg(long, value_enum, default_value_t = animate::Length::S3)]
-        duration: animate::Length,
-        /// Generation short side: 480 or 720 (upscale to 4K afterwards).
-        #[arg(long, value_enum, default_value_t = animate::Resolution::P480)]
-        size: animate::Resolution,
-        /// Fast (4-step Lightning/Rapid if installed) or best (full steps).
-        #[arg(long, value_enum, default_value_t = animate::Quality::Fast)]
-        quality: animate::Quality,
-        /// Another seed gives another take on the same motion prompt.
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// Optional end-frame picture for start-to-end transitions (14B backends).
-        #[arg(long, value_name = "FILE")]
-        end_frame: Option<PathBuf>,
-        /// Optional LoRA from ComfyUI's loras folder.
-        #[arg(long)]
-        lora: Option<String>,
-        /// How strongly the LoRA applies (0 to 2).
-        #[arg(long, default_value_t = 1.0)]
-        lora_strength: f32,
-    },
-    /// Edit a short video clip (1–5 s) by text prompt with Wan 2.2 Fun VACE or Lucy Edit in ComfyUI.
-    EditVideo {
-        input: PathBuf,
-        /// What to change in the video, passed verbatim to ComfyUI.
-        prompt: String,
-        /// Optional negative prompt.
-        #[arg(long, default_value = animate::DEFAULT_NEGATIVE)]
-        negative: String,
-        /// Output MP4 file (default: "name (edited).mp4" or "name (spliced).mp4").
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Start timestamp in the source video (SS, MM:SS, or HH:MM:SS; default 0).
-        #[arg(long, default_value = "0")]
-        start: String,
-        /// Length of clip to edit in seconds (1 to 5; default 3).
-        #[arg(long, default_value_t = 3.0)]
-        duration: f64,
-        /// Generation short side: 480 or 720 (upscale to 4K afterwards).
-        #[arg(long, value_enum, default_value_t = animate::Resolution::P480)]
-        size: animate::Resolution,
-        /// Fast (4-step LightX2V if installed) or best (full steps).
-        #[arg(long, value_enum, default_value_t = animate::Quality::Fast)]
-        quality: animate::Quality,
-        /// VACE control strength (0.2 to 1.0): higher preserves source motion/structure more strictly.
-        #[arg(long, default_value_t = 1.0)]
-        strength: f32,
-        /// Optional reference image for VACE subject/outfit/style anchoring.
-        #[arg(long, value_name = "FILE")]
-        ref_image: Option<PathBuf>,
-        /// Optional static grayscale mask image (white = edit, black = preserve original).
-        #[arg(long, value_name = "FILE")]
-        mask: Option<PathBuf>,
-        /// Optional LoRA from ComfyUI's loras folder.
-        #[arg(long)]
-        lora: Option<String>,
-        /// How strongly the LoRA applies (0 to 2).
-        #[arg(long, default_value_t = 1.0)]
-        lora_strength: f32,
-        /// Another seed gives another take on the edit.
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// Splice the edited 1–5 s segment back into the full original video instead of saving just the clip.
-        #[arg(long)]
-        splice: bool,
-    },
-    /// List the LoRAs in ComfyUI's loras folder, and whether each fits Qwen-Image-2.1.
-    Loras,
+    /// Moved to cubiculum-cli
+    #[command(hide = true, disable_help_flag = true)]
+    Edit(Moved),
+    /// Moved to cubiculum-cli
+    #[command(hide = true, disable_help_flag = true)]
+    Animate(Moved),
+    /// Moved to cubiculum-cli
+    #[command(hide = true, disable_help_flag = true)]
+    EditVideo(Moved),
+    /// Moved to cubiculum-cli
+    #[command(hide = true, disable_help_flag = true)]
+    Loras(Moved),
     /// Upscale every video and picture that settles in a folder, until stopped (settings from
     /// [watch]; pictures get the recommended size and keep their format).
     Watch {
@@ -349,10 +259,7 @@ fn run(cli: Cli) -> Result<()> {
                 "yt-dlp:      {}",
                 fetch::ytdlp_version(&tools).map_or_else(|| "not installed (only direct links to video files can be downloaded)".to_string(), |v| format!("{v}, Deno {}", if tools.deno.is_some() { "found" } else { "not found (needed for YouTube)" }))
             );
-            let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models);
-            println!("AI editing:  {}", comfy.as_ref().map_or_else(|e| format!("unavailable ({e:#})"), edit::Comfy::describe));
-            println!("AI video:    {}", comfy.as_ref().map_or_else(|e| format!("unavailable ({e:#})"), edit::Comfy::describe_wan));
-            println!("AI vid edit: {}", comfy.as_ref().map_or_else(|e| format!("unavailable ({e:#})"), edit::Comfy::describe_v2v));
+            println!("Smoother:    {}", smooth::find(&config.comfyui, &config.comfyui_models).map_or_else(|e| format!("unavailable ({e})"), |_| "ready".into()));
             let g = gpu::detect(&tools);
             println!("Card:        {}", g.summary());
             if g.has_nvenc() {
@@ -418,185 +325,10 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", file.display());
             Ok(())
         }
-        Cmd::Edit { input, prompt, output, quality, size, seed, lora, lora_strength, mask, area } => {
-            if !edit::SIZES.contains(&size) {
-                bail!("--size must be one of {:?}", edit::SIZES);
-            }
-            if !edit::LORA_STRENGTH.contains(&lora_strength) {
-                bail!("--lora-strength must be from {} to {}", edit::LORA_STRENGTH.start(), edit::LORA_STRENGTH.end());
-            }
-            let tools = Tools::find(&config)?;
-            let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models)?;
-            let lora = match lora {
-                Some(wanted) => {
-                    let all = comfy.loras();
-                    let found = all.iter().find(|f| f.name.eq_ignore_ascii_case(&wanted) || f.label().eq_ignore_ascii_case(&wanted));
-                    let Some(found) = found else {
-                        bail!("no LoRA called {wanted} in {}; `upscaler loras` lists them", comfy.models.join("loras").display());
-                    };
-                    if !found.fit.usable() {
-                        bail!("{}: {}", found.name, found.fit.note().unwrap_or_default());
-                    }
-                    Some(edit::Lora { name: found.name.clone(), strength: lora_strength })
-                }
-                None => None,
-            };
-            let output = output.unwrap_or_else(|| edit::default_output(&input, Path::exists));
-            let with = lora.as_ref().map(|l| format!(", LoRA {} at {}", l.name, l.strength)).unwrap_or_default();
-            let with_mask = mask.as_ref().map(|m| format!(", mask {}", m.display())).unwrap_or_default();
-            let choices = edit::Choices { prompt, quality, side: size, seed, lora, mask, area };
-            eprintln!("{} -> {} ({}{with}{with_mask})", input.display(), output.display(), quality.label());
-            let mut last = String::new();
-            let made = edit::run(&tools, &comfy, &job::scratch_dir(&config.work_dir), &input, &choices, &Cancel::default(), &mut |p| {
-                if p.stage != last {
-                    eprintln!("{}", p.stage);
-                    last = p.stage;
-                }
-            });
-            let saved = made.and_then(|m| {
-                if let Some(w) = &m.warning {
-                    eprintln!("warning: {w}");
-                }
-                edit::save(&m.path, &output)
-            });
-            edit::stop_server();
-            saved?;
-            eprintln!("done: {}", output.display());
-            Ok(())
-        }
-        Cmd::Animate { input, prompt, negative, output, duration, size, quality, seed, end_frame, lora, lora_strength } => {
-            if !edit::LORA_STRENGTH.contains(&lora_strength) {
-                bail!("--lora-strength must be from {} to {}", edit::LORA_STRENGTH.start(), edit::LORA_STRENGTH.end());
-            }
-            let tools = Tools::find(&config)?;
-            let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models)?;
-            let inv = comfy.wan_inventory();
-            let Some(backend) = inv.backends.first() else {
-                bail!("Wan 2.2 I2V models missing in {}: {}", comfy.models.display(), inv.missing.join("; "));
-            };
-            let lora = match lora {
-                Some(wanted) => {
-                    let all = comfy.wan_loras(backend);
-                    let found = all.iter().find(|f| f.name.eq_ignore_ascii_case(&wanted) || f.label().eq_ignore_ascii_case(&wanted));
-                    let Some(found) = found else {
-                        bail!("no LoRA called {wanted} in {}", comfy.models.join("loras").display());
-                    };
-                    Some(edit::Lora { name: found.name.clone(), strength: lora_strength })
-                }
-                None => None,
-            };
-            let output = output.unwrap_or_else(|| animate::default_output(&input, Path::exists));
-            let choices = animate::Choices {
-                prompt,
-                negative_prompt: negative,
-                length: duration,
-                resolution: size,
-                quality,
-                seed,
-                end_frame,
-                lora,
-                backend_id: Some(backend.id().to_string()),
-            };
-            eprintln!("{} -> {} ({}, {}, {}, {})", input.display(), output.display(), backend.label(), duration.label(), size.label(), quality.label());
-            let mut last = String::new();
-            let made = animate::run(&tools, &comfy, &job::scratch_dir(&config.work_dir), &input, &choices, &Cancel::default(), &mut |p| {
-                if p.stage != last {
-                    eprintln!("{}", p.stage);
-                    last = p.stage;
-                }
-            });
-            let saved = made.and_then(|m| {
-                if let Some(w) = &m.warning {
-                    eprintln!("warning: {w}");
-                }
-                animate::save(&m.path, &output)
-            });
-            edit::stop_server();
-            saved?;
-            eprintln!("done: {}", output.display());
-            Ok(())
-        }
-        Cmd::EditVideo { input, prompt, negative, output, start, duration, size, quality, strength, ref_image, mask, lora, lora_strength, seed, splice } => {
-            if !edit::LORA_STRENGTH.contains(&lora_strength) {
-                bail!("--lora-strength must be from {} to {}", edit::LORA_STRENGTH.start(), edit::LORA_STRENGTH.end());
-            }
-            let start_s = units::parse_timestamp(&start).map_err(|e| anyhow::anyhow!("invalid --start {start}: {e}"))?;
-            let tools = Tools::find(&config)?;
-            let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models)?;
-            let inv = comfy.v2v_inventory();
-            let Some(backend) = inv.backends.first() else {
-                bail!("AI video editing models missing in {}: {}", comfy.models.display(), inv.missing.join("; "));
-            };
-            let lora = match lora {
-                Some(wanted) => {
-                    let all = comfy.v2v_loras(backend);
-                    let found = all.iter().find(|f| f.name.eq_ignore_ascii_case(&wanted) || f.label().eq_ignore_ascii_case(&wanted));
-                    let Some(found) = found else {
-                        bail!("no LoRA called {wanted} in {}", comfy.models.join("loras").display());
-                    };
-                    Some(edit::Lora { name: found.name.clone(), strength: lora_strength })
-                }
-                None => None,
-            };
-            let output = output.unwrap_or_else(|| {
-                if splice { video_edit::default_spliced_output(&input, Path::exists) } else { video_edit::default_output(&input, Path::exists) }
-            });
-            let choices = video_edit::Choices {
-                prompt,
-                negative_prompt: negative,
-                start: start_s,
-                duration,
-                resolution: size,
-                quality,
-                strength,
-                ref_image,
-                mask,
-                lora,
-                seed,
-                backend_id: Some(backend.id().to_string()),
-            };
-            eprintln!("{} -> {} ({}, {}, {}, str={:.2})", input.display(), output.display(), backend.label(), size.label(), quality.label(), strength);
-            let mut last = String::new();
-            let made = video_edit::run(&tools, &comfy, &job::scratch_dir(&config.work_dir), &input, &choices, &Cancel::default(), &mut |p| {
-                if p.stage != last {
-                    eprintln!("{}", p.stage);
-                    last = p.stage;
-                }
-            });
-            let saved = made.and_then(|m| {
-                if let Some(w) = &m.warning {
-                    eprintln!("warning: {w}");
-                }
-                if splice {
-                    eprintln!("Splicing edited segment back into original video...");
-                    let r = video_edit::splice(&tools, &input, &m.path, m.start, m.duration, &output);
-                    let _ = std::fs::remove_file(&m.path);
-                    r
-                } else {
-                    video_edit::save(&m.path, &output)
-                }
-            });
-            edit::stop_server();
-            saved?;
-            eprintln!("done: {}", output.display());
-            Ok(())
-        }
-        Cmd::Loras => {
-            let comfy = edit::Comfy::find(&config.comfyui, &config.comfyui_models)?;
-            let all = comfy.loras();
-            if all.is_empty() {
-                println!("no LoRAs in {}", comfy.models.join("loras").display());
-            }
-            for f in all {
-                let how = match f.fit.note() {
-                    None => "fits".to_string(),
-                    Some(_) if f.fit.usable() => format!("{} of {} layers fit", f.fit.fits, f.fit.layers),
-                    Some(_) => "made for another model".to_string(),
-                };
-                println!("{}  ({how})", f.name);
-            }
-            Ok(())
-        }
+        Cmd::Edit(_) => bail!(moved("edit")),
+        Cmd::Animate(_) => bail!(moved("animate")),
+        Cmd::EditVideo(_) => bail!(moved("edit-video")),
+        Cmd::Loras(_) => bail!(moved("loras")),
         Cmd::Copy { input, preset } => {
             let tools = Tools::find(&config)?;
             let out = share::make(&tools, &input, preset, &Cancel::default(), &mut |p| {

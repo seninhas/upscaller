@@ -1,0 +1,428 @@
+//! Cubiculum's engine: what can be asked for ([`Task`]), and the one way it gets done ([`run`]),
+//! for the window, its queue and the command line alike. Every result goes into the gallery.
+
+pub mod brush;
+pub mod content;
+pub mod gallery;
+pub mod queue;
+pub mod settings;
+pub mod store;
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::comfy::{Comfy, Lora, safetensors_header};
+use crate::job::{Cancel, Progress};
+use crate::media::Media;
+use crate::tools::Tools;
+use crate::{animate, create, edit, video_edit};
+use gallery::{Gallery, Work};
+
+pub const APP_NAME: &str = "Cubiculum";
+
+/// Settings, queue and gallery list.
+pub fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(APP_NAME))
+}
+
+/// Where works go unless the user picked another folder.
+pub fn default_folder() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    home.join("Pictures").join(APP_NAME)
+}
+
+/// Something to make, with everything needed to make it again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Task {
+    Picture(create::PictureChoices),
+    Clip(create::ClipChoices),
+    Edit(edit::Choices),
+    Animate(animate::Choices),
+    EditVideo(video_edit::Choices),
+    /// One frame of a video, as a picture.
+    Frame { at: f64 },
+    /// An edited piece put back into the video it came from.
+    Splice {
+        clip: PathBuf,
+        start: f64,
+        duration: f64,
+        /// Only the part the clip was allowed to change comes from it.
+        #[serde(default)]
+        mask: Option<PathBuf>,
+    },
+}
+
+impl Task {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Task::Picture(_) => "picture",
+            Task::Clip(_) => "clip",
+            Task::Edit(_) => "edit",
+            Task::Animate(_) => "animation",
+            Task::EditVideo(_) => "video edit",
+            Task::Frame { .. } => "frame",
+            Task::Splice { .. } => "joined video",
+        }
+    }
+
+    pub fn prompt(&self) -> &str {
+        match self {
+            Task::Picture(c) => &c.prompt,
+            Task::Clip(c) => &c.prompt,
+            Task::Edit(c) => &c.prompt,
+            Task::Animate(c) => &c.prompt,
+            Task::EditVideo(c) => &c.prompt,
+            Task::Frame { .. } | Task::Splice { .. } => "",
+        }
+    }
+
+    fn negative(&self) -> &str {
+        match self {
+            Task::Clip(c) => &c.negative_prompt,
+            Task::Animate(c) => &c.negative_prompt,
+            Task::EditVideo(c) => &c.negative_prompt,
+            _ => "",
+        }
+    }
+
+    pub fn lora(&self) -> Option<&Lora> {
+        match self {
+            Task::Picture(c) => c.lora.as_ref(),
+            Task::Clip(c) => c.lora.as_ref(),
+            Task::Edit(c) => c.lora.as_ref(),
+            Task::Animate(c) => c.lora.as_ref(),
+            Task::EditVideo(c) => c.lora.as_ref(),
+            Task::Frame { .. } | Task::Splice { .. } => None,
+        }
+    }
+
+    pub fn seed(&self) -> Option<u64> {
+        match self {
+            Task::Picture(c) => Some(c.seed),
+            Task::Clip(c) => Some(c.seed),
+            Task::Edit(c) => Some(c.seed),
+            Task::Animate(c) => Some(c.seed),
+            Task::EditVideo(c) => Some(c.seed),
+            Task::Frame { .. } | Task::Splice { .. } => None,
+        }
+    }
+
+    pub fn set_seed(&mut self, seed: u64) {
+        match self {
+            Task::Picture(c) => c.seed = seed,
+            Task::Clip(c) => c.seed = seed,
+            Task::Edit(c) => c.seed = seed,
+            Task::Animate(c) => c.seed = seed,
+            Task::EditVideo(c) => c.seed = seed,
+            Task::Frame { .. } | Task::Splice { .. } => {}
+        }
+    }
+
+    /// Tasks that share a model run together. None needs none.
+    pub fn model_family(&self) -> Option<&'static str> {
+        match self {
+            Task::Picture(_) | Task::Edit(_) => Some("picture"),
+            Task::Animate(_) => Some("animate"),
+            Task::Clip(_) | Task::EditVideo(_) => Some("video"),
+            Task::Frame { .. } | Task::Splice { .. } => None,
+        }
+    }
+
+    pub fn mask(&self) -> Option<&Path> {
+        match self {
+            Task::Edit(c) => c.mask.as_deref(),
+            Task::EditVideo(c) => c.mask.as_deref(),
+            Task::Splice { mask, .. } => mask.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The pictures and videos that go into it, besides its source. A mask only says where.
+    fn inputs(&self) -> Vec<&Path> {
+        match self {
+            Task::Edit(c) => c.refs.iter().map(PathBuf::as_path).collect(),
+            Task::Animate(c) => c.end_frame.as_deref().into_iter().collect(),
+            Task::EditVideo(c) => c.ref_image.as_deref().into_iter().collect(),
+            Task::Splice { clip, .. } => vec![clip],
+            Task::Picture(_) | Task::Clip(_) | Task::Frame { .. } => vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    pub task: Task,
+    /// What is edited or animated.
+    pub source: Option<PathBuf>,
+    /// Takes of the same request share this.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// What came before a request: which works it builds on, and what follows from them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Lineage {
+    pub parents: Vec<String>,
+    pub imported: bool,
+    pub adult: bool,
+}
+
+pub fn lineage(request: &Request, works: &[Work]) -> Lineage {
+    let mut l = Lineage::default();
+    for file in request.source.as_deref().into_iter().chain(request.task.inputs()) {
+        match gallery::made_here(works, file) {
+            Some(w) => {
+                l.imported |= w.imported;
+                l.adult |= w.adult;
+                if !l.parents.contains(&w.id) {
+                    l.parents.push(w.id.clone());
+                }
+            }
+            None => l.imported = true,
+        }
+    }
+    l
+}
+
+/// The tags a LoRA was trained on most, from its file.
+fn lora_tags(comfy: &Comfy, lora: &Lora) -> Vec<String> {
+    let Ok(header) = safetensors_header(&comfy.models.join("loras").join(&lora.name)) else { return Vec::new() };
+    let Some(text) = header.get("__metadata__").and_then(|m| m.get("ss_tag_frequency")).and_then(|t| t.as_str()) else { return Vec::new() };
+    let Ok(sets) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text) else { return Vec::new() };
+    let mut tags: Vec<(u64, String)> = sets.values().filter_map(|s| s.as_object()).flatten().map(|(tag, n)| (n.as_u64().unwrap_or(0), tag.clone())).collect();
+    tags.sort_by(|a, b| b.cmp(a));
+    tags.into_iter().take(60).map(|(_, t)| t).collect()
+}
+
+/// Whether a request may be done. The result says whether it is adult.
+pub fn allowed(request: &Request, lineage: &Lineage, comfy: Option<&Comfy>, adult_on: bool) -> Result<bool> {
+    let tags = request.task.lora().zip(comfy).map(|(l, c)| lora_tags(c, l)).unwrap_or_default();
+    let asked = content::Asked {
+        prompt: request.task.prompt(),
+        negative: request.task.negative(),
+        lora: request.task.lora().map(|l| (l.name.as_str(), tags.as_slice())),
+        imported: lineage.imported,
+        from_adult: lineage.adult,
+    };
+    content::check(&asked, adult_on).map_err(anyhow::Error::msg)
+}
+
+pub struct Studio<'a> {
+    pub tools: &'a Tools,
+    pub comfy: Result<&'a Comfy, &'a str>,
+    pub scratch: &'a Path,
+    pub gallery: &'a Gallery,
+    /// Where works are saved.
+    pub folder: &'a Path,
+    /// The adult setting.
+    pub adult: bool,
+}
+
+struct Raw {
+    path: PathBuf,
+    model: String,
+    warning: Option<String>,
+    span: Option<(f64, f64)>,
+}
+
+/// Does one request and puts the result into the gallery.
+pub fn run(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Work> {
+    let request = request.clone();
+    for p in request.source.iter().map(PathBuf::as_path).chain(request.task.inputs()) {
+        if !p.is_file() {
+            bail!("{} isn't there any more.", p.display());
+        }
+    }
+    let lineage = lineage(&request, &s.gallery.all()?);
+    let adult = allowed(&request, &lineage, s.comfy.ok(), s.adult)?;
+
+    let made = make(s, &request, cancel, report)?;
+    let saved = save(s, &made, &request, adult);
+    let _ = std::fs::remove_file(&made.path);
+    let (file, media) = saved?;
+    let work = Work {
+        id: crate::library::new_key(),
+        sha256: gallery::fingerprint(&file)?,
+        made_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        source: request.source,
+        group: request.group,
+        parents: lineage.parents,
+        imported: lineage.imported,
+        adult,
+        favourite: false,
+        width: media.video.width,
+        height: media.video.height,
+        seconds: (!media.is_image()).then_some(media.duration.unwrap_or(0.0)),
+        bytes: std::fs::metadata(&file).map_or(0, |m| m.len()),
+        model: made.model,
+        warning: made.warning,
+        span: made.span,
+        task: request.task,
+        file,
+    };
+    s.gallery.add(work.clone())?;
+    Ok(work)
+}
+
+/// Where painted masks are kept, for running the same edit again.
+pub fn masks_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("masks"))
+}
+
+/// Removes the painted masks that no work and no job uses any more.
+pub fn sweep_masks(works: &[Work], jobs: &[queue::Job]) {
+    let Some(entries) = masks_dir().and_then(|d| std::fs::read_dir(d).ok()) else { return };
+    let used: Vec<&Path> = works.iter().map(|w| &w.task).chain(jobs.iter().map(|j| &j.request.task)).filter_map(Task::mask).collect();
+    for e in entries.flatten() {
+        if !used.contains(&e.path().as_path()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// The seed for the noise an edit starts from. A picture edited with the noise it was made of comes
+/// out harsh and ignores the request, so the file counts too. The same edit still repeats.
+fn noise_seed(seed: u64, source_print: &str) -> u64 {
+    let of_file = source_print.get(..12).and_then(|p| u64::from_str_radix(p, 16).ok()).unwrap_or(0);
+    // ComfyUI's own window can't show more than 53 bits.
+    seed.wrapping_add(of_file) & ((1 << 53) - 1)
+}
+
+fn make(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Raw> {
+    let comfy = || s.comfy.map_err(|e| anyhow::anyhow!("{e}"));
+    let source = || request.source.as_deref().context("Choose a picture or video first.");
+    let noise = |seed| anyhow::Ok(noise_seed(seed, &gallery::fingerprint(source()?)?));
+    let raw = |path, model: String, warning| Raw { path, model, warning, span: None };
+    Ok(match &request.task {
+        Task::Picture(c) => {
+            let m = create::picture(comfy()?, s.scratch, c, cancel, report)?;
+            raw(m.path, m.model, m.warning)
+        }
+        Task::Clip(c) => {
+            let m = create::clip(comfy()?, s.scratch, c, cancel, report)?;
+            raw(m.path, m.model, m.warning)
+        }
+        Task::Edit(c) => {
+            let c = &edit::Choices { seed: noise(c.seed)?, ..c.clone() };
+            let m = edit::run(s.tools, comfy()?, s.scratch, source()?, c, cancel, report)?;
+            raw(m.path, "Qwen-Image-2.1".into(), m.warning)
+        }
+        Task::Animate(c) => {
+            let c = &animate::Choices { seed: noise(c.seed)?, ..c.clone() };
+            let m = animate::run(s.tools, comfy()?, s.scratch, source()?, c, cancel, report)?;
+            raw(m.path, m.backend_label, m.warning)
+        }
+        Task::EditVideo(c) => {
+            let c = &video_edit::Choices { seed: noise(c.seed)?, ..c.clone() };
+            let m = video_edit::run(s.tools, comfy()?, s.scratch, source()?, c, cancel, report)?;
+            Raw { path: m.path, model: m.backend_label, warning: m.warning, span: Some((m.start, m.duration)) }
+        }
+        Task::Frame { at } => {
+            let to = scratch_file(s.scratch, "png")?;
+            video_edit::extract_frame(s.tools, source()?, *at, &to)?;
+            raw(to, String::new(), None)
+        }
+        Task::Splice { clip, start, duration, mask } => {
+            report(Progress { stage: "Putting the clip back".into(), ..Progress::default() });
+            let to = scratch_file(s.scratch, "mp4")?;
+            video_edit::splice(s.tools, source()?, clip, (*start, *duration), mask.as_deref().filter(|m| m.is_file()), &to)?;
+            raw(to, String::new(), None)
+        }
+    })
+}
+
+fn scratch_file(scratch: &Path, extension: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(scratch).with_context(|| format!("creating {}", scratch.display()))?;
+    Ok(scratch.join(format!("cubiculum-{}.{extension}", crate::library::new_key())))
+}
+
+/// Copies what was made into the user's folder. ComfyUI writes its whole workflow, prompt
+/// included, into the files it saves, so that is left out on the way.
+fn save(s: &Studio, made: &Raw, request: &Request, adult: bool) -> Result<(PathBuf, Media)> {
+    let extension = made.path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    let dir = if adult { s.folder.join("Private") } else { s.folder.to_path_buf() };
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let output = gallery::file_name(&dir, request.task.prompt(), request.task.label(), adult, extension, |p| p.exists());
+    let partial = crate::job::partial_path(&output);
+    let out = s
+        .tools
+        .ffmpeg()
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
+        .arg(&made.path)
+        .args(["-map", "0", "-map_metadata", "-1", "-c", "copy"])
+        .arg(&partial)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .context("starting FFmpeg")?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&partial);
+        bail!("FFmpeg could not save the result: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let media = Media::probe(s.tools, &partial)?;
+    std::fs::rename(&partial, &output).with_context(|| format!("renaming {} into place", partial.display()))?;
+    Ok((output, media))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gallery::tests::work;
+
+    #[test]
+    fn an_edit_never_starts_from_the_noise_its_picture_was_made_of() {
+        let (a, b) = ("0e15f040e4c8c8d0", "285a37f3285a4297");
+        assert_ne!(noise_seed(42, a), 42);
+        assert_ne!(noise_seed(42, a), noise_seed(42, b));
+        assert_ne!(noise_seed(42, a), noise_seed(43, a));
+        assert_eq!(noise_seed(42, a), noise_seed(42, a));
+    }
+
+    #[test]
+    fn an_imported_file_counts_however_far_back() {
+        let dir = std::env::temp_dir().join(format!("cubiculum-lineage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, name).unwrap();
+            p
+        };
+        let (photo, from_photo, created, private) = (file("photo"), file("from photo"), file("created"), file("private"));
+        let kept = |id: &str, p: &Path, imported, adult| Work { file: p.to_path_buf(), sha256: gallery::fingerprint(p).unwrap(), bytes: std::fs::metadata(p).unwrap().len(), ..work(id, imported, adult) };
+        let all = [kept("a", &from_photo, true, false), kept("b", &created, false, false), kept("c", &private, false, true)];
+        let edit = |source: &Path, prompt: &str, refs: Vec<PathBuf>| Request { task: Task::Edit(edit::Choices { prompt: prompt.into(), refs, ..Default::default() }), source: Some(source.into()), group: None };
+        let ok = |r: &Request| allowed(r, &lineage(r, &all), None, true);
+
+        assert!(lineage(&edit(&photo, "", vec![]), &all).imported);
+        assert_eq!(lineage(&edit(&from_photo, "", vec![]), &all), Lineage { parents: vec!["a".into()], imported: true, adult: false });
+        assert!(ok(&edit(&created, "nude", vec![])).unwrap());
+        assert!(ok(&edit(&from_photo, "nude", vec![])).is_err());
+        assert!(ok(&edit(&created, "nude", vec![photo.clone()])).is_err());
+        // Nothing sexual in the words, but a photo joins an adult picture.
+        assert!(ok(&edit(&private, "give her this face", vec![photo.clone()])).is_err());
+        assert!(ok(&edit(&private, "make it evening", vec![])).unwrap());
+        assert!(!ok(&edit(&photo, "make it evening", vec![])).unwrap());
+        let r = Request { task: Task::Animate(animate::Choices { prompt: "nude".into(), end_frame: Some(photo), ..Default::default() }), source: Some(created), group: None };
+        assert!(ok(&r).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tasks_come_back_as_they_were_and_older_ones_still_read() {
+        for t in [
+            Task::Picture(Default::default()),
+            Task::Clip(Default::default()),
+            Task::Edit(edit::Choices { area: Some(crate::options::Area { x: 1, y: 2, w: 3, h: 4 }), ..Default::default() }),
+            Task::Animate(Default::default()),
+            Task::EditVideo(Default::default()),
+            Task::Splice { clip: "a.mp4".into(), start: 1.0, duration: 2.0, mask: None },
+        ] {
+            assert_eq!(serde_json::from_str::<Task>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+        }
+        let t: Task = serde_json::from_str(r#"{"Edit": {"prompt": "sky"}}"#).unwrap();
+        assert_eq!((t.prompt(), t.seed()), ("sky", Some(42)));
+    }
+}

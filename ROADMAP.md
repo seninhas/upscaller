@@ -385,5 +385,21 @@ runtime can change to stable-diffusion.cpp later. LoRAs from ComfyUI's loras fol
 applied at a chosen strength; ones made for other models are recognised from their headers. No filter is added by the app; it has no
 features aimed at sexual edits of real, identifiable people or anything involving minors.
 
-**Still open.** Whether the prompt rewriter helps; a mask brush; stable-diffusion.cpp once it
-edits with 2.1.
+This now lives in Cubiculum (item 14), with a mask brush. The command is `cubiculum-cli edit`.
+
+**Still open.** Whether the prompt rewriter helps; stable-diffusion.cpp once it edits with 2.1.
+
+## 14. Cubiculum: an app of its own for creating and editing
+
+**Status: built.** `src/bin/cubiculum/`, `src/studio/`; how it works, what was measured and its
+rules are in [docs/cubiculum.md](docs/cubiculum.md).
+
+**Why.** Editing had been squeezed into tabs on an item in Upscaler's queue: one thing at a time,
+no history, and no way to start from nothing.
+
+**What was built.** Pictures and clips from a description, edits, animation, a brush, several
+reference pictures, takes side by side, a queue that survives a restart, and a gallery that
+remembers how everything was made. Upscaler no longer has these; the two hand files to each other.
+
+**Still open.** Whether the prompt rewriter helps; clips that follow the description more closely;
+a painted place that moves with the subject; the Turbo picture model.

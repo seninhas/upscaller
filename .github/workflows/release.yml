@@ -37,8 +37,21 @@ jobs:
           Copy-Item "upscaler.example.toml" "$stage/"
           Copy-Item "assets/onnx/README.md" "$stage/assets/onnx/"
           Compress-Archive -Path "$stage/*" -DestinationPath "upscaler-$tag-win64.zip" -Force
+          # Cubiculum, on its own. Unpacked into Upscaler's folder, each finds the other.
+          $stage = "release-stage-cubiculum"
+          New-Item -ItemType Directory -Force -Path "$stage" | Out-Null
+          Copy-Item "target/release/cubiculum.exe" "$stage/"
+          Copy-Item "target/release/cubiculum-cli.exe" "$stage/"
+          foreach ($dll in "DirectML.dll", "onnxruntime.dll") {
+            if (Test-Path "target/release/$dll") { Copy-Item "target/release/$dll" "$stage/" }
+          }
+          Copy-Item "docs/cubiculum.md" "$stage/README-cubiculum.md"
+          Copy-Item "upscaler.example.toml" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "cubiculum-$tag-win64.zip" -Force
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: upscaler-${{ github.ref_name }}-win64.zip
+          files: |
+            upscaler-${{ github.ref_name }}-win64.zip
+            cubiculum-${{ github.ref_name }}-win64.zip
           generate_release_notes: true

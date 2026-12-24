@@ -1,16 +1,16 @@
 //! Before/after viewer: the source frame on the left of a divider, the upscaled frame on the
-//! right, both filling the same box so details line up.
+//! right, both filling the same box so details line up. Or one picture, without the divider.
 //!
 //! - Drag the divider to move it.
 //! - Scroll to zoom in around the pointer; drag to move around when zoomed in.
-//! - While a place is being marked, a drag draws a box instead.
+//! - While a place is being marked, a drag draws a box instead; with a brush, it paints.
 //! - Double-click or use the bottom-right quick zoom controls (`FIT`, `1:1`, `2×`) to inspect pixels.
 
 use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
-use crate::theme;
+use crate::ui::theme;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct View {
     /// Divider position across the box, 0 to 1.
     pub split: f32,
@@ -25,11 +25,16 @@ pub struct View {
     mark_from: Option<Pos2>,
     /// The marked place, in picture coordinates.
     pub marked: Option<Rect>,
+    /// Drags paint with a brush this big: its radius as a part of the picture's width.
+    pub brush: Option<f32>,
+    /// Where it went since the caller last took them, in picture coordinates; true starts a
+    /// new stroke.
+    pub painted: Vec<(Pos2, bool)>,
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self { split: 0.5, zoom: 1.0, center: Vec2::splat(0.5), dragging_split: false, marking: false, mark_from: None, marked: None }
+        Self { split: 0.5, zoom: 1.0, center: Vec2::splat(0.5), dragging_split: false, marking: false, mark_from: None, marked: None, brush: None, painted: Vec::new() }
     }
 }
 
@@ -47,21 +52,23 @@ impl View {
     }
 }
 
-/// The two pictures to compare.
+/// The two pictures to compare, or `after` alone.
 pub struct Pair<'a> {
-    pub before: egui::TextureId,
+    pub before: Option<egui::TextureId>,
     pub after: egui::TextureId,
     /// Width / height.
     pub aspect: f32,
     /// The upscaled picture's width, for the 1:1 zoom.
     pub after_px: u32,
     pub labels: (&'a str, &'a str),
+    /// Drawn over both, such as what is painted.
+    pub overlay: Option<egui::TextureId>,
 }
 
 /// Draws the viewer centered inside the available canvas box, at most `max_height` tall.
 /// True when the user has just marked a place (`view.marked`).
 pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) -> bool {
-    let Pair { before, after, aspect, after_px, labels } = *pair;
+    let Pair { before, after, aspect, after_px, labels, overlay } = *pair;
     let avail_w = ui.available_width().max(120.0);
     let max_h = max_height.max(160.0);
     let height = (avail_w / aspect.max(0.1)).min(max_h);
@@ -104,14 +111,29 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) ->
         }
     }
 
-    // Divider or pan.
+    // The brush: the first point of a drag is where the button went down.
+    if let (Some(_), false) = (view.brush, view.marking) {
+        let to = |p: Pos2, v: &View| to_picture(p, v);
+        let pressed = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
+        if pressed && !over_toolbar {
+            if let Some(p) = response.interact_pointer_pos() {
+                view.painted.push((to(p, view), true));
+            }
+        } else if response.dragged_by(egui::PointerButton::Primary)
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            view.painted.push((to(p, view), false));
+        }
+    }
+
+    // Divider or pan. With a brush, the right button moves around.
     let split_x = rect.left() + view.split * rect.width();
-    let free = !over_toolbar && !view.marking && !just_marked;
+    let free = !over_toolbar && !view.marking && !just_marked && (view.brush.is_none() || response.dragged_by(egui::PointerButton::Secondary));
     if free
         && response.drag_started()
         && let Some(p) = response.interact_pointer_pos()
     {
-        view.dragging_split = (p.x - split_x).abs() < 16.0 || view.zoom <= 1.0;
+        view.dragging_split = before.is_some() && view.brush.is_none() && ((p.x - split_x).abs() < 16.0 || view.zoom <= 1.0);
     }
     if response.dragged() && free {
         if view.dragging_split {
@@ -151,10 +173,12 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) ->
     }
     view.clamp();
 
-    let near_divider = free && response.hover_pos().is_some_and(|p| (p.x - split_x).abs() < 16.0);
+    let near_divider = before.is_some() && free && response.hover_pos().is_some_and(|p| (p.x - split_x).abs() < 16.0);
     if response.hovered() && !over_toolbar {
         let icon = if view.marking {
             egui::CursorIcon::Crosshair
+        } else if view.brush.is_some() {
+            egui::CursorIcon::None
         } else if near_divider || view.dragging_split {
             egui::CursorIcon::ResizeHorizontal
         } else if view.zoom > 1.0 {
@@ -170,24 +194,33 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) ->
     let split_x = rect.left() + view.split * rect.width();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0, Color32::BLACK);
-    let left = Rect::from_min_max(rect.min, Pos2::new(split_x, rect.bottom()));
-    let right = Rect::from_min_max(Pos2::new(split_x, rect.top()), rect.max);
-    ui.painter_at(left).image(before, rect, uv, Color32::WHITE);
-    ui.painter_at(right).image(after, rect, uv, Color32::WHITE);
+    if let Some(before) = before {
+        let left = Rect::from_min_max(rect.min, Pos2::new(split_x, rect.bottom()));
+        let right = Rect::from_min_max(Pos2::new(split_x, rect.top()), rect.max);
+        ui.painter_at(left).image(before, rect, uv, Color32::WHITE);
+        ui.painter_at(right).image(after, rect, uv, Color32::WHITE);
+    } else {
+        painter.image(after, rect, uv, Color32::WHITE);
+    }
+    if let Some(overlay) = overlay {
+        painter.image(overlay, rect, uv, Color32::WHITE);
+    }
 
     // High-contrast divider with dark halo + Signal Red handle.
-    let top = Pos2::new(split_x, rect.top());
-    let bot = Pos2::new(split_x, rect.bottom());
-    painter.line_segment([top, bot], Stroke::new(3.5, Color32::from_black_alpha(150)));
-    painter.line_segment([top, bot], Stroke::new(1.5, Color32::WHITE));
+    if before.is_some() {
+        let top = Pos2::new(split_x, rect.top());
+        let bot = Pos2::new(split_x, rect.bottom());
+        painter.line_segment([top, bot], Stroke::new(3.5, Color32::from_black_alpha(150)));
+        painter.line_segment([top, bot], Stroke::new(1.5, Color32::WHITE));
 
-    let handle = Pos2::new(split_x, rect.center().y);
-    let active_handle = near_divider || view.dragging_split;
-    let handle_rect = Rect::from_center_size(handle, Vec2::splat(24.0));
-    painter.rect_filled(handle_rect.expand(1.5), theme::RADIUS, Color32::from_black_alpha(150));
-    painter.rect_filled(handle_rect, theme::RADIUS, if active_handle { theme::ACCENT } else { theme::SURFACE });
-    painter.rect_stroke(handle_rect, theme::RADIUS, Stroke::new(1.0, if active_handle { Color32::WHITE } else { theme::BORDER_HI }), egui::StrokeKind::Inside);
-    painter.text(handle, egui::Align2::CENTER_CENTER, "◀▶", FontId::new(9.0, FontFamily::Proportional), Color32::WHITE);
+        let handle = Pos2::new(split_x, rect.center().y);
+        let active_handle = near_divider || view.dragging_split;
+        let handle_rect = Rect::from_center_size(handle, Vec2::splat(24.0));
+        painter.rect_filled(handle_rect.expand(1.5), theme::RADIUS, Color32::from_black_alpha(150));
+        painter.rect_filled(handle_rect, theme::RADIUS, if active_handle { theme::ACCENT } else { theme::SURFACE });
+        painter.rect_stroke(handle_rect, theme::RADIUS, Stroke::new(1.0, if active_handle { Color32::WHITE } else { theme::BORDER_HI }), egui::StrokeKind::Inside);
+        painter.text(handle, egui::Align2::CENTER_CENTER, "◀▶", FontId::new(9.0, FontFamily::Proportional), Color32::WHITE);
+    }
 
     // Sharp monospace telemetry badges.
     let badge = |pos: Pos2, align: egui::Align2, text: &str, accent: bool| {
@@ -197,7 +230,9 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) ->
         painter.rect_stroke(r, theme::RADIUS, Stroke::new(1.0, if accent { theme::ACCENT } else { theme::BORDER }), egui::StrokeKind::Inside);
         painter.galley(r.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
     };
-    badge(rect.left_top() + Vec2::new(8.0, 8.0), egui::Align2::LEFT_TOP, labels.0, false);
+    if before.is_some() {
+        badge(rect.left_top() + Vec2::new(8.0, 8.0), egui::Align2::LEFT_TOP, labels.0, false);
+    }
     badge(rect.right_top() + Vec2::new(-8.0, 8.0), egui::Align2::RIGHT_TOP, labels.1, true);
     if view.zoom > 1.01 {
         badge(rect.left_bottom() + Vec2::new(8.0, -8.0), egui::Align2::LEFT_BOTTOM, &format!("{:.1}×", view.zoom), false);
@@ -215,6 +250,12 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, pair: &Pair, max_height: f32) ->
             view.marking = false;
             view.mark_from = None;
         }
+    }
+
+    if let (Some(radius), Some(p), false) = (view.brush, response.hover_pos().or(response.interact_pointer_pos()), over_toolbar || view.marking) {
+        let r = radius * rect.width() * view.zoom;
+        painter.circle_stroke(p, r, Stroke::new(3.0, Color32::from_black_alpha(140)));
+        painter.circle_stroke(p, r, Stroke::new(1.5, Color32::WHITE));
     }
 
     // Bottom-right quick zoom strip (FIT | 1:1 | 2x).

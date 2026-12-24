@@ -40,6 +40,7 @@ fn fonts() -> egui::FontDefinitions {
         let family = fonts.families.entry(FontFamily::Proportional).or_default();
         let at = family.iter().position(|f| f == "segoe").map_or(0, |i| i + 1);
         family.insert(at, "segoe-symbol".into());
+        fonts.families.entry(FontFamily::Monospace).or_default().push("segoe-symbol".into());
     }
     let semibold = match load("seguisb.ttf") {
         Some(bytes) => {

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::job::{Cancel, Cancelled, Progress};
@@ -23,7 +24,7 @@ use crate::tools;
 const START_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// A LoRA and how strongly it applies (1 as trained; 0 turns it off).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Lora {
     /// Its relative path inside ComfyUI's `loras` folder.
     pub name: String,

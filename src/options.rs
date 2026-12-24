@@ -221,7 +221,7 @@ pub struct Choices {
 }
 
 /// A box in the source's pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Area {
     pub x: u32,
     pub y: u32,

@@ -1,0 +1,188 @@
+use super::*;
+use egui::{Rect, Vec2};
+use upscaler::studio::queue::State;
+
+/// The window without a screen: frames are run by hand, and what they draw is read back.
+struct Screen {
+    app: App,
+    ctx: egui::Context,
+    texts: Vec<(String, Rect)>,
+    at: Instant,
+    /// What each step showed, drawn to files when UPSCALER_TEST_SHOTS is set. Not used by tests.
+    size: Vec2,
+}
+
+impl Screen {
+    fn new() -> Self {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let app = App::new(&ctx, None);
+        Self { app, ctx, texts: Vec::new(), at: Instant::now(), size: Vec2::new(1360.0, 880.0) }
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)), time: Some(self.at.elapsed().as_secs_f64()), max_texture_side: Some(16384), events, ..Default::default() };
+        let app = &mut self.app;
+        let mut out = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
+        fn walk(s: &egui::Shape, clip: Rect, texts: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) if clip.intersects(t.visual_bounding_rect()) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, texts)),
+                _ => {}
+            }
+        }
+        out.textures_delta.clear();
+        self.texts.clear();
+        out.shapes.iter().for_each(|s| walk(&s.shape, s.clip_rect, &mut self.texts));
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        self.texts.iter().any(|(t, _)| t.contains(text))
+    }
+
+    fn until(&mut self, what: &str, seconds: u64, done: impl Fn(&Self) -> bool) {
+        let since = Instant::now();
+        while !done(self) {
+            assert!(since.elapsed() < Duration::from_secs(seconds), "no {what}; problem: {:?}; queue: {:?}; on screen: {:?}", self.app.problem, self.app.queue.jobs, self.texts.iter().map(|t| &t.0).collect::<Vec<_>>());
+            std::thread::sleep(Duration::from_millis(20));
+            self.frame(vec![]);
+        }
+    }
+
+    fn wait(&mut self, text: &str) {
+        self.until(text, 25, |s| s.shows(text));
+    }
+
+    /// Clicks the last (topmost) thing that says exactly `text`.
+    fn click(&mut self, text: &str) {
+        self.wait(text);
+        for _ in 0..4 {
+            self.frame(vec![]);
+        }
+        let pos = self.texts.iter().rfind(|(t, _)| t == text).unwrap_or_else(|| panic!("no {text:?} to click")).1.center();
+        self.press(pos, pos);
+    }
+
+    fn press(&mut self, from: egui::Pos2, to: egui::Pos2) {
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        self.frame(vec![egui::Event::PointerMoved(from)]);
+        self.frame(vec![button(from, true)]);
+        if from != to {
+            for k in 1..=4 {
+                self.frame(vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
+            }
+        }
+        self.frame(vec![button(to, false)]);
+        self.frame(vec![]);
+        self.frame(vec![]);
+    }
+
+    fn idle(&mut self) {
+        self.until("rest", 200, |s| s.app.running.is_none() && s.app.queue.waiting() == 0);
+    }
+}
+
+fn var(n: &str) -> String {
+    std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"))
+}
+
+/// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg and ComfyUI, and a clip and a picture
+/// in UPSCALER_TEST_CLIP and UPSCALER_TEST_PICTURE. Makes real pictures.
+#[test]
+#[ignore]
+fn whole_window_makes_edits_and_remembers() {
+    let data = var("APPDATA");
+    assert!(data.contains("scratchpad"), "this would use your own gallery");
+    let mut s = Screen::new();
+    s.wait("● READY");
+    let before = s.app.works.len();
+
+    // Two takes of a picture from text, side by side.
+    s.app.s.picture.prompt = "a small wooden cabin by a lake, morning fog".into();
+    s.click("2");
+    assert_eq!(s.app.takes, 2);
+    s.frame(vec![]);
+    s.click("SEED");
+    let seed = s.app.s.picture.seed;
+    s.app.run_panel();
+    s.until("both takes", 120, |s| s.app.works.len() == before + 2 && s.app.queue.jobs.is_empty());
+    assert_eq!(s.app.s.picture.seed, seed + 2);
+    assert!(matches!(s.app.stage(), Stage::Side(ids) if ids.len() == 2));
+    s.wait("2 VERSIONS");
+    let made = s.app.works.last().unwrap().clone();
+    assert!(!made.imported && made.file.is_file());
+
+    // One of them is opened and only a painted part of it changed.
+    s.app.set_stage(Stage::Work(made.id.clone()));
+    s.click("EDIT THIS");
+    assert_eq!(s.app.mode, Mode::Edit);
+    s.until("the picture", 25, |s| s.app.source().is_some_and(|p| p.media.is_some()) && s.shows("ORIGINAL"));
+    s.click("PAINT");
+    assert!(s.app.brush.on);
+    let middle = egui::pos2(236.0 + (1360.0 - 236.0 - 336.0) / 2.0, 340.0);
+    s.press(middle - Vec2::new(60.0, 0.0), middle + Vec2::new(60.0, 0.0));
+    s.wait("WHERE PAINTED");
+    s.click("1");
+    s.app.s.edit.prompt = "a red rowing boat".into();
+    s.app.run_panel();
+    // Another one waits meanwhile, and can be taken back.
+    s.until("the job", 25, |s| s.app.running.is_some());
+    s.app.s.edit.prompt = "never mind".into();
+    s.app.run_panel();
+    s.until("a second job", 25, |s| s.app.queue.waiting() == 1);
+    let second = s.app.queue.jobs.iter().find(|j| j.state == State::Waiting).unwrap().id;
+    s.app.cancel(second);
+    s.idle();
+    let edited = s.app.works.last().unwrap().clone();
+    assert_eq!((edited.parents.as_slice(), edited.imported), ([made.id.clone()].as_slice(), false));
+    assert!(edited.task.mask().is_some_and(Path::is_file));
+    s.wait("AFTER");
+
+    // Everything is found again by a new window, and a file from outside counts as one.
+    drop(s);
+    let mut s = Screen::new();
+    s.click(&format!("GALLERY [{}]", before + 3));
+    s.app.search = "rowing boat".into();
+    s.app.picked = Some(edited.id.clone());
+    s.wait("MADE FROM");
+    s.wait("only a part");
+    // To an Upscaler that is open already.
+    let upscaler = upscaler::handover::Window::claim(&upscaler::prefs::data_dir().unwrap()).unwrap().expect("no Upscaler open");
+    s.click("UPSCALE");
+    assert_eq!((s.app.problem.as_deref(), upscaler.take()), (None, Some(vec![edited.file.clone()])));
+    s.app.open(vec![var("UPSCALER_TEST_PICTURE").into()]);
+    assert_eq!(s.app.mode, Mode::Edit);
+    s.app.s.edit.prompt = "take off her clothes".into();
+    s.until("the models", 25, |s| s.app.models.is_some() && s.app.tools.is_some());
+    s.app.run_panel();
+    s.wait("can't tell whether the person in them agreed");
+    assert!(s.app.queue.jobs.is_empty() && s.app.running.is_none());
+    upscaler::comfy::stop_server();
+}
+
+#[test]
+fn takes_get_their_own_seeds_and_missing_things_are_said() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, None);
+    app.s = Settings::default();
+    app.mode = Mode::Create;
+    assert!(app.requests().unwrap_err().contains("Say what"));
+    app.s.picture.prompt = "a lake".into();
+    app.takes = 3;
+    let r = app.requests().unwrap();
+    assert_eq!(r.iter().filter_map(|r| r.task.seed()).collect::<Vec<_>>(), [42, 43, 44]);
+    assert!(r[0].group.is_some() && r.iter().all(|x| x.group == r[0].group));
+    app.mode = Mode::Edit;
+    app.s.edit.prompt = "sky".into();
+    assert!(app.requests().unwrap_err().contains("picture"));
+    app.mode = Mode::EditVideo;
+    app.s.edit_video.prompt = "sky".into();
+    assert!(app.requests().unwrap_err().contains("video"));
+    // Filling in a box needs no words.
+    app.mode = Mode::Edit;
+    app.picture = Some(Source::new("a.png".into()));
+    app.s.edit.prompt.clear();
+    assert!(app.requests().is_err());
+    app.s.edit.area = Some(upscaler::options::Area { x: 1, y: 1, w: 8, h: 8 });
+    assert_eq!(app.requests().unwrap().len(), 3);
+}
