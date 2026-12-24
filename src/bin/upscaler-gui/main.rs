@@ -54,6 +54,7 @@ use upscaler::preview::{self, Picture};
 use upscaler::queue::{IngestMode, placed};
 use upscaler::share;
 use upscaler::tools::{self, Tools};
+use upscaler::video_edit;
 
 fn main() -> eframe::Result {
     let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "info".into());
@@ -92,10 +93,62 @@ pub enum Msg {
     Original(u64, Result<Picture, String>),
     AnimateProgress(u64, Progress),
     Animated(u64, Result<AnimateDone, String>),
+    VideoEditProgress(u64, Progress),
+    VideoEdited(u64, Result<VideoEditDone, String>),
+    VideoSpliced(u64, Result<PathBuf, String>),
+    FrameCaptured(u64, Result<PathBuf, String>),
     CopyProgress(u64, Option<f32>),
     Copied(u64, Result<(PathBuf, u64), String>),
     Remote(companion::RemoteCmd),
     Auto(auto::News),
+}
+
+/// A finished AI video edit clip in ComfyUI's output folder.
+pub struct VideoEditDone {
+    pub made: PathBuf,
+    pub backend_label: String,
+    pub start: f64,
+    pub duration: f64,
+    pub warning: Option<String>,
+    pub choices: video_edit::Choices,
+    pub preview_frame: Option<Picture>,
+    pub size: (u32, u32),
+    pub fps: f64,
+    pub bytes: u64,
+}
+
+/// The AI Video Editing (V2V) state of a video item.
+#[derive(Default)]
+pub struct VideoEditState {
+    pub choices: video_edit::Choices,
+    pub running: Option<(Cancel, Progress)>,
+    pub result: Option<VideoEditResult>,
+    pub splicing: bool,
+    pub error: Option<String>,
+}
+
+pub struct VideoEditResult {
+    pub made: PathBuf,
+    pub backend_label: String,
+    pub start: f64,
+    pub duration: f64,
+    pub warning: Option<String>,
+    pub choices: video_edit::Choices,
+    pub preview_frame: Option<egui::TextureHandle>,
+    pub size: (u32, u32),
+    pub fps: f64,
+    pub bytes: u64,
+}
+
+impl VideoEditState {
+    fn drop_result(&mut self) {
+        if let Some((cancel, _)) = &self.running {
+            cancel.cancel();
+        }
+        if let Some(r) = self.result.take() {
+            let _ = std::fs::remove_file(r.made);
+        }
+    }
 }
 
 /// A finished Wan 2.2 Image-to-Video clip in ComfyUI's output folder.
@@ -341,6 +394,8 @@ pub struct Item {
     pub free_scratch: Option<u64>,
     pub free_output: Option<u64>,
     pub preview: PreviewState,
+    /// AI video editing (Wan 2.2 VACE / Lucy Edit) state for videos.
+    pub video_edit: VideoEditState,
     /// When added via the Android companion app, what to do once downloaded/probed.
     pub remote_mode: Option<IngestMode>,
     /// The phone that sent it, if one did.
@@ -557,6 +612,18 @@ pub enum Action {
     DiscardAnimate(u64),
     /// Rescans ComfyUI's models folder for Wan 2.2 I2V models & LoRAs.
     RefreshWan,
+    /// Runs AI Video Editing (Wan 2.2 VACE / Lucy Edit) on a video clip.
+    EditVideo(u64),
+    CancelVideoEdit(u64),
+    /// Saves the edited clip as "name (edited).mp4" and adds it to the queue.
+    KeepVideoEdit(u64),
+    /// Splices the edited clip back into the full original video as "name (spliced).mp4".
+    SpliceVideoEdit(u64),
+    DiscardVideoEdit(u64),
+    /// Rescans ComfyUI's models folder for Wan 2.2 VACE / Lucy Edit models & LoRAs.
+    RefreshV2v,
+    /// Extracts the current preview frame as "name (frame).png" and adds it to the queue.
+    CaptureFrame(u64),
     /// Opens or closes the Phone Companion QR pairing dialog.
     ToggleCompanionModal,
     /// Starts or stops the embedded LAN companion server.
@@ -600,6 +667,10 @@ pub struct App {
     pub wan: animate::WanInventory,
     /// LoRAs matched against the primary detected Wan 2.2 backend.
     pub wan_loras: Vec<comfy::LoraFile>,
+    /// Detected AI Video Editing (VACE / Lucy Edit) models & missing hints.
+    pub v2v: video_edit::V2vInventory,
+    /// LoRAs matched against the primary detected V2V backend.
+    pub v2v_loras: Vec<comfy::LoraFile>,
     pub companion: companion::CompanionState,
     pub auto: auto::AutoState,
     _chores: upscaler::chores::Chores,
@@ -639,6 +710,8 @@ impl App {
             loras: Vec::new(),
             wan: animate::WanInventory::default(),
             wan_loras: Vec::new(),
+            v2v: video_edit::V2vInventory::default(),
+            v2v_loras: Vec::new(),
             _chores: upscaler::chores::start(companion.bridge.clone(), prefs::Prefs::load),
             companion,
             auto: auto::AutoState::default(),
@@ -649,6 +722,7 @@ impl App {
         };
         app.refresh_loras();
         app.refresh_wan();
+        app.refresh_v2v();
         app.load_follows();
         app.check_setup();
         // Restore unfinished items from the previous run.
@@ -810,6 +884,7 @@ impl App {
                 free_scratch: None,
                 free_output: None,
                 preview: PreviewState { at: 0.33, ..Default::default() },
+                video_edit: VideoEditState::default(),
                 remote_mode: None,
                 from: None,
                 recorded: false,
@@ -911,6 +986,7 @@ impl App {
             free_scratch: None,
             free_output: None,
             preview: PreviewState { at: 0.33, ..Default::default() },
+            video_edit: VideoEditState::default(),
             remote_mode: mode,
             from,
             recorded: false,
@@ -1194,6 +1270,72 @@ impl App {
                         Err(why) => a.error = (why != CANCELLED).then_some(why),
                     }
                 }
+                Msg::VideoEditProgress(id, p) => {
+                    if let Some((_, progress)) = self.item_mut(id).and_then(|i| i.video_edit.running.as_mut()) {
+                        *progress = p;
+                    }
+                }
+                Msg::VideoEdited(id, result) => {
+                    let tex = result.as_ref().ok().and_then(|d| d.preview_frame.as_ref().map(|f| self.texture(format!("v2v-preview-{id}"), f)));
+                    let Some(ve) = self.item_mut(id).map(|i| &mut i.video_edit) else {
+                        if let Ok(d) = result {
+                            let _ = std::fs::remove_file(d.made);
+                        }
+                        continue;
+                    };
+                    ve.running = None;
+                    match result {
+                        Ok(d) => {
+                            if let Some(old) = ve.result.take() {
+                                let _ = std::fs::remove_file(old.made);
+                            }
+                            ve.result = Some(VideoEditResult {
+                                made: d.made,
+                                backend_label: d.backend_label,
+                                start: d.start,
+                                duration: d.duration,
+                                warning: d.warning,
+                                choices: d.choices,
+                                preview_frame: tex,
+                                size: d.size,
+                                fps: d.fps,
+                                bytes: d.bytes,
+                            });
+                            ve.error = None;
+                        }
+                        Err(why) => ve.error = (why != CANCELLED).then_some(why),
+                    }
+                }
+                Msg::VideoSpliced(id, result) => {
+                    if let Some(item) = self.item_mut(id) {
+                        item.video_edit.splicing = false;
+                        match result {
+                            Ok(target) => {
+                                item.video_edit.error = None;
+                                let next = self.next_id;
+                                self.add(vec![target]);
+                                if self.item(next).is_some() {
+                                    self.selected = Some(next);
+                                }
+                            }
+                            Err(why) => item.video_edit.error = Some(why),
+                        }
+                    }
+                }
+                Msg::FrameCaptured(id, result) => match result {
+                    Ok(target) => {
+                        let next = self.next_id;
+                        self.add(vec![target]);
+                        if self.item(next).is_some() {
+                            self.selected = Some(next);
+                        }
+                    }
+                    Err(why) => {
+                        if let Some(item) = self.item_mut(id) {
+                            item.video_edit.error = Some(why);
+                        }
+                    }
+                },
                 Msg::Preview(id, key, result) => {
                     let textures = result.as_ref().ok().map(|d| (self.texture(format!("before-{id}"), &d.before), self.texture(format!("after-{id}"), &d.after)));
                     let Some(item) = self.item_mut(id) else {
@@ -1670,6 +1812,126 @@ impl App {
         }
     }
 
+    /// Rescans ComfyUI's models folder for installed AI Video Editing (VACE / Lucy Edit) models & LoRAs.
+    fn refresh_v2v(&mut self) {
+        if self.comfy_base.is_err() {
+            self.comfy_base = comfy::Comfy::find(&self.config.comfyui, &self.config.comfyui_models).map_err(|e| format!("{e:#}"));
+        }
+        if let Ok(c) = &self.comfy_base {
+            self.v2v = c.v2v_inventory();
+            self.v2v_loras = self.v2v.backends.first().map(|b| c.v2v_loras(b)).unwrap_or_default();
+        } else {
+            self.v2v = video_edit::V2vInventory::default();
+            self.v2v_loras.clear();
+        }
+    }
+
+    /// Runs AI Video Editing on video `id` using the shared kept ComfyUI server.
+    fn start_video_edit(&mut self, id: u64) {
+        let Some(tools) = self.tools().cloned() else { return };
+        if self.comfy_base.is_err() || !self.v2v.is_ready() {
+            self.refresh_v2v();
+        }
+        let comfy = match &self.comfy_base {
+            Ok(c) => c.clone(),
+            Err(e) => {
+                let e = e.clone();
+                if let Some(item) = self.item_mut(id) {
+                    item.video_edit.error = Some(e);
+                }
+                return;
+            }
+        };
+        let scratch = job::scratch_dir(&self.config.work_dir);
+        let Some(item) = self.item_mut(id) else { return };
+        if item.offer.is_none() || item.video_edit.running.is_some() {
+            return;
+        }
+        let original = item.path.clone();
+        let cancel = Cancel::default();
+        let choices = item.video_edit.choices.clone();
+        item.video_edit.running = Some((cancel.clone(), Progress { stage: "Starting".into(), ..Progress::default() }));
+        item.video_edit.error = None;
+        self.spawn("upscaler-v2v", move |tx| {
+            let progress_tx = tx.clone();
+            let result = video_edit::run(&tools, &comfy, &scratch, &original, &choices, &cancel, &mut |p| {
+                let _ = progress_tx.send(Msg::VideoEditProgress(id, p));
+            })
+            .and_then(|made| {
+                let video_edit::EditedVideo { path: made, backend_label, start, duration, warning } = made;
+                let m = Media::probe(&tools, &made)?;
+                let size = (m.video.width, m.video.height);
+                let fps = m.video.fps;
+                let bytes = std::fs::metadata(&made).map(|md| md.len()).unwrap_or(m.file_size);
+                let preview_frame = preview::thumbnail(&tools, &m, 960, 540).ok();
+                Ok(VideoEditDone { made, backend_label, start, duration, warning, choices, preview_frame, size, fps, bytes })
+            });
+            let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::VideoEdited(id, result));
+        });
+    }
+
+    /// Saves the edited clip next to the original video and adds it to the queue, selected.
+    fn keep_video_edit(&mut self, id: u64) {
+        let Some(item) = self.item_mut(id) else { return };
+        let original = item.path.clone();
+        let Some(r) = item.video_edit.result.take() else { return };
+        let target = video_edit::default_output(&original, Path::exists);
+        match video_edit::save(&r.made, &target) {
+            Ok(()) => {
+                let next = self.next_id;
+                self.add(vec![target]);
+                if self.item(next).is_some() {
+                    self.selected = Some(next);
+                }
+            }
+            Err(e) => {
+                if let Some(item) = self.item_mut(id) {
+                    item.video_edit.error = Some(format!("{e:#}"));
+                    item.video_edit.result = Some(r);
+                }
+            }
+        }
+    }
+
+    /// Splices the edited short clip back into the full original video in the background.
+    fn splice_video_edit(&mut self, id: u64) {
+        let Some(tools) = self.tools().cloned() else { return };
+        let Some(item) = self.item_mut(id) else { return };
+        if item.video_edit.splicing {
+            return;
+        }
+        let original = item.path.clone();
+        let Some(r) = &item.video_edit.result else { return };
+        let clip = r.made.clone();
+        let (start, duration) = (r.start, r.duration);
+        let target = video_edit::default_spliced_output(&original, Path::exists);
+        item.video_edit.splicing = true;
+        item.video_edit.error = None;
+        self.spawn("upscaler-splice", move |tx| {
+            let res = video_edit::splice(&tools, &original, &clip, start, duration, &target)
+                .map(|()| target)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::VideoSpliced(id, res));
+        });
+    }
+
+    /// Extracts the current preview frame of video `id` to a PNG and adds it to the queue.
+    fn capture_frame(&mut self, id: u64) {
+        let Some(tools) = self.tools().cloned() else { return };
+        let Some(item) = self.item(id) else { return };
+        let Some(offer) = &item.offer else { return };
+        let original = item.path.clone();
+        let at_secs = preview::moment(&offer.media, f64::from(item.preview.at));
+        let target = video_edit::default_frame_output(&original, Path::exists);
+        self.spawn("upscaler-frame", move |tx| {
+            let res = video_edit::extract_frame(&tools, &original, at_secs, &target)
+                .map(|()| target)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::FrameCaptured(id, res));
+        });
+    }
+
     /// The edit choices a new picture starts with: the remembered LoRA, if it is still there.
     fn edit_start(&self) -> EditState {
         let lora = self.prefs.edit_lora.as_ref().filter(|name| self.loras.iter().any(|f| &f.name == *name && f.fit.usable()));
@@ -1762,6 +2024,7 @@ impl App {
                 let at = self.items.iter().position(|i| i.id == id);
                 if let Some(item) = self.item_mut(id) {
                     item.preview.cancel_pending();
+                    item.video_edit.drop_result();
                     if let Some(c) = &item.copy {
                         c.cancel.cancel();
                     }
@@ -1777,6 +2040,7 @@ impl App {
             }
             Action::ClearFinished => {
                 for i in self.items.iter_mut().filter(|i| matches!(i.status, Status::Done(_))) {
+                    i.video_edit.drop_result();
                     if let Some(p) = &mut i.pic {
                         p.drop_made();
                     }
@@ -1933,6 +2197,21 @@ impl App {
                 }
             }
             Action::RefreshWan => self.refresh_wan(),
+            Action::EditVideo(id) => self.start_video_edit(id),
+            Action::CancelVideoEdit(id) => {
+                if let Some((cancel, _)) = self.item_mut(id).and_then(|i| i.video_edit.running.as_ref()) {
+                    cancel.cancel();
+                }
+            }
+            Action::KeepVideoEdit(id) => self.keep_video_edit(id),
+            Action::SpliceVideoEdit(id) => self.splice_video_edit(id),
+            Action::DiscardVideoEdit(id) => {
+                if let Some(item) = self.item_mut(id) {
+                    item.video_edit.drop_result();
+                }
+            }
+            Action::RefreshV2v => self.refresh_v2v(),
+            Action::CaptureFrame(id) => self.capture_frame(id),
             Action::AskDeleteOriginal(id) => self.confirm = Some(id),
             Action::CancelDelete => self.confirm = None,
             Action::DeleteOriginal(id) => {
@@ -2122,6 +2401,8 @@ impl eframe::App for App {
                     || i.preview.pending.is_some()
                     || i.copy.as_ref().is_some_and(|c| c.result.is_none())
                     || i.preview.debounce_until.is_some()
+                    || i.video_edit.running.is_some()
+                    || i.video_edit.splicing
                     || i.pic.as_ref().is_some_and(|p| p.edit.running.is_some() || p.animate.running.is_some())
             })
             || self.ytdlp_update.as_ref().is_some_and(Option::is_none);
@@ -2135,6 +2416,7 @@ impl eframe::App for App {
         self.save_queue();
         for i in &mut self.items {
             i.preview.cancel_pending();
+            i.video_edit.drop_result();
             if let Some(c) = &i.copy {
                 c.cancel.cancel();
             }

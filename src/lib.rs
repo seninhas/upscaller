@@ -40,6 +40,7 @@ pub mod share;
 pub mod smooth;
 pub mod tools;
 pub mod units;
+pub mod video_edit;
 pub mod vram;
 pub mod wake;
 pub mod watch;

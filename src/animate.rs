@@ -269,6 +269,9 @@ pub fn frame_count(seconds: u32, fps: f32) -> u32 {
 // Flexible Wan 2.2 / Community Uncensored Model Discovery
 
 fn is_wan_diffusion(name_lower: &str) -> bool {
+    if name_lower.contains("vace") || name_lower.contains("fun_control") || name_lower.contains("fun_inpaint") || name_lower.contains("t2v") {
+        return false;
+    }
     name_lower.contains("wan2.2")
         || name_lower.contains("wan22")
         || name_lower.contains("wan_2.2")

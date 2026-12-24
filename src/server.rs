@@ -197,11 +197,13 @@ pub fn sanitize_upload_name(raw: &str) -> String {
     cleaned
 }
 
-/// Picks a non-colliding file path in `dir` for `filename`.
+/// Picks a file path in `dir` for `filename` that neither a finished file nor an upload still
+/// in progress (its `.partial` file) has taken.
 pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
     let safe = sanitize_upload_name(filename);
+    let free = |p: &Path| !p.exists() && !partial_path(p).exists();
     let candidate = dir.join(&safe);
-    if !candidate.exists() {
+    if free(&candidate) {
         return candidate;
     }
     let p = Path::new(&safe);
@@ -209,7 +211,7 @@ pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
     let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     for n in 2.. {
         let next = dir.join(format!("{stem} ({n}){ext}"));
-        if !next.exists() {
+        if free(&next) {
             return next;
         }
     }
@@ -652,8 +654,8 @@ fn handle_upload(mut req: Request, ctx: &ServerCtx) {
     let _receiving = Receiving::begin();
     let filename = header_val(&req, "X-Filename").unwrap_or("upload.bin").to_string();
     let mode = header_val(&req, "X-Mode").and_then(IngestMode::parse).unwrap_or(ctx.default_mode);
-    if let Some(len) = req.body_length()
-        && len as u64 > ctx.max_upload_bytes
+    let expected = req.body_length().map(|len| len as u64);
+    if expected.is_some_and(|len| len > ctx.max_upload_bytes)
     {
         let _ = req.respond(error_response(413, format!("Upload exceeds limit of {} bytes", ctx.max_upload_bytes)));
         return;
@@ -670,21 +672,22 @@ fn handle_upload(mut req: Request, ctx: &ServerCtx) {
     }
     // Synchronize path allocation so two concurrent uploads with the same name never collide.
     static ALLOC_LOCK: Mutex<()> = Mutex::new(());
-    let (target, partial) = {
+    let (target, partial, mut file) = {
         let _guard = ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = unique_path(&dir, &filename);
         let partial = partial_path(&target);
-        if let Err(e) = File::create(&partial) {
-            let _ = req.respond(error_response(500, format!("creating partial upload: {e}")));
-            return;
+        match File::create_new(&partial) {
+            Ok(file) => (target, partial, file),
+            Err(e) => {
+                let _ = req.respond(error_response(500, format!("creating partial upload: {e}")));
+                return;
+            }
         }
-        (target, partial)
     };
 
     // The phone gives up on a 4xx, as the same file would be refused again, and retries a 5xx.
     let mut refused = None;
     let write_res = (|| -> Result<u64> {
-        let mut file = File::create(&partial).with_context(|| format!("opening {}", partial.display()))?;
         let mut buf = [0u8; 64 * 1024];
         let mut total = 0u64;
         let reader = req.as_reader();
@@ -705,8 +708,13 @@ fn handle_upload(mut req: Request, ctx: &ServerCtx) {
             refused = Some(400);
             bail!("the file is empty");
         }
+        // A dropped connection ends the body early without an error.
+        if let Some(expected) = expected.filter(|&len| len != total) {
+            bail!("the connection dropped after {total} of {expected} bytes");
+        }
         Ok(total)
     })();
+    drop(file);
 
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&partial);
@@ -1381,6 +1389,34 @@ mod tests {
         assert_eq!(code, 206);
         assert_eq!(body, "hello");
 
+        // An upload whose connection drops leaves nothing behind. (tiny_http reads bodies up
+        // to 1 KB whole before handing them over, so these are bigger.)
+        let half = "a".repeat(4000);
+        let head = |name: &str, len: usize| format!("POST /api/v1/ingest/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nX-Filename: {name}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(5), "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let mut cut = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        cut.write_all((head("cut.mp4", 8000) + &half).as_bytes()).unwrap();
+        wait_for("the upload to start", &|| dir.join("cut.partial.mp4").exists());
+        drop(cut);
+        wait_for("the partial file to go", &|| !dir.join("cut.partial.mp4").exists());
+        assert!(!dir.join("cut.mp4").exists());
+
+        // Two uploads of one name at the same time become two files.
+        let mut first = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        first.write_all((head("same.mp4", 8000) + &half).as_bytes()).unwrap();
+        wait_for("the first upload to start", &|| dir.join("same.partial.mp4").exists());
+        let (code, _) = raw_http(srv.port, &(head("same.mp4", 8000) + &"b".repeat(8000)));
+        assert_eq!(code, 202);
+        first.write_all(half.as_bytes()).unwrap();
+        wait_for("the first upload to finish", &|| dir.join("same.mp4").exists());
+        assert_eq!(std::fs::read(dir.join("same.mp4")).unwrap(), half.repeat(2).as_bytes());
+        assert_eq!(std::fs::read(dir.join("same (2).mp4")).unwrap(), "b".repeat(8000).as_bytes());
         // An upload the server refuses, and one it couldn't take, are told apart.
         let (code, _) = raw_http(srv.port, "POST /api/v1/ingest/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nX-Filename: a.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         assert_eq!(code, 400);
