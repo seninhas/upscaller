@@ -38,6 +38,7 @@ pub mod prefs;
 pub mod preview;
 pub mod queue;
 pub mod report;
+pub mod rewrite;
 pub mod server;
 pub mod share;
 pub mod shell;

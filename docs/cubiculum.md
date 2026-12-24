@@ -22,6 +22,7 @@ in Upscaler pass files between them.
 | create and edit pictures | Qwen-Image-2.1 (its licence is for research and personal use) |
 | turn a picture into a clip | Wan 2.2 image to video |
 | create clips from text, and edit video | Wan 2.2 Fun VACE |
+| have short edit requests written out (optional) | `qwen3.5_9b_qwen_image_2.1_pe_i2i`, 9.5 GB, from the Qwen Image 2.1 edit template |
 
 The app finds what Comfy Desktop installed. For another place, set `comfyui` and
 `comfyui_models` in `upscaler.toml` next to the app; Upscaler uses the same file.
@@ -32,6 +33,9 @@ The app finds what Comfy Desktop installed. For another place, set `comfyui` and
 - **Edit** a picture: "make the sky stormy", "remove the tent". **Paint** where it may change,
   and everything outside the paint stays as it was, to the pixel. **Fill a box** removes what
   is in it. **More pictures** lets the edit take clothes, an object or a style from up to 9 others.
+- **Write it out** turns a few words into a detailed request for an edit. You read it and can change
+  it before you edit, or undo it. It helps with text in a picture, with "only one of these" and
+  with new colours. It may add things you didn't ask for, such as a shop sign in a street.
 - **Animate** a picture, with an end picture if you like.
 - **Edit video**: up to 5 seconds at a time, all of it or a painted place, and put back into
   the whole video if you want.
@@ -49,6 +53,11 @@ files in `Pictures\Cubiculum`. **Delete** uses the Recycle Bin.
 Only one program uses the graphics card at a time. When Upscaler is working, Cubiculum shows
 "Waiting for the other job", and the other way round.
 
+When programs outside these two have filled the card's memory, a line above the start button
+says so. On a 16 GB card, an edit took as long as ever with 8 GB free, a quarter longer with
+4.4 GB and twice as long with 1.1 GB; a clip took twice as long with 2.4 GB. The line appears
+below 5 GB.
+
 ## Measured
 
 On an RTX 5070 Ti with 16 GB:
@@ -63,6 +72,12 @@ On an RTX 5070 Ti with 16 GB:
 
 Fast takes 25 steps for a picture from text and 8 for an edit. With 8, a picture from text showed a
 fine grid; edits didn't, and more steps didn't change them.
+
+**Write it out** took 13 to 53 s for 12 everyday requests, on top of the edit. With it, a film poster
+had a readable title and "only one boat" left one boat; without it, neither worked with any of
+three seeds. A boat painted yellow kept its worn paint. Eight of the others came out about as good
+without it, and "more dramatic" came out tamer. The details are in
+[ai-editing.md](ai-editing.md#the-prompt-rewriter).
 
 The noise an edit starts from depends on the file as well as the seed. Editing a picture with the
 seed it was made with otherwise ruins it: the result is harsh and ignores the request.
@@ -104,6 +119,7 @@ cubiculum-cli edit photo.jpg "make the sky stormy"
 cubiculum-cli edit photo.jpg "a red hot air balloon" --mask mask.png    # only where the mask is white
 cubiculum-cli edit photo.jpg "" --area 812,632,276,86                   # fill in a place
 cubiculum-cli edit photo.jpg "wearing the coat from picture 2" --ref coat.jpg
+cubiculum-cli edit photo.jpg "only one boat" --write-out                # first in detail, by the rewriter
 cubiculum-cli animate photo.jpg "the clouds drift by"
 cubiculum-cli edit-video clip.mp4 "make it snow" --start 0:03 --splice
 cubiculum-cli loras                                      # the LoRAs, and which fit

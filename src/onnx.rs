@@ -324,6 +324,11 @@ pub fn with_preview_model<T>(provider: Provider, sharp: bool, scale: SpanScale, 
     f(model)
 }
 
+/// Whether a model is kept or working.
+pub fn keeps_any() -> bool {
+    KEPT.try_lock().map_or(true, |k| k.is_some()) || PREVIEW.try_lock().map_or(true, |k| k.is_some())
+}
+
 /// Frees the kept models, for pictures and for video previews (before a job, which needs the
 /// graphics memory, and when the app closes).
 pub fn release_kept() {

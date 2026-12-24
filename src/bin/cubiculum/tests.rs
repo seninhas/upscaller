@@ -160,6 +160,34 @@ fn whole_window_makes_edits_and_remembers() {
     upscaler::comfy::stop_server();
 }
 
+/// Needs the same, and the prompt rewriter's model in ComfyUI.
+#[test]
+#[ignore]
+fn rewriter_writes_out_a_request_and_takes_it_back() {
+    assert!(var("APPDATA").contains("scratchpad"), "this would use your own settings");
+    let mut s = Screen::new();
+    s.app.open(vec![var("UPSCALER_TEST_PICTURE").into()]);
+    s.app.s.edit = upscaler::edit::Choices { prompt: "add a red canoe".into(), ..Default::default() };
+    s.until("the picture", 25, |s| s.app.source().is_some_and(|p| p.media.is_some()) && s.app.models.is_some());
+    s.click("WRITE IT OUT");
+    // Stopped while it writes, not only while ComfyUI starts.
+    s.until("it to write", 90, |s| s.app.writing.as_ref().is_some_and(|w| w.stage == "Writing it out"));
+    s.click("STOP");
+    s.until("it to stop", 20, |s| s.app.writing.is_none());
+    assert_eq!((s.app.s.edit.prompt.as_str(), s.app.problem.as_deref()), ("add a red canoe", None));
+    s.click("WRITE IT OUT");
+    s.until("the longer request", 150, |s| s.app.writing.is_none());
+    assert!(s.app.s.edit.prompt.len() > 80 && s.app.s.edit.prompt.contains("canoe"), "{:?} {:?}", s.app.s.edit.prompt, s.app.problem);
+    s.click("UNDO");
+    assert_eq!(s.app.s.edit.prompt, "add a red canoe");
+    // A request that isn't allowed doesn't reach the model.
+    s.app.s.edit.prompt = "take off her clothes".into();
+    s.click("WRITE IT OUT");
+    s.wait("can't tell whether the person in them agreed");
+    assert!(s.app.writing.is_none());
+    upscaler::comfy::stop_server();
+}
+
 #[test]
 fn takes_get_their_own_seeds_and_missing_things_are_said() {
     let ctx = egui::Context::default();

@@ -228,6 +228,19 @@ struct Raw {
     span: Option<(f64, f64)>,
 }
 
+/// Writes out an edit's short request in detail. What comes back follows the content rules too.
+pub fn write_out(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<String> {
+    let (Task::Edit(c), Some(source)) = (&request.task, &request.source) else { bail!("Only an edit's request can be written out.") };
+    let comfy = s.comfy.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let lineage = lineage(request, &s.gallery.all()?);
+    allowed(request, &lineage, Some(comfy), s.adult)?;
+    let pictures: Vec<PathBuf> = std::iter::once(source).chain(c.refs.iter().take(edit::MAX_REFS)).cloned().collect();
+    let text = crate::rewrite::run(s.tools, comfy, s.scratch, &pictures, &c.prompt, cancel, report)?;
+    let longer = Request { task: Task::Edit(edit::Choices { prompt: text.clone(), ..c.clone() }), ..request.clone() };
+    allowed(&longer, &lineage, Some(comfy), s.adult).context("What the rewriter wrote isn't allowed")?;
+    Ok(text)
+}
+
 /// Does one request and puts the result into the gallery.
 pub fn run(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Work> {
     let request = request.clone();

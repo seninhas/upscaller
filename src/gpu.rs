@@ -97,6 +97,20 @@ fn card() -> Option<Card> {
     Some(card)
 }
 
+/// Graphics memory in use by all programs together, and what the card has, in MB.
+pub fn memory() -> Option<(u64, u64)> {
+    let out = command("nvidia-smi".as_ref()).args(["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_memory(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_memory(text: &str) -> Option<(u64, u64)> {
+    let (used, total) = text.lines().find(|l| !l.trim().is_empty())?.split_once(',')?;
+    Some((used.trim().parse().ok()?, total.trim().parse().ok()?))
+}
+
 fn parse_compute(text: &str) -> Option<f32> {
     text.lines().find(|l| !l.trim().is_empty())?.trim().parse().ok()
 }
@@ -174,6 +188,13 @@ mod tests {
         assert_eq!(gpu.summary(), "NVIDIA GeForce RTX 5070 Ti · 16 GB · driver 581.57");
         assert!(parse_smi("\n").is_none());
         assert!(!gpu.decodes_422(), "unknown generation");
+    }
+
+    #[test]
+    fn reads_the_memory_in_use() {
+        assert_eq!(parse_memory("13998, 16303\n"), Some((13998, 16303)));
+        assert_eq!(parse_memory("[N/A], [N/A]\n"), None);
+        assert_eq!(parse_memory(""), None);
     }
 
     #[test]

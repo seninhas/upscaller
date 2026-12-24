@@ -34,7 +34,10 @@ out = ["The programs contain the open-source software below.",
        "DirectML.dll and the Visual C++ runtime files are Microsoft's, included under its terms for\n"
        "redistribution.",
        "=" * 78 + "\nONNX Runtime (https://github.com/microsoft/onnxruntime), MIT\n\n"
-       "Copyright (c) Microsoft Corporation\n\n" + MIT]
+       "Copyright (c) Microsoft Corporation\n\n" + MIT,
+       "=" * 78 + "\nThe prompt rewriter's instructions, from Comfy-Org's workflow_templates\n"
+       "(https://github.com/Comfy-Org/workflow_templates), MIT\n\n"
+       "Copyright (c) 2023-present Comfy Org\n\n" + MIT]
 seen = {}  # The same text is written once.
 for p in packages:
     text = [f"{p['name']} {p['version']} ({p['repository'] or 'https://crates.io/crates/' + p['name']}), {p['license']}"]

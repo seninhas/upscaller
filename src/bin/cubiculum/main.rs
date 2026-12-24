@@ -245,6 +245,18 @@ pub enum Msg {
     /// None is cancelled.
     Done(u64, Option<Result<Box<Work>, String>>),
     Deleted(Vec<String>, Result<(), String>),
+    Writing(Progress),
+    /// An edit's request, written out. None is cancelled.
+    Written(Option<Result<String, String>>),
+}
+
+/// The rewriter at work on an edit's request.
+pub struct Writing {
+    pub cancel: Cancel,
+    pub stage: String,
+    pub since: Instant,
+    /// What it was asked to write out.
+    prompt: String,
 }
 
 pub enum Ask {
@@ -271,6 +283,9 @@ pub struct App {
     /// Jobs from the last run wait until the user says so.
     pub paused: bool,
     pub running: Option<(u64, Cancel, Progress)>,
+    pub writing: Option<Writing>,
+    /// An edit's request as the user wrote it, and written out.
+    pub written: Option<(String, String)>,
     /// Finished and failed while nobody looked.
     unseen: (usize, usize),
 
@@ -331,6 +346,8 @@ impl App {
             paused: queue.waiting() > 0,
             queue,
             running: None,
+            writing: None,
+            written: None,
             unseen: (0, 0),
             mode: Mode::Create,
             make_clip: false,
@@ -571,7 +588,7 @@ impl App {
 
     /// Starts the next job, if nothing runs.
     fn go_on(&mut self) {
-        if self.paused || self.running.is_some() || self.models.is_none() {
+        if self.paused || self.running.is_some() || self.writing.is_some() || self.models.is_none() {
             return;
         }
         let (Some(Ok(tools)), Some(gallery)) = (self.tools.clone(), self.gallery.clone()) else { return };
@@ -593,6 +610,39 @@ impl App {
                 r => Some(r.map(Box::new).map_err(|e| format!("{e:#}"))),
             };
             let _ = tx.send(Msg::Done(job.id, result));
+        });
+    }
+
+    /// Has the rewriter write out the edit's request, into the same field.
+    pub fn write_out(&mut self) {
+        if self.writing.is_some() || self.running.is_some() {
+            return;
+        }
+        let request = match self.requests() {
+            Ok(mut r) => r.swap_remove(0),
+            Err(why) => {
+                self.problem = Some(why);
+                return;
+            }
+        };
+        let (Some(Ok(tools)), Some(gallery), Some(models)) = (self.tools.clone(), self.gallery.clone(), &self.models) else { return };
+        self.problem = None;
+        let cancel = Cancel::default();
+        self.writing = Some(Writing { cancel: cancel.clone(), stage: "Starting".into(), since: Instant::now(), prompt: request.task.prompt().to_string() });
+        let comfy = models.comfy.clone();
+        let (scratch, folder, adult) = (job::scratch_dir(&self.config.work_dir), self.s.folder(), self.s.adult);
+        let ctx = self.ctx.clone();
+        self.spawn(move |tx| {
+            let s = Studio { tools: &tools, comfy: comfy.as_ref().map_err(String::as_str), scratch: &scratch, gallery: &gallery, folder: &folder, adult };
+            let result = studio::write_out(&s, &request, &cancel, &mut |p| {
+                let _ = tx.send(Msg::Writing(p));
+                ctx.request_repaint();
+            });
+            let result = match result {
+                Err(e) if e.is::<Cancelled>() || cancel.is_cancelled() => None,
+                r => Some(r.map_err(|e| format!("{e:#}"))),
+            };
+            let _ = tx.send(Msg::Written(result));
         });
     }
 
@@ -629,6 +679,23 @@ impl App {
                     }
                 }
                 Msg::Done(id, result) => self.done(id, result),
+                Msg::Writing(p) => {
+                    if let Some(w) = self.writing.as_mut().filter(|w| !w.cancel.is_cancelled()) {
+                        w.stage = p.stage;
+                    }
+                }
+                Msg::Written(result) => {
+                    let asked = self.writing.take().map(|w| w.prompt).unwrap_or_default();
+                    match result {
+                        // The request may be another one by now.
+                        Some(Ok(text)) if self.s.edit.prompt == asked => {
+                            self.s.edit.prompt.clone_from(&text);
+                            self.written = Some((asked, text));
+                        }
+                        Some(Err(why)) => self.problem = Some(why),
+                        _ => {}
+                    }
+                }
                 Msg::Deleted(ids, result) => {
                     if let Err(why) = result {
                         self.problem = Some(why);
@@ -954,7 +1021,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let cancel = self.running.as_ref().map(|(_, c, _)| c.clone());
+        let cancel = self.running.as_ref().map(|(_, c, _)| c).or(self.writing.as_ref().map(|w| &w.cancel)).cloned();
         // Saved while it still runs, so it waits in the queue next time.
         self.save_queue();
         self.save_settings();

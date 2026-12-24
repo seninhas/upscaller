@@ -613,6 +613,11 @@ fn download(config: &Config, tools: &Tools, url: &str) -> Result<PathBuf> {
 }
 
 fn upscale(config: &Config, tools: &Tools, plan: &options::Plan) -> Result<()> {
+    if plan.choices.method == Method::Ai
+        && let Some(text) = upscaler::vram::crowd().and_then(|c| c.warning(upscaler::vram::video_needs_mb(plan.sharp())))
+    {
+        eprintln!("{text}");
+    }
     let settings = Settings { tools, realesrgan_model: &config.realesrgan_model, work_dir: &config.work_dir };
     eprintln!("{} -> {} ({} × {}, {})", plan.input.display(), plan.output.display(), plan.width, plan.height, plan.encoder_name());
     let mut last = -1i32;

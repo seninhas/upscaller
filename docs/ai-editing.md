@@ -66,8 +66,28 @@ Graphics memory peaked at about 11 GB of 16. Both edits did what was asked and l
 alone: the stormy sky darkened the scene consistently, and the removed tent was filled with
 matching chairs and ground. 40 steps gave a little more contrast than 8.
 
-Not measured: the 9B prompt rewriter (it runs through ComfyUI's generic `TextGenerate` node),
-and editing with a mask.
+## The prompt rewriter
+
+`qwen3.5_9b_qwen_image_2.1_pe_i2i` runs through ComfyUI's `TextGenerate` node. It gets the picture,
+the request and the official instructions (`assets/rewriter/edit.txt`), thinks, and answers with one
+paragraph. Compared on three generated pictures, with Fast edits at about 1 MP:
+
+| Request | With the rewriter |
+|---|---|
+| a poster for a film called Red Winter | much better: a readable title and layout, three seeds of three. Without it, the letters were nonsense |
+| only one boat | much better: one boat left, three of three. Without it, all of them stayed. The boat was redrawn, though |
+| change the front boat to yellow | better, three of three: the worn paint and the light stayed |
+| bigger waves | no clear difference over four seeds |
+| summer, a hat, watercolour, a city street at night, night, fog, remove the boat | about the same |
+| more dramatic | tamer: it held on to too much |
+
+Writing took 13 to 53 s, the edit itself 7.5 s. It invents details for an open request: the city street
+got a café sign and a fire hydrant, the poster a director's name. So the app has it as a button whose
+text the user reads and can change, and not as a step of every edit. The content rules are checked
+before it runs and again on what it wrote.
+
+One trap in comparing: an edit that uses the seed its picture was made with is ruined, whatever the
+request says. The app avoids that; a script has to as well.
 
 ## How to run it from the app
 
@@ -139,8 +159,7 @@ The plan, as written before the build:
   are there.
 - **Pure parts to test**: building the workflow JSON from the choices, reading progress
   messages, the output name. The ComfyUI run itself is an ignored test, like the GPU ones.
-- **Prompt rewriter**: optional, off by default. Kept only if a side-by-side on a set of
-  casual instructions shows it helps.
+- **Prompt rewriter**: a button, not a default. (Done; see [above](#the-prompt-rewriter).)
 - **Content**: no filter added by the app at first; Cubiculum's rules are in
   [cubiculum.md](cubiculum.md#adult-content). The app won't have features aimed at sexual edits of real, identifiable people or anything
   involving minors.
@@ -151,7 +170,7 @@ The plan, as written before the build:
    with what is installed. Keep the workflow in one function so the runtime can change.
    (Done.)
 2. Watch stable-diffusion.cpp: when it edits with Qwen-Image-2.1, try it as a one-exe runtime.
-3. Measure the prompt rewriter and a mask brush before adding either. (LoRAs: done.)
+3. Measure the prompt rewriter and a mask brush before adding either. (Both done, and LoRAs.)
 
 ## Sources
 
