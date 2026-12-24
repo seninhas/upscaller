@@ -13,6 +13,7 @@ use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 use upscaler::client::{Client, Do, Seen};
 use upscaler::fetch::{self, Playlist};
 use upscaler::follow::{Follows, Shown};
+use upscaler::options::Wish;
 use upscaler::power::{self, WhenDone};
 use upscaler::queue::{IngestMode, ItemSnapshot, ItemState};
 use upscaler::{comfy, server, units};
@@ -160,7 +161,7 @@ impl App {
     /// A link the user gave: a playlist or channel is asked about first.
     pub fn link_given(&mut self, url: String) {
         if !fetch::is_collection_link(&url) {
-            return self.add_link(url, None, None);
+            return self.add_link(url, None, Wish::default(), None);
         }
         if !self.auto.pickers.iter().any(|p| p.url == url) {
             self.auto.pickers.push_back(Picker { url, asked: false, list: None, ticked: HashSet::new(), mode: IngestMode::Queue, following: false });
@@ -259,14 +260,14 @@ impl App {
             }),
             Auto::JustThis => {
                 if let Some(p) = self.auto.pickers.pop_front() {
-                    self.add_link(p.url, None, None);
+                    self.add_link(p.url, None, Wish::default(), None);
                 }
             }
             Auto::AddTicked => {
                 let Some(p) = self.auto.pickers.pop_front() else { return };
                 let Some(Ok(list)) = p.list else { return };
                 for (_, e) in list.entries.into_iter().enumerate().filter(|(k, _)| p.ticked.contains(k)) {
-                    self.add_link(e.url, None, None);
+                    self.add_link(e.url, None, Wish::default(), None);
                 }
             }
             Auto::Follow => {
@@ -275,7 +276,7 @@ impl App {
                 let (url, mode, backend) = (p.url.clone(), p.mode, self.companion.bridge.clone());
                 self.auto.note = None;
                 self.auto_spawn("upscaler-follow-add", move || {
-                    let done = Follows::open()?.add(&*backend, &url, mode);
+                    let done = Follows::open()?.add(&*backend, &url, mode, Wish::default());
                     Some(News::FollowDone(done.map(|f| format!("Following {}", f.title)).map_err(|e| format!("{e:#}"))))
                 });
             }

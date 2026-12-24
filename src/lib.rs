@@ -46,6 +46,7 @@ pub mod studio;
 pub mod tools;
 pub mod ui;
 pub mod units;
+pub mod upload;
 pub mod video_edit;
 pub mod vram;
 pub mod wake;

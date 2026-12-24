@@ -45,12 +45,12 @@ use upscaler::job::{self, Cancel, Cancelled, Progress, Settings};
 use upscaler::handover::{self, Window};
 use upscaler::library::Origin;
 use upscaler::media::{self, IMAGE_EXTENSIONS, Media, VIDEO_EXTENSIONS};
-use upscaler::options::{self, Choices, Method, Offer, Plan, Preferred};
+use upscaler::options::{self, Choices, Method, Offer, Plan, Preferred, Wish};
 use upscaler::notify;
 use upscaler::picture;
 use upscaler::prefs;
 use upscaler::preview::{self, Picture};
-use upscaler::queue::{IngestMode, placed};
+use upscaler::queue::{self, IngestMode, placed};
 use upscaler::share;
 use upscaler::tools::{self, Tools};
 
@@ -258,6 +258,8 @@ pub struct Item {
     pub hand_error: Option<String>,
     /// When added via the Android companion app, what to do once downloaded/probed.
     pub remote_mode: Option<IngestMode>,
+    /// And how the phone wants it.
+    wish: Wish,
     /// The phone that sent it, if one did.
     pub from: Option<Origin>,
     /// That phone's library has it.
@@ -486,7 +488,7 @@ pub struct App {
     /// A delete waiting for the user's yes.
     pub confirm: Option<u64>,
     /// Links given before the start-up check finished; they start once it has.
-    pending_links: Vec<(String, Option<IngestMode>, Option<Origin>)>,
+    pending_links: Vec<(String, Option<IngestMode>, Wish, Option<Origin>)>,
     watcher: notify::Watcher,
     /// ComfyUI is there, for smoother motion.
     comfy: bool,
@@ -549,11 +551,11 @@ impl App {
         for s in saved.items {
             if let Some(p) = s.path.filter(|p| p.is_file()) {
                 if s.from.is_some() || s.download_only {
-                    from_before.push((p.clone(), s.download_only, s.from));
+                    from_before.push((p.clone(), s.download_only, s.wish, s.from));
                 }
                 restore_files.push(p);
             } else if let Some(l) = s.link.filter(|l| fetch::is_link(l)) {
-                restore_links.push((l, s.download_only.then_some(IngestMode::DownloadOnly), s.from));
+                restore_links.push((l, s.download_only.then_some(IngestMode::DownloadOnly), s.wish, s.from));
             }
         }
         // Videos dropped on the .exe, or opened with "Open with", arrive as arguments.
@@ -574,14 +576,14 @@ impl App {
         let (links, files): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|a| fetch::is_link(&a.to_string_lossy()));
         restore_files.extend(files);
         app.add(restore_files);
-        for (path, download_only, from) in from_before {
+        for (path, download_only, wish, from) in from_before {
             if let Some(i) = app.items.iter_mut().find(|i| i.path == path) {
                 i.remote_mode = download_only.then_some(IngestMode::DownloadOnly);
-                i.from = from;
+                (i.wish, i.from) = (wish, from);
             }
         }
         app.save_queue();
-        restore_links.extend(links.iter().map(|l| (l.to_string_lossy().into_owned(), None, None)));
+        restore_links.extend(links.iter().map(|l| (l.to_string_lossy().into_owned(), None, Wish::default(), None)));
         app.pending_links = restore_links;
         if open_pair {
             app.companion.open = true;
@@ -603,6 +605,7 @@ impl App {
                 link: i.link.clone(),
                 custom_output: i.custom_output.then(|| i.output.clone()),
                 download_only: i.remote_mode == Some(IngestMode::DownloadOnly),
+                wish: i.wish,
                 from: i.from.clone(),
             })
             .collect();
@@ -702,6 +705,7 @@ impl App {
                 preview: PreviewState { at: 0.33, ..Default::default() },
                 hand_error: None,
                 remote_mode: None,
+                wish: Wish::default(),
                 from: None,
                 recorded: false,
                 copy: None,
@@ -756,8 +760,8 @@ impl App {
     }
 
     /// Adds a video from a web link: it is downloaded first, then read like a dropped file.
-    /// `mode` is what the phone asked for, if it came from there.
-    fn add_link(&mut self, url: String, mode: Option<IngestMode>, from: Option<Origin>) {
+    /// `mode` and `wish` are what the phone asked for, if it came from there.
+    fn add_link(&mut self, url: String, mode: Option<IngestMode>, wish: Wish, from: Option<Origin>) {
         let url = url.trim().to_string();
         if let Some(item) = self.items.iter_mut().find(|i| i.link.as_deref() == Some(url.as_str()) && !matches!(i.status, Status::Done(_))) {
             if item.from.is_none() {
@@ -765,7 +769,7 @@ impl App {
             }
             // Sent again after it failed: try again, the way it is asked for now.
             if mode.is_some() && matches!(item.status, Status::DownloadFailed(_)) {
-                item.remote_mode = mode;
+                (item.remote_mode, item.wish) = (mode, wish);
                 let id = item.id;
                 self.save_queue();
                 self.download(id);
@@ -804,6 +808,7 @@ impl App {
             preview: PreviewState { at: 0.33, ..Default::default() },
             hand_error: None,
             remote_mode: mode,
+            wish,
             from,
             recorded: false,
             copy: None,
@@ -910,8 +915,8 @@ impl App {
                     for id in waiting {
                         self.download(id);
                     }
-                    for (link, mode, from) in std::mem::take(&mut self.pending_links) {
-                        self.add_link(link, mode, from);
+                    for (link, mode, wish, from) in std::mem::take(&mut self.pending_links) {
+                        self.add_link(link, mode, wish, from);
                     }
                 }
                 Msg::Downloaded(id, result) => {
@@ -948,14 +953,14 @@ impl App {
                         Ok((analysis, _)) => {
                             match analysis {
                                 Analysis::Video(offer) => {
-                                    item.choices = offer.choices_for(&preferred);
+                                    item.choices = queue::video_choices(&offer, &preferred, item.wish, &config);
                                     item.offer = Some(offer);
                                 }
                                 Analysis::Picture(offer) => {
                                     let v = &offer.media.video;
                                     item.preview.quick_crop = preview::is_large_picture(v.width, v.height);
                                     item.pic = Some(PictureItem {
-                                        choices: offer.choices_for(&preferred_picture),
+                                        choices: offer.choices_wished(&preferred_picture, item.wish),
                                         offer,
                                         made: None,
                                     });
@@ -1109,17 +1114,17 @@ impl App {
     fn handle_remote(&mut self, cmd: companion::RemoteCmd) {
         use companion::RemoteCmd;
         match cmd {
-            RemoteCmd::IngestLink(url, mode, from) => {
-                self.add_link(url, Some(mode), from);
+            RemoteCmd::IngestLink(url, mode, wish, from) => {
+                self.add_link(url, Some(mode), wish, from);
             }
-            RemoteCmd::IngestFile(path, mode, from) => {
+            RemoteCmd::IngestFile(path, mode, wish, from) => {
                 let before = self.items.len();
                 self.add(vec![path]);
                 if self.items.len() > before
                     && let Some(item) = self.items.last_mut()
                 {
                     item.remote_mode = Some(mode);
-                    item.from = from;
+                    (item.wish, item.from) = (wish, from);
                     self.save_queue();
                 }
             }
@@ -1473,6 +1478,8 @@ impl App {
                 let config = self.config.clone();
                 if let Some(item) = self.item_mut(id) {
                     item.refresh(&config);
+                    // What is set here by hand counts from now on.
+                    item.wish = Wish::default();
                     item.preview.debounce();
                     match &item.pic {
                         Some(p) => {

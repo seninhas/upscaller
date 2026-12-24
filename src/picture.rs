@@ -21,7 +21,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::media::{Dynamic, Media};
-use crate::options::{AiEngine, Method, UPSCALED_MARK};
+use crate::options::{AiEngine, Method, Style, UPSCALED_MARK, Wish, WishedSize};
 
 /// No side larger than this is made (WebP's limit is one less; see [`Format::max_side`]).
 pub const MAX_SIDE: u32 = 16384;
@@ -293,6 +293,26 @@ impl Offer {
         c
     }
 
+    /// [`Offer::choices_for`], with a wish on top where this picture allows it.
+    pub fn choices_wished(&self, preferred: &Preferred, wish: Wish) -> Choices {
+        let (w, h) = (self.media.video.width, self.media.video.height);
+        let wanted = wish.size.map(|s| match s {
+            WishedSize::Twice => Size::Times(2),
+            WishedSize::FourK => Size::Long(3840),
+        });
+        // By what comes out, as two sizes that come to the same are offered as one.
+        let size = wanted.and_then(|x| self.sizes.iter().copied().find(|s| s.of(w, h) == x.of(w, h)));
+        let mut c = self.choices_for(&Preferred { size: size.or(preferred.size), ..*preferred });
+        if self.styles {
+            match wish.style {
+                Some(Style::Natural) => (c.method, c.sharp) = (Method::Ai, false),
+                Some(Style::Sharp) if self.sharp_model.is_ok() => (c.method, c.sharp) = (Method::Ai, true),
+                _ => {}
+            }
+        }
+        c
+    }
+
     pub fn plan(&self, choices: &Choices, output: PathBuf) -> Result<Plan> {
         if !self.sizes.contains(&choices.size) {
             bail!("that size is not on offer for this picture");
@@ -486,6 +506,28 @@ mod tests {
         assert!(o.ai.is_ok() && !o.styles && !o.recommended.sharp);
         assert!(Offer::new(&picture("png", 500, 500, "rgb24"), None).unwrap().ai.is_err());
         assert_eq!(Offer::new(&picture("bmp", 500, 500, "bgr24"), SPAN).unwrap().recommended.format, Format::Png);
+    }
+
+    #[test]
+    fn a_wish_holds_where_it_is_on_offer() {
+        let wish = |style, size| Wish::parse(style, size);
+        let any = Preferred::default();
+        let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap();
+        assert_eq!(o.choices_wished(&any, Wish::default()), o.choices_for(&any));
+        let c = o.choices_wished(&any, wish(Some("natural"), Some("2x")));
+        assert_eq!((c.size, c.method, c.sharp), (Size::Times(2), Method::Ai, false));
+        assert_eq!(o.choices_wished(&any, wish(Some("sharp"), Some("4k"))).size, Size::Long(3840));
+        // Without its model there is no Sharp.
+        assert!(!o.clone().with_sharp_model(false).choices_wished(&any, wish(Some("sharp"), None)).sharp);
+        // 4K is 2x here, and offered as that.
+        let o = Offer::new(&picture("png", 1920, 1080, "rgb24"), SPAN).unwrap();
+        assert_eq!(o.choices_wished(&Preferred { size: Some(Size::Times(4)), ..any }, wish(None, Some("4k"))).size, Size::Times(2));
+        // Too big for AI, and 4K already: as recommended.
+        let o = Offer::new(&picture("mjpeg", 6000, 4000, "yuvj420p"), SPAN).unwrap();
+        assert_eq!(o.choices_wished(&any, wish(Some("natural"), Some("4k"))), o.recommended);
+        // Another engine has no styles.
+        let o = Offer::new(&picture("png", 500, 500, "rgb24"), Some(AiEngine::RealEsrgan)).unwrap();
+        assert_eq!(o.choices_wished(&any, wish(Some("sharp"), None)), o.recommended);
     }
 
     #[test]
