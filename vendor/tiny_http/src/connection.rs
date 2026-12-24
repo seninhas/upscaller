@@ -95,6 +95,15 @@ impl Connection {
         }
     }
 
+    /// Not in 0.12.0.
+    pub(crate) fn set_read_timeout(&self, after: std::time::Duration) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(Some(after)),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(Some(after)),
+        }
+    }
+
     pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
         match self {
             Self::Tcp(s) => s.try_clone().map(Self::from),

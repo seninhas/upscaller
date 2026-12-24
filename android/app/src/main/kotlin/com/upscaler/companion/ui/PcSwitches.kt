@@ -33,12 +33,13 @@ import kotlinx.coroutines.launch
 fun PcSwitches(app: UpscalerApp) {
     val features by app.prefs.features.collectAsState()
     val autoSave by app.prefs.autoSave.collectAsState()
+    val withGallery = rememberGalleryAccess()
     if (AppPrefs.LIBRARY !in features) return
     SwitchRow(
         title = "Save finished files to this phone",
         text = "They go to your gallery by themselves. Large videos can take a lot of space.",
         checked = autoSave,
-        onChange = app.prefs::setAutoSave,
+        onChange = { on -> if (on) withGallery({ app.prefs.setAutoSave(true) }, {}) else app.prefs.setAutoSave(false) },
     )
     WakeSwitch(app)
     if (AppPrefs.FOLLOW in features) FollowedChannels(app)

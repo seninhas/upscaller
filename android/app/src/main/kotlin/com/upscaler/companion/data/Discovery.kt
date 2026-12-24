@@ -74,6 +74,8 @@ class LanDiscovery(context: Context) {
             }
         }
         listener = dl
+        // Nobody said which ones went while it wasn't looking.
+        _found.value = emptyList()
         runCatching { mgr.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, dl) }
     }
 

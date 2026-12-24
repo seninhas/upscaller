@@ -20,6 +20,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.ApiClient
+import com.upscaler.companion.ui.LibraryActivity
 import com.upscaler.companion.ui.PlayerActivity
 import kotlinx.coroutines.CancellationException
 import java.io.IOException
@@ -32,6 +33,19 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
         val key = inputData.getString(KEY) ?: return Result.success()
         val name = inputData.getString(NAME).orEmpty().ifBlank { "upscaled" }
         val kind = inputData.getString(KIND)
+        if (!GallerySaver.mayWrite(applicationContext)) {
+            // Only a screen can ask for it, and there this file waits.
+            val library = PendingIntent.getActivity(
+                applicationContext, "library$key".hashCode(), Intent(applicationContext, LibraryActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            tell(key, "Not saved", "This app may not save to your phone yet. Tap SAVE in the library to allow it.", library)
+            return Result.failure()
+        }
+        val play = PendingIntent.getActivity(
+            applicationContext, "play$key".hashCode(), PlayerActivity.intent(applicationContext, key, name, kind),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         runCatching { setForeground(foregroundInfo(progress(name, -1))) }
         return try {
             // Woken for the tap only, not again and again.
@@ -46,7 +60,7 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
                     }
                 }
             }
-            tell(key, name, kind, "Saved to your gallery", name)
+            tell(key, "Saved to your gallery", name, play)
             Result.success()
         } catch (e: CancellationException) {
             throw e
@@ -54,16 +68,12 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
             app.diag.add("Saving failed: ${e.javaClass.simpleName} ${e.message.orEmpty()}")
             val lost = ApiClient.isLost(e)
             if (lost && runAttemptCount + 1 < TRIES) return Result.retry()
-            tell(key, name, kind, "Not saved", if (lost) "The connection to your PC was lost. Save it again to go on where it stopped." else e.message ?: "The file didn't arrive")
+            tell(key, "Not saved", if (lost) "The connection to your PC was lost. Save it again to go on where it stopped." else e.message ?: "The file didn't arrive", play)
             Result.failure()
         }
     }
 
-    private fun tell(key: String, name: String, kind: String?, title: String, text: String) {
-        val open = PendingIntent.getActivity(
-            applicationContext, "play$key".hashCode(), PlayerActivity.intent(applicationContext, key, name, kind),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+    private fun tell(key: String, title: String, text: String, open: PendingIntent) {
         FollowWorker.notify(
             applicationContext,
             key,

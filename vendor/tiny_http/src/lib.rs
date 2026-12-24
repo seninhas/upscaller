@@ -108,6 +108,7 @@ use std::time::Duration;
 
 use client::ClientConnection;
 use connection::Connection;
+use util::seats::Seats;
 use util::MessagesQueue;
 
 pub use common::{HTTPVersion, Header, HeaderField, Method, StatusCode};
@@ -115,6 +116,7 @@ pub use connection::{ConfigListenAddr, ListenAddr, Listener};
 pub use request::{ReadWrite, Request};
 pub use response::{Response, ResponseBox};
 pub use test::TestRequest;
+pub use util::seats::Limits;
 
 mod client;
 mod common;
@@ -235,6 +237,18 @@ impl Server {
         Self::from_listener(listener, config.ssl)
     }
 
+    /// Not in 0.12.0: a server on `addr` with limits of its own.
+    pub fn http_within<A>(
+        addr: A,
+        limits: Limits,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>>
+    where
+        A: ToSocketAddrs,
+    {
+        let listener = ConfigListenAddr::from_socket_addrs(addr)?.bind()?;
+        Self::listen(listener, None, limits)
+    }
+
     /// Builds a new server using the specified TCP listener.
     ///
     /// This is useful if you've constructed TcpListener using some less usual method
@@ -243,7 +257,14 @@ impl Server {
         listener: L,
         ssl_config: Option<SslConfig>,
     ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
-        let listener = listener.into();
+        Self::listen(listener.into(), ssl_config, Limits::default())
+    }
+
+    fn listen(
+        listener: Listener,
+        ssl_config: Option<SslConfig>,
+        limits: Limits,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
         // building the "close" variable
         let close_trigger = Arc::new(AtomicBool::new(false));
 
@@ -288,14 +309,23 @@ impl Server {
         thread::spawn(move || {
             // a tasks pool is used to dispatch the connections into threads
             let tasks_pool = util::TaskPool::new();
+            let seats = Seats::default();
 
             log::debug!("Running accept thread");
             while !inside_close_trigger.load(Relaxed) {
                 let new_client = match server.accept() {
-                    Ok((sock, _)) => {
+                    Ok((sock, from)) => {
                         use util::RefinedTcpStream;
-                        let (read_closable, write_closable) = match ssl {
-                            None => RefinedTcpStream::new(sock),
+                        // Changed from 0.12.0: that took any number, and waited for any time.
+                        let seat = match seats.take(from.map(|a| a.ip()), &limits) {
+                            Some(seat) => seat,
+                            None => continue,
+                        };
+                        if sock.set_read_timeout(limits.silence).is_err() {
+                            continue;
+                        }
+                        let halves = match ssl {
+                            None => RefinedTcpStream::new(sock, seat),
                             #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
                             Some(ref ssl) => {
                                 // trying to apply SSL over the connection
@@ -305,13 +335,16 @@ impl Server {
                                     Err(_) => continue,
                                 };
 
-                                RefinedTcpStream::new(sock)
+                                RefinedTcpStream::new(sock, seat)
                             }
                             #[cfg(not(any(feature = "ssl-openssl", feature = "ssl-rustls")))]
                             Some(ref _ssl) => unreachable!(),
                         };
 
-                        Ok(ClientConnection::new(write_closable, read_closable))
+                        match halves {
+                            Ok((read, write)) => Ok(ClientConnection::new(write, read)),
+                            Err(_) => continue,
+                        }
                     }
                     Err(e) => Err(e),
                 };
@@ -339,9 +372,10 @@ impl Server {
                     }
 
                     Err(e) => {
+                        // Changed from 0.12.0: that stopped listening for good. On Windows a
+                        // client that hangs up before it was let in is an error here too.
                         log::error!("Error accepting new client: {}", e);
-                        inside_messages.push(e.into());
-                        break;
+                        thread::sleep(Duration::from_millis(20));
                     }
                 }
             }
