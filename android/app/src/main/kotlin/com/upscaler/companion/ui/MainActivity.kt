@@ -1,6 +1,8 @@
 package com.upscaler.companion.ui
 
+import android.Manifest
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -51,6 +53,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -66,9 +69,11 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -103,6 +108,7 @@ import coil.compose.AsyncImage
 import com.upscaler.companion.R
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.bubble.BubbleService
+import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.DiscoveredPc
 import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.IngestMode
@@ -113,6 +119,7 @@ import com.upscaler.companion.data.PairingUri
 import com.upscaler.companion.data.PcHealth
 import com.upscaler.companion.data.PcQueueItem
 import com.upscaler.companion.data.PendingIngestEntity
+import com.upscaler.companion.data.SentItemEntity
 import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.ShareTextParser
 import com.upscaler.companion.work.GallerySaver
@@ -121,12 +128,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    /** From a link that opened the app. Any web page can hold one, so it needs the user's OK. */
+    private var askToPair by mutableStateOf<PairingUri?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handlePairingIntent(intent)
         setContent {
             UpscalerTheme {
                 CompanionCommandDeck(app = application as UpscalerApp)
+                askToPair?.let { pc ->
+                    PairDialog(pc, onPair = { answered(); pair(pc) }, onDismiss = { answered() })
+                }
             }
         }
     }
@@ -138,14 +151,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handlePairingIntent(intent)
     }
 
     private fun handlePairingIntent(intent: Intent?) {
         val data = intent?.dataString ?: return
-        val parsed = PairingUri.parse(data) ?: return
+        askToPair = PairingUri.parse(data) ?: return
+    }
+
+    /** The link stays until then, so that the question survives the screen turning. */
+    private fun answered() {
+        askToPair = null
+        setIntent(Intent(this, MainActivity::class.java))
+    }
+
+    private fun pair(parsed: PairingUri) {
         val app = application as UpscalerApp
-        app.vault.save(
+        app.pairWith(
             ServerConfig(
                 host = parsed.host,
                 port = parsed.port,
@@ -154,9 +177,26 @@ class MainActivity : ComponentActivity() {
                 defaultMode = app.vault.current().defaultMode,
             )
         )
-        IngestWorker.enqueue(this)
         Toast.makeText(this, "Paired with ${parsed.name}", Toast.LENGTH_SHORT).show()
     }
+}
+
+@Composable
+private fun PairDialog(pc: PairingUri, onPair: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = UpscalerColors.Panel,
+        titleContentColor = UpscalerColors.Text,
+        textContentColor = UpscalerColors.Weak,
+        title = { Text(stringResource(R.string.pair_ask_title, pc.name)) },
+        text = { Text(stringResource(R.string.pair_ask_text, "${pc.host}:${pc.port}")) },
+        confirmButton = {
+            TextButton(onClick = onPair) { Text(stringResource(R.string.pair_ask_yes), color = UpscalerColors.Accent) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.pair_ask_no), color = UpscalerColors.Text) }
+        },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -168,6 +208,23 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
     val config by app.vault.config.collectAsState()
     val pending by app.db.dao().observeAll().collectAsState(initial = emptyList())
     val discovered by app.discovery.found.collectAsState()
+    val features by app.prefs.features.collectAsState()
+    var choosing by remember { mutableStateOf<String?>(null) }
+
+    // Once, and only when there is a PC whose news they would be about.
+    val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    LaunchedEffect(config.isPaired) {
+        if (config.isPaired && !app.prefs.askedNotifications && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            app.prefs.askedNotifications = true
+            askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    /** Started or tried again by hand: this phone's items are followed from then on. */
+    fun followAgain(item: PcQueueItem) {
+        val key = item.key ?: return
+        if (item.phone == app.prefs.phoneTag) scope.launch { app.follow(listOf(SentItemEntity(key, item.name))) }
+    }
 
     var pcItems by remember { mutableStateOf<List<PcQueueItem>>(emptyList()) }
     var health by remember { mutableStateOf<PcHealth?>(null) }
@@ -193,7 +250,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
         val raw = res.data?.getStringExtra(PairActivity.EXTRA_PAIR_URI) ?: return@rememberLauncherForActivityResult
         val parsed = PairingUri.parse(raw)
         if (parsed != null) {
-            app.vault.save(
+            app.pairWith(
                 ServerConfig(
                     host = parsed.host,
                     port = parsed.port,
@@ -202,7 +259,6 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
                     defaultMode = config.defaultMode,
                 )
             )
-            IngestWorker.enqueue(context)
             sheetNote = "PAIRED · ${parsed.name} (${parsed.host}:${parsed.port})"
             Toast.makeText(context, "Paired with ${parsed.name}", Toast.LENGTH_SHORT).show()
         } else {
@@ -224,7 +280,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
                     count++
                 }
             }
-            if (count > 0) IngestWorker.enqueue(context, IngestWorker.Kind.FILES)
+            if (count > 0) IngestWorker.enqueue(context, IngestWorker.Kind.FILES, byUser = true)
             ingestBusy = false
             val msg = if (isOnline) "Uploading $count file(s) to ${config.pcName}" else "Staged $count file(s) offline"
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -234,9 +290,11 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
     DisposableEffect(config.pcName, config.isPaired) {
         app.discovery.start { pc ->
             val cur = app.vault.current()
-            if (cur.isPaired && cur.pcName.equals(pc.name, ignoreCase = true) && (cur.host != pc.host || cur.port != pc.port)) {
-                app.vault.updateHost(pc.host, pc.port)
-                IngestWorker.enqueue(context)
+            if (cur.isPaired && (cur.host != pc.host || cur.port != pc.port)) {
+                scope.launch {
+                    // Only if the PC at the old address is gone: it may have more than one.
+                    if (!app.api.ping(cur) && app.finder.follow(pc)) IngestWorker.enqueue(context)
+                }
             }
         }
         onDispose { app.discovery.stop() }
@@ -246,7 +304,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
         var source: okhttp3.sse.EventSource? = null
         if (config.isPaired && LanGuard.isPrivateLanHost(config.host)) {
             scope.launch {
-                health = runCatching { app.api.health(config) }.getOrNull()
+                health = runCatching { app.health(config) }.getOrNull()
                 if (health != null && pending.isNotEmpty()) {
                     IngestWorker.enqueue(context)
                 }
@@ -280,12 +338,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
         onDispose { source?.cancel() }
     }
 
-    fun submitUrl() {
-        val urls = ShareTextParser.extractUrls(urlInput)
-        if (urls.isEmpty()) {
-            ingestError = "ENTER VALID HTTP(S) URL"
-            return
-        }
+    fun sendLinks(urls: List<String>) {
         scope.launch {
             ingestBusy = true
             ingestError = null
@@ -296,6 +349,19 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
             val msg = if (isOnline) "Sent link to ${config.pcName}" else "Staged link offline"
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         }
+    }
+
+    fun submitUrl() {
+        val urls = ShareTextParser.extractUrls(urlInput)
+        if (urls.isEmpty()) {
+            ingestError = "ENTER VALID HTTP(S) URL"
+            return
+        }
+        if (isOnline && canChoose(urls, features)) {
+            choosing = urls.first()
+            return
+        }
+        sendLinks(urls)
     }
 
     fun probeUrl() {
@@ -313,12 +379,25 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
         }
     }
 
+    choosing?.let {
+        PlaylistDialog(app, it, mode, onClose = { choosing = null }, onDone = {
+            choosing = null
+            urlInput = ""
+            inspected = null
+        })
+    }
+
     Scaffold(
         containerColor = UpscalerColors.Bg,
         topBar = {
             CommandDeckTopBar(
                 subtitle = if (config.isPaired) (health?.hostName ?: config.pcName).uppercase() else "UNPAIRED",
                 online = isOnline,
+                onOpenLibrary = if (config.isPaired && AppPrefs.LIBRARY in features) {
+                    { context.startActivity(Intent(context, LibraryActivity::class.java)) }
+                } else {
+                    null
+                },
                 onOpenPcSheet = {
                     openSheetManualExpanded = !config.isPaired
                     showPcSheet = true
@@ -326,7 +405,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
                 onRefresh = {
                     scope.launch {
                         if (config.isPaired) {
-                            health = runCatching { app.api.health(config) }.getOrNull()
+                            health = runCatching { app.health(config) }.getOrNull()
                             pcItems = runCatching { app.api.items(config) }.getOrDefault(pcItems)
                             if (pending.isNotEmpty()) IngestWorker.enqueue(context)
                         } else {
@@ -422,7 +501,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
                                 CompactActionButton(
                                     label = "SYNC",
                                     accent = false,
-                                    onClick = { IngestWorker.enqueue(context) },
+                                    onClick = { app.syncNow() },
                                 )
                             }
                         }
@@ -518,10 +597,13 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
                         item = item,
                         config = config,
                         imageLoader = imageLoader,
-                        onStart = { scope.launch { runCatching { app.api.startItem(config, item.id) } } },
+                        onStart = { scope.launch { runCatching { app.api.startItem(config, item.id) }.onSuccess { followAgain(item) } } },
                         onCancel = { scope.launch { runCatching { app.api.cancelItem(config, item.id) } } },
-                        onRetry = { scope.launch { runCatching { app.api.retryItem(config, item.id) } } },
+                        onRetry = { scope.launch { runCatching { app.api.retryItem(config, item.id) }.onSuccess { followAgain(item) } } },
                         onRemove = { scope.launch { runCatching { app.api.removeItem(config, item.id) } } },
+                        onPlay = item.key?.takeIf { item.phone == app.prefs.phoneTag }?.let { key ->
+                            { context.startActivity(PlayerActivity.intent(context, key, item.outputName ?: item.name, item.kind)) }
+                        },
                         onSave = { onDone ->
                             scope.launch {
                                 val msg = runCatching { GallerySaver.saveItem(context, item) }
@@ -581,6 +663,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
 private fun CommandDeckTopBar(
     subtitle: String,
     online: Boolean,
+    onOpenLibrary: (() -> Unit)?,
     onOpenPcSheet: () -> Unit,
     onRefresh: () -> Unit,
 ) {
@@ -623,6 +706,27 @@ private fun CommandDeckTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    onOpenLibrary?.let { open ->
+                        Row(
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(UpscalerRadii.Sharp)
+                                .background(UpscalerColors.SurfaceAlt)
+                                .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
+                                .clickable(onClick = open)
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "LIBRARY",
+                                color = UpscalerColors.Text,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.5.sp,
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .height(34.dp)
@@ -964,7 +1068,7 @@ private fun CommandStripButton(
 }
 
 @Composable
-private fun CompactActionButton(
+internal fun CompactActionButton(
     label: String,
     accent: Boolean,
     enabled: Boolean = true,
@@ -1023,7 +1127,11 @@ private fun OfflineStagedRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusTag(text = "STAGED", color = UpscalerColors.Warn)
+            if (item.refused) {
+                StatusTag(text = "REFUSED", color = UpscalerColors.Bad)
+            } else {
+                StatusTag(text = "STAGED", color = UpscalerColors.Warn)
+            }
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -1086,6 +1194,7 @@ private fun PcQueueItemCard(
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     onRemove: () -> Unit,
+    onPlay: (() -> Unit)?,
     onSave: (onDone: () -> Unit) -> Unit,
 ) {
     var saving by remember { mutableStateOf(false) }
@@ -1196,6 +1305,7 @@ private fun PcQueueItemCard(
                 ) {
                     when {
                         item.hasOutput -> {
+                            onPlay?.let { CompactActionButton(label = if (item.kind == "image") "VIEW" else "PLAY", accent = false, onClick = it) }
                             CompactActionButton(
                                 label = if (saving) "…" else "SAVE",
                                 accent = true,
@@ -1590,6 +1700,7 @@ private fun PcTelemetrySheet(
                 }
             }
 
+            PcSwitches(app)
             BubbleSwitch(app)
             OutlinedButton(
                 modifier = Modifier.fillMaxWidth().height(40.dp),
@@ -1719,8 +1830,7 @@ private fun PcTelemetrySheet(
                                             onNoteChange("PRIVATE LAN IPS ONLY (RFC-1918)")
                                             return@Button
                                         }
-                                        app.vault.save(config.copy(host = host.trim(), port = p, token = token.trim()))
-                                        IngestWorker.enqueue(context)
+                                        app.pairWith(config.copy(host = host.trim(), port = p, token = token.trim()))
                                         onNoteChange("SAVED · ${host.trim()}:$p")
                                         showManual = false
                                     },

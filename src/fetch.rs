@@ -12,6 +12,7 @@
 //! yt-dlp can use the sign-in from a browser on this PC ([`Browser`]): it reads that site's
 //! cookies from the browser's profile and sends them only to the site.
 
+use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::job::{Cancel, Cancelled, Progress};
+use crate::media::Media;
 use crate::tools::{self, Tools};
 
 /// Where yt-dlp comes from.
@@ -134,6 +136,60 @@ pub fn is_playlist_link(url: &str) -> bool {
     after_host.split('/').any(|seg| matches!(seg, "playlist" | "playlists" | "sets" | "album" | "showcase" | "collections"))
 }
 
+/// What comes after the site's name in `url`, as path segments, and the site's name.
+fn site_and_path(url: &str) -> Option<(String, Vec<String>)> {
+    let rest = url.trim().split_once("://")?.1;
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let mut parts = rest.split('/');
+    let host = parts.next()?.to_ascii_lowercase();
+    let host = host.trim_start_matches("www.").trim_start_matches("m.").to_string();
+    Some((host, parts.filter(|p| !p.is_empty()).map(String::from).collect()))
+}
+
+/// Whether `url` is somebody's channel or page of videos on a site whose newest come first.
+pub fn is_channel_link(url: &str) -> bool {
+    if !is_link(url) || is_direct(url) {
+        return false;
+    }
+    let Some((host, path)) = site_and_path(url) else { return false };
+    let first = path.first().map_or("", String::as_str);
+    match host.as_str() {
+        "youtube.com" => (first.starts_with('@') && first.len() > 1) || (matches!(first, "channel" | "c" | "user") && path.len() > 1),
+        "tiktok.com" => first.starts_with('@') && path.len() == 1,
+        "twitch.tv" => path.len() == 2 && path[1] == "videos",
+        "vimeo.com" => path.len() == 2 && path[1] == "videos",
+        _ => false,
+    }
+}
+
+/// A channel or a playlist: something with several videos, that can be followed.
+pub fn is_collection_link(url: &str) -> bool {
+    is_playlist_link(url) || is_channel_link(url)
+}
+
+/// Whether `url` also names one video, as YouTube's do while a playlist plays.
+pub fn names_one_video(url: &str) -> bool {
+    if is_channel_link(url) {
+        return false;
+    }
+    let query = url.split('#').next().unwrap_or("").split_once('?').map_or("", |(_, q)| q);
+    let in_query = query.split('&').any(|p| p.strip_prefix("v=").is_some_and(|v| !v.is_empty()));
+    in_query || !is_playlist_link(url) || site_and_path(url).is_some_and(|(host, path)| host == "youtu.be" && !path.is_empty())
+}
+
+/// A YouTube channel's list of videos: the channel itself lists its tabs instead.
+pub fn channel_videos(url: &str) -> String {
+    let url = url.trim();
+    if let Some((host, path)) = site_and_path(url)
+        && host == "youtube.com"
+        && is_channel_link(url)
+        && path.len() == if path[0].starts_with('@') { 1 } else { 2 }
+    {
+        return format!("https://www.youtube.com/{}/videos", path.join("/"));
+    }
+    url.to_string()
+}
+
 /// The folder downloads go to: `download_dir` from the settings, else "Downloaded" in the
 /// user's Videos folder.
 pub fn download_dir(config: &Config) -> PathBuf {
@@ -165,13 +221,25 @@ pub fn download(tools: &Tools, url: &str, dir: &Path, sign_in: Option<&SignIn>, 
         bail!("{why}");
     }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    if is_picture_link(url) {
-        direct_picture(tools, url.trim(), dir, cancel, report)
-    } else if is_direct(url) {
-        direct(tools, url.trim(), dir, cancel, report)
-    } else {
-        site(tools, url.trim(), dir, sign_in, cancel, report)
+    if !is_direct(url) {
+        let first = site(tools, url.trim(), dir, sign_in, cancel, report);
+        // Sites change often, and mostly a newer yt-dlp already knows how.
+        if let Err(e) = &first
+            && worth_updating(&format!("{e:#}"))
+            && update_after_failure(tools, report)
+        {
+            return site(tools, url.trim(), dir, sign_in, cancel, report);
+        }
+        return first;
     }
+    let file = if is_picture_link(url) { direct_picture(tools, url.trim(), dir, cancel, report) } else { direct(tools, url.trim(), dir, cancel, report) }?;
+    // Some servers send a page or half a file, and FFmpeg is content with that.
+    if let Err(e) = Media::probe(tools, &file) {
+        tracing::warn!("{}: {e:#}", file.display());
+        let _ = std::fs::remove_file(&file);
+        bail!("The link didn't give a complete video or picture. Try again, or open it in a browser to see what is there.");
+    }
+    Ok(file)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -354,6 +422,16 @@ pub fn explain_error(stderr: &str, sign_in: Option<&SignIn>) -> String {
     }
 }
 
+/// Whether a failure (as [`explain_error`] tells it) might go away with a newer yt-dlp: one
+/// without a clear reason, that isn't about the connection or a video that is gone.
+fn worth_updating(why: &str) -> bool {
+    let lower = why.to_lowercase();
+    lower.starts_with("yt-dlp could not download it")
+        && !["timed out", "getaddrinfo", "unable to connect", "connection", "network", "http error 404", "http error 410", "http error 429", "http error 5", "unavailable", "removed", "not available", "no space", "copyright", "live event", "premieres"]
+            .iter()
+            .any(|s| lower.contains(s))
+}
+
 /// What a link holds, as yt-dlp sees it, for the copy a download would get.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LinkInfo {
@@ -383,6 +461,24 @@ pub fn link_info(tools: &Tools, url: &str, sign_in: Option<&SignIn>) -> Result<L
     parse_link_info(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// The videos of a playlist or channel.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Playlist {
+    pub title: String,
+    pub entries: Vec<PlaylistEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PlaylistEntry {
+    /// The video's id on its site, or its address where the site has none.
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub seconds: Option<f64>,
+    /// Live now, or not begun yet: there is no finished video to download.
+    pub live: bool,
+}
+
 /// Expands a playlist link into up to `max` individual video URLs using `yt-dlp --flat-playlist -J`.
 pub fn expand_playlist(tools: &Tools, url: &str, sign_in: Option<&SignIn>, max: usize) -> Result<Vec<String>> {
     if let Some(why) = why_not(tools, url) {
@@ -390,6 +486,14 @@ pub fn expand_playlist(tools: &Tools, url: &str, sign_in: Option<&SignIn>, max: 
     }
     if is_direct(url) {
         return Ok(if max == 0 { Vec::new() } else { vec![url.trim().to_string()] });
+    }
+    Ok(playlist(tools, url, sign_in, max)?.entries.into_iter().map(|e| e.url).collect())
+}
+
+/// Lists up to `max` videos of a playlist or channel, without downloading anything.
+pub fn playlist(tools: &Tools, url: &str, sign_in: Option<&SignIn>, max: usize) -> Result<Playlist> {
+    if let Some(why) = why_not(tools, url) {
+        bail!("{why}");
     }
     let ytdlp = tools.ytdlp.as_ref().context("yt-dlp is not installed")?;
     SignIn::check(sign_in)?;
@@ -399,19 +503,22 @@ pub fn expand_playlist(tools: &Tools, url: &str, sign_in: Option<&SignIn>, max: 
         a.extend(["--playlist-end".into(), max.to_string()]);
     }
     a.push("--".into());
-    a.push(url.trim().into());
+    a.push(channel_videos(url));
     let out = tools::command(ytdlp).args(a).env("PYTHONIOENCODING", "utf-8").output().with_context(|| format!("starting {}", ytdlp.display()))?;
     if !out.status.success() {
         bail!("{}", explain_error(&String::from_utf8_lossy(&out.stderr), sign_in));
     }
-    parse_playlist_urls(&String::from_utf8_lossy(&out.stdout), max)
+    parse_playlist(&String::from_utf8_lossy(&out.stdout), max)
 }
 
-/// Extracts up to `max` video URLs from `yt-dlp --flat-playlist -J` JSON output.
-pub fn parse_playlist_urls(json: &str, max: usize) -> Result<Vec<String>> {
+/// Reads up to `max` videos from `yt-dlp --flat-playlist -J` JSON output.
+pub fn parse_playlist(json: &str, max: usize) -> Result<Playlist> {
     let v: serde_json::Value = serde_json::from_str(json).context("reading yt-dlp's playlist answer")?;
+    let text = |v: &serde_json::Value, key: &str| v.get(key).and_then(serde_json::Value::as_str).unwrap_or("").trim().to_string();
+    let title = Some(text(&v, "title")).filter(|t| !t.is_empty()).unwrap_or_else(|| text(&v, "channel"));
+    let mut list = Playlist { title, entries: Vec::new() };
     if max == 0 {
-        return Ok(Vec::new());
+        return Ok(list);
     }
     let top_extractor = v.get("extractor_key").and_then(serde_json::Value::as_str).unwrap_or("");
     let extract_url = |entry: &serde_json::Value| -> Option<String> {
@@ -437,22 +544,20 @@ pub fn parse_playlist_urls(json: &str, max: usize) -> Result<Vec<String>> {
         None
     };
 
-    let mut urls = Vec::new();
-    if let Some(entries) = v.get("entries").and_then(serde_json::Value::as_array) {
-        for entry in entries {
-            if urls.len() >= max {
-                break;
-            }
-            if let Some(u) = extract_url(entry)
-                && !urls.contains(&u)
-            {
-                urls.push(u);
-            }
+    let one = std::slice::from_ref(&v);
+    let entries = v.get("entries").and_then(serde_json::Value::as_array).map_or(one, Vec::as_slice);
+    let mut there = std::collections::HashSet::new();
+    for entry in entries {
+        if list.entries.len() >= max {
+            break;
         }
-    } else if let Some(u) = extract_url(&v) {
-        urls.push(u);
+        let Some(url) = extract_url(entry).filter(|u| there.insert(u.clone())) else { continue };
+        let id = Some(text(entry, "id")).filter(|i| !i.is_empty()).unwrap_or_else(|| url.clone());
+        let title = Some(text(entry, "title")).filter(|t| !t.is_empty()).unwrap_or_else(|| url.clone());
+        let live = matches!(text(entry, "live_status").as_str(), "is_live" | "is_upcoming" | "post_live");
+        list.entries.push(PlaylistEntry { id, url, title, seconds: entry.get("duration").and_then(serde_json::Value::as_f64), live });
     }
-    Ok(urls)
+    Ok(list)
 }
 
 /// Reads `yt-dlp -J`: the chosen formats are in `requested_formats` (video and audio apart)
@@ -486,6 +591,7 @@ fn site(tools: &Tools, url: &str, dir: &Path, sign_in: Option<&SignIn>, cancel: 
     let ytdlp = tools.ytdlp.as_ref().context("yt-dlp is not installed")?;
     SignIn::check(sign_in)?;
     report(stage("Looking up the video", None, None, None));
+    let _in_use = in_use(cancel, report)?;
     let mut child = tools::command(ytdlp)
         .args(ytdlp_args(tools, url, dir, sign_in))
         .env("PYTHONIOENCODING", "utf-8")
@@ -579,6 +685,80 @@ pub fn update_ytdlp(tools: &Tools) -> Result<String> {
         bail!("yt-dlp could not update itself: {last}");
     }
     Ok(last)
+}
+
+/// How often yt-dlp is updated by itself, and how soon after that a failure may do it again.
+const UPDATE_EVERY: Duration = Duration::from_secs(24 * 3600);
+const UPDATE_AGAIN: Duration = Duration::from_secs(3600);
+
+fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME))
+}
+
+/// Locked by every download while yt-dlp runs, and alone by an update, which swaps the program.
+/// Shared between the window, the background server and the command line.
+fn in_use_file() -> Option<File> {
+    let dir = data_dir()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    File::options().create(true).truncate(false).read(true).write(true).open(dir.join("yt-dlp.lock")).ok()
+}
+
+/// Keeps yt-dlp from being swapped until the answer is dropped; waits if it is right now.
+fn in_use(cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Option<File>> {
+    let Some(file) = in_use_file() else { return Ok(None) };
+    while matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)) {
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        report(stage("Updating yt-dlp", None, None, None));
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Ok(Some(file))
+}
+
+/// When yt-dlp last updated itself, or tried to, in Unix seconds.
+fn last_update() -> Option<u64> {
+    std::fs::read_to_string(data_dir()?.join("yt-dlp-checked.txt")).ok()?.trim().parse().ok()
+}
+
+fn update_due(last: Option<u64>, now: u64, every: Duration) -> bool {
+    // A time in the future is a clock that was wrong.
+    last.is_none_or(|l| l > now || now - l >= every.as_secs())
+}
+
+/// Updates yt-dlp if the last time is `every` ago, nothing is downloading and the user hasn't
+/// turned it off. Returns whether there is a newer one now.
+fn update_if_due(tools: &Tools, every: Duration) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if tools.ytdlp.is_none() || !update_due(last_update(), now, every) || crate::prefs::Prefs::load().no_ytdlp_updates {
+        return false;
+    }
+    let (Some(lock), Some(dir)) = (in_use_file(), data_dir()) else { return false };
+    if lock.try_lock().is_err() {
+        return false;
+    }
+    let _ = std::fs::write(dir.join("yt-dlp-checked.txt"), now.to_string());
+    match update_ytdlp(tools) {
+        Ok(said) => {
+            tracing::info!("{said}");
+            said.to_lowercase().starts_with("updated")
+        }
+        // Installed by a package manager, or offline.
+        Err(e) => {
+            tracing::info!("{e:#}");
+            false
+        }
+    }
+}
+
+/// The daily update, asked for by `chores.rs`.
+pub fn update_daily(tools: &Tools) {
+    update_if_due(tools, UPDATE_EVERY);
+}
+
+fn update_after_failure(tools: &Tools, report: &mut dyn FnMut(Progress)) -> bool {
+    report(stage("Updating yt-dlp", None, None, None));
+    update_if_due(tools, UPDATE_AGAIN)
 }
 
 /// Stops yt-dlp and what it started. The official `yt-dlp.exe` is a small launcher that runs
@@ -912,8 +1092,9 @@ mod tests {
                 {"url": "https://www.youtube.com/watch?v=ccc", "id": "ccc"}
             ]
         }"#;
+        let urls = |json: &str, max| parse_playlist(json, max).unwrap().entries.into_iter().map(|e| e.url).collect::<Vec<_>>();
         assert_eq!(
-            parse_playlist_urls(json, 10).unwrap(),
+            urls(json, 10),
             vec![
                 "https://www.youtube.com/watch?v=aaa",
                 "https://www.youtube.com/watch?v=bbb",
@@ -922,12 +1103,53 @@ mod tests {
             ]
         );
         // Cap enforced.
-        assert_eq!(parse_playlist_urls(json, 2).unwrap().len(), 2);
-        assert!(parse_playlist_urls(json, 0).unwrap().is_empty());
+        assert_eq!(urls(json, 2).len(), 2);
+        assert!(urls(json, 0).is_empty());
         // Single video JSON falls back to its own URL.
         let single = r#"{"webpage_url":"https://www.youtube.com/watch?v=solo"}"#;
-        assert_eq!(parse_playlist_urls(single, 50).unwrap(), vec!["https://www.youtube.com/watch?v=solo"]);
+        assert_eq!(urls(single, 50), vec!["https://www.youtube.com/watch?v=solo"]);
         // Invalid JSON fails.
-        assert!(parse_playlist_urls("not json", 50).is_err());
+        assert!(parse_playlist("not json", 50).is_err());
+    }
+
+    #[test]
+    fn a_playlist_has_titles_and_marks_what_is_still_live() {
+        let json = r#"{"title": "Mine", "extractor_key": "YoutubeTab", "entries": [
+            {"id": "aaa", "url": "https://www.youtube.com/watch?v=aaa", "title": "First", "duration": 61.0, "live_status": "was_live"},
+            {"id": "bbb", "url": "https://www.youtube.com/watch?v=bbb", "live_status": "is_upcoming"}
+        ]}"#;
+        let p = parse_playlist(json, 10).unwrap();
+        assert_eq!((p.title.as_str(), p.entries.len()), ("Mine", 2));
+        assert_eq!((p.entries[0].id.as_str(), p.entries[0].title.as_str(), p.entries[0].seconds, p.entries[0].live), ("aaa", "First", Some(61.0), false));
+        assert_eq!((p.entries[1].title.as_str(), p.entries[1].live), ("https://www.youtube.com/watch?v=bbb", true));
+    }
+
+    #[test]
+    fn channels_are_told_from_videos_and_playlists() {
+        for u in ["https://www.youtube.com/@name", "https://m.youtube.com/@name/shorts", "https://youtube.com/channel/UC123", "https://www.tiktok.com/@name", "https://www.twitch.tv/name/videos"] {
+            assert!(is_channel_link(u) && is_collection_link(u) && !names_one_video(u), "{u}");
+        }
+        for u in ["https://www.youtube.com/watch?v=abc", "https://youtu.be/abc", "https://www.tiktok.com/@name/video/1", "https://www.youtube.com/@", "https://x.com/name/status/1", "https://e.com/@a.mp4"] {
+            assert!(!is_collection_link(u) && names_one_video(u), "{u}");
+        }
+        assert!(names_one_video("https://www.youtube.com/watch?v=abc&list=PL1") && names_one_video("https://youtu.be/abc?list=PL1"));
+        assert!(!names_one_video("https://www.youtube.com/playlist?list=PL1"));
+        assert_eq!(channel_videos("https://m.youtube.com/@name/"), "https://www.youtube.com/@name/videos");
+        assert_eq!(channel_videos("https://www.youtube.com/channel/UC1?x=1"), "https://www.youtube.com/channel/UC1/videos");
+        for same in ["https://www.youtube.com/@name/shorts", "https://www.youtube.com/playlist?list=PL1", "https://www.tiktok.com/@name"] {
+            assert_eq!(channel_videos(same), same);
+        }
+    }
+
+    #[test]
+    fn only_unclear_failures_are_worth_an_update() {
+        let why = |s: &str| explain_error(s, None);
+        assert!(worth_updating(&why("ERROR: [youtube] abc: Unable to extract player response")));
+        assert!(worth_updating(&why("ERROR: [youtube] abc: Requested format is not available. Use --list-formats").replace("not available", "missing")));
+        for clear in ["ERROR: [youtube] abc: Video unavailable", "ERROR: Unable to download webpage: timed out", "ERROR: [x] Sign in to confirm", "ERROR: Unsupported URL: https://e.com", "ERROR: HTTP Error 404: Not Found"] {
+            assert!(!worth_updating(&why(clear)), "{clear}");
+        }
+        assert!(update_due(None, 100, UPDATE_AGAIN) && update_due(Some(200), 100, UPDATE_AGAIN));
+        assert!(!update_due(Some(1000), 1100, UPDATE_AGAIN) && update_due(Some(1000), 4600, UPDATE_AGAIN));
     }
 }

@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 
 /**
  * Downloads a finished upscaled (or original downloaded) file from the Windows PC
@@ -21,11 +22,20 @@ object GallerySaver {
         context: Context,
         item: PcQueueItem,
         onProgress: (done: Long, total: Long) -> Unit = { _, _ -> },
-    ): String = withContext(Dispatchers.IO) {
+    ): String {
         val app = context.applicationContext as UpscalerApp
-        val cfg = app.vault.current()
         val filename = item.outputName ?: item.name.ifBlank { "upscaled_${item.id}" }
-        val isImage = item.kind == "image" || filename.lowercase().let {
+        return save(context, filename, item.kind) { app.api.downloadOutput(app.vault.current(), item.id, it, onProgress) }
+    }
+
+    /** Saves what [download] writes as [filename], and says where it went. */
+    suspend fun save(
+        context: Context,
+        filename: String,
+        kind: String?,
+        download: suspend (OutputStream) -> Unit,
+    ): String = withContext(Dispatchers.IO) {
+        val isImage = kind == "image" || filename.lowercase().let {
             it.endsWith(".png") || it.endsWith(".jpg") || it.endsWith(".jpeg") || it.endsWith(".webp") || it.endsWith(".avif")
         }
         val mime = guessMime(filename, isImage)
@@ -47,7 +57,7 @@ object GallerySaver {
             val uri = resolver.insert(collection, values) ?: error("Could not create MediaStore entry")
             try {
                 resolver.openOutputStream(uri)?.use { out ->
-                    app.api.downloadOutput(cfg, item.id, out, onProgress)
+                    download(out)
                 } ?: error("Could not open MediaStore output stream")
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -66,13 +76,13 @@ object GallerySaver {
             ).apply { mkdirs() }
             val out = File(dir, filename)
             FileOutputStream(out).use { stream ->
-                app.api.downloadOutput(cfg, item.id, stream, onProgress)
+                download(stream)
             }
             "Saved to ${out.absolutePath}"
         }
     }
 
-    private fun guessMime(filename: String, isImage: Boolean): String =
+    fun guessMime(filename: String, isImage: Boolean): String =
         when (filename.substringAfterLast('.', "").lowercase()) {
             "png" -> "image/png"
             "jpg", "jpeg" -> "image/jpeg"

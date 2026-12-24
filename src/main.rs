@@ -12,9 +12,10 @@ use upscaler::job::{self, Cancel, Settings};
 use upscaler::media::Media;
 use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, UPSCALED_MARK};
 use upscaler::picture;
+use upscaler::prefs::Prefs;
 use upscaler::queue::{IngestMode, Queue};
 use upscaler::tools::Tools;
-use upscaler::{animate, edit, fetch, gpu, server, units, video_edit, watch};
+use upscaler::{animate, edit, fetch, gpu, server, share, smooth, units, video_edit, watch};
 
 #[derive(Parser)]
 #[command(version, about = "GPU video and picture upscaling for the RTX 5070 Ti (FFmpeg + NVENC, AI models in ONNX Runtime)")]
@@ -55,6 +56,14 @@ struct Picks {
     /// Pictures: the long side of the output, 3840 (4K) or 7680 (8K).
     #[arg(long)]
     long: Option<u32>,
+    /// Video of your own: fill in this area (a date stamp, a scratch) from what is around it,
+    /// as x,y,width,height in the original's pixels.
+    #[arg(long, value_name = "X,Y,W,H")]
+    clean: Option<options::Area>,
+    /// Video up to 1080p and 30 fps: twice the frame rate, with frames made in between by your
+    /// ComfyUI.
+    #[arg(long)]
+    smooth: bool,
     /// Pictures: the output format. Default: the original's (PNG for BMP, TIFF and GIF).
     #[arg(long, value_enum)]
     format: Option<picture::Format>,
@@ -95,6 +104,14 @@ enum Cmd {
     },
     /// Update yt-dlp to its latest release; sites change often, and an old yt-dlp stops working.
     UpdateYtdlp,
+    /// Make a small copy of a video or picture for a phone, or under a size limit, e.g.
+    /// `upscaler copy movie.mkv --for 25mb`. Saves "name (under 25 MB).mp4".
+    Copy {
+        input: PathBuf,
+        /// phone: plays anywhere, up to 1080p. 25mb, 10mb: fits under that size.
+        #[arg(long = "for", value_enum, default_value_t = share::Preset::Phone)]
+        preset: share::Preset,
+    },
     /// Edit a picture by text prompt with Qwen-Image-2.1 in your ComfyUI, e.g.
     /// `upscaler edit photo.jpg "make the sky stormy"`. Saves "name (edited).png".
     Edit {
@@ -122,6 +139,10 @@ enum Cmd {
         /// Optional grayscale mask image (white = edited area, black = keep original pixels).
         #[arg(long, value_name = "FILE")]
         mask: Option<PathBuf>,
+        /// Picture of your own: fill in this area (a date stamp, a scratch) from what is around
+        /// it, as x,y,width,height in pixels. The prompt may then be empty ("").
+        #[arg(long, value_name = "X,Y,W,H", conflicts_with = "mask")]
+        area: Option<options::Area>,
     },
     /// Convert a picture into a video clip with Wan 2.2 in your ComfyUI, e.g.
     /// `upscaler animate photo.jpg "slow camera push-in, wind blowing hair"`.
@@ -248,7 +269,10 @@ enum Cmd {
 fn main() -> ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "warn".into());
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
-    match run(Cli::parse()) {
+    let result = run(Cli::parse());
+    // A ComfyUI started on the way would outlive this program.
+    upscaler::comfy::stop_server();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -301,9 +325,15 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let tools = Tools::find(&config)?;
-            let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
-            let queue = Queue::new(config.clone(), tools, None, sign_in, Preferred::default(), picture::Preferred::default());
-            let _srv = server::start(std::sync::Arc::new(queue), &bind, port, token, mode, config.companion.max_upload_bytes, config.companion.advertise_mdns)?;
+            fetch::SignIn::parse(&config.sign_in_browser)?;
+            let queue = Queue::new(config.clone(), tools, None, Prefs::load);
+            let _srv = server::start(std::sync::Arc::new(queue.clone()), &bind, port, token, mode, config.companion.max_upload_bytes, config.companion.advertise_mdns)?;
+            if let Some(path) = Queue::store_path()
+                    && let Err(e) = queue.keep_in(&path)
+            {
+                    eprintln!("the queue won't be remembered: {e:#}");
+            }
+            let _chores = upscaler::chores::start(std::sync::Arc::new(queue.clone()), Prefs::load);
             println!("Listening on http://{bind}:{port} (Ctrl+C to stop)...");
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(60));
@@ -354,7 +384,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?
                 .with_sharp_model(tools.x4plus.is_some())
-                .with_span2x_model(tools.span2x.is_some());
+                .with_span2x_model(tools.span2x.is_some())
+                .with_smoother(smooth::find(&config.comfyui, &config.comfyui_models));
             describe(&offer);
             Ok(())
         }
@@ -387,7 +418,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", file.display());
             Ok(())
         }
-        Cmd::Edit { input, prompt, output, quality, size, seed, lora, lora_strength, mask } => {
+        Cmd::Edit { input, prompt, output, quality, size, seed, lora, lora_strength, mask, area } => {
             if !edit::SIZES.contains(&size) {
                 bail!("--size must be one of {:?}", edit::SIZES);
             }
@@ -413,7 +444,7 @@ fn run(cli: Cli) -> Result<()> {
             let output = output.unwrap_or_else(|| edit::default_output(&input, Path::exists));
             let with = lora.as_ref().map(|l| format!(", LoRA {} at {}", l.name, l.strength)).unwrap_or_default();
             let with_mask = mask.as_ref().map(|m| format!(", mask {}", m.display())).unwrap_or_default();
-            let choices = edit::Choices { prompt, quality, side: size, seed, lora, mask };
+            let choices = edit::Choices { prompt, quality, side: size, seed, lora, mask, area };
             eprintln!("{} -> {} ({}{with}{with_mask})", input.display(), output.display(), quality.label());
             let mut last = String::new();
             let made = edit::run(&tools, &comfy, &job::scratch_dir(&config.work_dir), &input, &choices, &Cancel::default(), &mut |p| {
@@ -566,6 +597,17 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Copy { input, preset } => {
+            let tools = Tools::find(&config)?;
+            let out = share::make(&tools, &input, preset, &Cancel::default(), &mut |p| {
+                if let Some(f) = p.fraction {
+                    eprint!("\r{} {:3.0}%", p.stage, f * 100.0);
+                }
+            });
+            eprintln!();
+            println!("{}", out?.display());
+            Ok(())
+        }
         Cmd::UpdateYtdlp => {
             let tools = Tools::find(&config)?;
             println!("{}", fetch::update_ytdlp(&tools)?);
@@ -576,6 +618,9 @@ fn run(cli: Cli) -> Result<()> {
             let trim_end = end.as_deref().map(units::parse_timestamp).transpose().context("invalid --end time")?;
             let tools = Tools::find(&config)?;
             let raw = input.to_string_lossy().into_owned();
+            if picks.clean.is_some() && fetch::is_link(&raw) {
+                bail!("--clean is for your own files, not for links");
+            }
             if playlist {
                 if !fetch::is_link(&raw) {
                     bail!("--playlist requires a web link");
@@ -641,6 +686,9 @@ fn run_one_file(
         if trim_start.is_some() || trim_end.is_some() {
             bail!("--start and --end are for videos; this is a picture");
         }
+        if picks.clean.is_some() {
+            bail!("--clean is for videos; for a picture use `upscaler edit --area`");
+        }
         return run_picture(config, tools, &media, output, picks);
     }
     if picks.scale.is_some() || picks.long.is_some() || picks.format.is_some() {
@@ -648,7 +696,8 @@ fn run_one_file(
     }
     let offer = Offer::new(&media, g, tools.ai)?
         .with_sharp_model(tools.x4plus.is_some())
-        .with_span2x_model(tools.span2x.is_some());
+        .with_span2x_model(tools.span2x.is_some())
+        .with_smoother(if picks.smooth { smooth::find(&config.comfyui, &config.comfyui_models) } else { Err(String::new()) });
     let mut c = offer.recommended;
     c.resolution = picks.resolution.unwrap_or(c.resolution);
     c.method = picks.method.unwrap_or(c.method);
@@ -659,6 +708,8 @@ fn run_one_file(
         bail!("--smaller needs AV1 on an RTX 50 series card (av1_nvenc with -tune uhq)");
     }
     c.smaller = picks.smaller;
+    c.clean = picks.clean;
+    c.smooth = picks.smooth;
     if picks.sharp && !offer.sharp_ok {
         bail!("--sharp needs the built-in AI engine (SPAN, not ai_engine = \"realesrgan\") and a video of at most 720p");
     }
@@ -717,8 +768,8 @@ fn describe_picture(o: &picture::Offer) {
 }
 
 fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<PathBuf>, picks: &Picks) -> Result<()> {
-    if picks.resolution.is_some() || picks.codec.is_some() || picks.quality.is_some() || picks.container.is_some() || picks.smaller {
-        bail!("--resolution, --codec, --quality, --container and --smaller are for videos; pictures take --scale or --long, and --format");
+    if picks.resolution.is_some() || picks.codec.is_some() || picks.quality.is_some() || picks.container.is_some() || picks.smaller || picks.smooth {
+        bail!("--resolution, --codec, --quality, --container, --smaller and --smooth are for videos; pictures take --scale or --long, and --format");
     }
     let offer = picture::Offer::new(media, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
     let mut c = offer.recommended;
@@ -792,6 +843,10 @@ fn describe(o: &Offer) {
     if let Err(why) = &o.ai {
         println!("AI method: {why}");
     }
+    match o.can_smooth() {
+        Ok(()) => println!("Smoother motion: --smooth makes it {} fps", units::fps(v.fps * if r.deinterlace { 4.0 } else { 2.0 })),
+        Err(why) => println!("Smoother motion: {why}"),
+    }
 }
 
 /// A downloaded video that is 4K already has nothing to upscale: the original is the result.
@@ -830,6 +885,10 @@ fn upscale(config: &Config, tools: &Tools, plan: &options::Plan) -> Result<()> {
     eprintln!("{} -> {} ({} × {}, {})", plan.input.display(), plan.output.display(), plan.width, plan.height, plan.encoder_name());
     let mut last = -1i32;
     let out = job::run(&settings, plan, &Cancel::default(), &mut |p| {
+        if p.stage == upscaler::vram::WAITING {
+            eprintln!("{}", p.stage);
+            return;
+        }
         let pct = p.fraction.map_or(0, |f| (f * 100.0) as i32);
         if pct / 5 != last / 5 {
             last = pct;

@@ -66,6 +66,11 @@ impl Watcher {
         ready
     }
 
+    /// What the last call saw.
+    pub fn seen(&self) -> impl Iterator<Item = (&PathBuf, &Seen)> {
+        self.last.iter()
+    }
+
     pub fn mark_failed(&mut self, path: &Path) {
         if let Some(seen) = self.last.get(path) {
             self.failed.insert(path.to_path_buf(), *seen);

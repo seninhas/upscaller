@@ -1,0 +1,1078 @@
+//! What happens around the window's own queue: the background server's items, choosing from a
+//! playlist, followed channels, the watched folder, and what to do when everything is done.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
+
+use upscaler::client::{Client, Do, Seen};
+use upscaler::fetch::{self, Playlist};
+use upscaler::follow::{Follows, Shown};
+use upscaler::power::{self, WhenDone};
+use upscaler::queue::{IngestMode, ItemSnapshot, ItemState};
+use upscaler::{comfy, server, units};
+
+use crate::theme::{self, ACCENT_HI, BAD, DIVIDER, GOOD, RADIUS, TEXT, WARN, WEAK};
+use crate::{Action, App, Msg, Status};
+
+/// How long the user has to stop the PC from going to sleep.
+const COUNTDOWN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+/// How often to look again whether the user's own ComfyUI is still working.
+const LOOK_AGAIN: Duration = Duration::from_secs(15);
+
+#[derive(Debug)]
+pub enum Auto {
+    /// One of the background server's items.
+    Server(u64, Do),
+    ServerStartAll,
+    ServerPlay(u64),
+    ServerReveal(u64),
+    /// The first open playlist: only the video its link names, the ticked ones, or follow it.
+    JustThis,
+    AddTicked,
+    Follow,
+    ClosePlaylist,
+    TogglePanel,
+    Unfollow(String),
+    SetFollowMode(String, IngestMode),
+    CheckFollows,
+    SetWatch(bool),
+    PickWatchFolder,
+    PickWatchOutput,
+    SetYtdlpUpdates(bool),
+    WhenDone(WhenDone),
+    CancelCountdown,
+    /// Close although something is running, or don't.
+    Close(bool),
+}
+
+pub enum News {
+    /// What the background server has; none: there is no background server.
+    Server(Option<Seen>),
+    Thumb(u64, Option<egui::ColorImage>),
+    ServerFailed(String),
+    Playlist(String, Result<Playlist, String>),
+    Follows(Result<Vec<Shown>, String>),
+    FollowDone(Result<String, String>),
+    /// Whether the user's own ComfyUI is working.
+    ComfyBusy(bool),
+    PowerFailed(String),
+}
+
+/// A playlist or channel link waiting for the user's choice.
+pub struct Picker {
+    pub url: String,
+    asked: bool,
+    list: Option<Result<Playlist, String>>,
+    ticked: HashSet<usize>,
+    mode: IngestMode,
+    following: bool,
+}
+
+#[derive(Default)]
+pub struct AutoState {
+    pub server: Option<Seen>,
+    thumbs: HashMap<u64, Option<egui::TextureHandle>>,
+    server_error: Option<String>,
+    pub pickers: VecDeque<Picker>,
+    pub panel: bool,
+    follows: Vec<Shown>,
+    busy: bool,
+    note: Option<Result<String, String>>,
+    pub when_done: WhenDone,
+    /// Something was running since `when_done` was chosen.
+    worked: bool,
+    countdown: Option<Instant>,
+    looked: Option<Instant>,
+    pub closing: bool,
+    close_anyway: bool,
+}
+
+/// Follows the background server from a thread for as long as the window is open.
+pub fn watch_server(client: Arc<Mutex<Client>>, own_server: Arc<AtomicBool>, tx: Sender<Msg>, ctx: egui::Context) {
+    let _ = std::thread::Builder::new().name("upscaler-server-view".into()).spawn(move || {
+        let mut last: Option<String> = None;
+        let mut missed = 0;
+        loop {
+            // The address leads to the window itself then.
+            let answer = if own_server.load(Ordering::Acquire) { None } else { client.lock().ok().and_then(|c| c.items().ok()) };
+            let wait = if answer.is_some() { 1 } else { 3 };
+            match answer {
+                Some(seen) => {
+                    missed = 0;
+                    let text = serde_json::to_string(&seen).ok();
+                    if text != last {
+                        last = text;
+                        if tx.send(Msg::Auto(News::Server(Some(seen)))).is_err() {
+                            return;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                None if last.is_some() => {
+                    missed += 1;
+                    if missed >= 2 {
+                        last = None;
+                        if tx.send(Msg::Auto(News::Server(None))).is_err() {
+                            return;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                None => {}
+            }
+            std::thread::sleep(Duration::from_secs(wait));
+        }
+    });
+}
+
+fn mode_label(m: IngestMode) -> &'static str {
+    match m {
+        IngestMode::DownloadOnly => "DL ONLY",
+        IngestMode::Queue => "QUEUE",
+        IngestMode::Upscale => "UPSCALE",
+    }
+}
+
+impl App {
+    fn auto_spawn(&self, name: &str, work: impl FnOnce() -> Option<News> + Send + 'static) {
+        self.spawn(name, move |tx| {
+            if let Some(news) = work() {
+                let _ = tx.send(Msg::Auto(news));
+            }
+        });
+    }
+
+    fn client(&self) -> Client {
+        Client { port: self.companion.port, token: self.companion.token.clone() }
+    }
+
+    fn call_server(&self, work: impl FnOnce(&Client) -> anyhow::Result<()> + Send + 'static) {
+        let client = self.client();
+        self.auto_spawn("upscaler-server-call", move || work(&client).err().map(|e| News::ServerFailed(format!("{e:#}"))));
+    }
+
+    /// A link the user gave: a playlist or channel is asked about first.
+    pub fn link_given(&mut self, url: String) {
+        if !fetch::is_collection_link(&url) {
+            return self.add_link(url, None, None);
+        }
+        if !self.auto.pickers.iter().any(|p| p.url == url) {
+            self.auto.pickers.push_back(Picker { url, asked: false, list: None, ticked: HashSet::new(), mode: IngestMode::Queue, following: false });
+        }
+    }
+
+    pub fn auto_news(&mut self, news: News) {
+        match news {
+            News::Server(seen) => {
+                self.companion.external_daemon = seen.is_some();
+                let gone = self.auto.server.is_some() && seen.is_none();
+                if let Some(s) = &seen {
+                    self.auto.thumbs.retain(|id, _| s.items.iter().any(|i| i.id == *id));
+                    for i in s.items.iter().filter(|i| i.has_thumbnail) {
+                        if self.auto.thumbs.contains_key(&i.id) {
+                            continue;
+                        }
+                        self.auto.thumbs.insert(i.id, None);
+                        let (client, id) = (self.client(), i.id);
+                        self.auto_spawn("upscaler-server-thumb", move || {
+                            let png = client.thumbnail(id).ok()?;
+                            let icon = eframe::icon_data::from_png_bytes(&png).ok();
+                            Some(News::Thumb(id, icon.map(|i| egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba))))
+                        });
+                    }
+                    // Its job gets the graphics memory this window keeps for the next picture.
+                    if s.items.iter().any(|i| i.state == ItemState::Working) && self.working().is_none() {
+                        self.auto_spawn("upscaler-release", || {
+                            upscaler::onnx::release_kept();
+                            None
+                        });
+                    }
+                }
+                self.auto.server = seen;
+                // The phone still needs somebody to answer.
+                if gone && self.prefs.companion_enabled {
+                    self.companion.start(&self.config, &self.ctx);
+                }
+            }
+            News::Thumb(id, image) => {
+                let tex = image.map(|i| self.ctx.load_texture(format!("server-thumb-{id}"), i, egui::TextureOptions::LINEAR));
+                self.auto.thumbs.insert(id, tex);
+            }
+            News::ServerFailed(e) => self.auto.server_error = Some(e),
+            News::Playlist(url, result) => {
+                if let Some(p) = self.auto.pickers.iter_mut().find(|p| p.url == url) {
+                    p.list = Some(result);
+                }
+            }
+            News::Follows(result) => match result {
+                Ok(f) => self.auto.follows = f,
+                Err(e) => self.auto.note = Some(Err(e)),
+            },
+            News::FollowDone(result) => {
+                self.auto.busy = false;
+                if let Some(p) = self.auto.pickers.front_mut()
+                    && p.following
+                {
+                    p.following = false;
+                    if result.is_ok() {
+                        self.auto.pickers.pop_front();
+                        self.auto.panel = true;
+                    }
+                }
+                self.auto.note = Some(result);
+                self.load_follows();
+            }
+            News::ComfyBusy(busy) => {
+                if !busy && self.auto.when_done != WhenDone::Nothing && self.auto.countdown.is_none() && self.all_done() {
+                    self.auto.countdown = Some(Instant::now());
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+                }
+            }
+            News::PowerFailed(e) => self.auto.server_error = Some(e),
+        }
+    }
+
+    pub fn load_follows(&self) {
+        self.auto_spawn("upscaler-follows", || Some(News::Follows(Follows::open()?.shown().map_err(|e| format!("{e:#}")))));
+    }
+
+    pub fn auto_do(&mut self, a: Auto) {
+        match a {
+            Auto::Server(id, what) => {
+                self.auto.server_error = None;
+                self.call_server(move |c| c.act(id, what));
+            }
+            Auto::ServerStartAll => self.call_server(Client::start_all),
+            Auto::ServerPlay(id) => self.call_server(move |c| {
+                crate::play(&c.output(id)?);
+                Ok(())
+            }),
+            Auto::ServerReveal(id) => self.call_server(move |c| {
+                crate::reveal(&c.output(id)?);
+                Ok(())
+            }),
+            Auto::JustThis => {
+                if let Some(p) = self.auto.pickers.pop_front() {
+                    self.add_link(p.url, None, None);
+                }
+            }
+            Auto::AddTicked => {
+                let Some(p) = self.auto.pickers.pop_front() else { return };
+                let Some(Ok(list)) = p.list else { return };
+                for (_, e) in list.entries.into_iter().enumerate().filter(|(k, _)| p.ticked.contains(k)) {
+                    self.add_link(e.url, None, None);
+                }
+            }
+            Auto::Follow => {
+                let Some(p) = self.auto.pickers.front_mut() else { return };
+                p.following = true;
+                let (url, mode, backend) = (p.url.clone(), p.mode, self.companion.bridge.clone());
+                self.auto.note = None;
+                self.auto_spawn("upscaler-follow-add", move || {
+                    let done = Follows::open()?.add(&*backend, &url, mode);
+                    Some(News::FollowDone(done.map(|f| format!("Following {}", f.title)).map_err(|e| format!("{e:#}"))))
+                });
+            }
+            Auto::ClosePlaylist => {
+                self.auto.note = None;
+                self.auto.pickers.pop_front();
+            }
+            Auto::TogglePanel => {
+                self.auto.panel = !self.auto.panel;
+                if self.auto.panel {
+                    self.auto.note = None;
+                    self.load_follows();
+                }
+            }
+            Auto::Unfollow(id) => {
+                self.auto.follows.retain(|f| f.id != id);
+                self.auto_spawn("upscaler-follows", move || {
+                    let all = Follows::open()?;
+                    Some(News::Follows(all.remove(&id).and_then(|_| all.shown()).map_err(|e| format!("{e:#}"))))
+                });
+            }
+            Auto::SetFollowMode(id, mode) => {
+                self.auto_spawn("upscaler-follows", move || {
+                    let all = Follows::open()?;
+                    Some(News::Follows(all.set_mode(&id, mode).and_then(|()| all.shown()).map_err(|e| format!("{e:#}"))))
+                });
+            }
+            Auto::CheckFollows => {
+                (self.auto.busy, self.auto.note) = (true, None);
+                let backend = self.companion.bridge.clone();
+                self.auto_spawn("upscaler-follow-check", move || {
+                    let done = Follows::open()?.check(&*backend, true);
+                    Some(News::FollowDone(
+                        done.map(|n| match n {
+                            0 => "Nothing new".into(),
+                            1 => "1 new video added to the queue".into(),
+                            n => format!("{n} new videos added to the queue"),
+                        })
+                        .map_err(|e| format!("{e:#}")),
+                    ))
+                });
+            }
+            Auto::SetWatch(on) => {
+                if on && self.prefs.watch.folder.is_none() {
+                    return self.auto_do(Auto::PickWatchFolder);
+                }
+                self.prefs.watch.on = on;
+                self.prefs.save();
+            }
+            Auto::PickWatchFolder => {
+                if let Some(dir) = pick_folder("Folder to watch for new videos and pictures", self.prefs.watch.folder.as_ref()) {
+                    let w = &mut self.prefs.watch;
+                    if w.output.as_ref() == Some(&dir) {
+                        w.output = None;
+                    }
+                    (w.folder, w.on) = (Some(dir), true);
+                    self.prefs.save();
+                }
+            }
+            Auto::PickWatchOutput => {
+                if let Some(dir) = pick_folder("Folder for the upscaled files", self.prefs.watch.output_dir().as_ref()) {
+                    if self.prefs.watch.folder.as_ref() == Some(&dir) {
+                        self.auto.note = Some(Err("The upscaled files can't go into the watched folder itself: they would be upscaled again. Pick another folder.".into()));
+                        return;
+                    }
+                    self.prefs.watch.output = Some(dir);
+                    self.prefs.save();
+                }
+            }
+            Auto::SetYtdlpUpdates(on) => {
+                self.prefs.no_ytdlp_updates = !on;
+                self.prefs.save();
+            }
+            Auto::WhenDone(what) => {
+                self.auto.when_done = what;
+                (self.auto.worked, self.auto.countdown, self.auto.looked) = (false, None, None);
+            }
+            Auto::CancelCountdown => self.auto_do(Auto::WhenDone(WhenDone::Nothing)),
+            Auto::Close(yes) => {
+                self.auto.closing = false;
+                if yes {
+                    self.auto.close_anyway = true;
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// Nothing is running or about to, here or in the background server.
+    fn all_done(&self) -> bool {
+        let here = self.items.iter().any(|i| {
+            matches!(i.status, Status::Analysing | Status::Queued | Status::Working(_) | Status::Downloading(_) | Status::DownloadWaiting) || i.copy.as_ref().is_some_and(|c| c.result.is_none())
+        });
+        let there = self.auto.server.as_ref().is_some_and(|s| s.receiving > 0 || s.items.iter().any(ItemSnapshot::busy));
+        self.setup.is_some() && !here && !there && !comfy::working() && server::receiving() == 0 && self.auto.pickers.is_empty() && !self.auto.busy
+    }
+
+    /// Something that closing the window would stop.
+    fn would_stop(&self) -> bool {
+        self.items.iter().any(|i| matches!(i.status, Status::Working(_) | Status::Downloading(_)) || i.copy.as_ref().is_some_and(|c| c.result.is_none())) || comfy::working() || server::receiving() > 0
+    }
+
+    /// Called for every frame, before drawing.
+    pub fn auto_tick(&mut self, ui: &egui::Ui) {
+        // Playlists whose list hasn't been asked for yet.
+        if let Some(tools) = self.tools().cloned() {
+            let sign_in = self.prefs.sign_in();
+            let urls: Vec<String> = self.auto.pickers.iter_mut().filter(|p| !p.asked).map(|p| {
+                p.asked = true;
+                p.url.clone()
+            }).collect();
+            for url in urls {
+                let (tools, sign_in) = (tools.clone(), sign_in.clone());
+                self.auto_spawn("upscaler-playlist", move || {
+                    let list = fetch::playlist(&tools, &url, sign_in.as_ref(), server::MAX_LISTED).map_err(|e| format!("{e:#}"));
+                    Some(News::Playlist(url, list))
+                });
+            }
+        }
+        if ui.ctx().input(|i| i.viewport().close_requested()) && !self.auto.close_anyway && self.would_stop() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.auto.closing = true;
+        }
+        if self.auto.closing && !self.would_stop() {
+            self.auto.closing = false;
+        }
+        if self.auto.when_done == WhenDone::Nothing {
+            return;
+        }
+        if !self.all_done() {
+            (self.auto.worked, self.auto.countdown, self.auto.looked) = (true, None, None);
+        } else if let Some(since) = self.auto.countdown {
+            if since.elapsed() >= COUNTDOWN {
+                let what = self.auto.when_done;
+                self.auto_do(Auto::WhenDone(WhenDone::Nothing));
+                self.save_queue();
+                self.auto_spawn("upscaler-power", move || power::now(what).err().map(|e| News::PowerFailed(format!("{e:#}"))));
+            }
+        } else if self.auto.worked && self.auto.looked.is_none_or(|l| l.elapsed() >= LOOK_AGAIN) {
+            self.auto.looked = Some(Instant::now());
+            self.auto_spawn("upscaler-comfy-look", || Some(News::ComfyBusy(comfy::users_comfy_busy())));
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(if self.auto.countdown.is_some() { 250 } else { 1000 }));
+    }
+
+    pub fn auto_modal_open(&self) -> bool {
+        self.auto.panel || self.auto.closing || self.auto.countdown.is_some() || !self.auto.pickers.is_empty()
+    }
+}
+
+fn pick_folder(title: &str, from: Option<&PathBuf>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if let Some(dir) = from {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.pick_folder()
+}
+
+// ---------------------------------------------------------------------------------------
+// Drawing
+
+/// The background server's items, under the window's own.
+pub fn server_section(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    let Some(seen) = &app.auto.server else { return };
+    if seen.items.is_empty() {
+        return;
+    }
+    let mut act = |a| actions.push(Action::Auto(a));
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(theme::mono(format!("BACKGROUND SERVER [{}]", seen.items.len()), 11.0, WEAK)).on_hover_text("Items the background server works on, mostly from your phone");
+        if seen.items.iter().filter(|i| i.state == ItemState::Ready).count() > 1 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::micro_btn(ui, "START ALL").clicked() {
+                    act(Auto::ServerStartAll);
+                }
+            });
+        }
+    });
+    if let Some(e) = &app.auto.server_error {
+        ui.add(egui::Label::new(RichText::new(e).size(11.0).color(BAD)).wrap());
+    }
+    for i in &seen.items {
+        egui::Frame::new().fill(theme::BG).stroke(Stroke::new(1.0, DIVIDER)).corner_radius(RADIUS).inner_margin(Margin::same(7)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.push_id(("server", i.id), |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 36.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, RADIUS, Color32::BLACK);
+                    if let Some(Some(t)) = app.auto.thumbs.get(&i.id) {
+                        let size = t.size_vec2();
+                        let inner = egui::Rect::from_center_size(rect.center(), size * (rect.width() / size.x).min(rect.height() / size.y));
+                        ui.painter().image(t.id(), inner, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(egui::Label::new(theme::strong(&i.name, 12.0)).truncate());
+                        let (line, color) = server_line(i);
+                        let l = ui.add(egui::Label::new(theme::mono(line, 10.5, color)).truncate());
+                        if let Some(e) = &i.error {
+                            l.on_hover_text(e);
+                        }
+                        if matches!(i.state, ItemState::Working | ItemState::Downloading) {
+                            theme::progress(ui, i.fraction, 3.0);
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    match i.state {
+                        ItemState::Ready => {
+                            if theme::micro_btn(ui, "START").clicked() {
+                                act(Auto::Server(i.id, Do::Start));
+                            }
+                        }
+                        ItemState::Working | ItemState::Downloading | ItemState::Queued => {
+                            if theme::micro_btn(ui, "STOP").clicked() {
+                                act(Auto::Server(i.id, Do::Cancel));
+                            }
+                        }
+                        ItemState::Failed | ItemState::DownloadFailed => {
+                            if theme::micro_btn(ui, "RETRY").clicked() {
+                                act(Auto::Server(i.id, Do::Retry));
+                            }
+                        }
+                        ItemState::Done if i.has_output => {
+                            if theme::micro_btn(ui, "PLAY").clicked() {
+                                act(Auto::ServerPlay(i.id));
+                            }
+                            if theme::micro_btn(ui, "FOLDER").clicked() {
+                                act(Auto::ServerReveal(i.id));
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !matches!(i.state, ItemState::Working | ItemState::Downloading) && theme::micro_btn(ui, "REMOVE").on_hover_text("Off the list; files stay").clicked() {
+                        act(Auto::Server(i.id, Do::Remove));
+                    }
+                });
+            });
+        });
+    }
+}
+
+fn server_line(i: &ItemSnapshot) -> (String, Color32) {
+    let pct = i.fraction.map(|f| format!(" {:.0}%", f * 100.0)).unwrap_or_default();
+    match i.state {
+        ItemState::DownloadWaiting => ("DL QUEUED".into(), WEAK),
+        ItemState::Downloading => (format!("DL{pct}"), ACCENT_HI),
+        ItemState::DownloadFailed => ("DL FAILED".into(), BAD),
+        ItemState::Analysing => ("PROBING…".into(), WEAK),
+        ItemState::Unusable => ("UNUSABLE".into(), BAD),
+        ItemState::Ready => ("READY".into(), WEAK),
+        ItemState::Queued => ("QUEUED".into(), ACCENT_HI),
+        ItemState::Working => (format!("{}{pct}", i.stage.to_uppercase()), ACCENT_HI),
+        ItemState::Done => (format!("DONE{}", i.out_bytes.map(|b| format!(" · {}", units::bytes(b))).unwrap_or_default()), GOOD),
+        ItemState::Failed => ("FAILED".into(), BAD),
+    }
+}
+
+/// "When done" in the bottom bar.
+pub fn when_done_menu(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    let now = app.auto.when_done;
+    let mut picked = now;
+    egui::ComboBox::from_id_salt("when-done")
+        .selected_text(theme::mono(if now == WhenDone::Nothing { "WHEN DONE…".into() } else { format!("THEN {}", now.label().to_uppercase()) }, 11.0, if now == WhenDone::Nothing { WEAK } else { ACCENT_HI }))
+        .width(124.0)
+        .show_ui(ui, |ui| {
+            for w in [WhenDone::Nothing, WhenDone::Sleep, WhenDone::ShutDown] {
+                ui.selectable_value(&mut picked, w, w.label());
+            }
+        })
+        .response
+        .on_hover_text("What the PC does once everything is finished, this time only. Waits for downloads, your phone's items and ComfyUI, and asks first.");
+    if picked != now {
+        actions.push(Action::Auto(Auto::WhenDone(picked)));
+    }
+}
+
+pub fn modals(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
+    if app.auto.closing {
+        closing(ui, actions);
+    } else if app.auto.countdown.is_some() {
+        countdown(ui, app, actions);
+    } else if !app.auto.pickers.is_empty() {
+        playlist(ui, app, actions);
+    } else if app.auto.panel {
+        panel(ui, app, actions);
+    }
+}
+
+fn closing(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    egui::Modal::new(egui::Id::unique("closing")).show(ui.ctx(), |ui| {
+        ui.set_width(400.0);
+        ui.label(theme::mono("STILL WORKING", 13.0, ACCENT_HI));
+        ui.add_space(6.0);
+        ui.label(theme::weak("Closing stops what is running. It stays in the queue for next time, but an upscale starts again from the beginning."));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if theme::primary(ui, "Keep working", true).clicked() {
+                actions.push(Action::Auto(Auto::Close(false)));
+            }
+            if theme::secondary(ui, "Stop and close").clicked() {
+                actions.push(Action::Auto(Auto::Close(true)));
+            }
+        });
+    });
+}
+
+fn countdown(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    let left = app.auto.countdown.map_or(0, |c| COUNTDOWN.saturating_sub(c.elapsed()).as_secs());
+    egui::Modal::new(egui::Id::unique("power-countdown")).show(ui.ctx(), |ui| {
+        ui.set_width(400.0);
+        ui.label(theme::mono("EVERYTHING IS DONE", 13.0, GOOD));
+        ui.add_space(6.0);
+        let what = if app.auto.when_done == WhenDone::Sleep { "goes to sleep" } else { "shuts down" };
+        ui.label(theme::strong(format!("The PC {what} in {left} s."), 15.0));
+        ui.add_space(10.0);
+        if theme::primary(ui, "Cancel", true).clicked() {
+            actions.push(Action::Auto(Auto::CancelCountdown));
+        }
+    });
+}
+
+fn mode_picker(ui: &mut egui::Ui, mode: &mut IngestMode) -> bool {
+    let seg = |value, hover: &str| theme::Segment { value, label: mode_label(value).into(), enabled: Ok(()), hover: hover.into(), recommended: false };
+    theme::segmented(
+        ui,
+        mode,
+        &[
+            seg(IngestMode::DownloadOnly, "Only download new videos"),
+            seg(IngestMode::Queue, "Download them and add them to the queue, ready to start"),
+            seg(IngestMode::Upscale, "Download and upscale them with your usual settings"),
+        ],
+    )
+}
+
+fn playlist(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
+    let note = app.auto.note.clone();
+    let Some(p) = app.auto.pickers.front_mut() else { return };
+    let mut act = |a| actions.push(Action::Auto(a));
+    let modal = egui::Modal::new(egui::Id::unique("playlist")).show(ui.ctx(), |ui| {
+        ui.set_width(520.0);
+        let channel = fetch::is_channel_link(&p.url);
+        ui.label(theme::mono(if channel { "CHANNEL" } else { "PLAYLIST" }, 13.0, TEXT));
+        match &p.list {
+            Some(Ok(l)) if !l.title.is_empty() => ui.add(egui::Label::new(theme::strong(&l.title, 15.0)).truncate()),
+            _ => ui.add(egui::Label::new(theme::mono(&p.url, 11.0, WEAK)).truncate()),
+        };
+        ui.add_space(6.0);
+        if fetch::names_one_video(&p.url) {
+            if theme::primary(ui, "Just this video", true).clicked() {
+                act(Auto::JustThis);
+            }
+            ui.add_space(6.0);
+            ui.label(theme::weak("Or choose from the list:"));
+        }
+        match &p.list {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(theme::weak("Reading the list…"));
+                });
+            }
+            Some(Err(e)) => {
+                ui.add(egui::Label::new(RichText::new(e).color(BAD).size(12.0)).wrap());
+            }
+            Some(Ok(list)) if list.entries.is_empty() => {
+                ui.label(theme::weak("There are no videos in it."));
+            }
+            Some(Ok(list)) => {
+                let can: Vec<usize> = list.entries.iter().enumerate().filter(|(_, e)| !e.live).map(|(k, _)| k).collect();
+                ui.horizontal(|ui| {
+                    if theme::micro_btn(ui, "ALL").clicked() {
+                        p.ticked = can.iter().copied().collect();
+                    }
+                    if theme::micro_btn(ui, "NONE").clicked() {
+                        p.ticked.clear();
+                    }
+                    let more = if list.entries.len() >= server::MAX_LISTED { format!(" · FIRST {} SHOWN", server::MAX_LISTED) } else { String::new() };
+                    ui.label(theme::mono(format!("{} OF {} CHOSEN{more}", p.ticked.len(), list.entries.len()), 11.0, WEAK));
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (k, e) in list.entries.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let mut on = p.ticked.contains(&k);
+                            if ui.add_enabled(!e.live, egui::Checkbox::without_text(&mut on)).changed() {
+                                if on {
+                                    p.ticked.insert(k);
+                                } else {
+                                    p.ticked.remove(&k);
+                                }
+                            }
+                            let time = if e.live { "LIVE".into() } else { e.seconds.map(units::duration).unwrap_or_default() };
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(10.0);
+                                ui.label(theme::mono(time, 10.5, WEAK));
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    let label = egui::Label::new(RichText::new(&e.title).size(12.5).color(if e.live { WEAK } else { TEXT })).truncate().sense(egui::Sense::click());
+                                    if ui.add(label).clicked() && !e.live && !p.ticked.remove(&k) {
+                                        p.ticked.insert(k);
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+            }
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(theme::weak("Follow it: new videos are looked for every 6 hours and then"));
+        ui.horizontal(|ui| {
+            ui.allocate_ui(Vec2::new(300.0, 32.0), |ui| mode_picker(ui, &mut p.mode));
+            if p.following {
+                ui.spinner();
+            } else if theme::micro_btn(ui, "FOLLOW").clicked() {
+                act(Auto::Follow);
+            }
+        });
+        if let Some(Err(e)) = &note {
+            ui.add(egui::Label::new(RichText::new(e).color(BAD).size(12.0)).wrap());
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let label = match p.ticked.len() {
+                0 => "Add to queue".to_string(),
+                n => format!("Add {n} to queue"),
+            };
+            if theme::primary(ui, &label, !p.ticked.is_empty()).clicked() {
+                act(Auto::AddTicked);
+            }
+            if theme::secondary(ui, "Cancel").clicked() {
+                act(Auto::ClosePlaylist);
+            }
+        });
+    });
+    if modal.should_close() {
+        act(Auto::ClosePlaylist);
+    }
+}
+
+fn ago(unix: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    match now.saturating_sub(unix) / 60 {
+        0 => "just now".into(),
+        m @ 1..=59 => format!("{m} min ago"),
+        m => format!("{} h ago", m / 60),
+    }
+}
+
+/// Followed channels, the watched folder and yt-dlp's updates.
+fn panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    let mut act = |a| actions.push(Action::Auto(a));
+    let modal = egui::Modal::new(egui::Id::unique("auto-panel")).show(ui.ctx(), |ui| {
+        ui.set_width(520.0);
+        ui.horizontal(|ui| {
+            ui.label(theme::mono("FOLLOWED CHANNELS", 13.0, TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if app.auto.busy {
+                    ui.spinner();
+                } else if !app.auto.follows.is_empty() && theme::micro_btn(ui, "LOOK NOW").clicked() {
+                    act(Auto::CheckFollows);
+                }
+            });
+        });
+        ui.label(theme::weak("Paste a channel or playlist link to follow it. Only videos that come out afterwards are downloaded."));
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
+            for f in &app.auto.follows {
+                egui::Frame::new().fill(theme::BG).stroke(Stroke::new(1.0, DIVIDER)).corner_radius(RADIUS).inner_margin(Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(theme::strong(&f.title, 13.0)).truncate()).on_hover_text(&f.url);
+                    ui.horizontal(|ui| {
+                        let mut mode = f.mode;
+                        ui.allocate_ui(Vec2::new(270.0, 30.0), |ui| {
+                            if mode_picker(ui, &mut mode) {
+                                act(Auto::SetFollowMode(f.id.clone(), mode));
+                            }
+                        });
+                        if theme::micro_btn(ui, "STOP FOLLOWING").clicked() {
+                            act(Auto::Unfollow(f.id.clone()));
+                        }
+                    });
+                    let added = if f.added > 0 { format!(" · {} new so far", f.added) } else { String::new() };
+                    ui.label(theme::mono(format!("LOOKED {}{added}", ago(f.checked)), 10.5, WEAK));
+                    if let Some(e) = &f.error {
+                        ui.add(egui::Label::new(RichText::new(e).size(11.0).color(WARN)).wrap());
+                    }
+                });
+            }
+        });
+        match &app.auto.note {
+            Some(Ok(m)) => {
+                ui.label(RichText::new(m).size(12.0).color(GOOD));
+            }
+            Some(Err(e)) => {
+                ui.add(egui::Label::new(RichText::new(e).size(12.0).color(BAD)).wrap());
+            }
+            None => {}
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(theme::mono("WATCHED FOLDER", 13.0, TEXT));
+        let w = &app.prefs.watch;
+        let mut on = w.on;
+        if ui.checkbox(&mut on, "Upscale new files that land in a folder, with your usual settings").changed() {
+            act(Auto::SetWatch(on));
+        }
+        for (label, dir, pick) in [("FROM", w.folder.clone(), 0), ("TO", w.output_dir(), 1)] {
+            let Some(dir) = dir else { continue };
+            ui.horizontal(|ui| {
+                ui.allocate_ui(Vec2::new(36.0, 20.0), |ui| {
+                    ui.set_min_width(36.0);
+                    ui.label(theme::mono(label, 10.5, WEAK));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::micro_btn(ui, "CHANGE").clicked() {
+                        act(if pick == 0 { Auto::PickWatchFolder } else { Auto::PickWatchOutput });
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(theme::mono(dir.display().to_string(), 11.0, TEXT)).truncate());
+                    });
+                });
+            });
+        }
+        if w.on && w.folder.as_ref().is_some_and(|f| !f.is_dir()) {
+            ui.label(RichText::new("That folder isn't there at the moment.").size(11.5).color(WARN));
+        }
+        ui.label(theme::weak("Files already in the folder are left alone. Works while this window or the background server is open."));
+        ui.add_space(8.0);
+        ui.separator();
+        let mut updates = !app.prefs.no_ytdlp_updates;
+        if ui.checkbox(&mut updates, "Keep yt-dlp up to date (once a day, and when a download fails)").changed() {
+            act(Auto::SetYtdlpUpdates(updates));
+        }
+        ui.add_space(8.0);
+        if theme::secondary(ui, "Close").clicked() {
+            act(Auto::TogglePanel);
+        }
+    });
+    if modal.should_close() {
+        act(Auto::TogglePanel);
+    }
+}
+
+/// Whether anything here is set up, for the light on its button.
+pub fn anything_on(app: &App) -> bool {
+    app.prefs.watch.on || !app.auto.follows.is_empty()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole window without a screen: draws it, and clicks on what it says.
+    struct Screen {
+        app: App,
+        ctx: egui::Context,
+        texts: Vec<(String, egui::Rect)>,
+        commands: Vec<egui::ViewportCommand>,
+        at: Instant,
+    }
+
+    impl Screen {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let app = App::new(&ctx);
+            Self { app, ctx, texts: Vec::new(), commands: Vec::new(), at: Instant::now() }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>, close: bool) {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 860.0))), time: Some(self.at.elapsed().as_secs_f64()), max_texture_side: Some(16384), events, ..Default::default() };
+            if close {
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            }
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
+            fn walk(s: &egui::Shape, clip: egui::Rect, texts: &mut Vec<(String, egui::Rect)>) {
+                match s {
+                    egui::Shape::Text(t) if clip.intersects(t.visual_bounding_rect()) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, texts)),
+                    _ => {}
+                }
+            }
+            out.textures_delta.clear();
+            self.texts.clear();
+            out.shapes.iter().for_each(|s| walk(&s.shape, s.clip_rect, &mut self.texts));
+            self.commands = out.viewport_output.into_values().flat_map(|v| v.commands).collect();
+        }
+
+        fn shows(&self, text: &str) -> bool {
+            self.texts.iter().any(|(t, _)| t.contains(text))
+        }
+
+        fn wait(&mut self, text: &str) {
+            let since = Instant::now();
+            while !self.shows(text) {
+                assert!(since.elapsed() < Duration::from_secs(25), "never showed {text:?}, but: {:?}", self.texts.iter().map(|t| &t.0).collect::<Vec<_>>());
+                std::thread::sleep(Duration::from_millis(30));
+                self.frame(Vec::new(), false);
+            }
+        }
+
+        /// Drags over the middle of the preview, from 40% to 60% of it each way.
+        fn drag_over_preview(&mut self) {
+            let find = |s: &Self, t: &str| s.texts.iter().find(|(x, _)| x == t).unwrap_or_else(|| panic!("no {t:?} on the preview")).1;
+            let (left, right) = (find(self, "SRC").left() - 14.0, find(self, "2×").right() + 24.0);
+            let (top, bottom) = (find(self, "SRC").top() - 11.0, find(self, "2×").bottom() + 14.0);
+            let at = |f: f32| egui::pos2(left + (right - left) * f, top + (bottom - top) * f);
+            let button = |f: f32, pressed: bool| egui::Event::PointerButton { pos: at(f), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            self.frame(vec![egui::Event::PointerMoved(at(0.4))], false);
+            self.frame(vec![button(0.4, true)], false);
+            for f in [0.45, 0.5, 0.55, 0.6] {
+                self.frame(vec![egui::Event::PointerMoved(at(f))], false);
+            }
+            self.frame(vec![button(0.6, false)], false);
+            self.frame(Vec::new(), false);
+        }
+
+        /// Clicks the last (topmost) thing that says exactly `text`.
+        fn click(&mut self, text: &str) {
+            self.wait(text);
+            // A panel that just appeared moves to the middle first.
+            for _ in 0..4 {
+                self.frame(Vec::new(), false);
+            }
+            let pos = self.texts.iter().rfind(|(t, _)| t == text).unwrap_or_else(|| panic!("no {text:?} to click")).1.center();
+            self.frame(vec![egui::Event::PointerMoved(pos)], false);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }], false);
+            }
+            self.frame(Vec::new(), false);
+            self.frame(Vec::new(), false);
+        }
+    }
+
+    /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, ComfyUI, and a video and a
+    /// picture, both 640 × 480, in UPSCALER_TEST_CLIP and UPSCALER_TEST_PICTURE.
+    #[test]
+    #[ignore]
+    fn whole_window_marks_a_place_to_clean_up() {
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
+        assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
+        let near = |a: Option<upscaler::options::Area>| {
+            let a = a.expect("a marked place");
+            let off = |got: u32, want: u32| got.abs_diff(want) <= 12;
+            assert!(off(a.x, 256) && off(a.y, 192) && off(a.w, 128) && off(a.h, 96), "{a:?}");
+        };
+        let estimate_of = |i: &crate::Item| upscaler::estimate::estimate(&i.plan("").unwrap()).unwrap().time;
+        let mut s = Screen::new();
+        s.frame(Vec::new(), false);
+        while s.app.setup.is_none() {
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+        }
+        s.app.items.clear();
+        s.app.selected = None;
+
+        s.app.add(vec![var("UPSCALER_TEST_CLIP").into()]);
+        s.wait("1 READY");
+        s.click("FAST");
+        s.wait("2×");
+        s.click("DRAW A BOX");
+        s.wait("DRAW A BOX · ESC TO STOP");
+        s.drag_over_preview();
+        near(s.app.items[0].choices.clean);
+        assert!(s.shows("DRAW AGAIN") && !s.app.items[0].preview.view.marking);
+        let since = Instant::now();
+        while s.app.items[0].preview.shown.as_ref().is_none_or(|(k, _, _)| k.clean.is_none()) {
+            assert!(since.elapsed() < Duration::from_secs(20) && s.app.items[0].preview.error.is_none(), "{:?}", s.app.items[0].preview.error);
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+        }
+        assert!(!s.app.items[0].plan("").unwrap().gpu_decode);
+
+        // Twice the frame rate, done first, together with the box.
+        let before = estimate_of(&s.app.items[0]);
+        s.click("SMOOTHER");
+        assert!(s.app.items[0].choices.smooth && s.app.items[0].plan("").unwrap().smoother.is_some());
+        assert!(estimate_of(&s.app.items[0]) > before);
+        s.click("AS IT IS");
+        assert!(!s.app.items[0].choices.smooth);
+
+        // Not for what came from a link or a phone.
+        s.app.items[0].link = Some("https://example.com/v".into());
+        s.frame(Vec::new(), false);
+        assert!(!s.shows("CLEAN UP AN AREA"));
+
+        s.app.items.clear();
+        s.app.selected = None;
+        s.app.add(vec![var("UPSCALER_TEST_PICTURE").into()]);
+        s.wait("1 READY");
+        s.click("AI EDIT");
+        s.click("DRAW A BOX");
+        s.wait("MARK THE PLACE, THEN RUN AI EDIT");
+        s.drag_over_preview();
+        near(s.app.items[0].pic.as_ref().unwrap().edit.choices.area);
+        assert!(s.shows("DRAW AGAIN"));
+        s.click("DRAW AGAIN");
+        s.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], false);
+        s.wait("DRAW AGAIN");
+        near(s.app.items[0].pic.as_ref().unwrap().edit.choices.area);
+    }
+
+    /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg and yt-dlp, UPSCALER_POWER_DRY_RUN,
+    /// a short clip in UPSCALER_TEST_CLIP and a playlist's address in UPSCALER_TEST_LIST:
+    /// `cargo test --bin upscaler-gui whole_window -- --ignored`.
+    #[test]
+    #[ignore]
+    fn whole_window_playlist_follow_countdown_and_close() {
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
+        assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
+        var("UPSCALER_POWER_DRY_RUN");
+        let (clip, list) = (var("UPSCALER_TEST_CLIP"), var("UPSCALER_TEST_LIST"));
+        let mut s = Screen::new();
+        s.frame(Vec::new(), false);
+        while s.app.setup.is_none() {
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+        }
+        s.app.items.clear();
+        s.app.selected = None;
+
+        // Two of a playlist's videos.
+        s.frame(vec![egui::Event::Paste(list.clone())], false);
+        s.wait("CHOSEN");
+        assert!(!s.shows("JUST THIS VIDEO"));
+        s.click("ALL");
+        s.wait("4 OF 4 CHOSEN");
+        s.click("NONE");
+        for n in ["Clip 4", "Clip 2"] {
+            s.click(n);
+        }
+        s.wait("2 OF 4 CHOSEN");
+        s.click("ADD 2 TO QUEUE");
+        s.wait("QUEUE [2]");
+
+        // Follow it, change the mode, look, stop.
+        s.frame(vec![egui::Event::Paste(list)], false);
+        s.click("FOLLOW");
+        s.wait("Following Test feed");
+        s.click("LOOK NOW");
+        s.wait("Nothing new");
+        s.click("UPSCALE");
+        let mode = || Follows::open().unwrap().list().unwrap().first().map(|f| f.mode);
+        let since = Instant::now();
+        while mode() != Some(IngestMode::Upscale) && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(mode(), Some(IngestMode::Upscale));
+        s.click("STOP FOLLOWING");
+        while mode().is_some() && since.elapsed() < Duration::from_secs(9) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(mode(), None);
+        s.click("CLOSE");
+        assert!(!s.shows("WATCHED FOLDER"));
+
+        // Sleep when done, first cancelled and then not. Closing meanwhile asks first.
+        s.app.items.clear();
+        s.app.add(vec![clip.into()]);
+        s.wait("1 READY");
+        for cancelled in [true, false] {
+            s.click("WHEN DONE…");
+            s.click("Sleep");
+            s.wait("THEN SLEEP");
+            std::thread::sleep(Duration::from_millis(500));
+            s.frame(Vec::new(), false);
+            assert!(!s.shows("EVERYTHING IS DONE"), "nothing was done yet");
+            s.click("FAST");
+            s.click("START");
+            if cancelled {
+                s.frame(Vec::new(), true);
+                assert!(s.commands.contains(&egui::ViewportCommand::CancelClose), "{:?}", s.commands);
+                s.click("KEEP WORKING");
+                assert!(!s.shows("STILL WORKING"));
+            }
+            s.wait("EVERYTHING IS DONE");
+            if cancelled {
+                s.click("CANCEL");
+                assert!(!s.shows("EVERYTHING IS DONE"));
+                s.wait("WHEN DONE…");
+                let clip = s.app.items[0].path.clone();
+                s.app.items.clear();
+                s.app.add(vec![clip]);
+                s.wait("1 READY");
+            } else {
+                s.wait("WHEN DONE…");
+                assert!(!s.shows("EVERYTHING IS DONE") && !s.shows("Windows refused"));
+            }
+        }
+        // Nothing runs now: closing doesn't ask.
+        s.frame(Vec::new(), true);
+        assert!(!s.commands.contains(&egui::ViewportCommand::CancelClose));
+    }
+}

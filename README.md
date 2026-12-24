@@ -189,7 +189,54 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
 5. **Start all** runs the queue one video at a time. The window title shows the progress, and
    the taskbar button flashes when the queue is done. **Cancel current** stops one video;
    **Stop all** stops the queue. Finished videos show their size, time and speed, with
-   **Play** and **Show in folder**.
+   **Play** and **Show in folder**. If the window isn't in front, Windows shows a
+   notification when the queue is done or an item fails.
+6. **Small copy** on a finished video makes an MP4 that plays nearly anywhere, next to the
+   original: **For phone and TV** (H.264, up to 1080p), **Under 25 MB** or **Under 10 MB**. If
+   a video is too long to look good at that size, the app says so instead.
+
+7. **When done** in the bottom bar can put the PC to **sleep** or **shut it down** once
+   everything is finished, this time only. It waits for downloads, your phone's items and
+   ComfyUI, then counts down 60 seconds with a **Cancel** button. It is normal sleep, not
+   hibernation, so your phone can still wake the PC. Closing the window while something is
+   running asks first.
+
+**Clean up an area.** Under **Trim**, **Draw a box** marks a place in your own video, such as a
+date stamp or a scratch, and fills it in from what is around it, before upscaling. The preview
+shows it before and after, and the original is never changed. It suits small marks on a plain
+background; over detail it leaves a soft patch. It is for 8-bit SDR video you add yourself, one
+at a time: it isn't offered for downloads, files from a phone or the watched folder, and it
+never looks for marks on its own. Pictures have the same button under **AI edit**.
+
+**Smoother motion.** Under **Motion**, **Smoother** doubles the frame rate before upscaling: 24
+frames a second become 48, and 30 become 60. An AI model (RIFE) in your own ComfyUI makes a
+frame between every two. Where the scene changes or nothing moves, a frame is shown twice
+instead. It is for SDR video up to 1080p and 30 fps, on an NVIDIA card. Two hours of 1080p at 24
+fps take about 80 minutes on the RTX 5070 Ti, before the upscaling. A stopped job carries on from
+its last finished half minute. Films lose some of their film look, and very fast movement can
+smear. It needs ComfyUI 0.43 or later and `rife_v4.26.safetensors` (22.7 MB, from
+[Comfy-Org/frame_interpolation](https://huggingface.co/Comfy-Org/frame_interpolation)) in
+ComfyUI's `models/frame_interpolation` folder.
+
+**Playlists and channels.** Paste a playlist or channel link and the app lists its videos (up
+to 200) with a tick box each. If the link also names one video, **Just this video** downloads
+only that. **Follow** looks for new videos every 6 hours, and downloads, queues or upscales
+them, as you choose for each. Videos already there when you start following are left alone. It
+adds at most 10 per check, and none when less than 20 GB is free. The list is under **Auto** in
+the top bar and in `%APPDATA%\Upscaler\follows.toml`.
+
+**Watched folder** (under **Auto**). Pick a folder, and new videos and pictures that land in it
+are upscaled with your usual settings into its `Upscaled` folder, or another one you pick.
+Files that were there already are left alone, and finished ones aren't done again after a
+restart. Following and watching work while the window or the background server is open.
+
+**The background server's items**, mostly from your phone, have their own section under the
+window's queue, with the same controls. The window, the background server and the command line
+use the graphics card one at a time, in the order they asked; the others show "Waiting for the
+other job".
+
+**yt-dlp** updates itself once a day when nothing is downloading, and when a download fails for
+an unclear reason, which is then tried once more. The switch is under **Auto**.
 
 Your last choices and folder are saved in `%APPDATA%\Upscaler\settings.toml` (read from
 the old `%APPDATA%\Video Upscaler` folder until the first save).
@@ -233,6 +280,8 @@ in ComfyUI from the Qwen Image 2.1 edit template. `upscaler check` says whether 
   0 to 2, to add a style, a subject or a kind of content the base model doesn't do well. The
   app reads each file's header and greys out LoRAs made for other models; if ComfyUI still
   can't use some of a LoRA's layers, the edit says so. The last LoRA used is remembered.
+- **Clean up an area**: draw a box, and the AI fills it in; the prompt can stay empty. Only the
+  box changes. For pictures you add yourself, like the one for video above.
 - **Try another** gives another take on the same request. **Keep** saves it as
   `name (edited).png` next to the original (which is never changed) and adds it to the queue,
   ready to upscale. **Discard** throws it away.
@@ -261,15 +310,19 @@ upscaler run   movie.mkv --resolution 2160 --codec hevc --quality maximum --cont
 upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
 upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft video (--natural for SPAN)
 upscaler run   movie.mkv --start 0:15 --end 1:30  # upscale only a trimmed clip
+upscaler run   movie.mp4 --clean 440,400,160,40  # fill in a date stamp: x,y,width,height in pixels
+upscaler run   movie.mkv --smooth   # twice the frame rate, made in your ComfyUI
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
 upscaler run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
 upscaler run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale or --long, --format
 upscaler run   https://example.com/photo.png   # a direct link to a picture works too
 upscaler edit  photo.jpg "make the sky stormy"   # AI edit in your ComfyUI: "photo (edited).png"
 upscaler edit  photo.jpg "remove the tent" --quality best --size 1536 --seed 7 --mask mask.png
+upscaler edit  photo.jpg "" --area 812,632,276,86   # fill in a marked place
 upscaler edit  photo.jpg "..." --lora my-style --lora-strength 0.8   # a LoRA from ComfyUI's loras folder
 upscaler loras                      # the LoRAs there, and whether each fits Qwen-Image-2.1
 upscaler download <link>            # only download, into the download folder
+upscaler copy  movie.mkv --for phone   # a small MP4: phone, 25mb or 10mb
 upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
 upscaler serve                      # run the Wi-Fi LAN companion server + print QR pairing code
 upscaler serve --install-startup    # start the windowless background daemon (upscaler-daemon.exe) on login
@@ -284,8 +337,13 @@ The `android/` folder contains a native Kotlin + Jetpack Compose companion app (
 - **Share Sheet proxy:** Share links (YouTube, X, Vimeo, direct video/image URLs) or local phone photos/videos straight to **Send to Upscaler PC** in *Queue*, *Auto-upscale*, or *Download only* mode.
 - **Floating bubble:** Turn it on in the app's PC sheet to keep a chat-style bubble over other apps. Copy a link anywhere, tap the bubble, check the link and mode, and send. A tick means the PC has it; a number means links are waiting for Wi-Fi. Drag it to either side, or onto the X to turn it off. It needs Android's "Display over other apps" permission, and after restarting the phone it returns once you open the app.
 - **Check this phone:** In the app's PC sheet. Tests the network, pairing, permissions and battery settings, then rehearses the bubble from the home screen, and sends the result to the PC, where it opens in the phone window (kept in `%APPDATA%\Upscaler\phone-reports`). No links, copied text or pairing token are included.
-- **Dual offline queue:** When you are away from home Wi-Fi or the PC is asleep, shared URLs and staged copies of local images/videos queue safely on-device in Room and flush automatically over Wi-Fi via `WorkManager` as soon as the PC (or its low-energy background `upscaler-daemon.exe`) is reachable.
+- **Dual offline queue:** When you are away from home Wi-Fi or the PC is asleep, shared URLs and staged copies of local images/videos queue safely on-device in Room and flush automatically over Wi-Fi via `WorkManager` as soon as the PC (or its low-energy background `upscaler-daemon.exe`) is reachable. If the router gave the PC a new address, the phone finds it again by itself, and sends nothing until that PC has proved it knows the pairing token. Items the PC refuses, such as a file over its size limit, stay in the list with the reason and are sent again only when you tap SYNC.
+- **Background server:** `upscaler serve` and the daemon use the sign-in and preferred format and quality set in the window, and keep unfinished items in `%APPDATA%\Upscaler\server-queue.toml`, so they carry on after a restart.
 - **Live progress & Gallery round-trip:** Streams live progress over Server-Sent Events (SSE) and saves finished upscaled files straight into Android Gallery (`Pictures/Upscaler` or `Movies/Upscaler`).
+- **Finished notifications:** While something you sent is unfinished, a quiet notification shows its progress. Then the phone says it's finished, with **Play** and **Save**, or why it failed. Android allows about 6 hours of this a day; after that the phone checks every 15 minutes. **Save finished files to this phone** in the PC sheet saves them by itself (off by default).
+- **Library:** Everything this phone sent that has finished, kept in `%APPDATA%\Upscaler\phone-library.toml`. Play it without saving it first, save, share, or have the PC make a small copy, which also helps when the phone can't play the format. **Remove** only takes it off the list; the file stays on the PC. A phone sees only what it sent.
+- **Playlists and followed channels:** Send a playlist or channel link and choose from its videos, or tap **FOLLOW** to have the PC look for new ones. The PC sheet lists what is followed. It needs the PC version that has this.
+- **Wake the PC:** A switch in the PC sheet, with a **Test** button (off by default). When you send something, tap SYNC or open the Library and the PC is asleep, the phone wakes it and waits up to 45 seconds. Automatic retries never wake it. It works from sleep, not after a shutdown, and the PC needs a wired connection and a network card that Windows allows to wake it. The PC then stays awake until your items are done, plus 5 minutes.
 - **Build:** `cd android && .\gradlew.bat testDebugUnitTest lintDebug assembleDebug` (also built automatically by `.github/workflows/android.yml`).
 
 Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
@@ -297,16 +355,21 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 |---|---|
 | `src/bin/upscaler-gui/main.rs` | the window app (egui): the queue, background work, messages |
 | `src/bin/upscaler-gui/companion.rs` | Phone Companion bridge and QR pairing state for the window app |
+| `src/bin/upscaler-gui/auto.rs` | the background server's items, playlists, followed channels, the watched folder's settings and "when done" |
 | `src/bin/upscaler-daemon.rs` | low-energy, windowless Windows background companion daemon |
 | `src/bin/upscaler-gui/views.rs` | the window's screens and panels |
 | `src/bin/upscaler-gui/compare.rs` | the before/after viewer (divider, zoom, pan) |
 | `src/bin/upscaler-gui/theme.rs` | colours, fonts and the shared widgets |
-| `src/bin/upscaler-gui/prefs.rs` | remembered choices and unfinished queue persistence |
+| `src/prefs.rs` | remembered choices and unfinished queue persistence, shared by the window and the background server |
 | `src/main.rs` | the command line (`check`, `info`, `run`, `edit`, `serve`, `watch`, …) |
 | `src/queue.rs` | shared headless ingestion, download and upscaling queue |
 | `src/report.rs` | self-check reports sent by the phone |
 | `src/server.rs` | Wi-Fi LAN HTTP/1.1 + SSE + Range companion server, QR pairing, mDNS |
-| `src/vram.rs` | GPU/VRAM handoff coordinator between ONNX/NVENC and ComfyUI |
+| `src/client.rs` | how the window talks to the background server |
+| `src/chores.rs` | what goes on by itself: checking followed channels, the watched folder, yt-dlp updates |
+| `src/follow.rs` | followed channels and which of their videos are new |
+| `src/power.rs` | sleep or shut down |
+| `src/vram.rs` | GPU/VRAM handoff between ONNX/NVENC and ComfyUI, and the programs taking turns on the card |
 | `android/` | native Kotlin + Jetpack Compose Android Companion proxy app |
 | `src/media.rs` | reading a file with ffprobe |
 | `src/gpu.rs` | naming the card (`nvidia-smi`) and testing each NVENC encoder |
@@ -316,11 +379,17 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/job.rs` | running a job: progress, cancel, partial-then-rename, the chunked AI pipeline, pictures |
 | `src/onnx.rs` | the AI model in ONNX Runtime (TensorRT-RTX or DirectML) |
 | `assets/onnx/` | the AI model, with its licence (`scripts/build_onnx_models.py` makes it) |
+| `src/smooth.rs` | smoother motion: the pieces, resuming, and joining them for upscaling |
+| `assets/comfy/` | the small ComfyUI node that makes the frames, streaming them through FFmpeg |
 | `src/preview.rs` | thumbnails and the before/after frames |
 | `src/estimate.rs` | output size and time, from the measurements above |
 | `src/tools.rs` | finding FFmpeg, yt-dlp, and what runs the AI method |
 | `src/edit.rs` | AI editing: finding ComfyUI, starting it, the Qwen-Image-2.1 workflow, its progress |
 | `src/fetch.rs` | downloading from a link (FFmpeg for direct links to videos and pictures, yt-dlp for web pages) |
+| `src/library.rs` | what each phone sent and where the finished file is |
+| `src/share.rs` | small copies: sizes, bitrates and the FFmpeg arguments |
+| `src/notify.rs` | Windows notifications |
+| `src/wake.rs` | the address a phone needs to wake this PC, and staying awake for its items |
 | `src/watch.rs` | detecting when a file in the watched folder has finished copying |
 
 `cargo test` runs without a GPU or FFmpeg. `cargo test -- --ignored` also runs the AI model

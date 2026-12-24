@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.ImageLoader
+import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.ServerConfig
 import okhttp3.OkHttpClient
@@ -194,10 +195,12 @@ fun SegmentedModeBar(
  * Coil ImageLoader that injects the paired PC's Bearer token for `/api/v1/items/{id}/thumbnail`.
  */
 fun rememberAuthedImageLoader(context: Context, config: ServerConfig): ImageLoader {
+    val phoneId = (context.applicationContext as UpscalerApp).prefs.phoneId
     val client = OkHttpClient.Builder()
         .addInterceptor { chain ->
             val req = chain.request().newBuilder()
                 .header("Authorization", "Bearer ${config.token}")
+                .header("X-Phone-Id", phoneId)
                 .build()
             chain.proceed(req)
         }

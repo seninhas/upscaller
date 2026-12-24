@@ -19,9 +19,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use upscaler::config::Config;
-use upscaler::fetch::SignIn;
-use upscaler::options::Preferred;
-use upscaler::picture;
+use upscaler::prefs::Prefs;
 use upscaler::queue::{CompanionBackend, ItemSnapshot, ItemState, Queue};
 use upscaler::server;
 use upscaler::tools::Tools;
@@ -179,15 +177,23 @@ fn run() -> Result<()> {
 
     let config = Config::load(None).unwrap_or_default();
     let tools = Tools::find(&config)?;
-    let sign_in = SignIn::parse(&config.sign_in_browser).ok().flatten();
     let token = server::resolve_token(&config.companion)?;
 
     // Lazy GPU detection (None): keeps daemon VRAM at 0 MB and startup instant when idle.
-    let queue = Queue::new(config.clone(), tools, None, sign_in, Preferred::default(), picture::Preferred::default());
+    let queue = Queue::new(config.clone(), tools, None, Prefs::load);
     let c = &config.companion;
     let srv = server::start(Arc::new(queue.clone()), &c.bind, c.port, token, c.default_mode, c.max_upload_bytes, c.advertise_mdns)?;
 
-    run_loop(queue, srv)
+    if let Some(path) = Queue::store_path()
+        && let Err(e) = queue.keep_in(&path)
+    {
+        tracing::warn!("the queue won't be remembered: {e:#}");
+    }
+
+    let _chores = upscaler::chores::start(Arc::new(queue.clone()), Prefs::load);
+    run_loop(queue.clone(), srv)?;
+    queue.shutdown();
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -274,6 +280,7 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
         idle_icon: Icon,
         active_icon: Icon,
         was_active: bool,
+        watcher: upscaler::notify::Watcher,
         status_item: MenuItem,
         queue_item: MenuItem,
         start_queued: MenuItem,
@@ -289,7 +296,11 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
 
     impl TrayApp {
         fn refresh(&mut self) {
-            let st = summarize_queue(&self.host_ip, self.port, &self.queue.items());
+            let items = self.queue.items();
+            if let Some((title, text)) = self.watcher.update(items.iter().filter(|i| i.error.as_deref() != Some("Cancelled")).map(|i| (i.id, i.state))) {
+                std::thread::spawn(move || upscaler::notify::show(&title, &text));
+            }
+            let st = summarize_queue(&self.host_ip, self.port, &items);
             self.status_item.set_text(&st.status_line);
             self.queue_item.set_text(&st.queue_line);
             self.start_queued.set_enabled(st.ready > 0);
@@ -378,6 +389,7 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
         idle_icon,
         active_icon,
         was_active: initial.active,
+        watcher: Default::default(),
         id_open_gui: open_gui.id().clone(),
         id_show_qr: show_qr.id().clone(),
         id_open_downloads: open_downloads.id().clone(),
@@ -434,6 +446,9 @@ mod tests {
             has_thumbnail: false,
             has_output: false,
             output_name: None,
+            key: None,
+            phone: None,
+            path: None,
             created_unix_ms: 0,
         }
     }

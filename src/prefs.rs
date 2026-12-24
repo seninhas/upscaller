@@ -1,5 +1,6 @@
 //! What the window app remembers between runs: the last choices, carried over to the next
-//! video where they fit it, and the folder videos were last chosen from.
+//! video where they fit it, and the folder videos were last chosen from. The background
+//! server reads the choices and the sign-in too, so an item turns out the same in both.
 //!
 //! Kept in `%APPDATA%\Upscaler\settings.toml`, apart from `upscaler.toml` (which is
 //! written by hand and never touched by the app). Settings saved under the app's old name,
@@ -8,9 +9,10 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use upscaler::fetch::Browser;
-use upscaler::options::Preferred;
-use upscaler::picture;
+
+use crate::fetch::{Browser, SignIn};
+use crate::options::Preferred;
+use crate::picture;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,6 +30,10 @@ pub struct Prefs {
     pub edit_lora_strength: Option<f32>,
     /// Whether the Phone Companion LAN server runs while the window is open.
     pub companion_enabled: bool,
+    /// The user turned off yt-dlp's automatic updates.
+    pub no_ytdlp_updates: bool,
+    /// The watched folder.
+    pub watch: crate::chores::WatchPrefs,
 }
 
 fn path_in(folder: &str) -> Option<PathBuf> {
@@ -35,13 +41,12 @@ fn path_in(folder: &str) -> Option<PathBuf> {
 }
 
 fn path() -> Option<PathBuf> {
-    path_in(upscaler::APP_NAME)
+    path_in(crate::APP_NAME)
 }
 
 impl Prefs {
     /// The sign-in for downloads: the cookies file if one is set, else the browser.
-    pub fn sign_in(&self) -> Option<upscaler::fetch::SignIn> {
-        use upscaler::fetch::SignIn;
+    pub fn sign_in(&self) -> Option<SignIn> {
         self.cookies_file.clone().map(SignIn::Cookies).or(self.sign_in.map(SignIn::Browser))
     }
 
@@ -87,10 +92,12 @@ pub struct SavedItem {
     pub custom_output: Option<PathBuf>,
     /// Only the original is wanted.
     pub download_only: bool,
+    /// The phone that sent it.
+    pub from: Option<crate::library::Origin>,
 }
 
 fn queue_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(upscaler::APP_NAME).join("queue.toml"))
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join("queue.toml"))
 }
 
 impl SavedQueue {
@@ -122,11 +129,11 @@ impl SavedQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use upscaler::options::{Codec, Quality};
+    use crate::options::{Codec, Quality};
 
     #[test]
     fn prefs_round_trip_and_tolerate_missing_keys() {
-        let p = Prefs { choices: Preferred { resolution: Some(2160), codec: Some(Codec::Hevc), quality: Some(Quality::Maximum), container: None, smaller: Some(true) }, last_dir: Some("D:\\Videos".into()), sign_in: Some(Browser::Edge), picture: picture::Preferred { size: Some(picture::Size::Times(3)), format: None }, edit_lora: Some("styles\\film.safetensors".into()), edit_lora_strength: Some(0.8), cookies_file: Some(PathBuf::from(r"D:\keys\cookies.txt")), companion_enabled: true };
+        let p = Prefs { choices: Preferred { resolution: Some(2160), codec: Some(Codec::Hevc), quality: Some(Quality::Maximum), container: None, smaller: Some(true) }, last_dir: Some("D:\\Videos".into()), sign_in: Some(Browser::Edge), picture: picture::Preferred { size: Some(picture::Size::Times(3)), format: None }, edit_lora: Some("styles\\film.safetensors".into()), edit_lora_strength: Some(0.8), cookies_file: Some(PathBuf::from(r"D:\keys\cookies.txt")), companion_enabled: true, no_ytdlp_updates: true, watch: crate::chores::WatchPrefs { on: true, folder: Some("D:\\in".into()), output: None } };
         let back: Prefs = toml::from_str(&toml::to_string_pretty(&p).unwrap()).unwrap();
         assert_eq!(back, p);
         assert_eq!(toml::from_str::<Prefs>("").unwrap(), Prefs::default());
@@ -136,8 +143,8 @@ mod tests {
     fn saved_queue_round_trips() {
         let q = SavedQueue {
             items: vec![
-                SavedItem { path: Some(PathBuf::from(r"D:\Videos\clip.mp4")), link: None, custom_output: Some(PathBuf::from(r"D:\Out\clip.mkv")), download_only: false },
-                SavedItem { path: None, link: Some("https://example.com/a.mp4".into()), custom_output: None, download_only: true },
+                SavedItem { path: Some(PathBuf::from(r"D:\Videos\clip.mp4")), link: None, custom_output: Some(PathBuf::from(r"D:\Out\clip.mkv")), download_only: false, from: None },
+                SavedItem { path: None, link: Some("https://example.com/a.mp4".into()), custom_output: None, download_only: true, from: crate::library::Origin::parse("0123456789abcdef", "fedcba9876543210") },
             ],
         };
         let back: SavedQueue = toml::from_str(&toml::to_string_pretty(&q).unwrap()).unwrap();

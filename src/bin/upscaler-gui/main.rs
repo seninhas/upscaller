@@ -15,14 +15,18 @@
 //!   changed until its turn comes. Cancel stops the current one; Stop all also unqueues the
 //!   rest.
 //!
+//! - **The background server's items** (`upscaler-daemon`, mostly from a phone) are shown under
+//!   the window's own, with controls (`auto.rs`, which also has playlists, followed channels,
+//!   the watched folder, and sleep when done).
+//!
 //! All slow work (finding the tools, testing the card, reading files, previews, jobs) runs
 //! on named threads and reports through a channel, so the window never freezes.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod auto;
 mod companion;
 mod compare;
-mod prefs;
 mod theme;
 mod views;
 
@@ -35,16 +39,20 @@ use eframe::egui;
 use upscaler::animate;
 use upscaler::comfy;
 use upscaler::config::Config;
-use upscaler::edit;
 use upscaler::estimate::{self, Estimate};
 use upscaler::fetch;
 use upscaler::gpu::{self, Gpu};
 use upscaler::job::{self, Cancel, Cancelled, Progress, Settings};
+use upscaler::edit;
+use upscaler::library::Origin;
 use upscaler::media::{self, IMAGE_EXTENSIONS, Media, VIDEO_EXTENSIONS};
 use upscaler::options::{self, Choices, Method, Offer, Plan, Preferred};
+use upscaler::notify;
 use upscaler::picture;
+use upscaler::prefs;
 use upscaler::preview::{self, Picture};
-use upscaler::queue::IngestMode;
+use upscaler::queue::{IngestMode, placed};
+use upscaler::share;
 use upscaler::tools::{self, Tools};
 use upscaler::video_edit;
 
@@ -81,13 +89,18 @@ pub enum Msg {
     OriginalRecycled(u64, Result<(), String>),
     EditProgress(u64, Progress),
     Edited(u64, Result<EditDone, String>),
+    /// A picture as it is, to mark a place in.
+    Original(u64, Result<Picture, String>),
     AnimateProgress(u64, Progress),
     Animated(u64, Result<AnimateDone, String>),
     VideoEditProgress(u64, Progress),
     VideoEdited(u64, Result<VideoEditDone, String>),
     VideoSpliced(u64, Result<PathBuf, String>),
     FrameCaptured(u64, Result<PathBuf, String>),
+    CopyProgress(u64, Option<f32>),
+    Copied(u64, Result<(PathBuf, u64), String>),
     Remote(companion::RemoteCmd),
+    Auto(auto::News),
 }
 
 /// A finished AI video edit clip in ComfyUI's output folder.
@@ -202,6 +215,8 @@ pub struct EditState {
     pub result: Option<EditResult>,
     pub error: Option<String>,
     pub view: compare::View,
+    /// The picture as it is, once a place is to be marked in it.
+    pub original: Option<egui::TextureHandle>,
 }
 
 pub struct EditResult {
@@ -251,6 +266,7 @@ pub struct PreviewKey {
     /// Picture only: fast single-tile 1:1 center-crop preview instead of full-picture preview.
     pub quick_crop: bool,
     pub at_ms: u64,
+    pub clean: Option<options::Area>,
 }
 
 /// A picture's offer and choices.
@@ -382,7 +398,24 @@ pub struct Item {
     pub video_edit: VideoEditState,
     /// When added via the Android companion app, what to do once downloaded/probed.
     pub remote_mode: Option<IngestMode>,
+    /// The phone that sent it, if one did.
+    pub from: Option<Origin>,
+    /// That phone's library has it.
+    recorded: bool,
+    /// The last small copy asked for.
+    pub copy: Option<CopyState>,
+    /// From the watched folder: where the result goes.
+    out_dir: Option<PathBuf>,
     probing: bool,
+}
+
+/// A small copy of a finished item, being made or made.
+pub struct CopyState {
+    pub preset: share::Preset,
+    pub cancel: Cancel,
+    pub fraction: Option<f32>,
+    /// The copy and its size, once made.
+    pub result: Option<Result<(PathBuf, u64), String>>,
 }
 
 impl Item {
@@ -421,6 +454,12 @@ impl Item {
         self.offer.as_ref()?.resolution(self.choices.resolution).map(|r| (r.width, r.height))
     }
 
+    /// A file the user added here themselves: not from a link, a phone or the watched folder.
+    /// Only these can have a place in them cleaned up.
+    pub fn own_file(&self) -> bool {
+        self.link.is_none() && self.from.is_none() && self.remote_mode.is_none() && self.out_dir.is_none()
+    }
+
     pub fn editable(&self) -> bool {
         matches!(self.status, Status::Ready | Status::Queued | Status::Failed(_))
     }
@@ -439,7 +478,7 @@ impl Item {
             if self.custom_output {
                 self.output.set_extension(p.choices.format.ext());
             } else {
-                self.output = picture::default_output(&p.offer.media.path, w, h, p.choices.format);
+                self.output = placed(picture::default_output(&p.offer.media.path, w, h, p.choices.format), self.out_dir.as_deref());
             }
             self.estimate = self.picture_plan().map(|plan| estimate::picture(&plan));
             self.free_output = self.output.parent().and_then(job::free_space);
@@ -459,7 +498,7 @@ impl Item {
         if self.custom_output {
             self.output.set_extension(self.choices.container.ext());
         } else {
-            self.output = options::default_output(&offer.media.path, res.width, res.height, self.choices.container);
+            self.output = placed(options::default_output(&offer.media.path, res.width, res.height, self.choices.container), self.out_dir.as_deref());
         }
         let plan = self.plan(&config.realesrgan_model);
         self.estimate = plan.as_ref().and_then(estimate::estimate);
@@ -494,10 +533,11 @@ impl Item {
                 format: if quick_crop { None } else { Some(p.choices.format) },
                 quick_crop,
                 at_ms: 0,
+                clean: None,
             };
         }
         let at = self.offer.as_ref().map_or(0.0, |o| preview::moment(&o.media, f64::from(self.preview.at)));
-        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64 }
+        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64, clean: self.choices.clean }
     }
 
     /// Why this item can't start as it is, if it can't.
@@ -555,6 +595,8 @@ pub enum Action {
     /// Runs the AI edit of a picture with its prompt.
     Edit(u64),
     CancelEdit(u64),
+    /// Mark a place to fill in on the picture.
+    MarkPlace(u64),
     /// Saves the edit as "name (edited).png" and adds it to the queue.
     KeepEdit(u64),
     DiscardEdit(u64),
@@ -590,6 +632,11 @@ pub enum Action {
     RotateCompanionToken,
     /// Registers and starts the background `upscaler-daemon.exe` on Windows login.
     InstallCompanionDaemon,
+    /// Makes a small copy of a finished item.
+    Copy(u64, share::Preset),
+    CancelCopy(u64),
+    /// The background server's items, playlists, followed channels, the watched folder.
+    Auto(auto::Auto),
 }
 
 pub struct App {
@@ -608,7 +655,8 @@ pub struct App {
     /// A delete waiting for the user's yes.
     pub confirm: Option<u64>,
     /// Links given before the start-up check finished; they start once it has.
-    pending_links: Vec<(String, Option<IngestMode>)>,
+    pending_links: Vec<(String, Option<IngestMode>, Option<Origin>)>,
+    watcher: notify::Watcher,
     /// The ComfyUI that runs AI edits, or why there is none.
     pub comfy: Result<edit::Comfy, String>,
     /// Base ComfyUI install (usable for Wan 2.2 I2V even if Qwen-Image-2.1 is absent).
@@ -624,6 +672,8 @@ pub struct App {
     /// LoRAs matched against the primary detected V2V backend.
     pub v2v_loras: Vec<comfy::LoraFile>,
     pub companion: companion::CompanionState,
+    pub auto: auto::AutoState,
+    _chores: upscaler::chores::Chores,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: egui::Context,
@@ -654,6 +704,7 @@ impl App {
             ytdlp_update: None,
             confirm: None,
             pending_links: Vec::new(),
+            watcher: notify::Watcher::default(),
             comfy: comfy_for(&config_for_comfy),
             comfy_base: comfy::Comfy::find(&config_for_comfy.comfyui, &config_for_comfy.comfyui_models).map_err(|e| format!("{e:#}")),
             loras: Vec::new(),
@@ -661,7 +712,9 @@ impl App {
             wan_loras: Vec::new(),
             v2v: video_edit::V2vInventory::default(),
             v2v_loras: Vec::new(),
+            _chores: upscaler::chores::start(companion.bridge.clone(), prefs::Prefs::load),
             companion,
+            auto: auto::AutoState::default(),
             tx,
             rx,
             ctx: ctx.clone(),
@@ -670,16 +723,21 @@ impl App {
         app.refresh_loras();
         app.refresh_wan();
         app.refresh_v2v();
+        app.load_follows();
         app.check_setup();
         // Restore unfinished items from the previous run.
         let saved = prefs::SavedQueue::load();
         let mut restore_files = Vec::new();
+        let mut from_before = Vec::new();
         let mut restore_links = Vec::new();
         for s in saved.items {
             if let Some(p) = s.path.filter(|p| p.is_file()) {
+                if s.from.is_some() || s.download_only {
+                    from_before.push((p.clone(), s.download_only, s.from));
+                }
                 restore_files.push(p);
             } else if let Some(l) = s.link.filter(|l| fetch::is_link(l)) {
-                restore_links.push((l, s.download_only.then_some(IngestMode::DownloadOnly)));
+                restore_links.push((l, s.download_only.then_some(IngestMode::DownloadOnly), s.from));
             }
         }
         // Videos dropped on the .exe, or opened with "Open with", arrive as arguments.
@@ -700,7 +758,14 @@ impl App {
         let (links, files): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|a| fetch::is_link(&a.to_string_lossy()));
         restore_files.extend(files);
         app.add(restore_files);
-        restore_links.extend(links.iter().map(|l| (l.to_string_lossy().into_owned(), None)));
+        for (path, download_only, from) in from_before {
+            if let Some(i) = app.items.iter_mut().find(|i| i.path == path) {
+                i.remote_mode = download_only.then_some(IngestMode::DownloadOnly);
+                i.from = from;
+            }
+        }
+        app.save_queue();
+        restore_links.extend(links.iter().map(|l| (l.to_string_lossy().into_owned(), None, None)));
         app.pending_links = restore_links;
         if open_pair {
             app.companion.open = true;
@@ -715,12 +780,14 @@ impl App {
         let items = self
             .items
             .iter()
-            .filter(|i| !matches!(i.status, Status::Done(_) | Status::Unusable(_)))
+            // `upscaler::chores` brings the watched folder's again.
+            .filter(|i| !matches!(i.status, Status::Done(_) | Status::Unusable(_)) && i.out_dir.is_none())
             .map(|i| prefs::SavedItem {
                 path: (!i.path.as_os_str().is_empty()).then(|| i.path.clone()),
                 link: i.link.clone(),
                 custom_output: i.custom_output.then(|| i.output.clone()),
                 download_only: i.remote_mode == Some(IngestMode::DownloadOnly),
+                from: i.from.clone(),
             })
             .collect();
         prefs::SavedQueue { items }.save();
@@ -806,6 +873,8 @@ impl App {
                     sharp: false,
                     trim_start: None,
                     trim_end: None,
+                    clean: None,
+                    smooth: false,
                 },
                 pic: None,
                 output: PathBuf::new(),
@@ -817,6 +886,10 @@ impl App {
                 preview: PreviewState { at: 0.33, ..Default::default() },
                 video_edit: VideoEditState::default(),
                 remote_mode: None,
+                from: None,
+                recorded: false,
+                copy: None,
+                out_dir: None,
                 probing: false,
             });
             let current = self.selected.and_then(|s| self.item(s));
@@ -840,6 +913,7 @@ impl App {
         }
         for (id, path) in jobs {
             let (tools, gpu) = (tools.clone(), gpu.clone());
+            let (comfyui, models) = (self.config.comfyui.clone(), self.config.comfyui_models.clone());
             self.spawn("upscaler-probe", move |tx| {
                 let result = Media::probe(&tools, &path)
                     .and_then(|m| {
@@ -847,7 +921,8 @@ impl App {
                             picture::Offer::new(&m, tools.ai).map(|o| Analysis::Picture(Box::new(o.with_sharp_model(tools.x4plus.is_some()))))
                         } else {
                             Offer::new(&m, &gpu, tools.ai).map(|o| {
-                                Analysis::Video(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_span2x_model(tools.span2x.is_some())))
+                                let smoother = upscaler::smooth::find(&comfyui, &models);
+                                Analysis::Video(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_span2x_model(tools.span2x.is_some()).with_smoother(smoother)))
                             })
                         }
                     })
@@ -866,9 +941,12 @@ impl App {
 
     /// Adds a video from a web link: it is downloaded first, then read like a dropped file.
     /// `mode` is what the phone asked for, if it came from there.
-    fn add_link(&mut self, url: String, mode: Option<IngestMode>) {
+    fn add_link(&mut self, url: String, mode: Option<IngestMode>, from: Option<Origin>) {
         let url = url.trim().to_string();
         if let Some(item) = self.items.iter_mut().find(|i| i.link.as_deref() == Some(url.as_str()) && !matches!(i.status, Status::Done(_))) {
+            if item.from.is_none() {
+                item.from = from;
+            }
             // Sent again after it failed: try again, the way it is asked for now.
             if mode.is_some() && matches!(item.status, Status::DownloadFailed(_)) {
                 item.remote_mode = mode;
@@ -897,6 +975,8 @@ impl App {
                 sharp: false,
                 trim_start: None,
                 trim_end: None,
+                clean: None,
+                smooth: false,
             },
             pic: None,
             output: PathBuf::new(),
@@ -908,6 +988,10 @@ impl App {
             preview: PreviewState { at: 0.33, ..Default::default() },
             video_edit: VideoEditState::default(),
             remote_mode: mode,
+            from,
+            recorded: false,
+            copy: None,
+            out_dir: None,
             probing: false,
         });
         self.selected = Some(id);
@@ -1010,8 +1094,8 @@ impl App {
                     for id in waiting {
                         self.download(id);
                     }
-                    for (link, mode) in std::mem::take(&mut self.pending_links) {
-                        self.add_link(link, mode);
+                    for (link, mode, from) in std::mem::take(&mut self.pending_links) {
+                        self.add_link(link, mode, from);
                     }
                 }
                 Msg::Downloaded(id, result) => {
@@ -1137,6 +1221,18 @@ impl App {
                         }
                         (Err(why), _) => e.error = (why != CANCELLED).then_some(why),
                         (Ok(_), None) => {}
+                    }
+                }
+                Msg::Original(id, result) => {
+                    let texture = result.map(|p| self.texture(format!("edit-original-{id}"), &p));
+                    if let Some(p) = self.item_mut(id).and_then(|i| i.pic.as_mut()) {
+                        match texture {
+                            Ok(t) => p.edit.original = Some(t),
+                            Err(why) => {
+                                p.edit.view.marking = false;
+                                p.edit.error = Some(why);
+                            }
+                        }
                     }
                 }
                 Msg::AnimateProgress(id, p) => {
@@ -1272,25 +1368,101 @@ impl App {
                         (Ok(_), None) => {}
                     }
                 }
+                Msg::CopyProgress(id, f) => {
+                    if let Some(c) = self.item_mut(id).and_then(|i| i.copy.as_mut()) {
+                        c.fraction = f;
+                    }
+                }
+                Msg::Copied(id, result) => {
+                    if let Some(i) = self.item_mut(id) {
+                        if result.as_ref().is_err_and(|e| e == CANCELLED) {
+                            i.copy = None;
+                        } else if let Some(c) = &mut i.copy {
+                            c.result = Some(result);
+                        }
+                    }
+                }
                 Msg::Remote(cmd) => self.handle_remote(cmd),
+                Msg::Auto(news) => self.auto_news(news),
             }
         }
+        self.record_finished();
+        // Always asked, so that what happens in front of the user isn't told later.
+        let news = self.watcher.update(self.items.iter().map(|i| (i.id, companion::state_of(&i.status))));
+        if let Some((title, text)) = news
+            && !self.ctx.input(|i| i.focused)
+        {
+            self.spawn("upscaler-notify", move |_| notify::show(&title, &text));
+        }
+    }
+
+    /// Puts finished items that a phone sent into its library.
+    fn record_finished(&mut self) {
+        let Some(tools) = self.tools().cloned() else { return };
+        for i in &mut self.items {
+            let Status::Done(d) = &i.status else {
+                i.recorded = false;
+                continue;
+            };
+            if i.recorded {
+                continue;
+            }
+            i.recorded = true;
+            if let Some(from) = &i.from {
+                upscaler::library::record(from, i.link.clone(), &d.output, &tools);
+            }
+        }
+    }
+
+    fn start_copy(&mut self, id: u64, preset: share::Preset) {
+        let Some(tools) = self.tools().cloned() else { return };
+        let Some(item) = self.item_mut(id) else { return };
+        let Status::Done(d) = &item.status else { return };
+        let (file, cancel) = (d.output.clone(), Cancel::default());
+        item.copy = Some(CopyState { preset, cancel: cancel.clone(), fraction: None, result: None });
+        self.spawn("upscaler-copy", move |tx| {
+            let progress_tx = tx.clone();
+            let result = share::make(&tools, &file, preset, &cancel, &mut |p| {
+                let _ = progress_tx.send(Msg::CopyProgress(id, p.fraction));
+            });
+            let result = result.map(|f| {
+                let bytes = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+                (f, bytes)
+            });
+            let _ = tx.send(Msg::Copied(id, result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") })));
+        });
     }
 
     fn handle_remote(&mut self, cmd: companion::RemoteCmd) {
         use companion::RemoteCmd;
         match cmd {
-            RemoteCmd::IngestLink(url, mode) => {
-                self.add_link(url, Some(mode));
+            RemoteCmd::IngestLink(url, mode, from) => {
+                self.add_link(url, Some(mode), from);
             }
-            RemoteCmd::IngestFile(path, mode) => {
+            RemoteCmd::IngestFile(path, mode, from) => {
                 let before = self.items.len();
                 self.add(vec![path]);
                 if self.items.len() > before
                     && let Some(item) = self.items.last_mut()
                 {
                     item.remote_mode = Some(mode);
+                    item.from = from;
+                    self.save_queue();
                 }
+            }
+            RemoteCmd::IngestWatched(path, out_dir) => {
+                // In the queue already, from an earlier run or added by hand: that one goes there.
+                if !self.items.iter().any(|i| i.path == path && !matches!(i.status, Status::Done(_))) {
+                    self.add(vec![path.clone()]);
+                }
+                let config = self.config.clone();
+                let Some(item) = self.items.iter_mut().rfind(|i| i.path == path && !matches!(i.status, Status::Done(_))) else { return };
+                item.remote_mode = Some(IngestMode::Upscale);
+                item.out_dir = Some(out_dir);
+                item.refresh(&config);
+                let id = item.id;
+                self.save_queue();
+                self.handle_remote(RemoteCmd::Start(id));
             }
             RemoteCmd::Start(id) => {
                 let config = self.config.clone();
@@ -1529,6 +1701,25 @@ impl App {
             });
             let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
             let _ = tx.send(Msg::Edited(id, result));
+        });
+    }
+
+    /// The next drag on picture `id` marks the place to fill in. That needs the whole picture
+    /// on show, which is read the first time.
+    fn mark_place(&mut self, id: u64) {
+        let Some(tools) = self.tools().cloned() else { return };
+        let Some(item) = self.item_mut(id) else { return };
+        let path = item.path.clone();
+        let Some(p) = item.pic.as_mut() else { return };
+        p.edit.view.marking = true;
+        p.edit.error = None;
+        if p.edit.original.is_some() || p.edit.result.is_some() {
+            return;
+        }
+        let v = &p.offer.media.video;
+        let size = (v.width, v.height);
+        self.spawn("upscaler-original", move |tx| {
+            let _ = tx.send(Msg::Original(id, preview::original_picture(&tools, &path, size).map_err(|e| format!("{e:#}"))));
         });
     }
 
@@ -1799,7 +1990,14 @@ impl App {
             }
             Action::Add(paths) => self.add(paths),
             Action::Select(id) => self.selected = Some(id),
-            Action::AddLink(url) => self.add_link(url, None),
+            Action::AddLink(url) => self.link_given(url),
+            Action::Auto(a) => self.auto_do(a),
+            Action::Copy(id, preset) => self.start_copy(id, preset),
+            Action::CancelCopy(id) => {
+                if let Some(c) = self.item_mut(id).and_then(|i| i.copy.as_mut()) {
+                    c.cancel.cancel();
+                }
+            }
             Action::RetryDownload(id) => self.download(id),
             Action::UpdateYtdlp => self.update_ytdlp(),
             Action::PickCookies => {
@@ -1827,6 +2025,9 @@ impl App {
                 if let Some(item) = self.item_mut(id) {
                     item.preview.cancel_pending();
                     item.video_edit.drop_result();
+                    if let Some(c) = &item.copy {
+                        c.cancel.cancel();
+                    }
                     if let Some(p) = item.pic.as_mut() {
                         p.drop_made();
                     }
@@ -1868,6 +2069,8 @@ impl App {
                 }
             }
             Action::StopAll => {
+                // The user is here, and has other plans.
+                self.auto_do(auto::Auto::WhenDone(upscaler::power::WhenDone::Nothing));
                 self.running = false;
                 for i in self.items.iter_mut() {
                     match &mut i.status {
@@ -1913,7 +2116,7 @@ impl App {
                     }
                     return;
                 }
-                let Some((preferred, method)) = self.item(id).map(|i| (Preferred::from(&i.choices), i.choices.method)) else { return };
+                let Some((preferred, method, smooth)) = self.item(id).map(|i| (Preferred::from(&i.choices), i.choices.method, i.choices.smooth)) else { return };
                 for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
                     if let Some(offer) = &i.offer {
                         let mut c = offer.choices_for(&preferred);
@@ -1921,6 +2124,8 @@ impl App {
                         c.deinterlace = i.choices.deinterlace;
                         c.trim_start = i.choices.trim_start;
                         c.trim_end = i.choices.trim_end;
+                        c.clean = i.choices.clean;
+                        c.smooth = smooth && offer.can_smooth().is_ok();
                         i.choices = c;
                         i.refresh(&config);
                     }
@@ -1962,6 +2167,7 @@ impl App {
                 }
             }
             Action::KeepEdit(id) => self.keep_edit(id),
+            Action::MarkPlace(id) => self.mark_place(id),
             Action::EditLoraChanged(id) => {
                 let lora = self.item(id).and_then(|i| i.pic.as_ref()).map(|p| p.edit.choices.lora.clone());
                 if let Some(lora) = lora {
@@ -2111,6 +2317,7 @@ fn save_made(made: &Path, output: &Path) -> anyhow::Result<PathBuf> {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.receive();
+        self.auto_tick(ui);
         let mut actions = Vec::new();
 
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
@@ -2118,7 +2325,7 @@ impl eframe::App for App {
             actions.push(Action::Add(dropped));
         }
         // Ctrl+V of a web link anywhere, plus desktop keyboard shortcuts when no text box is focused.
-        let modal_open = self.confirm.is_some() || self.companion.open;
+        let modal_open = self.confirm.is_some() || self.companion.open || self.auto_modal_open();
         if !modal_open && ui.ctx().memory(|m| m.focused().is_none()) {
             let pasted: Vec<String> = ui.ctx().input(|i| {
                 i.events.iter().filter_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }).collect()
@@ -2169,13 +2376,14 @@ impl eframe::App for App {
 
         views::top_bar(ui, self, &mut actions);
         views::bottom_bar(ui, self, &mut actions);
-        if !self.items.is_empty() {
+        if !self.items.is_empty() || self.auto.server.as_ref().is_some_and(|s| !s.items.is_empty()) {
             views::queue_panel(ui, self, &mut actions);
         }
         views::inspector_panel(ui, self, &mut actions);
         views::central(ui, self, &mut actions);
         views::confirm_delete(ui, self, &mut actions);
         views::companion_modal(ui, self, &mut actions);
+        auto::modals(ui, self, &mut actions);
         views::drop_overlay(ui);
 
         for a in actions {
@@ -2191,6 +2399,7 @@ impl eframe::App for App {
             || self.items.iter().any(|i| {
                 matches!(i.status, Status::Analysing | Status::Working(_) | Status::Downloading(_))
                     || i.preview.pending.is_some()
+                    || i.copy.as_ref().is_some_and(|c| c.result.is_none())
                     || i.preview.debounce_until.is_some()
                     || i.video_edit.running.is_some()
                     || i.video_edit.splicing
@@ -2208,6 +2417,9 @@ impl eframe::App for App {
         for i in &mut self.items {
             i.preview.cancel_pending();
             i.video_edit.drop_result();
+            if let Some(c) = &i.copy {
+                c.cancel.cancel();
+            }
             if let Some(p) = &mut i.pic {
                 p.drop_made();
             }

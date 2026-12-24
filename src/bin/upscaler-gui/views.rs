@@ -12,13 +12,14 @@ use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 use upscaler::config::Config;
 use upscaler::fetch::Browser;
 use upscaler::media::Dynamic;
-use upscaler::options::{AiEngine, Codec, Container, Engine, Method, Provider, Quality};
+use upscaler::options::{AiEngine, Area, Codec, Container, Engine, Method, Provider, Quality};
 use upscaler::picture::{self, Format};
 use upscaler::report::{CheckStatus, PhoneReport};
+use upscaler::share;
 use upscaler::units;
 
 use crate::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, DIVIDER, GOOD, RAISED, RADIUS, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
-use crate::{Action, App, Item, Status, compare};
+use crate::{Action, App, Item, Status, auto, compare};
 
 // ---------------------------------------------------------------------------------------
 // Shared UI temp state helpers
@@ -85,6 +86,9 @@ pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     .clicked()
                 {
                     actions.push(Action::ToggleCompanionModal);
+                }
+                if theme::pill_button(ui, "AUTO", ACCENT, auto::anything_on(app)).on_hover_text("Followed channels, watched folder and yt-dlp updates").clicked() {
+                    actions.push(Action::Auto(auto::Auto::TogglePanel));
                 }
                 match &app.setup {
                     None => {
@@ -168,7 +172,8 @@ fn summary(item: &Item) -> String {
         (Method::Ai, true) => "AI SHARP",
         (Method::Ai, false) => "AI",
     };
-    format!("→ {to} · {method} · {}", codec_short(item.choices.codec))
+    let smooth = if item.choices.smooth { " · SMOOTH" } else { "" };
+    format!("→ {to} · {method} · {}{smooth}", codec_short(item.choices.codec))
 }
 
 fn short_name(short: u32) -> String {
@@ -286,7 +291,7 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                         ui.painter().rect_filled(close, 3, ACCENT);
                     }
                     let col = if c.hovered() { Color32::WHITE } else { WEAK };
-                    ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(10.0), col);
+                    ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(10.0), col);
                     let tip = match item.status {
                         Status::Working(_) => "Cancel current job",
                         Status::Downloading(_) => "Stop download and remove",
@@ -301,6 +306,7 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     actions.push(Action::Select(item.id));
                 }
             }
+            auto::server_section(ui, app, actions);
         });
     });
 }
@@ -309,7 +315,7 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
 // Bottom action bar
 
 pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
-    if app.items.is_empty() {
+    if app.items.is_empty() && app.auto.server.as_ref().is_none_or(|s| s.items.is_empty()) {
         return;
     }
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(14, 8)).stroke(Stroke::new(1.0, BORDER));
@@ -361,6 +367,7 @@ pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                 if done > 0 && theme::secondary(ui, "Clear done").clicked() {
                     actions.push(Action::ClearFinished);
                 }
+                auto::when_done_menu(ui, app, actions);
             });
         });
     });
@@ -664,6 +671,29 @@ fn video_upscale_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, 
                     d.insert_temp(start_id, start_text);
                     d.insert_temp(end_id, end_text);
                 });
+
+                // MOTION
+                ui.add_space(6.0);
+                let fps = offer.media.video.fps * if item.choices.deinterlace { 2.0 } else { 1.0 };
+                theme::spec_header(ui, "Motion", &format!("{} FPS", units::fps(if item.choices.smooth { fps * 2.0 } else { fps })));
+                let motion = [
+                    theme::Segment { value: false, label: "AS IT IS".into(), enabled: Ok(()), hover: "Keeps the original's frame rate.".into(), recommended: true },
+                    theme::Segment { value: true, label: "SMOOTHER".into(), enabled: offer.can_smooth(), hover: "Twice the frames: your ComfyUI makes one between every two. Takes longer, and films lose some of their film look.".into(), recommended: false },
+                ];
+                changed |= theme::segmented(ui, &mut item.choices.smooth, &motion);
+
+                if item.own_file() {
+                    ui.add_space(6.0);
+                    if let Some(mark) = mark_row(ui, item.choices.clean, item.preview.view.marking, offer.can_clean()) {
+                        item.preview.view.marking = mark;
+                        if !mark {
+                            changed |= item.choices.clean.take().is_some();
+                        }
+                    }
+                    if item.choices.clean.is_some() {
+                        ui.label(RichText::new("Best for small marks on a plain background; over detail it leaves a soft patch.").color(WEAK).size(11.0));
+                    }
+                }
 
                 // MORE (Container, Deinterlace, Smaller, Output Path)
                 ui.add_space(6.0);
@@ -1303,6 +1333,7 @@ fn picture_edit_inspector(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai
     let id = item.id;
     let busy = matches!(item.status, Status::Working(_));
     let item_parent = item.path.parent().map(std::path::Path::to_path_buf);
+    let own_file = item.own_file();
     let Some(p) = item.pic.as_mut() else { return };
     let e = &mut p.edit;
 
@@ -1417,6 +1448,7 @@ fn picture_edit_inspector(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai
                         }
                         if let Some(path) = dialog.pick_file() {
                             e.choices.mask = Some(path);
+                            e.choices.area = None;
                         }
                     }
                     if let Some(mask) = &e.choices.mask {
@@ -1427,6 +1459,21 @@ fn picture_edit_inspector(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai
                         }
                     }
                 });
+
+                if own_file {
+                    ui.add_space(6.0);
+                    match mark_row(ui, e.choices.area, e.view.marking, comfy.as_ref().map(|_| ()).map_err(Clone::clone)) {
+                        Some(true) => actions.push(Action::MarkPlace(id)),
+                        Some(false) => {
+                            e.view.marking = false;
+                            e.choices.area = None;
+                        }
+                        None => {}
+                    }
+                    if e.choices.area.is_some() {
+                        ui.label(RichText::new("The AI fills in the box. The prompt can stay empty, or say what should be there.").color(WEAK).size(11.0));
+                    }
+                }
             });
 
             ui.add_space(10.0);
@@ -1444,7 +1491,7 @@ fn picture_edit_inspector(ui: &mut egui::Ui, item: &mut Item, (comfy, loras): Ai
                     });
                 });
             } else {
-                let ready = !e.choices.prompt.trim().is_empty() && !busy;
+                let ready = (!e.choices.prompt.trim().is_empty() || e.choices.area.is_some()) && !busy;
                 let lbl = if e.result.is_some() { "RUN EDIT AGAIN" } else { "RUN AI EDIT" };
                 ui.horizontal(|ui| {
                     if ui
@@ -2027,7 +2074,7 @@ fn spec_bar(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !matches!(item.status, Status::Working(_)) && theme::micro_btn(ui, "✕").on_hover_text("Remove (Delete)").clicked() {
+                if !matches!(item.status, Status::Working(_)) && theme::micro_btn(ui, "×").on_hover_text("Remove (Delete)").clicked() {
                     actions.push(Action::Remove(item.id));
                 }
                 if let Some(p) = &item.pic
@@ -2108,6 +2155,15 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
                 if theme::micro_btn(ui, "FOLDER").clicked() {
                     crate::reveal(&d.output);
                 }
+                if d.output.is_file() && item.copy.as_ref().is_none_or(|c| c.result.is_some()) {
+                    egui::containers::menu::MenuButton::from_button(theme::micro_button("SMALL COPY")).ui(ui, |ui| {
+                        for p in share::Preset::ALL {
+                            if ui.button(p.label()).clicked() {
+                                actions.push(Action::Copy(item.id, p));
+                            }
+                        }
+                    });
+                }
                 if ui
                     .add(egui::Button::new(theme::mono(if item.is_picture() { "OPEN" } else { "▶ PLAY" }, 11.0, Color32::WHITE)).fill(ACCENT).stroke(Stroke::NONE).corner_radius(RADIUS).min_size(Vec2::new(0.0, 24.0)))
                     .clicked()
@@ -2124,7 +2180,57 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
         if let Some(e) = &d.delete_error {
             ui.label(theme::mono(e, 10.5, BAD));
         }
+        if let Some(c) = &item.copy {
+            ui.horizontal_wrapped(|ui| match &c.result {
+                None => {
+                    let done = c.fraction.map(|f| format!(" {:.0}%", f * 100.0)).unwrap_or_default();
+                    ui.label(theme::mono(format!("MAKING A COPY · {}{done}", c.preset.label().to_uppercase()), 10.5, WEAK));
+                    if theme::micro_btn(ui, "CANCEL").clicked() {
+                        actions.push(Action::CancelCopy(item.id));
+                    }
+                }
+                Some(Ok((file, bytes))) => {
+                    ui.label(theme::mono(format!("COPY SAVED · {} · {}", c.preset.label().to_uppercase(), units::bytes(*bytes)), 10.5, GOOD));
+                    if theme::micro_btn(ui, "SHOW COPY").clicked() {
+                        crate::reveal(file);
+                    }
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(format!("No copy was made: {e}")).size(11.5).color(BAD));
+                }
+            });
+        }
     });
+}
+
+/// The comparison, with the marked place outlined. Some when the user has just marked another
+/// one (none if the box was too small to be meant).
+fn show_marking(ui: &mut egui::Ui, view: &mut compare::View, pair: &compare::Pair, max_height: f32, area: Option<Area>, size: (u32, u32)) -> Option<Option<Area>> {
+    if !view.marking {
+        let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+        view.marked = area.map(|a| egui::Rect::from_min_size(egui::pos2(a.x as f32 / w, a.y as f32 / h), Vec2::new(a.w as f32 / w, a.h as f32 / h)));
+    }
+    let marked = compare::show(ui, view, pair, max_height);
+    marked.then(|| view.marked.and_then(|r| Area::between(r.min.into(), r.max.into(), size)))
+}
+
+/// The row that marks a place and forgets it. Some(true) to mark one, Some(false) to forget.
+fn mark_row(ui: &mut egui::Ui, area: Option<Area>, marking: bool, usable: Result<(), String>) -> Option<bool> {
+    let readout = area.map_or_else(|| "OFF".to_string(), |a| format!("{}×{} PX", a.w, a.h));
+    theme::spec_header(ui, "Clean up an area", &readout);
+    let mut asked = None;
+    ui.horizontal(|ui| {
+        let label = if marking { "DRAW ON THE PREVIEW…" } else if area.is_some() { "DRAW AGAIN" } else { "DRAW A BOX" };
+        let r = ui.add_enabled(usable.is_ok() && !marking, theme::micro_button(label));
+        let hover = "Fills in a place you mark, such as a date stamp or a scratch, from what is around it. Your original isn't changed.";
+        if r.on_hover_text(hover).on_disabled_hover_text(usable.err().unwrap_or_else(|| "Drag over the place in the preview.".into())).clicked() {
+            asked = Some(true);
+        }
+        if (area.is_some() || marking) && theme::micro_btn(ui, "×").on_hover_text("Leave it as it is").clicked() {
+            asked = Some(false);
+        }
+    });
+    asked
 }
 
 fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
@@ -2185,7 +2291,12 @@ fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
             };
             let after_label = format!("{method} · {}", short_name(key.resolution));
             let pair = compare::Pair { before: before.id(), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("SRC", &after_label) };
-            compare::show(ui, &mut item.preview.view, &pair, canvas_h);
+            let v = &offer.media.video;
+            item.preview.view.marking &= item.editable();
+            if let Some(area) = show_marking(ui, &mut item.preview.view, &pair, canvas_h, item.choices.clean, (v.width, v.height)) {
+                item.choices.clean = area;
+                actions.push(Action::Changed(item.id));
+            }
         }
         None => {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), canvas_h), egui::Sense::hover());
@@ -2286,9 +2397,34 @@ fn picture_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) 
         let aspect = r.size.0 as f32 / r.size.1.max(1) as f32;
         let after_lbl = format!("EDITED · {}×{}", r.size.0, r.size.1);
         let pair = compare::Pair { before: r.before.id(), after: r.after.id(), aspect, after_px: r.after.size()[0] as u32, labels: ("SRC", &after_lbl) };
-        compare::show(ui, &mut p.edit.view, &pair, canvas_h);
+        let v = &p.offer.media.video;
+        if let Some(area) = show_marking(ui, &mut p.edit.view, &pair, canvas_h, p.edit.choices.area, (v.width, v.height)) {
+            p.edit.choices.area = area;
+            p.edit.choices.mask = None;
+        }
         ui.add_space(4.0);
-        ui.label(theme::mono(format!("QWEN-IMAGE-2.1 · \"{}\" · {}", r.choices.prompt.trim(), r.choices.quality.label().to_uppercase()), 11.0, WEAK));
+        let what = match r.choices.prompt.trim() {
+            "" => "AREA FILLED IN".to_string(),
+            prompt => format!("\"{prompt}\""),
+        };
+        ui.label(theme::mono(format!("QWEN-IMAGE-2.1 · {what} · {}", r.choices.quality.label().to_uppercase()), 11.0, WEAK));
+        return;
+    }
+    // Marking a place needs the whole picture, not the upscale preview's crop.
+    if tab == PictureTab::Edit
+        && let Some(p) = item.pic.as_mut()
+        && (p.edit.view.marking || p.edit.choices.area.is_some())
+        && let Some(original) = &p.edit.original
+    {
+        let v = &p.offer.media.video;
+        let size = (v.width, v.height);
+        let pair = compare::Pair { before: original.id(), after: original.id(), aspect: size.0 as f32 / size.1.max(1) as f32, after_px: original.size()[0] as u32, labels: ("SRC", "SRC") };
+        if let Some(area) = show_marking(ui, &mut p.edit.view, &pair, canvas_h, p.edit.choices.area, size) {
+            p.edit.choices.area = area;
+            p.edit.choices.mask = None;
+        }
+        ui.add_space(4.0);
+        ui.label(theme::mono("MARK THE PLACE, THEN RUN AI EDIT", 11.0, WEAK));
         return;
     }
 

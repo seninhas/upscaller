@@ -124,9 +124,10 @@ class PhoneCheck(private val app: UpscalerApp) {
     }
 
     private suspend fun pc(): List<Check> {
-        val cfg = app.vault.current()
+        var cfg = app.vault.current()
         if (!cfg.isPaired) return listOf(Check("Pairing", CheckStatus.FAIL, "Not paired. Scan the code in Upscaler on the PC."))
         if (!LanGuard.isPrivateLanHost(cfg.host)) return listOf(Check("Pairing", CheckStatus.FAIL, "The PC's address isn't on a home network."))
+        if (!app.api.ping(cfg) && app.finder.find()) cfg = app.vault.current()
         val start = System.nanoTime()
         if (!app.api.ping(cfg)) {
             return listOf(Check("PC", CheckStatus.FAIL, "No answer from ${cfg.host}:${cfg.port}. Is Upscaler open there, with its LAN switch on, and allowed through the Windows firewall?"))
@@ -253,7 +254,7 @@ class PhoneCheck(private val app: UpscalerApp) {
             if (items.isEmpty()) {
                 Check("Waiting items", CheckStatus.OK, "None. $jobs")
             } else {
-                val what = "${items.count { it.isLink }} link(s) and ${items.count { it.isMedia }} file(s) waiting"
+                val what = "${items.count { it.isLink }} link(s) and ${items.count { it.isMedia }} file(s) waiting, ${items.count { it.refused }} of them refused by the PC"
                 Check("Waiting items", CheckStatus.WARN, (listOf(what) + errors + jobs).joinToString(". "))
             }
         )

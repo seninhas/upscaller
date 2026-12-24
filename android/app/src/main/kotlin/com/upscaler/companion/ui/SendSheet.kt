@@ -48,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.upscaler.companion.UpscalerApp
+import com.upscaler.companion.data.LinkRules
 import com.upscaler.companion.data.MediaStager
 import com.upscaler.companion.work.IngestWorker
 import kotlinx.coroutines.launch
@@ -74,10 +75,15 @@ fun SendSheet(
     var pcOnline by remember { mutableStateOf<Boolean?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    val features by app.prefs.features.collectAsState()
+    var choosing by remember { mutableStateOf<String?>(null) }
+    val collection = urls.singleOrNull()?.takeIf { openApp == null && uris.isEmpty() && pcOnline == true && canChoose(urls, features) }
 
     LaunchedEffect(cfg.host, cfg.port, cfg.token) {
         pcOnline = if (cfg.isPaired) app.api.ping(cfg) else false
     }
+
+    choosing?.let { PlaylistDialog(app, it, mode, onClose = { choosing = null }, onDone = onClose) }
 
     Box(
         modifier = Modifier
@@ -242,6 +248,10 @@ fun SendSheet(
                     }
                 }
 
+                if (collection != null && LinkRules.namesOneVideo(collection)) {
+                    CompactActionButton(label = "CHOOSE FROM THE PLAYLIST", accent = false, enabled = !busy) { choosing = collection }
+                }
+
                 // Mode selector
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     SectionHeader("PIPELINE MODE")
@@ -297,6 +307,10 @@ fun SendSheet(
                                 openApp()
                                 return@onClick
                             }
+                            if (collection != null && !LinkRules.namesOneVideo(collection)) {
+                                choosing = collection
+                                return@onClick
+                            }
                             busy = true
                             error = null
                             scope.launch {
@@ -306,7 +320,7 @@ fun SendSheet(
                                     if (uris.isNotEmpty()) {
                                         val dao = app.db.dao()
                                         for (uri in uris) dao.insert(MediaStager.stageUri(context, uri, mode))
-                                        IngestWorker.enqueue(context, IngestWorker.Kind.FILES)
+                                        IngestWorker.enqueue(context, IngestWorker.Kind.FILES, byUser = true)
                                     }
                                     val total = urls.size + uris.size
                                     val msg = if (pcOnline == true) {
@@ -333,6 +347,8 @@ fun SendSheet(
                             Text(
                                 text = when {
                                     openApp != null -> "OPEN APP TO PAIR"
+                                    collection != null && !LinkRules.namesOneVideo(collection) -> "CHOOSE VIDEOS"
+                                    collection != null -> "JUST THIS VIDEO"
                                     pcOnline == true -> "SEND NOW"
                                     else -> "STAGE OFFLINE"
                                 },

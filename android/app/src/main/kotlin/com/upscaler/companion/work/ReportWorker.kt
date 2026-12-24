@@ -21,8 +21,9 @@ class ReportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     override suspend fun doWork(): Result {
         val app = applicationContext as UpscalerApp
         val file = file(app)
+        if (!file.isFile || !app.vault.current().isPaired) return Result.success()
+        if (!app.api.ping(app.vault.current()) && !app.finder.find()) return Result.retry()
         val cfg = app.vault.current()
-        if (!file.isFile || !cfg.isPaired) return Result.success()
         return try {
             app.api.sendReport(cfg, file.readText())
             file.delete()

@@ -280,13 +280,7 @@ pub fn secondary(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 /// Compact inline action button (24 px tall).
 pub fn micro_btn(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(mono(text, 11.0, TEXT))
-            .fill(RAISED)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(RADIUS)
-            .min_size(Vec2::new(0.0, 24.0)),
-    )
+    ui.add(micro_button(text))
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -309,4 +303,8 @@ pub fn progress(ui: &mut egui::Ui, fraction: Option<f32>, height: f32) {
         None => egui::ProgressBar::new(0.0).animate(true),
     };
     ui.add(bar.desired_height(height).fill(ACCENT).corner_radius(2.0));
+}
+
+pub fn micro_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(mono(text, 11.0, TEXT)).fill(RAISED).stroke(Stroke::new(1.0, BORDER)).corner_radius(RADIUS).min_size(Vec2::new(0.0, 24.0))
 }
