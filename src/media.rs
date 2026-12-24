@@ -73,6 +73,8 @@ pub struct Video {
     pub color: Color,
     /// The picture has a transparency channel (or a palette, which may have one).
     pub alpha: bool,
+    /// The shape of a pixel as `width/height`, when it isn't square (DVDs and some camcorders).
+    pub pixel_aspect: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -125,6 +127,7 @@ struct Stream {
     width: Option<u32>,
     height: Option<u32>,
     pix_fmt: Option<String>,
+    sample_aspect_ratio: Option<String>,
     bits_per_raw_sample: Option<String>,
     avg_frame_rate: Option<String>,
     r_frame_rate: Option<String>,
@@ -294,6 +297,7 @@ impl Media {
                     range: known(&v.color_range),
                 },
                 alpha,
+                pixel_aspect: v.sample_aspect_ratio.as_deref().and_then(pixel_aspect),
             },
             audio: probe
                 .streams
@@ -349,9 +353,25 @@ impl Media {
     }
 }
 
+/// FFprobe's `sample_aspect_ratio` ("8:9") as a fraction, or `None` for square or unknown
+/// ("0:1") pixels.
+fn pixel_aspect(ratio: &str) -> Option<String> {
+    let (w, h) = ratio.split_once(':')?;
+    let (w, h): (u32, u32) = (w.parse().ok()?, h.parse().ok()?);
+    (w > 0 && h > 0 && w != h).then(|| format!("{w}/{h}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_non_square_pixels_have_an_aspect() {
+        assert_eq!(pixel_aspect("8:9").as_deref(), Some("8/9"));
+        assert_eq!(pixel_aspect("1:1"), None);
+        assert_eq!(pixel_aspect("0:1"), None);
+        assert_eq!(pixel_aspect("N/A"), None);
+    }
 
     const FILM: &[u8] = br#"{"streams":[
         {"codec_type":"video","codec_name":"h264","codec_long_name":"H.264 / AVC","profile":"High",
