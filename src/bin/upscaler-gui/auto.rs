@@ -991,6 +991,52 @@ mod tests {
         s.wait("1 READY");
     }
 
+    /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, and a picture of up to a
+    /// megapixel in UPSCALER_TEST_PICTURE.
+    #[test]
+    #[ignore]
+    fn whole_window_sharp_strength_and_new_version() {
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
+        assert!(var("APPDATA").contains("scratchpad"), "this would use your own settings");
+        let mut s = Screen::new();
+        s.app.news = upscaler::ui::news::Notice::of(serde_json::from_str(r#"{"latest":[99,0,0]}"#).unwrap());
+        s.wait("Version 99.0.0 is out.");
+        s.click("SEE WHAT'S NEW");
+        s.click("×");
+        assert!(!s.shows("Version 99.0.0 is out."));
+        while s.app.setup.is_none() {
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+        }
+        s.app.items.clear();
+        s.app.selected = None;
+        s.app.add(vec![var("UPSCALER_TEST_PICTURE").into()]);
+        s.wait("1 READY");
+        s.click("AI NAT");
+        assert!(!s.shows("STRENGTH"));
+        s.click("AI SHARP");
+        s.wait("STRENGTH");
+
+        // The first mix runs what isn't there yet, the next ones only mix.
+        let mut took = Vec::new();
+        for strength in [100, 40, 41, 80] {
+            let since = Instant::now();
+            s.app.items[0].pic.as_mut().unwrap().choices.strength = strength;
+            while s.app.items[0].preview.shown.as_ref().is_none_or(|(k, _, _)| !k.sharp || k.strength != strength) {
+                assert!(since.elapsed() < Duration::from_secs(30) && s.app.items[0].preview.error.is_none(), "{:?}", s.app.items[0].preview.error);
+                std::thread::sleep(Duration::from_millis(5));
+                s.frame(Vec::new(), false);
+            }
+            took.push(since.elapsed());
+        }
+        println!("previews at 100, 40, 41 and 80 took {took:.2?}");
+        s.wait("AI SHARP 80");
+        assert_eq!(s.app.items[0].pic.as_ref().unwrap().made.as_ref().map(|(c, _)| c.strength), Some(80), "Start saves what is shown");
+        for i in &mut s.app.items {
+            i.pic.as_mut().unwrap().drop_made();
+        }
+    }
+
     /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg and yt-dlp, UPSCALER_POWER_DRY_RUN,
     /// a short clip in UPSCALER_TEST_CLIP and a playlist's address in UPSCALER_TEST_LIST:
     /// `cargo test --bin upscaler-gui whole_window -- --ignored`.
