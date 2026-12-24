@@ -140,6 +140,18 @@ class ApiClient(
         }
     }
 
+    /** The PC runs a version from before phone checks. */
+    class PcTooOldException : IOException("Upscaler on the PC is too old")
+
+    suspend fun sendReport(cfg: ServerConfig, json: String) = withContext(Dispatchers.IO) {
+        val req = authedRequest(cfg, "/api/v1/diagnostics").post(json.toRequestBody(jsonType)).build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 404) throw PcTooOldException()
+            requireOkBody(resp)
+        }
+        Unit
+    }
+
     suspend fun startItem(cfg: ServerConfig, id: Long) = postSimple(cfg, "/api/v1/items/$id/start")
     suspend fun startAll(cfg: ServerConfig) = postSimple(cfg, "/api/v1/items/start-all")
     suspend fun cancelItem(cfg: ServerConfig, id: Long) = postSimple(cfg, "/api/v1/items/$id/cancel")

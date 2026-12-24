@@ -594,7 +594,7 @@ fn run(cli: Cli) -> Result<()> {
                 for (i, entry_url) in urls.iter().enumerate() {
                     eprintln!("[{}/{}] {entry_url}", i + 1, urls.len());
                     let step = download(&config, &tools, entry_url)
-                        .and_then(|file| run_one_file(&config, &tools, &g, file, None, trim_start, trim_end, &picks));
+                        .and_then(|file| kept_if_largest(&file, run_one_file(&config, &tools, &g, file.clone(), None, trim_start, trim_end, &picks)));
                     if let Err(e) = step {
                         eprintln!("error ({}/{}): {e:#}", i + 1, urls.len());
                         failures += 1;
@@ -607,7 +607,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             let input = if fetch::is_link(&raw) { download(&config, &tools, &raw)? } else { input };
             let g = gpu::detect(&tools);
-            run_one_file(&config, &tools, &g, input, output, trim_start, trim_end, &picks)
+            let done = run_one_file(&config, &tools, &g, input.clone(), output, trim_start, trim_end, &picks);
+            if fetch::is_link(&raw) { kept_if_largest(&input, done) } else { done }
         }
         Cmd::Watch { input, output } => {
             let input = input.unwrap_or_else(|| config.watch.input.clone());
@@ -790,6 +791,18 @@ fn describe(o: &Offer) {
     println!("Recommended: {method}, {}, {} quality, {}", r.codec.label(), r.quality.label(), r.container.ext());
     if let Err(why) = &o.ai {
         println!("AI method: {why}");
+    }
+}
+
+/// A downloaded video that is 4K already has nothing to upscale: the original is the result.
+fn kept_if_largest(file: &Path, done: Result<()>) -> Result<()> {
+    match done {
+        Err(e) if options::is_largest_already(&e.to_string()) => {
+            eprintln!("{e}, so the original was kept");
+            println!("{}", file.display());
+            Ok(())
+        }
+        other => other,
     }
 }
 

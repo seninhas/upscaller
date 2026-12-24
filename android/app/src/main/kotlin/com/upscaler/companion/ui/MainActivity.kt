@@ -85,6 +85,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -99,7 +100,9 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.upscaler.companion.R
 import com.upscaler.companion.UpscalerApp
+import com.upscaler.companion.bubble.BubbleService
 import com.upscaler.companion.data.DiscoveredPc
 import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.IngestMode
@@ -126,6 +129,11 @@ class MainActivity : ComponentActivity() {
                 CompanionCommandDeck(app = application as UpscalerApp)
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        BubbleService.startIfEnabled(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -216,7 +224,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
                     count++
                 }
             }
-            if (count > 0) IngestWorker.enqueue(context)
+            if (count > 0) IngestWorker.enqueue(context, IngestWorker.Kind.FILES)
             ingestBusy = false
             val msg = if (isOnline) "Uploading $count file(s) to ${config.pcName}" else "Staged $count file(s) offline"
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -281,20 +289,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
         scope.launch {
             ingestBusy = true
             ingestError = null
-            val dao = app.db.dao()
-            for (u in urls) {
-                if (dao.findByUrl(u) == null) {
-                    dao.insert(
-                        PendingIngestEntity(
-                            kind = PendingIngestEntity.KIND_LINK,
-                            url = u,
-                            displayName = u,
-                            modeWire = mode.wire,
-                        )
-                    )
-                }
-            }
-            IngestWorker.enqueue(context)
+            app.queueLinks(urls, mode)
             urlInput = ""
             inspected = null
             ingestBusy = false
@@ -1593,6 +1588,25 @@ private fun PcTelemetrySheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+
+            BubbleSwitch(app)
+            OutlinedButton(
+                modifier = Modifier.fillMaxWidth().height(40.dp),
+                shape = UpscalerRadii.Sharp,
+                border = BorderStroke(1.dp, UpscalerColors.Border),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = UpscalerColors.SurfaceAlt,
+                    contentColor = UpscalerColors.Text,
+                ),
+                onClick = { context.startActivity(Intent(context, CheckActivity::class.java)) },
+            ) {
+                Text(
+                    text = stringResource(R.string.check_open),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
 
             // Collapsible MANUAL LAN CONFIG accordion
