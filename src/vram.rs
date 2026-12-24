@@ -128,6 +128,79 @@ pub fn is_busy() -> bool {
     UPSCALE_ACTIVE.load(Ordering::Acquire) > 0 || EDIT_ACTIVE.load(Ordering::Acquire) || card().is_some_and(Card::busy_elsewhere)
 }
 
+/// Graphics memory that programs other than the app's have taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crowd {
+    pub used_mb: u64,
+    pub total_mb: u64,
+}
+
+/// Free memory below which upscaling a video with AI gets much slower. Natural took 4.2 GB for
+/// 720p and 6.4 GB for 1080p, Sharp 13 GB for 720p; with 3.4 GB free, Natural took five times as
+/// long and more. Pictures take 1 GB, and were as fast with 1.4 GB free.
+pub fn video_needs_mb(sharp: bool) -> u64 {
+    if sharp { 13000 } else { 6000 }
+}
+/// The same for creating and editing. ComfyUI makes do with little: with 8 GB free an edit took
+/// as long as ever, with 4.4 GB a quarter longer, with 1 GB twice as long, and a clip with 2.4 GB
+/// more than twice as long.
+pub const CREATE_NEEDS_MB: u64 = 5000;
+/// What Windows, a browser and the like use together. Not worth a word.
+const USUAL_MB: u64 = 3000;
+
+impl Crowd {
+    /// Whether what was seen can still be on a card that now looks like `now`.
+    fn still_there(self, now: Crowd) -> bool {
+        now.used_mb + 500 >= self.used_mb
+    }
+
+    /// What to say before a job that wants `needs_mb`, if others have taken too much for it.
+    pub fn warning(self, needs_mb: u64) -> Option<String> {
+        if self.used_mb < USUAL_MB || self.total_mb.saturating_sub(self.used_mb) >= needs_mb {
+            return None;
+        }
+        let gb = |mb: u64| mb as f64 / 1024.0;
+        Some(format!("Other programs use {:.1} of the graphics card's {:.0} GB. Until they let go of it, this will take longer.", gb(self.used_mb), gb(self.total_mb)))
+    }
+}
+
+/// Looks at the card now. `None` while the app's own programs may have something on it, since
+/// Windows doesn't tell whose memory it is.
+pub fn crowd() -> Option<Crowd> {
+    look(None)
+}
+
+/// [`crowd`], but while the app itself has something on the card (a window's preview, most of
+/// the time), what was `seen` before stands for as long as the card is that full.
+fn look(seen: Option<Crowd>) -> Option<Crowd> {
+    let ours = is_busy() || crate::onnx::keeps_any() || crate::comfy::may_hold_memory();
+    if ours && seen.is_none() {
+        return None;
+    }
+    let (used_mb, total_mb) = crate::gpu::memory()?;
+    let now = Crowd { used_mb, total_mb };
+    if ours { seen.filter(|s| s.still_there(now)) } else { Some(now) }
+}
+
+/// How often [`glance`] looks again.
+pub const GLANCE: Duration = Duration::from_secs(4);
+
+/// [`crowd`] for a window that asks for every frame: looks in the background and answers with
+/// what it saw last.
+pub fn glance() -> Option<Crowd> {
+    static SEEN: Mutex<(Option<Instant>, Option<Crowd>)> = Mutex::new((None, None));
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    let (at, seen) = *SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if at.is_none_or(|t| t.elapsed() >= GLANCE) && !LOOKING.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(move || {
+            let now = look(seen);
+            *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = (Some(Instant::now()), now);
+            LOOKING.store(false, Ordering::Release);
+        });
+    }
+    seen
+}
+
 /// What a job shows while another program has the card.
 pub const WAITING: &str = "Waiting for the other job";
 
@@ -281,6 +354,22 @@ mod tests {
         assert_eq!(transition(Workload::Edit, Workload::PictureAi), Transition { release_onnx: false, free_comfy: true });
         assert_eq!(transition(Workload::PictureAi, Workload::Edit), Transition { release_onnx: true, free_comfy: false });
         assert_eq!(transition(Workload::Idle, Workload::Edit), Transition { release_onnx: true, free_comfy: false });
+    }
+
+    #[test]
+    fn warns_only_when_others_leave_too_little() {
+        let card = |used_mb| Crowd { used_mb, total_mb: 16303 };
+        let text = card(13998).warning(video_needs_mb(false)).unwrap();
+        assert!(text.starts_with("Other programs use 13.7 of the graphics card's 16 GB."), "{text}");
+        assert_eq!(card(10000).warning(video_needs_mb(false)), None, "enough left to upscale");
+        assert!(card(10000).warning(video_needs_mb(true)).is_some(), "Sharp needs more");
+        assert_eq!(card(10000).warning(CREATE_NEEDS_MB), None);
+        assert!(card(12000).warning(CREATE_NEEDS_MB).is_some());
+        assert_eq!(card(900).warning(CREATE_NEEDS_MB), None);
+        let small = Crowd { used_mb: 900, total_mb: 4096 };
+        assert_eq!(small.warning(CREATE_NEEDS_MB), None, "a small card isn't other programs' fault");
+        assert!(card(13000).still_there(card(15000)), "the app's own preview came on top");
+        assert!(!card(13000).still_there(card(4000)), "the others have let go");
     }
 
     #[test]
