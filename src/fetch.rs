@@ -495,7 +495,6 @@ fn site(tools: &Tools, url: &str, dir: &Path, sign_in: Option<&SignIn>, cancel: 
         .with_context(|| format!("starting {}", ytdlp.display()))?;
     let stderr = child.stderr.take().map(|e| std::thread::spawn(move || std::io::read_to_string(e).unwrap_or_default()));
     let (mut title, mut streams, mut stream, mut file, mut id) = (String::new(), 1usize, 0usize, None, None);
-    let mut too_big = None;
     if let Some(out) = child.stdout.take() {
         // Read as bytes: one line that isn't UTF-8 must not end the reading.
         for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
@@ -506,16 +505,8 @@ fn site(tools: &Tools, url: &str, dir: &Path, sign_in: Option<&SignIn>, cancel: 
                 return Err(Cancelled.into());
             }
             match parse_line(line) {
-                Line::Info { width, height, streams: n, title: t } => {
+                Line::Info { streams: n, title: t, .. } => {
                     (title, streams, stream) = (t, n.max(1), 0);
-                    // The app makes 4K at most, so a 4K original is as big as it gets.
-                    if let (Some(w), Some(h)) = (width, height)
-                        && w.min(h) >= 2160
-                    {
-                        too_big = Some(format!("“{title}” is already {w} × {h}, as big as the app makes videos, so there's nothing to upscale."));
-                        kill_tree(&mut child);
-                        break;
-                    }
                     report(stage(&format!("Downloading “{title}”"), Some(0.0), None, None));
                 }
                 Line::Bytes { finished, done, total, speed } => {
@@ -544,9 +535,6 @@ fn site(tools: &Tools, url: &str, dir: &Path, sign_in: Option<&SignIn>, cancel: 
     let errors = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
     if cancel.is_cancelled() {
         return Err(Cancelled.into());
-    }
-    if let Some(why) = too_big {
-        bail!("{why}");
     }
     if !status.success() {
         bail!("{}", explain_error(&errors, sign_in));

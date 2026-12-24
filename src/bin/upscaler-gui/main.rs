@@ -541,7 +541,7 @@ pub struct App {
     /// A delete waiting for the user's yes.
     pub confirm: Option<u64>,
     /// Links given before the start-up check finished; they start once it has.
-    pending_links: Vec<String>,
+    pending_links: Vec<(String, Option<IngestMode>)>,
     /// The ComfyUI that runs AI edits, or why there is none.
     pub comfy: Result<edit::Comfy, String>,
     /// Base ComfyUI install (usable for Wan 2.2 I2V even if Qwen-Image-2.1 is absent).
@@ -605,7 +605,7 @@ impl App {
             if let Some(p) = s.path.filter(|p| p.is_file()) {
                 restore_files.push(p);
             } else if let Some(l) = s.link.filter(|l| fetch::is_link(l)) {
-                restore_links.push(l);
+                restore_links.push((l, s.download_only.then_some(IngestMode::DownloadOnly)));
             }
         }
         // Videos dropped on the .exe, or opened with "Open with", arrive as arguments.
@@ -626,10 +626,11 @@ impl App {
         let (links, files): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|a| fetch::is_link(&a.to_string_lossy()));
         restore_files.extend(files);
         app.add(restore_files);
-        restore_links.extend(links.iter().map(|l| l.to_string_lossy().into_owned()));
+        restore_links.extend(links.iter().map(|l| (l.to_string_lossy().into_owned(), None)));
         app.pending_links = restore_links;
         if open_pair {
             app.companion.open = true;
+            app.companion.load_report();
             app.companion.host_ip = upscaler::server::local_lan_ip();
             app.companion.rebuild_qr(ctx);
         }
@@ -645,6 +646,7 @@ impl App {
                 path: (!i.path.as_os_str().is_empty()).then(|| i.path.clone()),
                 link: i.link.clone(),
                 custom_output: i.custom_output.then(|| i.output.clone()),
+                download_only: i.remote_mode == Some(IngestMode::DownloadOnly),
             })
             .collect();
         prefs::SavedQueue { items }.save();
@@ -788,9 +790,17 @@ impl App {
     }
 
     /// Adds a video from a web link: it is downloaded first, then read like a dropped file.
-    fn add_link(&mut self, url: String) {
+    /// `mode` is what the phone asked for, if it came from there.
+    fn add_link(&mut self, url: String, mode: Option<IngestMode>) {
         let url = url.trim().to_string();
-        if self.items.iter().any(|i| i.link.as_deref() == Some(url.as_str()) && !matches!(i.status, Status::Done(_))) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.link.as_deref() == Some(url.as_str()) && !matches!(i.status, Status::Done(_))) {
+            // Sent again after it failed: try again, the way it is asked for now.
+            if mode.is_some() && matches!(item.status, Status::DownloadFailed(_)) {
+                item.remote_mode = mode;
+                let id = item.id;
+                self.save_queue();
+                self.download(id);
+            }
             return;
         }
         let id = self.next_id;
@@ -821,7 +831,7 @@ impl App {
             free_scratch: None,
             free_output: None,
             preview: PreviewState { at: 0.33, ..Default::default() },
-            remote_mode: None,
+            remote_mode: mode,
             probing: false,
         });
         self.selected = Some(id);
@@ -831,9 +841,11 @@ impl App {
 
     /// Puts a link item in line for downloading (again), and starts it if there's room.
     fn download(&mut self, id: u64) {
-        if self.tools().is_none() {
+        // While the app still checks this PC, the link waits: `Msg::Setup` starts it.
+        if let Some(Err(why)) = &self.setup {
+            let why = why.clone();
             if let Some(item) = self.item_mut(id) {
-                item.status = Status::DownloadFailed("The app is still checking this PC; try again in a moment.".into());
+                item.status = Status::DownloadFailed(why);
             }
             return;
         }
@@ -917,8 +929,13 @@ impl App {
                 Msg::Setup(result) => {
                     self.setup = Some(*result);
                     self.analyse_waiting();
-                    for link in std::mem::take(&mut self.pending_links) {
-                        self.add_link(link);
+                    // Links that came in from the phone meanwhile.
+                    let waiting: Vec<u64> = self.items.iter().filter(|i| matches!(i.status, Status::DownloadWaiting)).map(|i| i.id).collect();
+                    for id in waiting {
+                        self.download(id);
+                    }
+                    for (link, mode) in std::mem::take(&mut self.pending_links) {
+                        self.add_link(link, mode);
                     }
                 }
                 Msg::Downloaded(id, result) => {
@@ -975,17 +992,7 @@ impl App {
                             item.refresh(&config);
                             // Apply companion ingest mode when the item came from the phone.
                             match item.remote_mode {
-                                Some(IngestMode::DownloadOnly) => {
-                                    let bytes = std::fs::metadata(&item.path).map(|m| m.len()).unwrap_or(0);
-                                    item.status = Status::Done(Box::new(Done {
-                                        output: item.path.clone(),
-                                        took: Duration::ZERO,
-                                        bytes,
-                                        original_gone: false,
-                                        deleting: false,
-                                        delete_error: None,
-                                    }));
-                                }
+                                Some(IngestMode::DownloadOnly) => item.status = downloaded(&item.path),
                                 Some(IngestMode::Upscale) if item.blocker(&config).is_none() => {
                                     item.status = Status::Queued;
                                     self.running = true;
@@ -997,8 +1004,14 @@ impl App {
                                 }
                             }
                         }
+                        // A link that is 4K already has nothing to upscale: its original is the result.
+                        Err(why) if item.link.is_some() && item.path.is_file() && (item.remote_mode == Some(IngestMode::DownloadOnly) || options::is_largest_already(&why)) => {
+                            item.output = item.path.clone();
+                            item.status = downloaded(&item.path);
+                        }
                         Err(message) => item.status = Status::Unusable(message),
                     }
+                    self.save_queue();
                 }
                 Msg::Progress(id, p) => {
                     if let Some(Item { status: Status::Working(w) | Status::Downloading(w), .. }) = self.item_mut(id) {
@@ -1126,13 +1139,7 @@ impl App {
         use companion::RemoteCmd;
         match cmd {
             RemoteCmd::IngestLink(url, mode) => {
-                let before = self.items.len();
-                self.add_link(url);
-                if self.items.len() > before
-                    && let Some(item) = self.items.last_mut()
-                {
-                    item.remote_mode = Some(mode);
-                }
+                self.add_link(url, Some(mode));
             }
             RemoteCmd::IngestFile(path, mode) => {
                 let before = self.items.len();
@@ -1155,6 +1162,10 @@ impl App {
                 }
             }
             RemoteCmd::StartAll => self.handle(Action::Start),
+            RemoteCmd::PhoneReport(report) => {
+                self.companion.report = Some(report);
+                self.companion.open = true;
+            }
             RemoteCmd::Cancel(id) => {
                 if let Some(Item { status: Status::Working(w) | Status::Downloading(w), .. }) = self.item_mut(id) {
                     w.cancel.cancel();
@@ -1526,7 +1537,7 @@ impl App {
             }
             Action::Add(paths) => self.add(paths),
             Action::Select(id) => self.selected = Some(id),
-            Action::AddLink(url) => self.add_link(url),
+            Action::AddLink(url) => self.add_link(url, None),
             Action::RetryDownload(id) => self.download(id),
             Action::UpdateYtdlp => self.update_ytdlp(),
             Action::PickCookies => {
@@ -1729,6 +1740,7 @@ impl App {
             Action::ToggleCompanionModal => {
                 self.companion.open = !self.companion.open;
                 if self.companion.open {
+                    self.companion.load_report();
                     self.companion.host_ip = upscaler::server::local_lan_ip();
                     self.companion.rebuild_qr(&self.ctx);
                 }
@@ -1938,6 +1950,12 @@ impl eframe::App for App {
         }
     }
 
+}
+
+/// A link of which only the original was wanted, once it is here.
+fn downloaded(path: &Path) -> Status {
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Status::Done(Box::new(Done { output: path.to_path_buf(), took: Duration::ZERO, bytes, original_gone: false, deleting: false, delete_error: None }))
 }
 
 /// Explorer's `/select,` must be unquoted with only the path in quotes. `Command::arg` would quote

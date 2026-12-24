@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission
@@ -87,6 +89,30 @@
             android:name=".ui.PairActivity"
             android:exported="false"
             android:screenOrientation="portrait" />
+
+        <!-- Link panel of the floating bubble, in a task of its own over the app in use -->
+        <activity
+            android:name=".ui.BubbleActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:theme="@style/Theme.UpscalerCompanion.Translucent"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ui.CheckActivity"
+            android:exported="false"
+            android:launchMode="singleTop" />
+
+        <service
+            android:name=".bubble.BubbleService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Shows a floating button, turned on by the user, for sending copied links to their own PC" />
+        </service>
 
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"

@@ -12,18 +12,31 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.MediaStager
 import com.upscaler.companion.data.PendingIngestEntity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
  * Drains the dual offline queue (queued URL links + staged local images/videos) over Wi-Fi LAN
  * once the paired Windows Upscaler PC (or its low-energy background daemon) is reachable.
+ *
+ * Links and files are separate jobs, so sending a link never waits for, or restarts, a long
+ * video upload.
  *
  * Uses WorkManager with [NetworkType.UNMETERED] (Wi-Fi) and exponential backoff so items
  * queued while away from home automatically flush when the phone reconnects to home Wi-Fi.
@@ -33,10 +46,18 @@ class IngestWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
 
+    enum class Kind(val entityKind: String, val workName: String, val notifId: Int) {
+        LINKS(PendingIngestEntity.KIND_LINK, "upscaler_wifi_link_sync", 4102),
+        FILES(PendingIngestEntity.KIND_MEDIA, "upscaler_wifi_ingest_sync", 4101),
+    }
+
+    /** Files, for a job queued by a version of the app that had one job for everything. */
+    private val kind = Kind.entries.firstOrNull { it.name == inputData.getString(KEY_KIND) } ?: Kind.FILES
+
     override suspend fun doWork(): Result {
         val app = applicationContext as UpscalerApp
         val dao = app.db.dao()
-        val pending = dao.getAll()
+        val pending = dao.getAll().filter { it.kind == kind.entityKind }
         if (pending.isEmpty()) return Result.success()
 
         val cfg = app.vault.current()
@@ -44,6 +65,7 @@ class IngestWorker(
 
         // Fast LAN reachability check before attempting uploads; retry quietly if PC is asleep/away.
         if (!app.api.ping(cfg)) {
+            app.diag.add("${pending.size} ${kind.name.lowercase()} waiting: no answer from the PC, attempt ${runAttemptCount + 1}")
             return Result.retry()
         }
 
@@ -57,8 +79,14 @@ class IngestWorker(
                 if (item.isLink) {
                     val url = item.url ?: continue
                     setForegroundSafely(buildNotification("Sending link $label", -1))
-                    app.api.ingestLink(cfg, url, item.mode)
-                    dao.deleteById(item.id)
+                    // Not cancellable halfway: a link the PC has but the queue still holds
+                    // would be sent again.
+                    withContext(NonCancellable) {
+                        app.api.ingestLink(cfg, url, item.mode)
+                        dao.deleteById(item.id)
+                    }
+                    app.linkSent.tryEmit(Unit)
+                    app.diag.add("Link accepted by the PC")
                 } else if (item.isMedia) {
                     val path = item.stagedPath
                     val file = if (path != null) File(path) else null
@@ -85,8 +113,11 @@ class IngestWorker(
             } catch (sec: SecurityException) {
                 dao.recordFailure(item.id, sec.message ?: "Blocked non-LAN host")
                 return Result.failure()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 dao.recordFailure(item.id, e.message ?: "Upload failed")
+                app.diag.add("Sending failed: ${e.javaClass.simpleName} ${e.message.orEmpty()}")
                 hadTransientFailure = true
                 // If PC dropped off the network mid-sync, stop and let WorkManager retry on Wi-Fi.
                 if (!app.api.ping(cfg)) {
@@ -108,9 +139,9 @@ class IngestWorker(
 
     private fun foregroundInfo(notification: Notification): ForegroundInfo =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ForegroundInfo(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            ForegroundInfo(kind.notifId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
-            ForegroundInfo(NOTIF_ID, notification)
+            ForegroundInfo(kind.notifId, notification)
         }
 
     private fun buildNotification(text: String, percent: Int): Notification =
@@ -127,19 +158,28 @@ class IngestWorker(
             .build()
 
     companion object {
-        private const val UNIQUE_WORK = "upscaler_wifi_ingest_sync"
-        private const val NOTIF_ID = 4101
+        private const val KEY_KIND = "kind"
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        fun enqueue(context: Context) {
-            val constraints = Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.UNMETERED)
-                .build()
-            val req = OneTimeWorkRequestBuilder<IngestWorker>()
-                .setConstraints(constraints)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
-                .build()
-            WorkManager.getInstance(context.applicationContext)
-                .enqueueUniqueWork(UNIQUE_WORK, ExistingWorkPolicy.REPLACE, req)
+        /** Starts sending what waits, both links and files unless [kinds] says otherwise. */
+        fun enqueue(context: Context, vararg kinds: Kind = Kind.entries.toTypedArray()) {
+            val wm = WorkManager.getInstance(context.applicationContext)
+            scope.launch {
+                for (kind in kinds) {
+                    // A running job is left to finish, then followed by this one. One waiting to
+                    // retry is replaced, so that it starts now.
+                    val running = wm.getWorkInfosForUniqueWorkFlow(kind.workName).first()
+                        .any { it.state == WorkInfo.State.RUNNING }
+                    val policy = if (running) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.REPLACE
+                    wm.enqueueUniqueWork(kind.workName, policy, request(kind))
+                }
+            }
         }
+
+        private fun request(kind: Kind) = OneTimeWorkRequestBuilder<IngestWorker>()
+            .setInputData(workDataOf(KEY_KIND to kind.name))
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+            .build()
     }
 }

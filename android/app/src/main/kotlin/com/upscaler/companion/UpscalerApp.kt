@@ -8,14 +8,20 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import com.upscaler.companion.bubble.BubblePrefs
 import com.upscaler.companion.data.ApiClient
+import com.upscaler.companion.data.DiagLog
+import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.LanDiscovery
 import com.upscaler.companion.data.PendingIngestDb
+import com.upscaler.companion.data.PendingIngestEntity
 import com.upscaler.companion.data.TokenVault
 import com.upscaler.companion.work.IngestWorker
+import com.upscaler.companion.work.PhoneCheck
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 
 class UpscalerApp : Application() {
@@ -28,16 +34,55 @@ class UpscalerApp : Application() {
     lateinit var discovery: LanDiscovery
         private set
 
+    lateinit var bubble: BubblePrefs
+        private set
+
+    lateinit var diag: DiagLog
+        private set
+    val phoneCheck by lazy { PhoneCheck(this) }
+
+    /** Fires each time the PC accepts a link. */
+    val linkSent = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
+        diag = DiagLog(this).apply {
+            watchCrashes()
+            add("App process started")
+        }
         vault = TokenVault(this)
+        bubble = BubblePrefs(this)
         db = PendingIngestDb.get(this)
         api = ApiClient()
         discovery = LanDiscovery(this)
         createNotificationChannels()
         registerWifiSyncTrigger()
+    }
+
+    /** Outlives the screen it is started from, as the check leaves the app for a while. */
+    fun startPhoneCheck() {
+        appScope.launch { phoneCheck.run() }
+    }
+
+    /** Queues links for the PC, skipping any already waiting, and starts sending them. */
+    suspend fun queueLinks(urls: List<String>, mode: IngestMode) {
+        if (urls.isEmpty()) return
+        val dao = db.dao()
+        for (url in urls) {
+            if (dao.findByUrl(url) == null) {
+                dao.insert(
+                    PendingIngestEntity(
+                        kind = PendingIngestEntity.KIND_LINK,
+                        url = url,
+                        displayName = url,
+                        modeWire = mode.wire,
+                    )
+                )
+            }
+        }
+        IngestWorker.enqueue(this, IngestWorker.Kind.LINKS)
     }
 
     private fun createNotificationChannels() {
@@ -49,6 +94,16 @@ class UpscalerApp : Application() {
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Shows upload and download progress with your Upscaler PC over Wi-Fi."
+            }
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_BUBBLE,
+                getString(R.string.bubble_channel),
+                NotificationManager.IMPORTANCE_MIN
+            ).apply {
+                description = getString(R.string.bubble_channel_text)
+                setShowBadge(false)
             }
         )
     }
@@ -77,5 +132,6 @@ class UpscalerApp : Application() {
 
     companion object {
         const val CHANNEL_SYNC = "upscaler_sync"
+        const val CHANNEL_BUBBLE = "upscaler_bubble"
     }
 }

@@ -27,6 +27,7 @@ pub mod options;
 pub mod picture;
 pub mod preview;
 pub mod queue;
+pub mod report;
 pub mod server;
 pub mod tools;
 pub mod units;
