@@ -76,6 +76,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(upscaler::APP_NAME)
+            .with_icon(upscaler::ui::icon(include_bytes!("../../../assets/icons/upscaler.png")))
             .with_inner_size([1280.0, 860.0])
             .with_min_inner_size([980.0, 640.0])
             .with_drag_and_drop(true),
@@ -474,6 +475,7 @@ pub struct App {
     /// Browsers with a profile on this PC, for "Use my sign-in from".
     pub browsers: Vec<fetch::Browser>,
     pub setup: Option<Result<(Tools, Gpu), String>>,
+    pub get_ffmpeg: upscaler::ui::ffmpeg::Getter,
     pub items: Vec<Item>,
     pub selected: Option<u64>,
     /// Start was pressed and there may be more to do.
@@ -517,6 +519,7 @@ impl App {
             prefs,
             browsers: fetch::Browser::installed(),
             setup: None,
+            get_ffmpeg: Default::default(),
             items: Vec::new(),
             selected: None,
             running: false,

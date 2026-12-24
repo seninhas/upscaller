@@ -185,7 +185,11 @@ pub fn right(ui: &mut egui::Ui, app: &mut App) {
                         ui.label(if ready.is_ok() { theme::mono("● READY", 10.5, GOOD) } else { theme::mono("● NOT READY", 10.5, WARN) });
                     });
                 });
-                if let Err(why) = &ready {
+                if matches!(app.tools, Some(Err(_))) {
+                    if app.get_ffmpeg.show(ui) {
+                        app.find_programs();
+                    }
+                } else if let Err(why) = &ready {
                     ui.label(RichText::new(why).color(WARN).size(11.5));
                 }
                 match app.mode {

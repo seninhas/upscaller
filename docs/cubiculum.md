@@ -12,7 +12,8 @@ in Upscaler pass files between them.
 
 1. Unpack `cubiculum-…-win64.zip`, into the same folder as Upscaler if you have it. The buttons
    between the two look for the other app there.
-2. It needs `ffmpeg.exe` and `ffprobe.exe` next to it or on `PATH`, like Upscaler.
+2. It needs FFmpeg. If it isn't next to the app or on `PATH`, **Download FFmpeg** gets it, once for
+   both apps when they share a folder.
 3. Install [ComfyUI](https://www.comfy.org/download) and, from its templates, the models for
    what you want to do. `cubiculum-cli check` shows what was found:
 

@@ -133,8 +133,10 @@ Get `upscaler-…-win64.zip` from [Releases](https://github.com/seninhas/upscall
 unpack it into a folder of its own. For Cubiculum, unpack `cubiculum-…-win64.zip` there too. The
 programs aren't signed, so Windows may ask the first time: **More info**, then **Run anyway**.
 
-1. **FFmpeg**: download a *full* build from <https://www.gyan.dev/ffmpeg/builds/>. Put
-   `ffmpeg.exe` and `ffprobe.exe` next to `upscaler-gui.exe`, or anywhere on `PATH`.
+1. **FFmpeg**: open the app and click **Download FFmpeg**. It gets FFmpeg 9.1 (264 MB) from
+   <https://github.com/GyanD/codexffmpeg/releases>, checks it, and puts it next to the app. Or do
+   it yourself: put `ffmpeg.exe` and `ffprobe.exe` from a *full* build
+   (<https://www.gyan.dev/ffmpeg/builds/>) next to `upscaler-gui.exe`, or anywhere on `PATH`.
 2. **Optional, for faster AI upscaling on an NVIDIA RTX card**: the AI method works out of
    the box on DirectML. For twice the speed, get NVIDIA's TensorRT-RTX for ONNX Runtime: the
    Python wheel `onnxruntime-ep-nv-tensorrt-rtx-cu13` from
