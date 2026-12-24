@@ -129,6 +129,10 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
 
 ## Setup
 
+Get `upscaler-…-win64.zip` from [Releases](https://github.com/seninhas/upscaller/releases) and
+unpack it into a folder of its own. For Cubiculum, unpack `cubiculum-…-win64.zip` there too. The
+programs aren't signed, so Windows may ask the first time: **More info**, then **Run anyway**.
+
 1. **FFmpeg**: download a *full* build from <https://www.gyan.dev/ffmpeg/builds/>. Put
    `ffmpeg.exe` and `ffprobe.exe` next to `upscaler-gui.exe`, or anywhere on `PATH`.
 2. **Optional, for faster AI upscaling on an NVIDIA RTX card**: the AI method works out of
@@ -139,14 +143,14 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    `onnxruntime_ep_nv_tensorrt_rtx` folder into a `tensorrt-rtx` folder next to the app
    (about 220 MB). `upscaler check` shows which runtime the AI method
    will use.
-3. **Optional, for the Sharp AI style**: copy `assets\onnx\realesrgan-x4plus.onnx` (34 MB)
-   into a `models` folder next to the app (or set `models` in `upscaler.toml`). Without it
-   the app works as before, with Sharp greyed out. The Natural style's model is built in.
+3. **The Sharp AI style** needs `realesrgan-x4plus.onnx` in the `models` folder next to the app.
+   The zip has it. If you build the app yourself, copy it from `assets\onnx` (or set `models` in
+   `upscaler.toml`); without it, Sharp is greyed out. The Natural style's model is built in.
 4. **Optional, for videos from web pages** (YouTube, Vimeo, …): put `yt-dlp.exe` from
    <https://github.com/yt-dlp/yt-dlp/releases/latest> next to the app. For YouTube, put
    `deno.exe` from <https://github.com/denoland/deno/releases/latest> there too. Direct links
    to video files and streams (`.mp4`, `.m3u8`, …) need neither.
-5. **Build** (Rust from <https://rustup.rs>; the toolchain is pinned in `rust-toolchain.toml`):
+5. **To build it yourself instead** (Rust from <https://rustup.rs>; the toolchain is pinned in `rust-toolchain.toml`):
    ```
    cargo build --release --locked
    ```

@@ -20,34 +20,7 @@ jobs:
         run: cargo build --release --locked
       - name: Package zip
         shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $stage = "release-stage"
-          New-Item -ItemType Directory -Force -Path "$stage/assets/onnx" | Out-Null
-          Copy-Item "target/release/upscaler-gui.exe" "$stage/"
-          Copy-Item "target/release/upscaler.exe" "$stage/"
-          Copy-Item "target/release/upscaler-daemon.exe" "$stage/"
-          if (Test-Path "target/release/DirectML.dll") {
-            Copy-Item "target/release/DirectML.dll" "$stage/"
-          }
-          if (Test-Path "target/release/onnxruntime.dll") {
-            Copy-Item "target/release/onnxruntime.dll" "$stage/"
-          }
-          Copy-Item "README.md" "$stage/"
-          Copy-Item "upscaler.example.toml" "$stage/"
-          Copy-Item "assets/onnx/README.md" "$stage/assets/onnx/"
-          Compress-Archive -Path "$stage/*" -DestinationPath "upscaler-$tag-win64.zip" -Force
-          # Cubiculum, on its own. Unpacked into Upscaler's folder, each finds the other.
-          $stage = "release-stage-cubiculum"
-          New-Item -ItemType Directory -Force -Path "$stage" | Out-Null
-          Copy-Item "target/release/cubiculum.exe" "$stage/"
-          Copy-Item "target/release/cubiculum-cli.exe" "$stage/"
-          foreach ($dll in "DirectML.dll", "onnxruntime.dll") {
-            if (Test-Path "target/release/$dll") { Copy-Item "target/release/$dll" "$stage/" }
-          }
-          Copy-Item "docs/cubiculum.md" "$stage/README-cubiculum.md"
-          Copy-Item "upscaler.example.toml" "$stage/"
-          Compress-Archive -Path "$stage/*" -DestinationPath "cubiculum-$tag-win64.zip" -Force
+        run: ./scripts/package.ps1 -Tag "${{ github.ref_name }}"
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -55,3 +28,6 @@ jobs:
             upscaler-${{ github.ref_name }}-win64.zip
             cubiculum-${{ github.ref_name }}-win64.zip
           generate_release_notes: true
+          # v0.2.0-test.1 is for trying out; v0.2.0 is a release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
