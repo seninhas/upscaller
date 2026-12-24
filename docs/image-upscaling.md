@@ -17,7 +17,7 @@ program. The AI now runs in ONNX Runtime, like the video AI.
   nor when the long side is over 4096 pixels, where the 4× picture in between would be
   larger than 16384.
 - **AI style**: Natural (SPAN) or Sharp (Real-ESRGAN x4plus), as for video. Sharp is
-  recommended: a picture takes seconds either way.
+  recommended: a picture takes seconds either way. Its **strength** goes from 0 to 100.
 - **Format**: PNG, JPEG, WebP or AVIF, the original's by default (BMP, TIFF and GIF come out
   as PNG). JPEG and AVIF are greyed out for pictures with transparency, WebP above 16383
   pixels.
@@ -33,6 +33,25 @@ program. The AI now runs in ONNX Runtime, like the video AI.
 
 For Sharp with `ai_engine = "realesrgan"` in `upscaler.toml`, Real-ESRGAN's own program runs
 on a PNG in a scratch folder instead (it tiles by itself).
+
+### The strength of Sharp
+
+SPAN and x4plus are too different to mix inside, so between 0 and 100 both run and their results
+are mixed pixel by pixel. 0 is exactly Natural and 100 exactly Sharp (the same checksum), and at
+those only one of them runs. On a 640 × 640 photo to 4×, 50 lies halfway (35.9 dB from Sharp, where
+Natural is at 29.7), without double edges. Times, on DirectML and with the start of the program:
+
+| Picture | Sharp | Strength 50 |
+|---|---|---|
+| 640 × 640 to 4× | 3.6 s | 3.6 s |
+| 2400 × 1600 to 2× | 6.5 s | 7.2 s |
+
+For pictures up to about 4 megapixels the preview keeps both results in memory. The first look
+took 2 s, and each change of the strength after that under 0.4 s, with the file written for Start.
+
+For video there is no such slider. It would cost little time, as Natural takes a small part of
+what Sharp does, but both models would have to be in graphics memory at once: at 720p, Sharp alone
+takes about 14 GB on DirectML.
 
 ### Why the AI gives RGB for pictures
 

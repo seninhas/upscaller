@@ -199,7 +199,8 @@ programs aren't signed, so Windows may ask the first time: **More info**, then *
    the taskbar button flashes when the queue is done. **Cancel current** stops one video;
    **Stop all** stops the queue. Finished videos show their size, time and speed, with
    **Play** and **Show in folder**. If the window isn't in front, Windows shows a
-   notification when the queue is done or an item fails.
+   notification when the queue is done or an item fails. The queue, and what comes from your
+   phone, goes on while the window is minimized.
 6. **Small copy** on a finished video makes an MP4 that plays nearly anywhere, next to the
    original: **For phone and TV** (H.264, up to 1080p), **Under 25 MB** or **Under 10 MB**. If
    a video is too long to look good at that size, the app says so instead.
@@ -253,6 +254,13 @@ an unclear reason, which is then tried once more. The switch is under **Auto**.
 Your last choices and folder are saved in `%APPDATA%\Upscaler\settings.toml` (read from
 the old `%APPDATA%\Video Upscaler` folder until the first save).
 
+### New versions
+
+Upscaler and Cubiculum show a line at the top when a newer version is out, with a button to its
+page. They never install anything themselves. To know, they ask GitHub for the latest release at
+most once a day, and send nothing about you or your PC. The switch is under **AUTO** in Upscaler
+and under **SETTINGS** in Cubiculum; it counts for both.
+
 ### Pictures
 
 PNG, JPEG, WebP, AVIF, BMP, TIFF and still GIF pictures go in the same queue. A picture's
@@ -261,6 +269,9 @@ options are:
 - **Upscale to**: 2×, 3× or 4×, or 4K or 8K on the long side.
 - **Method**: **Fast** (Lanczos) or **AI detail**, with the same **Natural** and **Sharp**
   styles as video. AI is offered up to 4096 pixels on the long side, for 8-bit pictures.
+- **Strength**, for Sharp: from 0 (like Natural) to 100 (all of Sharp, the default). In between
+  both run and their pictures are mixed, which takes about a tenth longer than Sharp alone. The
+  preview follows as you move it, and the app remembers it for the next pictures.
 - **Format**: the original's, PNG, JPEG, WebP or AVIF. Formats that would lose the picture's
   transparency are greyed out.
 
@@ -303,6 +314,7 @@ upscaler run   movie.mkv --smooth   # twice the frame rate, made in your ComfyUI
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
 upscaler run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
 upscaler run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale or --long, --format
+upscaler run   photo.jpg --strength 60   # pictures: between Natural (0) and Sharp (100)
 upscaler run   https://example.com/photo.png   # a direct link to a picture works too
 upscaler download <link>            # only download, into the download folder
 upscaler copy  movie.mkv --for phone   # a small MP4: phone, 25mb or 10mb
@@ -321,15 +333,16 @@ The `android/` folder contains a native Kotlin + Jetpack Compose companion app (
 - **Style and size:** With *Auto-upscale* you can also ask for *Natural* or *Sharp*, and for *2×* or *4K*. Left alone, the PC decides as before. What a video or picture can't have, it gets as the PC suggests. The phone remembers the choice.
 - **Lost connections:** Sending a file, saving to the gallery and sharing go on where they stopped. The PC keeps an unfinished file for 3 days. A file shows up in the gallery, or in the PC's download folder under its own name, only once it is whole.
 - **Floating bubble:** Turn it on in the app's PC sheet to keep a chat-style bubble over other apps. Copy a link anywhere, tap the bubble, check the link and mode, and send. A tick means the PC has it; a number means links are waiting for Wi-Fi. Drag it to either side, or onto the X to turn it off. It needs Android's "Display over other apps" permission, and after restarting the phone it returns once you open the app.
+- **Quick Settings tile:** Copy a link anywhere, swipe down and tap **Send link**: the same small panel opens with the link in it. Add the tile in the app's PC sheet.
 - **Check this phone:** In the app's PC sheet. Tests the network, pairing, permissions and battery settings, then rehearses the bubble from the home screen, and sends the result to the PC, where it opens in the phone window (kept in `%APPDATA%\Upscaler\phone-reports`). No links, copied text or pairing token are included.
 - **Dual offline queue:** When you are away from home Wi-Fi or the PC is asleep, shared URLs and staged copies of local images/videos queue safely on-device in Room and flush automatically over Wi-Fi via `WorkManager` as soon as the PC (or its low-energy background `upscaler-daemon.exe`) is reachable. If the router gave the PC a new address, the phone finds it again by itself, and sends nothing until that PC has proved it knows the pairing token. Items the PC refuses, such as a file over its size limit, stay in the list with the reason and are sent again only when you tap SYNC.
 - **Background server:** `upscaler serve` and the daemon use the sign-in and preferred format and quality set in the window, and keep unfinished items in `%APPDATA%\Upscaler\server-queue.toml`, so they carry on after a restart.
 - **Live progress & Gallery round-trip:** Streams live progress over Server-Sent Events (SSE) and saves finished upscaled files straight into Android Gallery (`Pictures/Upscaler` or `Movies/Upscaler`).
-- **Finished notifications:** While something you sent is unfinished, a quiet notification shows its progress. Then the phone says it's finished, with **Play** and **Save**, or why it failed. Android allows about 6 hours of this a day; after that the phone checks every 15 minutes. **Save finished files to this phone** in the PC sheet saves them by itself (off by default).
-- **Library:** Everything this phone sent that has finished, kept in `%APPDATA%\Upscaler\phone-library.toml`. Play it without saving it first (pictures zoom to their single pixels), save, share, or have the PC make a small copy, which also helps when the phone can't play the format. **Remove** only takes it off the list; the file stays on the PC. A phone sees only what it sent.
+- **Finished notifications:** While something you sent is unfinished, a quiet notification shows its progress, with **Cancel** to stop it, on the PC too, or to stop sending it. Then the phone says it's finished, with **Play** and **Save**, or why it failed. Android allows about 6 hours of this a day; after that the phone checks every 15 minutes. **Save finished files to this phone** in the PC sheet saves them by itself (off by default).
+- **Library:** Everything this phone sent that has finished, kept in `%APPDATA%\Upscaler\phone-library.toml`. Play it without saving it first (pictures zoom to their single pixels), save, share, or have the PC make a small copy, which also helps when the phone can't play the format. Search it by name, show only videos or pictures, sort it, or hold an item to select several to save or remove at once. **Remove** only takes it off the list; the file stays on the PC. A phone sees only what it sent.
 - **Playlists and followed channels:** Send a playlist or channel link and choose from its videos, or tap **FOLLOW** to have the PC look for new ones. The PC sheet lists what is followed. It needs the PC version that has this.
 - **Wake the PC:** A switch in the PC sheet, with a **Test** button (off by default). When you send something, tap SYNC or open the Library and the PC is asleep, the phone wakes it and waits up to 45 seconds. Automatic retries never wake it. It works from sleep, not after a shutdown, and the PC needs a wired connection and a network card that Windows allows to wake it. The PC then stays awake until your items are done, plus 5 minutes.
-- **Install:** Get `upscaler-companion-v….apk` from the [latest release](https://github.com/seninhas/upscaller/releases/latest) (from 0.3.1 on) and open it on the phone, which asks once whether to allow it. It is a different app from a test build you may have (`com.upscaler.companion.debug`), so pair it anew and remove the old one.
+- **Install:** Get `upscaler-companion-v….apk` from the [latest release](https://github.com/seninhas/upscaller/releases/latest) that has it and open it on the phone, which asks once whether to allow it. It is a different app from a test build you may have (`com.upscaler.companion.debug`), so pair it anew and remove the old one.
 - **Build:** `cd android && .\gradlew.bat testDebugUnitTest lintDebug assembleDebug` (also built automatically by `.github/workflows/android.yml`).
 
 Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
@@ -378,6 +391,7 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/library.rs` | what each phone sent and where the finished file is |
 | `src/share.rs` | small copies: sizes, bitrates and the FFmpeg arguments |
 | `src/notify.rs` | Windows notifications |
+| `src/news.rs` | asking GitHub once a day whether there is a newer version |
 | `src/wake.rs` | the address a phone needs to wake this PC, and staying awake for its items |
 | `src/watch.rs` | detecting when a file in the watched folder has finished copying |
 
