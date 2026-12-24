@@ -24,10 +24,12 @@ pub fn left(ui: &mut egui::Ui, app: &mut App) {
             ui.label(theme::strong("CUBICULUM", 14.5));
         });
         ui.add_space(10.0);
+        // Private ones are not even counted while they are hidden.
+        let works = app.works.iter().filter(|w| app.s.adult || !w.adult).count();
         for m in Mode::ALL {
             let on = app.mode == m;
             let text = match m {
-                Mode::Gallery if !app.works.is_empty() => format!("{} [{}]", m.label(), app.works.len()),
+                Mode::Gallery if works > 0 => format!("{} [{works}]", m.label()),
                 _ => m.label().to_string(),
             };
             let b = egui::Button::new(theme::mono(text, 12.5, if on { Color32::WHITE } else { TEXT }))
