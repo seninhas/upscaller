@@ -266,19 +266,16 @@ fn resize_rgb_to_rgba(tools: &Tools, rgb: &crate::image::Rgb, (ow, oh): (u32, u3
 }
 
 /// Fast 1:1 center-crop preview for a large picture: crops up to 768 × 768 source pixels from
-/// the centre (1 AI tile = < 1 s even for 12 MP Sharp) and returns `(before, after)` at the
+/// the centre (about a second even for a large picture with Sharp) and returns `(before, after)` at the
 /// chosen upscale ratio.
 pub fn picture_crop_pair(tools: &Tools, plan: &crate::picture::Plan, scratch: &Path, cancel: &Cancel) -> Result<(Picture, Picture)> {
     if cancel.is_cancelled() {
         return Err(Cancelled.into());
     }
     let (sw, sh) = (plan.media.video.width, plan.media.video.height);
-    let tile = match plan.ai_engine {
-        Some(AiEngine::Span(p)) => onnx::tile_size(p),
-        _ => 768,
-    };
-    let cw = sw.min(tile);
-    let ch = sh.min(tile);
+    const SIDE: u32 = 768;
+    let cw = sw.min(SIDE);
+    let ch = sh.min(SIDE);
     let x0 = (sw - cw) / 2;
     let y0 = (sh - ch) / 2;
     let (ow, oh) = crop_out_size((sw, sh), (cw, ch), (plan.width, plan.height));
@@ -318,7 +315,7 @@ pub fn picture_crop_pair(tools: &Tools, plan: &crate::picture::Plan, scratch: &P
                 bail!("FFmpeg could not read the picture: {}", String::from_utf8_lossy(&out.stderr).trim());
             }
             let rgb = crate::image::Rgb::new(sw, sh, out.stdout).context("FFmpeg read the picture at an unexpected size")?;
-            let (crop, _, _) = crate::image::crop_center(&rgb, tile);
+            let (crop, _, _) = crate::image::crop_center(&rgb, SIDE);
             drop(rgb);
             let up = onnx::with_tiles(provider, plan.sharp(), onnx::Files::of(tools), |model| {
                 crate::image::upscale(model, &crop, cancel, &mut |_| {})

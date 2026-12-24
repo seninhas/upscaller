@@ -253,11 +253,12 @@ impl Upscaler {
     }
 }
 
-/// The tile size for pictures, in source pixels. Measured on the RTX 5070 Ti with the shape
-/// fixed per session: 768 is about 30% faster than 512 on both runtimes (fewer tiles, less
-/// overlap), and fits in its memory with Sharp.
-pub fn tile_size(_provider: Provider) -> u32 {
-    768
+/// The tile size for pictures, in source pixels, with the shape fixed per session. Small tiles
+/// for Sharp: with 768 it took 8.7 GB on DirectML (3.3 GB on TensorRT-RTX), and seven times as
+/// long whenever other programs left less than that. 256 takes 1 GB, is as fast from start to
+/// finish, and the result can't be told apart (53 dB). Natural takes under 1 GB with 768.
+pub fn tile_size(sharp: bool) -> u32 {
+    if sharp { 256 } else { 768 }
 }
 
 /// An [`Upscaler`] opened for square tiles with [`Output::Rgb`], for [`crate::image::upscale`].
@@ -296,7 +297,7 @@ pub fn with_tiles<T>(provider: Provider, sharp: bool, files: Files, f: impl FnOn
     let key = (provider, sharp);
     if kept.as_ref().is_none_or(|(k, _)| *k != key) {
         *kept = None; // free the old one before loading
-        *kept = Some((key, Tiles::open(provider, sharp, files, tile_size(provider))?));
+        *kept = Some((key, Tiles::open(provider, sharp, files, tile_size(sharp))?));
     }
     let (_, tiles) = kept.as_mut().expect("just loaded");
     f(tiles)
@@ -429,7 +430,7 @@ mod tests {
         }
         for provider in providers {
             for sharp in [false, true] {
-                for tile in [512, 768] {
+                for tile in [256, 512, 768] {
                     let x4plus = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/onnx").join(X4PLUS_FILE);
                     let files = Files { tensorrt_rtx: trt.as_deref(), x4plus: Some(&x4plus), span2x: None };
                     let mut m = Tiles::open(provider, sharp, files, tile).unwrap();

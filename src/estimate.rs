@@ -144,15 +144,15 @@ pub fn ai_scratch_bytes(plan: &Plan) -> u64 {
 }
 
 /// Time and size for one picture. Measured on this PC with photos and video frames:
-/// - The AI in 768-pixel tiles, per source megapixel: SPAN 0.09 s on TensorRT-RTX and 0.12 s
-///   on DirectML; Sharp (x4plus) 0.88 s and 1.24 s. Loading a model takes about a second,
-///   once for a run of pictures.
+/// - The AI in tiles, per source megapixel: SPAN 0.09 s on TensorRT-RTX and 0.12 s on DirectML;
+///   Sharp (x4plus) about 1 s on either for a whole photo. Loading a model takes about a
+///   second, once for a run of pictures.
 /// - Real-ESRGAN (ncnn) with x4plus: 4.5 s for 0.9 MP and 5.3 s for 1.4 MP, all told.
 /// - Writing, per output megapixel: AVIF 0.11 s, PNG 0.08 s, WebP 0.05 s, JPEG 0.02 s.
 /// - Size per output pixel: PNG about 1.0 bytes, JPEG 0.1, WebP 0.04, AVIF 0.03. Upscaled
 ///   pictures are smooth and compress well, but they vary a lot.
-/// - Checked: a 12 MP JPEG to 2x took 3.4 s with Natural (3.3 s estimated) and 13.0 s with
-///   Sharp (12.8 s estimated).
+/// - Checked: a 12 MP JPEG to 2x took 3.4 s with Natural (3.3 s estimated) and 14.6 s with
+///   Sharp (14.3 s estimated).
 pub fn picture(plan: &crate::picture::Plan) -> Estimate {
     use crate::picture::Format;
     let src_mp = f64::from(plan.media.video.width) * f64::from(plan.media.video.height) / 1e6;
@@ -170,9 +170,8 @@ pub fn picture(plan: &crate::picture::Plan) -> Estimate {
     } else {
         match (plan.ai_engine, plan.sharp()) {
             (Some(AiEngine::Span(Provider::TensorRtRtx)), false) => 1.0 + 0.09 * src_mp,
-            (Some(AiEngine::Span(Provider::TensorRtRtx)), true) => 1.0 + 0.88 * src_mp,
             (Some(AiEngine::Span(Provider::DirectMl)), false) => 1.0 + 0.12 * src_mp,
-            (Some(AiEngine::Span(Provider::DirectMl)), true) => 1.0 + 1.24 * src_mp,
+            (Some(AiEngine::Span(_)), true) => 1.0 + 1.0 * src_mp,
             // Real-ESRGAN's ncnn program, with its start and the PNG it reads.
             _ => 2.5 + 1.6 * src_mp,
         }
