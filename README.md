@@ -378,5 +378,5 @@ on DirectML.
 The plan is in [ROADMAP.md](ROADMAP.md), with a GitHub issue for each item. Done so far: the
 test run on the RTX 5070 Ti, the before/after preview, the AI method in chunks, estimates,
 remembered choices and the queue, the tuned quality presets, and SPAN on TensorRT-RTX in
-place of Real-ESRGAN, and pictures. Still to come: downloadable releases, HDR10 metadata, and
-AI editing of pictures by text prompt (researched first).
+place of Real-ESRGAN, pictures, and Cubiculum for creating and editing. Still to come:
+downloadable releases.
