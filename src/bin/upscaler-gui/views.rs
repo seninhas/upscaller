@@ -131,7 +131,7 @@ fn summary(item: &Item) -> String {
     if let Some(p) = &item.pic {
         let method = match (p.choices.method, p.choices.sharp && p.offer.styles) {
             (Method::Fast, _) => "FAST",
-            (Method::Ai, true) => "AI SHARP",
+            (Method::Ai, true) => &sharp_name(p.choices.strength),
             (Method::Ai, false) => "AI",
         };
         return format!("→ {} · {method} · {}", p.choices.size.label(), p.choices.format.label());
@@ -145,6 +145,11 @@ fn summary(item: &Item) -> String {
     };
     let smooth = if item.choices.smooth { " · SMOOTH" } else { "" };
     format!("→ {to} · {method} · {}{smooth}", codec_short(item.choices.codec))
+}
+
+/// The Sharp style for a picture, with its strength when that isn't all of it.
+fn sharp_name(strength: u8) -> String {
+    if strength == picture::FULL { "AI SHARP".into() } else { format!("AI SHARP {strength}") }
 }
 
 fn short_name(short: u32) -> String {
@@ -794,6 +799,15 @@ fn picture_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editab
                     }
                     changed = true;
                 }
+                if c.method == Method::Ai && c.sharp && offer.styles {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::mono("STRENGTH", 10.5, WEAK));
+                        ui.spacing_mut().slider_width = (ui.available_width() - 48.0).max(60.0);
+                        let r = ui.add(egui::Slider::new(&mut c.strength, 0..=picture::FULL)).on_hover_text("0 looks like AI NAT, 100 is all of AI SHARP. Between them both models run, and their pictures are mixed.");
+                        // While it is dragged the preview follows; the rest waits for the end.
+                        changed |= r.drag_stopped() || (r.changed() && !r.dragged());
+                    });
+                }
 
                 // FORMAT
                 ui.add_space(6.0);
@@ -1395,7 +1409,7 @@ fn picture_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) 
             let aspect = before.size_vec2().x / before.size_vec2().y.max(1.0);
             let method = match (key.method, key.sharp && styles) {
                 (Method::Fast, _) => "FAST",
-                (Method::Ai, true) => "AI SHARP",
+                (Method::Ai, true) => &sharp_name(key.strength),
                 (Method::Ai, false) => "AI",
             };
             let after_label = if key.quick_crop { format!("{method} · 1:1 CROP") } else { format!("{method} · {}PX", key.resolution) };

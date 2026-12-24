@@ -814,6 +814,7 @@ fn panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
         if ui.checkbox(&mut updates, "Keep yt-dlp up to date (once a day, and when a download fails)").changed() {
             act(Auto::SetYtdlpUpdates(updates));
         }
+        app.news.switch(ui);
         ui.add_space(8.0);
         if theme::secondary(ui, "Close").clicked() {
             act(Auto::TogglePanel);

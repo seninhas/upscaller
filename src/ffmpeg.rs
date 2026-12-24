@@ -94,7 +94,7 @@ fn fetch(build: &Build, folder: &Path, work: &Path, cancel: &Cancel, report: &mu
 }
 
 /// The copy that comes with Windows: another `tar` on `PATH` may not read zip files.
-fn windows_tool(name: &str, folder: &Path) -> Command {
+pub(crate) fn windows_tool(name: &str, folder: &Path) -> Command {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let mut cmd = tools::command(&Path::new(&root).join("System32").join(name));
     cmd.current_dir(folder).stdout(Stdio::null()).stderr(Stdio::piped());

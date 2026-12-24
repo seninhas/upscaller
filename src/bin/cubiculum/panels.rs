@@ -746,6 +746,9 @@ fn settings(ui: &mut egui::Ui, app: &mut App, next: &mut Option<Option<Ask>>) {
     } else if theme::micro_btn(ui, "TURN ON…").clicked() {
         *next = Some(Some(Ask::Adult));
     }
+    ui.add_space(10.0);
+    theme::spec_header(ui, "New versions", "");
+    app.news.switch(ui);
     ui.add_space(12.0);
     if theme::secondary(ui, "Close").clicked() {
         *next = Some(None);

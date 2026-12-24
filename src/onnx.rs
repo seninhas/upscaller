@@ -286,20 +286,20 @@ impl crate::image::TileModel for Tiles {
     }
 }
 
-/// The tile model of the last picture, kept for the next: loading costs about a second, and
-/// pictures usually come in batches with the same settings.
-static KEPT: Mutex<Option<((Provider, bool), Tiles)>> = Mutex::new(None);
+/// The tile models of the last picture, kept for the next: loading costs about a second, and
+/// pictures usually come in batches with the same settings. Two when it was a mix of styles.
+static KEPT: Mutex<Vec<((Provider, bool), Tiles)>> = Mutex::new(Vec::new());
 
 /// Runs `f` with the tile model for `provider` and style, loading it unless the last picture
-/// used the same one.
-pub fn with_tiles<T>(provider: Provider, sharp: bool, files: Files, f: impl FnOnce(&mut Tiles) -> Result<T>) -> Result<T> {
+/// used the same one. `with_other` says that the other style is wanted too, before or after.
+pub fn with_tiles<T>(provider: Provider, sharp: bool, with_other: bool, files: Files, f: impl FnOnce(&mut Tiles) -> Result<T>) -> Result<T> {
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     let key = (provider, sharp);
-    if kept.as_ref().is_none_or(|(k, _)| *k != key) {
-        *kept = None; // free the old one before loading
-        *kept = Some((key, Tiles::open(provider, sharp, files, tile_size(sharp))?));
+    kept.retain(|(k, _)| *k == key || (with_other && k.0 == provider)); // free the old one before loading
+    if !kept.iter().any(|(k, _)| *k == key) {
+        kept.push((key, Tiles::open(provider, sharp, files, tile_size(sharp))?));
     }
-    let (_, tiles) = kept.as_mut().expect("just loaded");
+    let (_, tiles) = kept.iter_mut().find(|(k, _)| *k == key).expect("just loaded");
     f(tiles)
 }
 
@@ -326,13 +326,14 @@ pub fn with_preview_model<T>(provider: Provider, sharp: bool, scale: SpanScale, 
 
 /// Whether a model is kept or working.
 pub fn keeps_any() -> bool {
-    KEPT.try_lock().map_or(true, |k| k.is_some()) || PREVIEW.try_lock().map_or(true, |k| k.is_some())
+    KEPT.try_lock().map_or(true, |k| !k.is_empty()) || PREVIEW.try_lock().map_or(true, |k| k.is_some())
 }
 
 /// Frees the kept models, for pictures and for video previews (before a job, which needs the
 /// graphics memory, and when the app closes).
 pub fn release_kept() {
-    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    crate::job::forget_seen();
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *PREVIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 

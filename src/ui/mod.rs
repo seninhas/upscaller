@@ -2,6 +2,7 @@
 
 pub mod compare;
 pub mod ffmpeg;
+pub mod news;
 pub mod theme;
 
 /// Says when other programs have filled the graphics card, for beside a start button.

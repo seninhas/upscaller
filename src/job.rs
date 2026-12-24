@@ -10,11 +10,12 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 
 use crate::estimate;
 use crate::image;
@@ -132,10 +133,64 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
     Ok(plan.output.clone())
 }
 
+/// The models' results for the last preview, Natural and Sharp, and a hash of what they were
+/// made from. Moving the strength then only mixes them again.
+type Seen = ([u8; 32], [Option<Arc<image::Rgb>>; 2]);
+static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+/// The largest picture whose results are kept, in source pixels: 16 times as many come out.
+const SEEN_MAX: usize = 4_200_000;
+
+/// Forgets the results kept for the preview.
+pub fn forget_seen() {
+    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// `rgb` through the AI, four times as big, in the plan's style and strength. A preview keeps
+/// the results for the next one.
+pub fn picture_ai(provider: Provider, plan: &picture::Plan, files: onnx::Files, rgb: &image::Rgb, preview: bool, cancel: &Cancel, report: &mut dyn FnMut(f32)) -> Result<image::Rgb> {
+    let keep = preview && rgb.width as usize * rgb.height as usize <= SEEN_MAX;
+    let key: [u8; 32] = Sha256::new().chain_update(format!("{provider:?} {}x{} ", rgb.width, rgb.height)).chain_update(&rgb.data).finalize().into();
+    let mixed = plan.mixed();
+    let run = |sharp: bool, report: &mut dyn FnMut(f32)| -> Result<Arc<image::Rgb>> {
+        let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == key).and_then(|(_, r)| r[usize::from(sharp)].clone());
+        if let Some(r) = seen {
+            return Ok(r);
+        }
+        let made = Arc::new(onnx::with_tiles(provider, sharp, mixed.is_some(), files, |model| image::upscale(model, rgb, cancel, &mut |f| report(f as f32)))?);
+        if keep {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.as_ref().is_none_or(|(k, _)| *k != key) {
+                *seen = Some((key, [None, None]));
+            }
+            if let Some((_, results)) = &mut *seen {
+                results[usize::from(sharp)] = Some(Arc::clone(&made));
+            }
+        }
+        Ok(made)
+    };
+    let Some(strength) = mixed else { return Ok(Arc::unwrap_or_clone(run(plan.sharp(), report)?)) };
+    // Natural is about a tenth of the work.
+    let natural = run(false, &mut |f| report(f * 0.1))?;
+    let sharp = run(true, &mut |f| report(0.1 + f * 0.9))?;
+    if cancel.is_cancelled() {
+        bail!(Cancelled);
+    }
+    Ok(image::mix(&natural, Arc::unwrap_or_clone(sharp), strength))
+}
+
 /// Upscales one picture: FFmpeg alone for Fast; for AI, FFmpeg decodes it, the model upscales
 /// it in tiles (or Real-ESRGAN does, from a PNG), and FFmpeg writes the result. Written to
 /// `<name>.partial.<ext>` and renamed, like videos.
 pub fn run_picture(settings: &Settings, plan: &picture::Plan, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+    make_picture(settings, plan, false, cancel, report)
+}
+
+/// [`run_picture`], for the preview: what the AI made is kept, as the strength may be changed.
+pub fn preview_picture(settings: &Settings, plan: &picture::Plan, cancel: &Cancel) -> Result<PathBuf> {
+    make_picture(settings, plan, true, cancel, &mut |_| {})
+}
+
+fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
     if let Some(dir) = plan.output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -160,9 +215,7 @@ pub fn run_picture(settings: &Settings, plan: &picture::Plan, cancel: &Cancel, r
                 let rgb = run_capture(settings.tools.ffmpeg().args(plan.decode_args()), None, cancel, "read the picture")?;
                 let rgb = image::Rgb::new(w, h, rgb).context("FFmpeg read the picture at an unexpected size")?;
                 report(stage("Loading the AI model", None));
-                let up = onnx::with_tiles(provider, plan.sharp(), onnx::Files::of(settings.tools), |model| {
-                    image::upscale(model, &rgb, cancel, &mut |f| report(stage("AI upscaling", Some(f as f32))))
-                })?;
+                let up = picture_ai(provider, plan, onnx::Files::of(settings.tools), &rgb, preview, cancel, &mut |f| report(stage("AI upscaling", Some(f))))?;
                 drop(rgb);
                 if cancel.is_cancelled() {
                     bail!(Cancelled);

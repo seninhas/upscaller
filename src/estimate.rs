@@ -167,6 +167,9 @@ pub fn picture(plan: &crate::picture::Plan) -> Estimate {
     };
     let ai = if !plan.ai() {
         0.0
+    } else if plan.mixed().is_some() {
+        // Both models, one after the other.
+        2.0 + if plan.ai_engine == Some(AiEngine::Span(Provider::DirectMl)) { 1.12 } else { 1.09 } * src_mp
     } else {
         match (plan.ai_engine, plan.sharp()) {
             (Some(AiEngine::Span(Provider::TensorRtRtx)), false) => 1.0 + 0.09 * src_mp,

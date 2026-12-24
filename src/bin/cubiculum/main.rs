@@ -74,6 +74,7 @@ fn main() -> eframe::Result {
                 studio::sweep_masks(&all, &app.queue.jobs);
             }
             app.open(files);
+            app.news.watch(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -273,6 +274,7 @@ pub struct App {
     window: Option<Window>,
     pub tools: Option<Result<Tools, String>>,
     pub get_ffmpeg: upscaler::ui::ffmpeg::Getter,
+    pub news: upscaler::ui::news::Notice,
     pub models: Option<Models>,
     /// The choices on the panels, and the settings proper.
     pub s: Settings,
@@ -338,6 +340,7 @@ impl App {
             window,
             tools: None,
             get_ffmpeg: Default::default(),
+            news: Default::default(),
             models: None,
             s,
             gallery: Gallery::open(),
@@ -1007,6 +1010,7 @@ impl eframe::App for App {
             }
         }
 
+        self.news.show(ui);
         panels::left(ui, self);
         if self.mode == Mode::Gallery {
             works::details(ui, self);

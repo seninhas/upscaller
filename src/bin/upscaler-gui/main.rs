@@ -87,7 +87,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(App::new(&cc.egui_ctx, window)))
+            let app = App::new(&cc.egui_ctx, window);
+            app.news.watch(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
 }
@@ -129,6 +131,8 @@ pub struct PreviewKey {
     pub resolution: u32,
     pub deinterlace: bool,
     pub sharp: bool,
+    /// Picture only: how much of the Sharp style.
+    pub strength: u8,
     /// A picture's format: its preview is the finished file, so that Start can save it.
     pub format: Option<picture::Format>,
     /// Picture only: fast single-tile 1:1 center-crop preview instead of full-picture preview.
@@ -392,6 +396,7 @@ impl Item {
                 resolution: w,
                 deinterlace: false,
                 sharp: p.choices.sharp,
+                strength: p.choices.strength,
                 format: if quick_crop { None } else { Some(p.choices.format) },
                 quick_crop,
                 at_ms: 0,
@@ -399,7 +404,7 @@ impl Item {
             };
         }
         let at = self.offer.as_ref().map_or(0.0, |o| preview::moment(&o.media, f64::from(self.preview.at)));
-        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64, clean: self.choices.clean }
+        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, strength: picture::FULL, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64, clean: self.choices.clean }
     }
 
     /// Why this item can't start as it is, if it can't.
@@ -496,6 +501,7 @@ pub struct App {
     window: Option<Window>,
     looked_for_mail: Instant,
     pub companion: companion::CompanionState,
+    pub news: upscaler::ui::news::Notice,
     pub auto: auto::AutoState,
     _chores: upscaler::chores::Chores,
     tx: Sender<Msg>,
@@ -533,6 +539,7 @@ impl App {
             comfy,
             window,
             looked_for_mail: Instant::now(),
+            news: Default::default(),
             _chores: upscaler::chores::start(companion.bridge.clone(), prefs::Prefs::load),
             companion,
             auto: auto::AutoState::default(),
@@ -1333,7 +1340,7 @@ impl App {
         plan.output = job::scratch_dir(&config.work_dir).join(format!("upscaler-preview-{}-{id}-{stamp}.{}", std::process::id(), choices.format.ext()));
         self.spawn("upscaler-preview", move |tx| {
             let settings = Settings { tools: &tools, realesrgan_model: &config.realesrgan_model, work_dir: &config.work_dir };
-            let result = job::run_picture(&settings, &plan, &cancel, &mut |_| {}).and_then(|made| {
+            let result = job::preview_picture(&settings, &plan, &cancel).and_then(|made| {
                 let pair = preview::picture_pair(&tools, &plan.input, &made, (plan.width, plan.height));
                 if pair.is_err() {
                     let _ = std::fs::remove_file(&made);
@@ -1493,7 +1500,7 @@ impl App {
                         Some(p) => {
                             // The format is remembered only when it isn't simply the original's.
                             let format = (p.choices.format != p.offer.recommended.format).then_some(p.choices.format);
-                            self.prefs.picture = picture::Preferred { size: Some(p.choices.size), format };
+                            self.prefs.picture = picture::Preferred { size: Some(p.choices.size), format, strength: (p.choices.strength != picture::FULL).then_some(p.choices.strength) };
                         }
                         None => self.prefs.choices = Preferred::from(&item.choices),
                     }
@@ -1504,7 +1511,7 @@ impl App {
             Action::ApplyToAll(id) => {
                 let config = self.config.clone();
                 if let Some(p) = self.item(id).and_then(|i| i.pic.as_ref()) {
-                    let preferred = picture::Preferred { size: Some(p.choices.size), format: Some(p.choices.format) };
+                    let preferred = picture::Preferred { size: Some(p.choices.size), format: Some(p.choices.format), strength: Some(p.choices.strength) };
                     let (method, sharp) = (p.choices.method, p.choices.sharp);
                     for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
                         if let Some(q) = &mut i.pic {
@@ -1725,6 +1732,7 @@ impl eframe::App for App {
         }
 
         views::top_bar(ui, self, &mut actions);
+        self.news.show(ui);
         views::bottom_bar(ui, self, &mut actions);
         if !self.items.is_empty() || self.auto.server.as_ref().is_some_and(|s| !s.items.is_empty()) {
             views::queue_panel(ui, self, &mut actions);

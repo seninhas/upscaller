@@ -153,8 +153,13 @@ pub struct Choices {
     pub method: Method,
     /// AI method, ONNX engine only: Real-ESRGAN x4plus instead of SPAN.
     pub sharp: bool,
+    /// How much of the Sharp style, in percent; the rest is Natural.
+    pub strength: u8,
     pub format: Format,
 }
+
+/// All of the Sharp style, as it always was.
+pub const FULL: u8 = 100;
 
 /// Picture choices made before, carried over to the next picture where they fit it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +168,8 @@ pub struct Preferred {
     pub size: Option<Size>,
     /// `None`: the format of each original.
     pub format: Option<Format>,
+    /// How sharp the Sharp style is; none: [`FULL`].
+    pub strength: Option<u8>,
 }
 
 /// What the app offers for one picture.
@@ -242,7 +249,7 @@ impl Offer {
         Ok(Self {
             media: media.clone(),
             sizes,
-            recommended: Choices { size, method: if ai.is_ok() { Method::Ai } else { Method::Fast }, sharp: styles, format },
+            recommended: Choices { size, method: if ai.is_ok() { Method::Ai } else { Method::Fast }, sharp: styles, strength: FULL, format },
             ai,
             ai_engine,
             styles,
@@ -291,6 +298,7 @@ impl Offer {
         if let Some(size) = preferred.size.and_then(|s| self.on_offer(s)) {
             c.size = size;
         }
+        c.strength = preferred.strength.unwrap_or(FULL).min(FULL);
         if let Some(format) = preferred.format.filter(|&f| self.why_not(f, c.size).is_none()) {
             c.format = format;
         } else if self.why_not(c.format, c.size).is_some() {
@@ -380,7 +388,12 @@ impl Plan {
 
     /// The Sharp style is chosen and applies (the ONNX engine runs AI).
     pub fn sharp(&self) -> bool {
-        self.ai() && self.choices.sharp && matches!(self.ai_engine, Some(AiEngine::Span(_)))
+        self.ai() && self.choices.sharp && self.choices.strength > 0 && matches!(self.ai_engine, Some(AiEngine::Span(_)))
+    }
+
+    /// The percentage of Sharp, when it is mixed with Natural.
+    pub fn mixed(&self) -> Option<u8> {
+        Some(self.choices.strength).filter(|&s| self.sharp() && s < FULL)
     }
 
     /// The size the AI model gives: 4x the (upright) original.
@@ -471,9 +484,23 @@ mod tests {
     }
 
     #[test]
+    fn the_strength_of_sharp_is_kept_for_the_next_picture() {
+        let o = Offer::new(&picture("mjpeg", 640, 480, "yuvj420p"), SPAN).unwrap();
+        let plan = |strength: Option<u8>| o.plan(&o.choices_for(&Preferred { strength, ..Preferred::default() }), "out.jpg".into()).unwrap();
+        assert_eq!((plan(None).mixed(), plan(None).sharp()), (None, true));
+        assert_eq!((plan(Some(60)).mixed(), plan(Some(60)).sharp()), (Some(60), true));
+        // Nothing of Sharp is Natural, and runs only that model.
+        assert_eq!((plan(Some(0)).mixed(), plan(Some(0)).sharp()), (None, false));
+        assert_eq!(plan(Some(200)).choices.strength, FULL);
+        // A phone that asks for Sharp gets it as strong as it is set here.
+        let c = o.choices_wished(&Preferred { strength: Some(60), ..Preferred::default() }, Wish::parse(Some("sharp"), None));
+        assert_eq!((c.sharp, c.strength), (true, 60));
+    }
+
+    #[test]
     fn a_small_photo_gets_4x_sharp_ai_in_its_own_format() {
         let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap();
-        assert_eq!(o.recommended, Choices { size: Size::Times(4), method: Method::Ai, sharp: true, format: Format::Jpeg });
+        assert_eq!(o.recommended, Choices { size: Size::Times(4), method: Method::Ai, sharp: true, strength: FULL, format: Format::Jpeg });
         assert_eq!(o.sizes, vec![Size::Times(2), Size::Times(3), Size::Times(4), Size::Long(3840), Size::Long(7680)]);
         assert!(o.styles);
     }
@@ -498,7 +525,7 @@ mod tests {
         assert!(o.why_not(Format::Jpeg, Size::Times(2)).is_some());
         assert!(o.why_not(Format::Avif, Size::Times(2)).is_some());
         assert!(o.why_not(Format::Webp, Size::Times(2)).is_none());
-        let c = o.choices_for(&Preferred { size: Some(Size::Times(3)), format: Some(Format::Jpeg) });
+        let c = o.choices_for(&Preferred { size: Some(Size::Times(3)), format: Some(Format::Jpeg), ..Preferred::default() });
         assert_eq!((c.size, c.format), (Size::Times(3), Format::Png));
     }
 
