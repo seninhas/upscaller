@@ -241,6 +241,7 @@ private fun LibraryRow(
     val scope = rememberCoroutineScope()
     var sharing by remember { mutableStateOf<Float?>(null) }
     var copyMenu by remember { mutableStateOf(false) }
+    val withGallery = rememberGalleryAccess()
     val saves by remember(item.key) { WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow("upscaler_save_${item.key}") }
         .collectAsState(initial = emptyList())
     val save = saves.lastOrNull()?.state
@@ -288,7 +289,7 @@ private fun LibraryRow(
                         },
                         accent = false,
                         enabled = save != WorkInfo.State.RUNNING && save != WorkInfo.State.ENQUEUED,
-                        onClick = { SaveWorker.enqueue(context, item.key, item.name, item.kind) },
+                        onClick = { withGallery({ SaveWorker.enqueue(context, item.key, item.name, item.kind) }, {}) },
                     )
                     CompactActionButton(
                         label = if (sharing != null) "GETTING IT…" else "SHARE",

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use tiny_http::{Header, Method, Request, Response, Server as HttpServer, StatusCode};
+use tiny_http::{Header, Limits, Method, Request, Response, Server as HttpServer, StatusCode};
 
 use crate::config::Companion;
 use crate::job::partial_path;
@@ -310,8 +310,13 @@ impl Drop for RunningServer {
 
 /// Starts the companion server bound to `bind:port` (pass `port = 0` for an ephemeral port in tests).
 pub fn start(backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: String, default_mode: IngestMode, max_upload_bytes: u64, advertise_mdns: bool) -> Result<RunningServer> {
+    start_within(Limits::default(), backend, bind, port, token, default_mode, max_upload_bytes, advertise_mdns)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_within(limits: Limits, backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: String, default_mode: IngestMode, max_upload_bytes: u64, advertise_mdns: bool) -> Result<RunningServer> {
     let addr = format!("{bind}:{port}");
-    let http = Arc::new(HttpServer::http(&addr).map_err(|e| anyhow::anyhow!("binding companion server on {addr}: {e}"))?);
+    let http = Arc::new(HttpServer::http_within(&addr, limits).map_err(|e| anyhow::anyhow!("binding companion server on {addr}: {e}"))?);
     let actual_port = http.server_addr().to_ip().map(|a| a.port()).unwrap_or(port);
     let host_ip = local_lan_ip();
     let host_name = backend.health().host_name;
@@ -1284,11 +1289,12 @@ mod tests {
         items: Mutex<Vec<ItemSnapshot>>,
         uploaded: Mutex<Vec<PathBuf>>,
         wishes: Mutex<Vec<Wish>>,
+        listeners: Mutex<Vec<std::sync::mpsc::Sender<QueueEvent>>>,
     }
 
     impl DummyBackend {
         fn new(dir: &Path) -> Arc<Self> {
-            Arc::new(Self { dir: dir.into(), items: Mutex::default(), uploaded: Mutex::default(), wishes: Mutex::default() })
+            Arc::new(Self { dir: dir.into(), items: Mutex::default(), uploaded: Mutex::default(), wishes: Mutex::default(), listeners: Mutex::default() })
         }
     }
 
@@ -1432,6 +1438,7 @@ mod tests {
         fn subscribe(&self) -> Receiver<QueueEvent> {
             let (tx, rx) = std::sync::mpsc::channel();
             let _ = tx.send(QueueEvent::Snapshot { items: self.items() });
+            self.listeners.lock().unwrap().push(tx);
             rx
         }
         fn download_dir(&self) -> PathBuf {
@@ -1675,6 +1682,65 @@ mod tests {
     /// Text, as `raw_http` sends it, that is different everywhere.
     fn film(len: usize) -> String {
         (0..).flat_map(|n: u32| format!("{n},").into_bytes()).take(len).map(char::from).collect()
+    }
+
+    /// A phone that leaves the network says nothing more, and doesn't close its connection either.
+    #[test]
+    fn a_silent_upload_ends_and_live_updates_go_on() {
+        let dir = std::env::temp_dir().join(format!("upscaler-silent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = DummyBackend::new(&dir);
+        let limits = Limits { silence: Duration::from_millis(300), ..Limits::default() };
+        let srv = start_within(limits, backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false).unwrap();
+        let connect = |request: &str| {
+            let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(request.as_bytes()).unwrap();
+            s
+        };
+        let read_until = |s: &mut TcpStream, word: &str| {
+            let (mut all, mut buf) = (String::new(), [0u8; 1024]);
+            while !all.contains(word) {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "closed before {word}: {all}");
+                all.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        };
+
+        let mut live = connect("GET /api/v1/events HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token-value\r\n\r\n");
+        read_until(&mut live, "snapshot");
+
+        // In one go, and in pieces: both are answered though more was announced, and what came stays.
+        let started = Instant::now();
+        let whole = "POST /api/v1/ingest/upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token-value\r\nX-Filename: a.jpg\r\nContent-Length: 5000\r\n\r\nabc";
+        read_until(&mut connect(whole), "dropped after 3 of 5000");
+        read_until(&mut connect(&(piece_head("key-1234567890abcdef", 0, 5000, 5000) + "abc")), "\"offset\":3");
+        // One that never even asks is closed without a word: the phone could take an answer for the next one's.
+        let mut nothing = Vec::new();
+        connect("").read_to_end(&mut nothing).unwrap();
+        assert_eq!(String::from_utf8(nothing).unwrap(), "");
+        assert!(started.elapsed() >= Duration::from_millis(900) && started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+
+        // Live updates only go one way, and outlast that silence.
+        for l in backend.listeners.lock().unwrap().iter() {
+            let _ = l.send(QueueEvent::Removed { id: 77 });
+        }
+        read_until(&mut live, "77");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_device_cant_take_all_connections() {
+        let dir = std::env::temp_dir().join(format!("upscaler-many-{}", std::process::id()));
+        let limits = Limits { silence: Duration::from_secs(20), per_address: 5, in_all: 100 };
+        let srv = start_within(limits, DummyBackend::new(&dir), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false).unwrap();
+        let ping = || raw_http(srv.port, "GET /api/v1/ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").0;
+        let idle: Vec<TcpStream> = (0..5).map(|_| TcpStream::connect(("127.0.0.1", srv.port)).unwrap()).collect();
+        assert!((0..50).any(|_| { std::thread::sleep(Duration::from_millis(20)); ping() == 0 }), "a sixth was let in");
+        // As soon as they are gone, there is room again.
+        drop(idle);
+        assert!((0..50).any(|_| { std::thread::sleep(Duration::from_millis(20)); ping() == 200 }), "their places stayed taken");
     }
 
     /// Whoever reaches the port can send these, without a token.

@@ -72,7 +72,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -128,6 +127,7 @@ import com.upscaler.companion.data.ShareTextParser
 import com.upscaler.companion.work.GallerySaver
 import com.upscaler.companion.work.IngestWorker
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -213,6 +213,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
     val config by app.vault.config.collectAsState()
     val pending by app.db.dao().observeAll().collectAsState(initial = emptyList())
     val discovered by app.discovery.found.collectAsState()
+    val withGallery = rememberGalleryAccess()
     val features by app.prefs.features.collectAsState()
     var choosing by remember { mutableStateOf<String?>(null) }
 
@@ -293,17 +294,24 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
         }
     }
 
-    DisposableEffect(config.pcName, config.isPaired) {
-        app.discovery.start { pc ->
-            val cur = app.vault.current()
-            if (cur.isPaired && (cur.host != pc.host || cur.port != pc.port)) {
-                scope.launch {
-                    // Only if the PC at the old address is gone: it may have more than one.
-                    if (!app.api.ping(cur) && app.finder.follow(pc)) IngestWorker.enqueue(context)
+    LaunchedEffect(config.pcName, config.isPaired) {
+        // Only while the screen is visible, as looking around the network costs battery.
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            app.discovery.start { pc ->
+                val cur = app.vault.current()
+                if (cur.isPaired && (cur.host != pc.host || cur.port != pc.port)) {
+                    scope.launch {
+                        // Only if the PC at the old address is gone: it may have more than one.
+                        if (!app.api.ping(cur) && app.finder.follow(pc)) IngestWorker.enqueue(context)
+                    }
                 }
             }
+            try {
+                awaitCancellation()
+            } finally {
+                app.discovery.stop()
+            }
         }
-        onDispose { app.discovery.stop() }
     }
 
     LaunchedEffect(config.host, config.port, config.token) {
@@ -630,12 +638,14 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
                             { context.startActivity(PlayerActivity.intent(context, key, item.outputName ?: item.name, item.kind)) }
                         },
                         onSave = { onDone ->
-                            scope.launch {
-                                val msg = runCatching { GallerySaver.saveItem(context, item) }
-                                    .getOrElse { "Save failed: ${it.message}" }
-                                onDone()
-                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                            }
+                            withGallery({
+                                scope.launch {
+                                    val msg = runCatching { GallerySaver.saveItem(context, item) }
+                                        .getOrElse { "Save failed: ${it.message}" }
+                                    onDone()
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }
+                            }, onDone)
                         },
                     )
                 }

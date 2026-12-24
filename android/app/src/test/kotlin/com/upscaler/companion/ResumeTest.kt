@@ -155,13 +155,13 @@ class ResumeTest {
     @Test
     fun stoppingADownloadEndsItAtOnce() = runBlocking {
         val file = File(folder.root, "a.mp4")
-        // Would take minutes.
-        server.enqueue(bytes(content, "\"v1\"").throttleBody(10_000, 5, TimeUnit.SECONDS))
+        // Would take 20 seconds. The server only stops between two parts, and gives up on that after 5.
+        server.enqueue(bytes(content, "\"v1\"").throttleBody(10_000, 500, TimeUnit.MILLISECONDS))
         val some = CompletableDeferred<Unit>()
         val job = launch(Dispatchers.IO) { fetch(PartFile(file)) { _, _ -> some.complete(Unit) } }
         some.await()
         withTimeout(2_000) { job.cancelAndJoin() }
-        assertTrue(file.length() in 1..20_000)
+        assertTrue(file.length() in 1..60_000)
     }
 
     /** As the PC does it: keeps what arrives, and says where to go on. */

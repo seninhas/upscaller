@@ -1,8 +1,10 @@
 package com.upscaler.companion.work
 
+import android.Manifest
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -28,6 +30,10 @@ import java.util.concurrent.TimeUnit
  * is whole; what has arrived of it before waits for the next try.
  */
 object GallerySaver {
+    /** Android 8 and 9 only let an app into the gallery's folders once the user agreed. */
+    fun mayWrite(context: Context): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+        context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
     suspend fun saveItem(
         context: Context,
         item: PcQueueItem,
@@ -66,19 +72,28 @@ object GallerySaver {
             // On the same storage as the gallery, but where it doesn't look.
             val part = File(File(context.externalCacheDir ?: context.cacheDir, "saving").apply { mkdirs() }, id)
             val arriving = PartFile(part)
-            val target = File(
-                Environment.getExternalStoragePublicDirectory(if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES),
-                "Upscaler/$filename",
-            )
+            val gallery = Environment.getExternalStoragePublicDirectory(if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES)
+            val folder = File(gallery, "Upscaler")
+            var target = File(folder, filename)
             keepIfLost(arriving::delete) {
                 download(arriving)
-                target.parentFile?.mkdirs()
-                check(part.renameTo(target)) { "The file couldn't be put into ${target.parent}" }
+                folder.mkdirs()
+                target = freeName(folder, filename)
+                check(part.renameTo(target)) { "The file couldn't be put into $folder" }
                 arriving.delete()
             }
             MediaScannerConnection.scanFile(context, arrayOf(target.path), null, null)
             "Saved to ${target.absolutePath}"
         }
+    }
+
+    /** [filename] in [folder], or with a number where that is taken, as newer Android does by itself. */
+    internal fun freeName(folder: File, filename: String): File {
+        val dot = filename.lastIndexOf('.').takeIf { it > 0 } ?: filename.length
+        val (stem, ending) = filename.take(dot) to filename.drop(dot)
+        return generateSequence(0) { it + 1 }
+            .map { File(folder, if (it == 0) filename else "$stem ($it)$ending") }
+            .first { !it.exists() }
     }
 
     private suspend fun keepIfLost(discard: () -> Unit, work: suspend () -> Unit) {

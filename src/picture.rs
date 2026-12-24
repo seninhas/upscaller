@@ -280,9 +280,15 @@ impl Offer {
         self
     }
 
+    /// `size`, or the one on offer that comes to the same: of two such only one is offered.
+    fn on_offer(&self, size: Size) -> Option<Size> {
+        let (w, h) = (self.media.video.width, self.media.video.height);
+        self.sizes.iter().copied().find(|s| s.of(w, h) == size.of(w, h))
+    }
+
     pub fn choices_for(&self, preferred: &Preferred) -> Choices {
         let mut c = self.recommended;
-        if let Some(size) = preferred.size.filter(|s| self.sizes.contains(s)) {
+        if let Some(size) = preferred.size.and_then(|s| self.on_offer(s)) {
             c.size = size;
         }
         if let Some(format) = preferred.format.filter(|&f| self.why_not(f, c.size).is_none()) {
@@ -295,13 +301,11 @@ impl Offer {
 
     /// [`Offer::choices_for`], with a wish on top where this picture allows it.
     pub fn choices_wished(&self, preferred: &Preferred, wish: Wish) -> Choices {
-        let (w, h) = (self.media.video.width, self.media.video.height);
         let wanted = wish.size.map(|s| match s {
             WishedSize::Twice => Size::Times(2),
             WishedSize::FourK => Size::Long(3840),
         });
-        // By what comes out, as two sizes that come to the same are offered as one.
-        let size = wanted.and_then(|x| self.sizes.iter().copied().find(|s| s.of(w, h) == x.of(w, h)));
+        let size = wanted.and_then(|s| self.on_offer(s));
         let mut c = self.choices_for(&Preferred { size: size.or(preferred.size), ..*preferred });
         if self.styles {
             match wish.style {
@@ -522,6 +526,7 @@ mod tests {
         // 4K is 2x here, and offered as that.
         let o = Offer::new(&picture("png", 1920, 1080, "rgb24"), SPAN).unwrap();
         assert_eq!(o.choices_wished(&Preferred { size: Some(Size::Times(4)), ..any }, wish(None, Some("4k"))).size, Size::Times(2));
+        assert_eq!(o.choices_for(&Preferred { size: Some(Size::Long(3840)), ..any }).size, Size::Times(2));
         // Too big for AI, and 4K already: as recommended.
         let o = Offer::new(&picture("mjpeg", 6000, 4000, "yuvj420p"), SPAN).unwrap();
         assert_eq!(o.choices_wished(&any, wish(Some("natural"), Some("4k"))), o.recommended);
