@@ -260,6 +260,7 @@ fun SendSheet(
                         onSelect = { mode = it },
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    WishBar(app, mode)
                 }
 
                 error?.let {
@@ -319,7 +320,7 @@ fun SendSheet(
                                     app.queueLinks(urls, mode)
                                     if (uris.isNotEmpty()) {
                                         val dao = app.db.dao()
-                                        for (uri in uris) dao.insert(MediaStager.stageUri(context, uri, mode))
+                                        for (uri in uris) dao.insert(MediaStager.stageUri(context, uri, mode, app.prefs.wishFor(mode)))
                                         IngestWorker.enqueue(context, IngestWorker.Kind.FILES, byUser = true)
                                     }
                                     val total = urls.size + uris.size

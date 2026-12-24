@@ -15,6 +15,7 @@ use upscaler::config::Config;
 use upscaler::fetch::{self, SignIn};
 use upscaler::library::Origin;
 use upscaler::media::Media;
+use upscaler::options::Wish;
 use upscaler::queue::{CompanionBackend, HealthSnapshot, IngestMode, ItemSnapshot, ItemState, QueueEvent};
 use upscaler::report::{self, PhoneReport};
 use upscaler::server::{self, RunningServer};
@@ -24,8 +25,8 @@ use crate::{Item, Msg, Status};
 
 /// Commands arriving from the Android companion app into the live GUI queue.
 pub enum RemoteCmd {
-    IngestLink(String, IngestMode, Option<Origin>),
-    IngestFile(PathBuf, IngestMode, Option<Origin>),
+    IngestLink(String, IngestMode, Wish, Option<Origin>),
+    IngestFile(PathBuf, IngestMode, Wish, Option<Origin>),
     /// From the watched folder, and where the result goes.
     IngestWatched(PathBuf, PathBuf),
     Start(u64),
@@ -180,21 +181,21 @@ impl CompanionBackend for GuiBridge {
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).items.clone()
     }
 
-    fn ingest_link(&self, url: String, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot> {
+    fn ingest_link(&self, url: String, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot> {
         let url = url.trim().to_string();
         if !fetch::is_link(&url) {
             bail!("That is not a web link.");
         }
         // In the queue already, perhaps from another phone: then it keeps the name it has.
         let there = self.items().into_iter().find(|i| i.link.as_deref() == Some(&url) && i.state != ItemState::Done && i.key.is_some());
-        self.send_cmd(RemoteCmd::IngestLink(url.clone(), mode, from.clone()));
+        self.send_cmd(RemoteCmd::IngestLink(url.clone(), mode, wish, from.clone()));
         Ok(there.unwrap_or_else(|| placeholder(url, mode, from.as_ref())))
     }
 
-    fn ingest_file(&self, path: PathBuf, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot> {
+    fn ingest_file(&self, path: PathBuf, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let snap = placeholder(name, mode, from.as_ref());
-        self.send_cmd(RemoteCmd::IngestFile(path, mode, from));
+        self.send_cmd(RemoteCmd::IngestFile(path, mode, wish, from));
         Ok(snap)
     }
 

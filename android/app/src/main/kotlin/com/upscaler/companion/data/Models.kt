@@ -14,6 +14,28 @@ enum class IngestMode(val wire: String, val label: String, val blurb: String) {
     }
 }
 
+/** How something is to be upscaled. Null leaves it to the PC, as does what a file can't have. */
+data class Wish(val style: Style? = null, val size: WishedSize? = null) {
+    val labels: List<String> get() = listOfNotNull(style?.label, size?.label)
+
+    companion object {
+        fun fromWire(style: String?, size: String?) =
+            Wish(Style.entries.firstOrNull { it.wire == style }, WishedSize.entries.firstOrNull { it.wire == size })
+    }
+}
+
+/** The PC's two AI styles. */
+enum class Style(val wire: String, val label: String) {
+    NATURAL("natural", "Natural"),
+    SHARP("sharp", "Sharp"),
+}
+
+/** Sizes that videos and pictures both can have. */
+enum class WishedSize(val wire: String, val label: String) {
+    TWICE("2x", "2×"),
+    FOUR_K("4k", "4K"),
+}
+
 data class ServerConfig(
     val host: String = "",
     val port: Int = 7865,
@@ -121,7 +143,7 @@ data class Playlist(val title: String, val entries: List<PlaylistEntry>)
 data class PlaylistEntry(val url: String, val title: String, val seconds: Double?, val live: Boolean)
 
 /** A channel or playlist the PC looks at for new videos. */
-data class Follow(val id: String, val url: String, val title: String, val mode: IngestMode, val error: String?)
+data class Follow(val id: String, val url: String, val title: String, val mode: IngestMode, val error: String?, val wish: Wish = Wish())
 
 data class PairingUri(
     val name: String,

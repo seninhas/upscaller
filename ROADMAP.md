@@ -409,3 +409,15 @@ remembers how everything was made. Upscaler no longer has these; the two hand fi
 
 **Still open.** Clips that follow the description more closely;
 a painted place that moves with the subject; the Turbo picture model.
+
+## 15. The phone app: transfers, zoom and wishes
+
+**Status: built** (phone app 0.6.0). `src/upload.rs`, `android/`.
+
+**What was built.** Uploads and downloads that go on after a lost connection: uploads in pieces at
+an offset the PC decides, downloads with Range and an ETag. A live connection only while the main
+screen is visible. Pictures that zoom, read in parts so that 16384 pixels a side fit in memory.
+Natural or Sharp and 2× or 4K with *Auto-upscale*, where the file's own offer has it. Older phone
+apps and older PC versions keep working with the new ones.
+
+**Still open.** A try on more phones, Android 8 and 9 above all.

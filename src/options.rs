@@ -275,6 +275,53 @@ pub struct Preferred {
     // the rest, so each video gets the style recommended for it.
 }
 
+/// What someone asks for when they send a file from their phone. It holds where the file's own
+/// offer has it; otherwise the file gets what it would have got without.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wish {
+    pub style: Option<Style>,
+    pub size: Option<WishedSize>,
+}
+
+/// The two AI styles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    Natural,
+    Sharp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WishedSize {
+    #[serde(rename = "2x")]
+    Twice,
+    #[serde(rename = "4k")]
+    FourK,
+}
+
+impl Wish {
+    /// From a phone's words. One this version doesn't know, from a newer app, is no wish.
+    pub fn parse(style: Option<&str>, size: Option<&str>) -> Self {
+        Self {
+            style: match style {
+                Some("natural") => Some(Style::Natural),
+                Some("sharp") => Some(Style::Sharp),
+                _ => None,
+            },
+            size: match size {
+                Some("2x") => Some(WishedSize::Twice),
+                Some("4k") => Some(WishedSize::FourK),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 impl From<&Choices> for Preferred {
     fn from(c: &Choices) -> Self {
         Self { resolution: Some(c.resolution), codec: Some(c.codec), quality: Some(c.quality), container: Some(c.container), smaller: Some(c.smaller) }
@@ -502,6 +549,28 @@ impl Offer {
         c.container = preferred.container.unwrap_or(c.container);
         c.smaller = self.smaller_ok && preferred.smaller.unwrap_or(false);
         c.sharp = self.recommended.sharp;
+        c
+    }
+
+    /// [`Offer::choices_for`], with a wish on top where this file allows it.
+    pub fn choices_wished(&self, preferred: &Preferred, wish: Wish) -> Choices {
+        let short = self.media.short_side();
+        let size = match wish.size {
+            Some(WishedSize::FourK) => Some(2160),
+            // Videos come in standard sizes: the one nearest to twice, unless that is far off.
+            Some(WishedSize::Twice) => self.resolutions.iter().map(|r| r.short).filter(|r| (3 * short..=5 * short).contains(&(2 * r))).min_by_key(|r| r.abs_diff(2 * short)),
+            None => None,
+        };
+        let mut c = match size.filter(|&s| self.resolution(s).is_some()) {
+            Some(s) => self.choices_for(&Preferred { resolution: Some(s), ..*preferred }),
+            None => self.choices_for(preferred),
+        };
+        let styles = self.ai.is_ok() && matches!(self.ai_engine, Some(AiEngine::Span(_)));
+        match wish.style {
+            Some(Style::Natural) if styles => (c.method, c.sharp) = (Method::Ai, false),
+            Some(Style::Sharp) if self.sharp_ok && self.sharp_model.is_ok() => (c.method, c.sharp) = (Method::Ai, true),
+            _ => {}
+        }
         c
     }
 
@@ -1519,6 +1588,40 @@ pub(crate) mod tests {
         let x = plan.extract_chunk_args(Path::new("f"), 0, 10).join(" ");
         assert!(x.contains("bwdif=mode=send_field,fps=60000/1001:"), "{x}");
         assert!(plan.segment_args(Path::new("u"), Path::new("s.mkv")).join(" ").contains("-framerate 60000/1001"));
+    }
+
+    #[test]
+    fn a_wish_holds_where_it_is_on_offer() {
+        let span = Some(AiEngine::Span(Provider::TensorRtRtx));
+        let wish = |style, size| Wish::parse(style, size);
+        let any = Preferred::default();
+        let offer = |w, h| Offer::new(&media(w, h), &rtx(), span).unwrap();
+        // Nothing wished: as before, with the window's choices.
+        let o = offer(854, 480);
+        let p = Preferred { resolution: Some(1440), codec: Some(Codec::Hevc), ..any };
+        assert_eq!(o.choices_wished(&p, Wish::default()), o.choices_for(&p));
+        // The size changes, the rest of the window's choices stay.
+        let c = o.choices_wished(&p, wish(Some("natural"), Some("4k")));
+        assert_eq!((c.resolution, c.codec, c.method, c.sharp), (2160, Codec::Hevc, Method::Ai, false));
+        // Twice, in standard sizes.
+        for ((w, h), twice) in [((640, 360), 720), ((854, 480), 1080), ((1280, 720), 1440), ((1920, 1080), 2160), ((1080, 1920), 2160)] {
+            assert_eq!(offer(w, h).choices_wished(&any, wish(None, Some("2x"))).resolution, twice, "{w}x{h}");
+        }
+        // 240p has nothing near twice its size.
+        let o = offer(426, 240);
+        assert_eq!(o.choices_wished(&any, wish(None, Some("2x"))), o.recommended);
+        // AI on 1080p isn't suggested, but can be had; Sharp can't.
+        let o = offer(1920, 1080);
+        assert_eq!(o.recommended.method, Method::Fast);
+        assert_eq!(o.choices_wished(&any, wish(Some("natural"), None)).method, Method::Ai);
+        assert_eq!(o.choices_wished(&any, wish(Some("sharp"), None)), o.recommended);
+        assert!(!offer(854, 480).with_sharp_model(false).choices_wished(&any, wish(Some("sharp"), None)).sharp);
+        // No AI here, or not for HDR.
+        let o = Offer::new(&media(1280, 720), &rtx(), None).unwrap();
+        assert_eq!(o.choices_wished(&any, wish(Some("natural"), None)), o.recommended);
+        for w in [wish(None, None), wish(Some("Loud"), Some("9x"))] {
+            assert!(w.is_none());
+        }
     }
 
     #[test]

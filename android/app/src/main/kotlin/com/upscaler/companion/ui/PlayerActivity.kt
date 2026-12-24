@@ -33,7 +33,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -49,12 +48,14 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
-import coil.compose.AsyncImage
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.CopyPreset
+import com.upscaler.companion.data.fetchFinished
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
 
 /** Plays a finished file straight from the PC, without saving it first. */
 class PlayerActivity : ComponentActivity() {
@@ -85,11 +86,10 @@ class PlayerActivity : ComponentActivity() {
 }
 
 /** What stands in the way of playing. */
-private enum class Trouble { NO_ANSWER, FORMAT, GONE }
+private enum class Trouble { NO_ANSWER, FORMAT, GONE, NO_ROOM }
 
 @Composable
 private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Boolean) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     // A copy may take the original's place.
     var key by rememberSaveable { mutableStateOf(firstKey) }
@@ -129,10 +129,7 @@ private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Bool
 
     Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
         when {
-            busy != null -> Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                CircularProgressIndicator(color = UpscalerColors.Accent)
-                Text(busy.orEmpty(), color = UpscalerColors.Text, fontSize = 14.sp)
-            }
+            busy != null -> Working(busy.orEmpty())
             trouble != null -> Column(
                 modifier = Modifier.padding(28.dp).navigationBarsPadding(),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -142,6 +139,7 @@ private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Bool
                     when (trouble) {
                         Trouble.FORMAT -> "This phone can't play this format. Your PC can make a small copy that it can."
                         Trouble.GONE -> "This file isn't on your PC any more."
+                        Trouble.NO_ROOM -> "This phone can't store the picture. Is there enough free space?"
                         else -> "Your PC doesn't answer. Is it on, with Upscaler running?"
                     },
                     color = UpscalerColors.Text, fontSize = 15.sp, textAlign = TextAlign.Center,
@@ -155,16 +153,44 @@ private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Bool
                     ) { Text(if (trouble == Trouble.FORMAT) "Make a small copy" else "Try again") }
                 }
             }
-            ready && image -> AsyncImage(
-                model = app.api.libraryUrl(app.vault.current(), key, "file"),
-                imageLoader = remember { rememberAuthedImageLoader(context, app.vault.current()) },
-                contentDescription = name,
-                contentScale = ContentScale.Fit,
-                onError = { if (key == firstKey) trouble = Trouble.FORMAT else trouble = Trouble.GONE },
-                modifier = Modifier.fillMaxSize(),
-            )
+            ready && image -> Picture(app, key, name) { trouble = if (it == Trouble.FORMAT && key != firstKey) Trouble.GONE else it }
             ready -> Video(app, key) { trouble = it }
         }
+    }
+}
+
+/** Gets the picture onto this phone first: only a file can be read in parts. */
+@Composable
+private fun Picture(app: UpscalerApp, key: String, name: String, onTrouble: (Trouble) -> Unit) {
+    var file by remember(key) { mutableStateOf<File?>(null) }
+    var percent by remember(key) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(key) {
+        try {
+            file = fetchFinished(app, key, name) { done, total -> if (total > 0) percent = (done * 100 / total).toInt() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            app.diag.add("Getting a picture failed: ${e.javaClass.simpleName}")
+            onTrouble(
+                when {
+                    ApiClient.isLost(e) -> Trouble.NO_ANSWER
+                    e is ApiClient.PcException -> Trouble.GONE
+                    else -> Trouble.NO_ROOM
+                }
+            )
+        }
+    }
+    when (val f = file) {
+        null -> Working("Getting the picture…" + percent?.let { " $it%" }.orEmpty())
+        else -> ZoomablePicture(f, name, onUnreadable = { onTrouble(Trouble.FORMAT) }, modifier = Modifier.fillMaxSize())
+    }
+}
+
+@Composable
+private fun Working(text: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        CircularProgressIndicator(color = UpscalerColors.Accent)
+        Text(text, color = UpscalerColors.Text, fontSize = 14.sp)
     }
 }
 

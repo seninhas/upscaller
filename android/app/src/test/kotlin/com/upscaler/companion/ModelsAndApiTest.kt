@@ -7,6 +7,7 @@ import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.LanGuard
 import com.upscaler.companion.data.LinkRules
 import com.upscaler.companion.data.PairingUri
+import com.upscaler.companion.data.PartFile
 import com.upscaler.companion.data.PcWaker
 import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.ShareTextParser
@@ -21,7 +22,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -264,10 +264,9 @@ class ModelsAndApiTest {
 
             // Output download
             server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Type", "image/jpeg").setBody("upscaled-data"))
-            val out = ByteArrayOutputStream()
-            val mime = api.downloadOutput(cfg, 7L, out)
-            assertEquals("image/jpeg", mime)
-            assertEquals("upscaled-data", out.toString("UTF-8"))
+            val out = File.createTempFile("upscaler-test-", ".out").apply { deleteOnExit() }
+            api.downloadOutput(cfg, 7L, PartFile(out))
+            assertEquals("upscaled-data", out.readText())
         } finally {
             server.shutdown()
         }

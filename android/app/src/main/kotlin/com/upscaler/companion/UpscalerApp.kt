@@ -89,10 +89,11 @@ class UpscalerApp : Application() {
     suspend fun queueLinks(urls: List<String>, mode: IngestMode) {
         if (urls.isEmpty()) return
         val dao = db.dao()
+        val wish = prefs.wishFor(mode)
         for (url in urls) {
             val waiting = dao.findByUrl(url)
             if (waiting != null) {
-                dao.askAgain(waiting.id, mode.wire)
+                dao.askAgain(waiting.id, mode.wire, wish.style?.wire, wish.size?.wire)
             } else {
                 dao.insert(
                     PendingIngestEntity(
@@ -100,6 +101,8 @@ class UpscalerApp : Application() {
                         url = url,
                         displayName = url,
                         modeWire = mode.wire,
+                        wishStyle = wish.style?.wire,
+                        wishSize = wish.size?.wire,
                     )
                 )
             }

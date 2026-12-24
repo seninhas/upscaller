@@ -4,7 +4,8 @@
 //! `upscaler-daemon`. All requests under `/api/v1/*` require a shared Bearer token paired
 //! once via QR code (`upscaler://pair?...`). Uploads stream straight from the socket into
 //! `<download_dir>/<name>.partial.<ext>` and rename atomically on completion, using constant
-//! memory regardless of file size.
+//! memory regardless of file size. Newer phones send files so that they can go on after a lost
+//! connection (see [`crate::upload`]).
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -22,9 +23,11 @@ use crate::config::Companion;
 use crate::job::partial_path;
 use crate::library::{self, Library, Origin, Record};
 use crate::media::Media;
+use crate::options::Wish;
 use crate::queue::{CompanionBackend, IngestMode, ItemSnapshot, ItemState};
 use crate::report::{self, PhoneReport};
 use crate::share::{self, Copies};
+use crate::upload::{self, Begun, Uploads};
 use crate::wake::{self, KeepAwake};
 
 /// mDNS service type advertised on the local Wi-Fi network.
@@ -266,6 +269,8 @@ pub fn identity_proof(token: &str, nonce: &str) -> String {
 
 /// How often to look whether this PC's address has changed.
 const ADDRESS_CHECK: Duration = Duration::from_secs(30);
+/// How often to look for uploads that nobody came back for.
+const SWEEP: Duration = Duration::from_secs(6 * 3600);
 
 /// Whether to announce `now` after `announced`: a new address, and not just being offline.
 fn address_moved(announced: &str, now: &str) -> bool {
@@ -321,6 +326,7 @@ pub fn start(backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: S
         max_upload_bytes,
         stop: Arc::clone(&stop),
         copies: Arc::default(),
+        uploads: Uploads::default(),
         last_request: Mutex::new(None),
         wake: Mutex::new(None),
     });
@@ -332,6 +338,7 @@ pub fn start(backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: S
     let accept_thread = std::thread::Builder::new().name("upscaler-http-accept".into()).spawn(move || {
         let mut checked = Instant::now();
         let mut awake = KeepAwake::new();
+        let mut swept: Option<Instant> = None;
         while !stop_loop.load(Ordering::Acquire) {
             // The router may hand out a new address, or the network come up after this started.
             if advertise_mdns && checked.elapsed() >= ADDRESS_CHECK {
@@ -346,6 +353,11 @@ pub fn start(backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: S
                     ctx.look_up_wake(&now);
                     mdns_ip = now;
                 }
+            }
+            if swept.is_none_or(|t| t.elapsed() >= SWEEP) {
+                swept = Some(Instant::now());
+                let dir = ctx.backend.download_dir();
+                let _ = std::thread::Builder::new().name("upscaler-sweep".into()).spawn(move || upload::sweep(&dir));
             }
             let last = *ctx.last_request.lock().unwrap_or_else(|e| e.into_inner());
             awake.update(last, || ctx.copies.busy() || ctx.backend.items().iter().any(|i| i.phone.is_some() && i.busy()));
@@ -391,6 +403,7 @@ struct ServerCtx {
     max_upload_bytes: u64,
     stop: Arc<AtomicBool>,
     copies: Arc<Copies>,
+    uploads: Uploads,
     /// When a paired phone last asked for something.
     last_request: Mutex<Option<Instant>>,
     wake: Mutex<Option<wake::Target>>,
@@ -455,6 +468,14 @@ pub const MAX_LISTED: usize = 200;
 struct LinkReq {
     url: String,
     mode: Option<IngestMode>,
+    style: Option<String>,
+    size: Option<String>,
+}
+
+impl LinkReq {
+    fn wish(&self) -> Wish {
+        Wish::parse(self.style.as_deref(), self.size.as_deref())
+    }
 }
 
 fn handle_request(mut req: Request, ctx: &ServerCtx) {
@@ -491,7 +512,7 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
             let mut health = serde_json::to_value(ctx.backend.health()).unwrap_or_default();
             health["wake"] = serde_json::to_value(ctx.wake.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
             // What an app can count on here, as it may be newer than this program.
-            health["features"] = serde_json::json!(["library", "copy", "playlist", "follow"]);
+            health["features"] = serde_json::json!(["library", "copy", "playlist", "follow", "resume", "wishes"]);
             let _ = req.respond(json_response(200, &health));
         }
         (Method::Get, "/api/v1/items") => {
@@ -540,10 +561,10 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 return;
             };
             let mode = parsed.mode.unwrap_or(ctx.default_mode);
-            let from = origin(&req);
+            let (from, wish) = (origin(&req), parsed.wish());
             let result = match sent_before(ctx, from.as_ref()) {
                 Some(item) => Ok(item),
-                None => ctx.backend.ingest_link(parsed.url, mode, from),
+                None => ctx.backend.ingest_link(parsed.url, mode, wish, from),
             };
             match result {
                 Ok(item) => {
@@ -569,6 +590,14 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
             handle_follows(req, method, &rest, ctx);
         }
         (Method::Post, "/api/v1/diagnostics") => handle_diagnostics(req, ctx),
+        // A path of its own, as an older version would take a piece for the whole file.
+        (Method::Get, "/api/v1/ingest/piece") => {
+            let _ = match origin(&req) {
+                Some(from) => req.respond(json_response(200, &serde_json::json!({ "offset": ctx.uploads.arrived(&ctx.backend.download_dir(), &from) }))),
+                None => req.respond(error_response(400, "Expected X-Phone-Id and X-Item-Key")),
+            };
+        }
+        (Method::Post, "/api/v1/ingest/piece") => handle_piece(req, ctx),
         (Method::Post, "/api/v1/ingest/upload") => handle_upload(req, ctx),
         (Method::Get, "/api/v1/events") => handle_sse(req, ctx),
         (Method::Post, "/api/v1/items/start-all") => {
@@ -597,14 +626,20 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
 /// Files being uploaded to this program right now.
 static RECEIVING: AtomicUsize = AtomicUsize::new(0);
 
+/// When the last piece of a file ended that isn't whole yet.
+static MORE_TO_COME: Mutex<Option<Instant>> = Mutex::new(None);
+
 pub fn receiving() -> usize {
-    RECEIVING.load(Ordering::Acquire)
+    // The moment between two pieces of a file is no time to shut down.
+    let between = MORE_TO_COME.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+    RECEIVING.load(Ordering::Acquire).max(usize::from(between))
 }
 
-struct Receiving;
+/// Counts as an upload for as long as it lives.
+pub(crate) struct Receiving;
 
 impl Receiving {
-    fn begin() -> Self {
+    pub(crate) fn begin() -> Self {
         RECEIVING.fetch_add(1, Ordering::AcqRel);
         Self
     }
@@ -635,7 +670,7 @@ fn handle_follows(mut req: Request, method: Method, rest: &str, ctx: &ServerCtx)
                 let _ = req.respond(error_response(400, "Invalid JSON: expected { \"url\": \"...\" }"));
                 return;
             };
-            follows.add(&*ctx.backend, &asked.url, asked.mode.unwrap_or(ctx.default_mode)).map(|f| serde_json::json!(f))
+            follows.add(&*ctx.backend, &asked.url, asked.mode.unwrap_or(ctx.default_mode), asked.wish()).map(|f| serde_json::json!(f))
         }
         (Method::Post, "check") => follows.check(&*ctx.backend, true).map(|n| serde_json::json!({ "added": n })),
         (Method::Delete, id) if library::is_id(id) => follows.remove(id).map(|gone| serde_json::json!({ "ok": gone })),
@@ -650,10 +685,120 @@ fn handle_follows(mut req: Request, method: Method, rest: &str, ctx: &ServerCtx)
     };
 }
 
+/// Held while a finished upload gets its name, so that two with the same one never collide.
+static NAMING: Mutex<()> = Mutex::new(());
+
+/// What a phone says about a file it sends.
+struct Sent {
+    filename: String,
+    mode: IngestMode,
+    wish: Wish,
+}
+
+impl Sent {
+    fn of(req: &Request, ctx: &ServerCtx) -> Self {
+        Self {
+            filename: header_val(req, "X-Filename").unwrap_or("upload.bin").to_string(),
+            mode: header_val(req, "X-Mode").and_then(IngestMode::parse).unwrap_or(ctx.default_mode),
+            wish: Wish::parse(header_val(req, "X-Style"), header_val(req, "X-Size")),
+        }
+    }
+}
+
+/// Takes a piece of a file: from `X-Offset`, which must be where the last one ended, of
+/// `X-File-Size` bytes in all. Answers with the item once the file is whole, and until then
+/// with the offset to go on at.
+fn handle_piece(mut req: Request, ctx: &ServerCtx) {
+    let number = |name| header_val(&req, name).and_then(|v| v.parse::<u64>().ok());
+    let (Some(from), Some(offset), Some(size), Some(len)) = (origin(&req), number("X-Offset"), number("X-File-Size"), req.body_length()) else {
+        let _ = req.respond(error_response(400, "Expected X-Phone-Id, X-Item-Key, X-Offset, X-File-Size and Content-Length"));
+        return;
+    };
+    let len = len as u64;
+    if size > ctx.max_upload_bytes {
+        let _ = req.respond(error_response(413, format!("Upload exceeds limit of {} bytes", ctx.max_upload_bytes)));
+        return;
+    }
+    if size == 0 || offset.checked_add(len).is_none_or(|end| end > size) {
+        let _ = req.respond(error_response(400, if size == 0 { "upload failed: the file is empty" } else { "The piece doesn't fit in the file" }));
+        return;
+    }
+    if let Some(item) = sent_before(ctx, Some(&from)) {
+        let _ = req.respond(json_response(202, &item));
+        return;
+    }
+    let sent = Sent::of(&req, ctx);
+    let dir = ctx.backend.download_dir();
+    let begun = std::fs::create_dir_all(&dir).context("creating download dir").and_then(|()| ctx.uploads.begin(&dir, &from, offset));
+    let piece = match begun {
+        Ok(Begun::Piece(p)) => p,
+        Ok(Begun::At(have)) => {
+            let _ = req.respond(go_on_at(409, have));
+            return;
+        }
+        Ok(Begun::Taken(item)) => {
+            let _ = req.respond(json_response(202, &item));
+            return;
+        }
+        Err(e) => {
+            let _ = req.respond(error_response(500, format!("upload failed: {e:#}")));
+            return;
+        }
+    };
+    let written = (|| -> Result<Option<u64>> {
+        let mut buf = [0u8; 64 * 1024];
+        let reader = req.as_reader();
+        loop {
+            // A lost connection ends the body early, with an error or without. What came stays.
+            let n = reader.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                return piece.end();
+            }
+            if !piece.write(&buf[..n])? {
+                return Ok(None);
+            }
+        }
+    })();
+    let taken_over = || error_response(409, "The phone went on with this file on another connection");
+    let _ = match written {
+        Err(e) => req.respond(error_response(500, format!("upload failed: {e:#}"))),
+        Ok(None) => req.respond(taken_over()),
+        Ok(Some(have)) if have < size => {
+            *MORE_TO_COME.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            // Less than was announced: the connection is gone, and nobody hears this.
+            req.respond(go_on_at(if have == offset + len { 200 } else { 500 }, have))
+        }
+        Ok(Some(_)) => {
+            // The phone gives up on a 4xx, and tries a 5xx again.
+            let mut named = false;
+            let item = piece.finish(|part| {
+                let target = {
+                    let _guard = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+                    let target = unique_path(&dir, &sent.filename);
+                    std::fs::rename(part, &target).context("finalizing upload")?;
+                    target
+                };
+                named = true;
+                *MORE_TO_COME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                ctx.backend.ingest_file(target, sent.mode, sent.wish, Some(from))
+            });
+            match item {
+                Some(Ok(item)) => req.respond(json_response(202, &item)),
+                Some(Err(e)) => req.respond(error_response(if named { 422 } else { 500 }, format!("{e:#}"))),
+                None => req.respond(taken_over()),
+            }
+        }
+    };
+}
+
+fn go_on_at(status: u16, offset: u64) -> Response<io::Cursor<Vec<u8>>> {
+    json_response(status, &serde_json::json!({ "error": "The file isn't whole yet", "offset": offset }))
+}
+
+/// A whole file in one go, as phone apps before 0.6 send it.
 fn handle_upload(mut req: Request, ctx: &ServerCtx) {
     let _receiving = Receiving::begin();
-    let filename = header_val(&req, "X-Filename").unwrap_or("upload.bin").to_string();
-    let mode = header_val(&req, "X-Mode").and_then(IngestMode::parse).unwrap_or(ctx.default_mode);
+    let sent = Sent::of(&req, ctx);
     let expected = req.body_length().map(|len| len as u64);
     if expected.is_some_and(|len| len > ctx.max_upload_bytes)
     {
@@ -670,11 +815,9 @@ fn handle_upload(mut req: Request, ctx: &ServerCtx) {
         let _ = req.respond(error_response(500, format!("creating download dir: {e}")));
         return;
     }
-    // Synchronize path allocation so two concurrent uploads with the same name never collide.
-    static ALLOC_LOCK: Mutex<()> = Mutex::new(());
     let (target, partial, mut file) = {
-        let _guard = ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let target = unique_path(&dir, &filename);
+        let _guard = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+        let target = unique_path(&dir, &sent.filename);
         let partial = partial_path(&target);
         match File::create_new(&partial) {
             Ok(file) => (target, partial, file),
@@ -726,7 +869,7 @@ fn handle_upload(mut req: Request, ctx: &ServerCtx) {
         let _ = req.respond(error_response(500, format!("finalizing upload: {e}")));
         return;
     }
-    match ctx.backend.ingest_file(target, mode, from) {
+    match ctx.backend.ingest_file(target, sent.mode, sent.wish, from) {
         Ok(item) => {
             let _ = req.respond(json_response(202, &item));
         }
@@ -967,7 +1110,13 @@ fn handle_output_download(req: Request, id: u64, ctx: &ServerCtx) {
     }
 }
 
-/// Sends a file, or the part of it that a player asks for.
+/// Names this version of a file, so that a phone can tell whether what it has is part of it.
+fn version_tag(meta: &std::fs::Metadata) -> Option<String> {
+    let changed = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("\"{:x}-{:x}\"", meta.len(), changed.as_nanos()))
+}
+
+/// Sends a file, or the part of it that a player asks for, or that a phone still misses.
 fn send_file(req: Request, path: &Path) {
     let Ok(mut file) = File::open(path) else {
         let _ = req.respond(error_response(404, "File no longer exists"));
@@ -980,13 +1129,22 @@ fn send_file(req: Request, path: &Path) {
     let total = meta.len();
     let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "output.bin".into());
     let mime = mime_for(path);
-    let range = header_val(&req, "Range").map(str::to_string);
+    let version = version_tag(&meta);
+    // Asked with If-Range, the rest is only of use if the file is still the same.
+    let same = header_val(&req, "If-Range").is_none_or(|v| Some(v) == version.as_deref());
+    let range = header_val(&req, "Range").filter(|_| same).map(str::to_string);
 
     let (status, start, len, content_range) = match range {
         Some(ref r) => match parse_range(r, total) {
             Some((s, e)) => (206, s, e - s + 1, Some(format!("bytes {s}-{e}/{total}"))),
             None => {
-                let _ = req.respond(error_response(416, "Invalid byte range"));
+                let mut resp = error_response(416, "Invalid byte range");
+                for (k, v) in [("Content-Range", Some(format!("bytes */{total}"))), ("ETag", version)] {
+                    if let Some(h) = v.and_then(|v| Header::from_bytes(k, v).ok()) {
+                        resp.add_header(h);
+                    }
+                }
+                let _ = req.respond(resp);
                 return;
             }
         },
@@ -1011,8 +1169,12 @@ fn send_file(req: Request, path: &Path) {
     {
         headers.push(h);
     }
+    if let Some(h) = version.and_then(|v| Header::from_bytes("ETag", v).ok()) {
+        headers.push(h);
+    }
     let body = file.take(len);
-    let resp = Response::new(StatusCode(status), headers, body, Some(len as usize), None);
+    // With its length told, or a phone couldn't show how far it is.
+    let resp = Response::new(StatusCode(status), headers, body, Some(len as usize), None).with_chunked_threshold(usize::MAX);
     let _ = req.respond(resp);
 }
 
@@ -1121,6 +1283,13 @@ mod tests {
         dir: PathBuf,
         items: Mutex<Vec<ItemSnapshot>>,
         uploaded: Mutex<Vec<PathBuf>>,
+        wishes: Mutex<Vec<Wish>>,
+    }
+
+    impl DummyBackend {
+        fn new(dir: &Path) -> Arc<Self> {
+            Arc::new(Self { dir: dir.into(), items: Mutex::default(), uploaded: Mutex::default(), wishes: Mutex::default() })
+        }
     }
 
     impl CompanionBackend for DummyBackend {
@@ -1147,7 +1316,8 @@ mod tests {
         fn items(&self) -> Vec<ItemSnapshot> {
             self.items.lock().unwrap().clone()
         }
-        fn ingest_link(&self, url: String, mode: IngestMode, _: Option<Origin>) -> Result<ItemSnapshot> {
+        fn ingest_link(&self, url: String, mode: IngestMode, wish: Wish, _: Option<Origin>) -> Result<ItemSnapshot> {
+            self.wishes.lock().unwrap().push(wish);
             let mut items = self.items.lock().unwrap();
             let id = items.len() as u64 + 1;
             let snap = ItemSnapshot {
@@ -1183,7 +1353,8 @@ mod tests {
             items.push(snap.clone());
             Ok(snap)
         }
-        fn ingest_file(&self, path: PathBuf, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot> {
+        fn ingest_file(&self, path: PathBuf, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot> {
+            self.wishes.lock().unwrap().push(wish);
             self.uploaded.lock().unwrap().push(path.clone());
             let mut items = self.items.lock().unwrap();
             let id = items.len() as u64 + 1;
@@ -1309,7 +1480,7 @@ mod tests {
     fn playlists_and_follows_over_http_and_the_windows_client() {
         let dir = std::env::temp_dir().join(format!("upscaler-follows-http-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let backend = Arc::new(DummyBackend { dir: dir.clone(), items: Mutex::default(), uploaded: Mutex::default() });
+        let backend = DummyBackend::new(&dir);
         let srv = start(backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1000, false).unwrap();
         let call = |method: &str, path: &str, body: &str| {
             raw_http(srv.port, &format!("{method} /api/v1/{path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token-value\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
@@ -1328,7 +1499,7 @@ mod tests {
         // The window sees the same items, and where their files are.
         let client = crate::client::Client { port: srv.port, token: "secret-token-value".into() };
         assert!(client.items().unwrap().items.is_empty());
-        backend.ingest_file(dir.join("a.png"), IngestMode::Queue, None).unwrap();
+        backend.ingest_file(dir.join("a.png"), IngestMode::Queue, Wish::default(), None).unwrap();
         let seen = client.items().unwrap();
         // Not `receiving`: another test may be uploading just now.
         assert_eq!(seen.items.len(), 1);
@@ -1359,7 +1530,7 @@ mod tests {
     fn server_auth_upload_and_range_download_work_over_loopback() {
         let dir = std::env::temp_dir().join(format!("upscaler-srv-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let backend = Arc::new(DummyBackend { dir: dir.clone(), items: Mutex::new(Vec::new()), uploaded: Mutex::new(Vec::new()) });
+        let backend = DummyBackend::new(&dir);
         let mut srv = start(backend, "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1024 * 1024, false).unwrap();
 
         // Ping works without auth; health requires Bearer token.
@@ -1469,5 +1640,211 @@ mod tests {
 
         srv.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const PHONE: &str = "phone-aaaaaaaaaaaa";
+
+    /// The start of a request about the item `key` of [`PHONE`].
+    fn head(line: &str, key: &str, extra: &str) -> String {
+        format!("{line} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token-value\r\nX-Phone-Id: {PHONE}\r\nX-Item-Key: {key}\r\n{extra}Connection: close\r\n\r\n")
+    }
+
+    fn piece_head(key: &str, offset: usize, size: usize, len: usize) -> String {
+        head("POST /api/v1/ingest/piece", key, &format!("X-Filename: film.mp4\r\nX-Mode: upscale\r\nX-Style: natural\r\nX-Size: 4k\r\nX-Offset: {offset}\r\nX-File-Size: {size}\r\nContent-Length: {len}\r\n"))
+    }
+
+    fn offset_of(body: &str) -> usize {
+        serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v["offset"].as_u64()).unwrap_or_else(|| panic!("no offset in {body}")) as usize
+    }
+
+    /// Waits until `n` bytes of a single unfinished upload are in `dir`.
+    fn wait_for_part(dir: &Path, n: u64) {
+        let start = Instant::now();
+        while !std::fs::read_dir(dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("phone-upload-") && std::fs::metadata(e.path()).is_ok_and(|m| m.len() == n)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "never got {n} bytes");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut all: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with("library")).collect();
+        all.sort();
+        all
+    }
+
+    /// Text, as `raw_http` sends it, that is different everywhere.
+    fn film(len: usize) -> String {
+        (0..).flat_map(|n: u32| format!("{n},").into_bytes()).take(len).map(char::from).collect()
+    }
+
+    #[test]
+    fn a_cut_upload_goes_on_where_it_stopped() {
+        let dir = std::env::temp_dir().join(format!("upscaler-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = DummyBackend::new(&dir);
+        let srv = start(backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false).unwrap();
+        let ask = |key: &str| offset_of(&raw_http(srv.port, &head("GET /api/v1/ingest/piece", key, "")).1);
+        let post = |key: &str, offset: usize, size: usize, body: &str| raw_http(srv.port, &(piece_head(key, offset, size, body.len()) + body));
+        let film = film(300_000);
+        let size = film.len();
+        let (_, health) = raw_http(srv.port, &head("GET /api/v1/health", "k", ""));
+        assert!(health.contains(r#""resume""#) && health.contains(r#""wishes""#), "{health}");
+
+        // Cut in the middle: what arrived stays, under a name that says nothing.
+        let key = "key-1234567890abcdef";
+        assert_eq!(ask(key), 0);
+        let mut cut = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        cut.write_all((piece_head(key, 0, size, size) + &film[..100_000]).as_bytes()).unwrap();
+        wait_for_part(&dir, 100_000);
+        drop(cut);
+        let there = files(&dir);
+        assert!(there.len() == 1 && there[0].starts_with("phone-upload-") && there[0].ends_with(".partial.bin"), "{there:?}");
+        assert!(!there[0].contains("film") && !there[0].contains(key) && !there[0].contains(PHONE));
+        assert_eq!(ask(key), 100_000);
+
+        // Any other offset is refused, with the right one, and nothing is written.
+        for wrong in [99_999, 100_001, 250_000] {
+            let (code, body) = post(key, wrong, size, &film[wrong..wrong + 10]);
+            assert_eq!((code, offset_of(&body)), (409, 100_000));
+        }
+        // A piece past the announced end, too.
+        assert_eq!(post(key, 100_000, size, &(film[100_000..].to_string() + "x")).0, 400);
+        assert_eq!(ask(key), 100_000);
+
+        // A piece that isn't the last one is answered with where to go on.
+        let (code, body) = post(key, 100_000, size, &film[100_000..180_000]);
+        assert_eq!((code, offset_of(&body)), (200, 180_000));
+        assert!(receiving() > 0, "between two pieces the PC isn't idle");
+        let (code, body) = post(key, 180_000, size, &film[180_000..]);
+        assert!(code == 202 && body.contains(key), "{code} {body}");
+        assert_eq!(files(&dir), ["film.mp4"]);
+        assert_eq!(std::fs::read_to_string(dir.join("film.mp4")).unwrap(), film);
+        assert_eq!(*backend.wishes.lock().unwrap(), [Wish::parse(Some("natural"), Some("4k"))]);
+        // The phone missed that answer: it gets it again, and nothing is made twice.
+        assert_eq!(post(key, 0, size, "").0, 202);
+        assert_eq!(files(&dir), ["film.mp4"]);
+
+        // Everything had arrived, but not the end of it: an empty piece finishes it.
+        let key = "key-2222222222222222";
+        assert_eq!(post(key, 0, 5000, &film[..4999]).0, 200);
+        let mut cut = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        cut.write_all((piece_head(key, 4999, 6000, 1001) + &film[4999..5000]).as_bytes()).unwrap();
+        // (Bodies up to 1 KB are read whole before they are handed over, so this one is lost.)
+        drop(cut);
+        assert_eq!(ask(key), 4999);
+        assert_eq!(post(key, 4999, 5000, &film[4999..5000]).0, 202);
+        assert_eq!(std::fs::read_to_string(dir.join("film (2).mp4")).unwrap(), film[..5000]);
+
+        // The limit counts for the whole file, whatever a piece says; and 0 starts over.
+        let key = "key-3333333333333333";
+        assert_eq!(post(key, 0, 1_000_001, "abc").0, 413);
+        assert_eq!(post(key, 0, 0, "").0, 400);
+        assert_eq!(post(key, 0, 100, "old").0, 200);
+        assert_eq!(post(key, 0, 100, "newer").0, 200);
+        assert_eq!(ask(key), 5);
+        // Without a phone and a key there is nothing to know it by.
+        let (code, _) = raw_http(srv.port, "GET /api/v1/ingest/piece HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token-value\r\nConnection: close\r\n\r\n");
+        assert_eq!(code, 400);
+        assert_eq!(raw_http(srv.port, &head("POST /api/v1/ingest/piece", "../../evil", "X-Offset: 0\r\nX-File-Size: 3\r\nContent-Length: 0\r\n")).0, 400);
+        drop(srv);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_connection_takes_over_from_one_that_hangs() {
+        let dir = std::env::temp_dir().join(format!("upscaler-takeover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = start(DummyBackend::new(&dir), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false).unwrap();
+        let film = film(200_000);
+        let (size, key) = (film.len(), "key-1234567890abcdef");
+
+        // The PC still reads the old connection when the phone is back on a new one.
+        let mut old = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        old.write_all((piece_head(key, 0, size, size) + &film[..70_000]).as_bytes()).unwrap();
+        wait_for_part(&dir, 70_000);
+        let at = offset_of(&raw_http(srv.port, &head("GET /api/v1/ingest/piece", key, "")).1);
+        assert_eq!(at, 70_000);
+        let mut new = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        new.write_all((piece_head(key, at, size, size - at) + &film[at..150_000]).as_bytes()).unwrap();
+        wait_for_part(&dir, 150_000);
+        // What the old one still had on the way is not written anywhere.
+        old.write_all(&vec![b'!'; size - 70_000]).unwrap();
+        old.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut answer = String::new();
+        let _ = old.read_to_string(&mut answer);
+        assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+        new.write_all(&film.as_bytes()[150_000..]).unwrap();
+        new.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut answer = String::new();
+        let _ = new.read_to_string(&mut answer);
+        assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+        assert_eq!(files(&dir), ["film.mp4"]);
+        assert_eq!(std::fs::read_to_string(dir.join("film.mp4")).unwrap(), film);
+        drop(srv);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_download_goes_on_only_if_the_file_is_the_same() {
+        let dir = std::env::temp_dir().join(format!("upscaler-if-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = DummyBackend::new(&dir);
+        let srv = start(backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1000, false).unwrap();
+        let file = dir.join("a.mp4");
+        std::fs::write(&file, film(50_000)).unwrap();
+        backend.ingest_file(file.clone(), IngestMode::Queue, Wish::default(), None).unwrap();
+        let get = |extra: &str| {
+            let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(head("GET /api/v1/items/1/output", "k", extra).as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            let (head, body) = out.split_once("\r\n\r\n").unwrap();
+            let field = |n: &str| head.lines().find_map(|l| l.strip_prefix(n)).map(|v| v.trim().to_string());
+            (head[9..12].to_string(), field("ETag:"), field("Content-Length:"), body.to_string())
+        };
+        let (code, tag, len, body) = get("");
+        assert_eq!((code.as_str(), len.as_deref(), body.len()), ("200", Some("50000"), 50_000));
+        let tag = tag.unwrap();
+        let rest = |tag: &str| get(&format!("Range: bytes=20000-\r\nIf-Range: {tag}\r\n"));
+        let (code, _, _, half) = rest(&tag);
+        assert_eq!((code.as_str(), half.as_str()), ("206", &body[20_000..]));
+        // Nothing is missing any more: told apart from a file that changed.
+        let (code, same, ..) = get(&format!("Range: bytes=50000-\r\nIf-Range: {tag}\r\n"));
+        assert_eq!((code.as_str(), same.as_ref()), ("416", Some(&tag)));
+        // As long as before, but another file: all of it is sent again.
+        std::fs::write(&file, "x".repeat(50_000)).unwrap();
+        File::options().write(true).open(&file).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        let (code, other, _, body) = rest(&tag);
+        assert_eq!((code.as_str(), body), ("200", "x".repeat(50_000)));
+        assert_ne!(other.unwrap(), tag);
+        drop(srv);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wishes_come_with_links_and_whole_files_and_old_phones_have_none() {
+        let dir = std::env::temp_dir().join(format!("upscaler-wishes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = DummyBackend::new(&dir);
+        let srv = start(backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1000, false).unwrap();
+        let post = |path: &str, extra: &str, body: &str| {
+            let len = body.len();
+            raw_http(srv.port, &format!("POST /api/v1/{path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token-value\r\n{extra}Content-Length: {len}\r\nConnection: close\r\n\r\n{body}"))
+        };
+        for body in [r#"{"url":"https://e.com/1","mode":"upscale"}"#, r#"{"url":"https://e.com/2","mode":"upscale","style":"sharp","size":"2x"}"#, r#"{"url":"https://e.com/3","mode":"upscale","style":"of the future","size":null}"#] {
+            assert_eq!(post("ingest/link", "", body).0, 202, "{body}");
+        }
+        assert_eq!(post("ingest/upload", "X-Filename: a.jpg\r\n", "abc").0, 202);
+        assert_eq!(post("ingest/upload", "X-Filename: a.jpg\r\nX-Size: 4k\r\n", "abc").0, 202);
+        let wish = |style, size| Wish::parse(style, size);
+        assert_eq!(*backend.wishes.lock().unwrap(), [wish(None, None), wish(Some("sharp"), Some("2x")), wish(None, None), wish(None, None), wish(None, Some("4k"))]);
+        // A followed channel says what was wished for it.
+        let (_, body) = post("follows", "", r#"{"url":"https://www.youtube.com/@name","mode":"upscale","size":"4k"}"#);
+        assert!(body.contains(r#""size":"4k""#) && body.contains(r#""style":null"#), "{body}");
+        drop(srv);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

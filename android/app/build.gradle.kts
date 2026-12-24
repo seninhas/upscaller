@@ -13,8 +13,8 @@ android {
         applicationId = "com.upscaler.companion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.5.0"
+        versionCode = 6
+        versionName = "0.6.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -86,4 +86,6 @@ dependencies {
     testImplementation(libs.mockwebserver)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation("org.json:json:20240303")
+    // A real SQLite for the test of the database's migrations. Room's compiler brings the same one.
+    testImplementation("org.xerial:sqlite-jdbc:3.41.2.2")
 }

@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::fetch::{self, PlaylistEntry};
+use crate::options::Wish;
 use crate::queue::{CompanionBackend, IngestMode};
 
 /// How often to look for new videos.
@@ -34,8 +35,10 @@ pub struct Follow {
     pub id: String,
     pub url: String,
     pub title: String,
-    /// What to do with its new videos.
+    /// What to do with its new videos, and how.
     pub mode: IngestMode,
+    #[serde(skip_serializing_if = "Wish::is_none")]
+    pub wish: Wish,
     /// When it was last looked at, in Unix seconds.
     pub checked: u64,
     /// What went wrong the last time, if anything.
@@ -52,6 +55,8 @@ pub struct Shown {
     pub url: String,
     pub title: String,
     pub mode: IngestMode,
+    #[serde(flatten)]
+    pub wish: Wish,
     pub checked: u64,
     pub error: Option<String>,
     pub added: u64,
@@ -59,7 +64,7 @@ pub struct Shown {
 
 impl From<Follow> for Shown {
     fn from(f: Follow) -> Self {
-        Self { id: f.id, url: f.url, title: f.title, mode: f.mode, checked: f.checked, error: f.error, added: f.added }
+        Self { id: f.id, url: f.url, title: f.title, mode: f.mode, wish: f.wish, checked: f.checked, error: f.error, added: f.added }
     }
 }
 
@@ -136,15 +141,19 @@ impl Follows {
     }
 
     /// Follows the channel or playlist at `url`. Everything in it now counts as seen. One that
-    /// is followed already only gets the new mode.
-    pub fn add(&self, backend: &dyn CompanionBackend, url: &str, mode: IngestMode) -> Result<Shown> {
+    /// is followed already only gets the new mode and wish.
+    pub fn add(&self, backend: &dyn CompanionBackend, url: &str, mode: IngestMode, wish: Wish) -> Result<Shown> {
         let url = fetch::channel_videos(url.trim());
         if !fetch::is_collection_link(&url) {
             bail!("Only a channel or a playlist can be followed.");
         }
         if let Some(there) = self.list()?.into_iter().find(|f| f.url == url) {
-            self.set_mode(&there.id, mode)?;
-            return Ok(Shown { mode, ..there.into() });
+            self.with(|f| {
+                if let Some(x) = f.iter_mut().find(|x| x.id == there.id) {
+                    (x.mode, x.wish) = (mode, wish);
+                }
+            })?;
+            return Ok(Shown { mode, wish, ..there.into() });
         }
         let list = backend.playlist(&url, look(&url))?;
         let new = Follow {
@@ -152,6 +161,7 @@ impl Follows {
             title: if list.title.is_empty() { url.clone() } else { list.title },
             url,
             mode,
+            wish,
             checked: now(),
             seen: list.entries.iter().map(|e| e.id.clone()).collect(),
             ..Follow::default()
@@ -209,7 +219,7 @@ fn look(url: &str) -> usize {
 fn hand_over(backend: &dyn CompanionBackend, f: &Follow, entries: &[PlaylistEntry]) -> (Vec<String>, Option<String>) {
     let (mut added, mut error) = (Vec::new(), None);
     for e in new_ones(&f.seen, entries, fetch::is_channel_link(&f.url)) {
-        match backend.ingest_link(e.url.clone(), f.mode, None) {
+        match backend.ingest_link(e.url.clone(), f.mode, f.wish, None) {
             Ok(_) => added.push(e.id.clone()),
             Err(e) => error = Some(format!("{e:#}")),
         }
@@ -255,15 +265,16 @@ mod tests {
         let backend = crate::queue::tests::Fake::default();
         let set = |ids: &[&str]| *backend.playlist.lock().unwrap() = fetch::Playlist { title: "Name".into(), entries: ids.iter().map(|i| entry(i, false)).collect() };
         set(&["b", "a"]);
-        let shown = f.add(&backend, "https://www.youtube.com/@name", IngestMode::DownloadOnly).unwrap();
+        let shown = f.add(&backend, "https://www.youtube.com/@name", IngestMode::DownloadOnly, Wish::default()).unwrap();
         assert_eq!((shown.title.as_str(), shown.url.as_str()), ("Name", "https://www.youtube.com/@name/videos"));
-        assert_eq!(f.add(&backend, "https://www.youtube.com/@name/", IngestMode::Upscale).unwrap().id, shown.id);
-        assert!(f.add(&backend, "https://www.youtube.com/watch?v=a", IngestMode::Queue).is_err());
+        let wish = Wish::parse(Some("natural"), Some("4k"));
+        assert_eq!(f.add(&backend, "https://www.youtube.com/@name/", IngestMode::Upscale, wish).unwrap().id, shown.id);
+        assert!(f.add(&backend, "https://www.youtube.com/watch?v=a", IngestMode::Queue, wish).is_err());
         assert_eq!(f.check(&backend, true).unwrap(), 0);
         set(&["refused", "c", "b", "a"]);
         assert_eq!(f.check(&backend, false).unwrap(), 0, "not due yet");
         assert_eq!(f.check(&backend, true).unwrap(), 1);
-        assert_eq!(*backend.links.lock().unwrap(), [("https://e.com/c".to_string(), IngestMode::Upscale)]);
+        assert_eq!(*backend.links.lock().unwrap(), [("https://e.com/c".to_string(), IngestMode::Upscale, wish)]);
         let now = &f.list().unwrap()[0];
         assert_eq!((now.added, now.error.as_deref()), (1, Some("no")));
         assert!(!now.seen.contains(&"refused".to_string()));

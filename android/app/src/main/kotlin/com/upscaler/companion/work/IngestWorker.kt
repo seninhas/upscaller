@@ -18,6 +18,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.ApiClient
+import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.MediaStager
 import com.upscaler.companion.data.PcQueueItem
@@ -75,6 +76,10 @@ class IngestWorker(
         }
         val cfg = app.vault.current()
 
+        // The PC may have got a newer version since, or an older one.
+        if (kind == Kind.FILES) runCatching { app.health(cfg) }
+        val resume = AppPrefs.RESUME in app.prefs.features.value
+
         setForegroundSafely(buildNotification("Syncing ${pending.size} item(s) to ${cfg.pcName}…", -1))
 
         var hadTransientFailure = false
@@ -88,7 +93,7 @@ class IngestWorker(
                     // Not cancellable halfway: a link the PC has but the queue still holds
                     // would be sent again.
                     withContext(NonCancellable) {
-                        val taken = app.api.ingestLink(cfg, url, item.mode, item.itemKey)
+                        val taken = app.api.ingestLink(cfg, url, item.mode, item.itemKey, item.wish)
                         dao.deleteById(item.id)
                         follow(app, taken, item)
                     }
@@ -102,7 +107,7 @@ class IngestWorker(
                         continue
                     }
                     var lastPct = -1
-                    val taken = app.api.ingestFile(cfg, file, item.displayName, item.mode, item.itemKey) { sent, total ->
+                    val taken = app.api.ingestFile(cfg, file, item.displayName, item.mode, item.itemKey, item.wish, resume) { sent, total ->
                         val pct = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else -1
                         if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
                             lastPct = pct

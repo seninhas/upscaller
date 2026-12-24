@@ -86,7 +86,7 @@ fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose
         error = null
         scope.launch {
             try {
-                val f = app.api.follow(app.vault.current(), url, mode)
+                val f = app.api.follow(app.vault.current(), url, mode, app.prefs.wishFor(mode))
                 Toast.makeText(context, "Following ${f.title}", Toast.LENGTH_SHORT).show()
                 onDone()
             } catch (e: CancellationException) {
@@ -171,6 +171,7 @@ fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose
                 }
                 error?.let { Text(it, color = UpscalerColors.Bad, fontSize = 12.sp) }
                 SegmentedModeBar(selected = mode, onSelect = { mode = it }, modifier = Modifier.fillMaxWidth())
+                WishBar(app, mode)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CompactActionButton(label = "CANCEL", accent = false, enabled = !busy, onClick = onClose)
                     CompactActionButton(
@@ -247,12 +248,15 @@ fun FollowedChannels(app: UpscalerApp) {
                         selected = f.mode,
                         onSelect = { m ->
                             if (!busy && m != f.mode) run {
-                                app.api.follow(cfg, f.url, m)
+                                app.api.follow(cfg, f.url, m, f.wish)
                                 null
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (f.mode == IngestMode.UPSCALE && f.wish.labels.isNotEmpty()) {
+                        Text("Upscaled as ${f.wish.labels.joinToString(", ")}", color = UpscalerColors.Weak, fontSize = 11.sp)
+                    }
                     f.error?.let { Text(it, color = UpscalerColors.Warn, fontSize = 11.sp) }
                 }
             }

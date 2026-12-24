@@ -23,7 +23,7 @@ use crate::gpu::{self, Gpu};
 use crate::job::{self, Cancel, Cancelled, Progress, Settings};
 use crate::media::{Kind, Media};
 use crate::library::{self, Origin};
-use crate::options::{self, Choices, Offer};
+use crate::options::{self, Choices, Method, Offer, Preferred, Wish};
 use crate::picture;
 use crate::prefs::Prefs;
 use crate::preview;
@@ -180,9 +180,9 @@ pub trait CompanionBackend: Send + Sync {
     fn health(&self) -> HealthSnapshot;
     fn link_info(&self, url: &str) -> Result<fetch::LinkInfo>;
     fn items(&self) -> Vec<ItemSnapshot>;
-    /// `from` is the phone that sent it, if it said so.
-    fn ingest_link(&self, url: String, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot>;
-    fn ingest_file(&self, path: PathBuf, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot>;
+    /// `from` is the phone that sent it, if it said so, and `wish` how it wants it.
+    fn ingest_link(&self, url: String, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot>;
+    fn ingest_file(&self, path: PathBuf, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot>;
     /// Upscales a file from the watched folder into `out_dir`.
     fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()>;
     /// The videos of a playlist or channel, at most `max`.
@@ -252,6 +252,7 @@ struct Entry {
     created_unix_ms: u64,
     /// Upscale it once it has been read: asked for with the mode, or started since.
     start: bool,
+    wish: Wish,
     from: Option<Origin>,
     /// Its phone's library has it.
     recorded: bool,
@@ -272,6 +273,8 @@ struct SavedEntry {
     /// Why its download failed. It then waits for Retry, as before.
     download_error: Option<String>,
     created_unix_ms: u64,
+    #[serde(skip_serializing_if = "Wish::is_none")]
+    wish: Wish,
     from: Option<Origin>,
 }
 
@@ -330,7 +333,7 @@ impl Store {
 }
 
 impl Entry {
-    fn new(id: u64, link: Option<String>, path: PathBuf, mode: IngestMode, from: Option<Origin>) -> Self {
+    fn new(id: u64, link: Option<String>, path: PathBuf, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Self {
         let (state, stage) = if path.as_os_str().is_empty() { (ItemState::DownloadWaiting, "Waiting to download") } else { (ItemState::Analysing, "Reading file") };
         Self {
             id,
@@ -351,6 +354,7 @@ impl Entry {
             thumb_png: None,
             created_unix_ms: now_unix_ms(),
             start: mode == IngestMode::Upscale,
+            wish,
             from,
             recorded: false,
             out_dir: None,
@@ -371,6 +375,7 @@ impl Entry {
             start: self.start,
             download_error: if self.state == ItemState::DownloadFailed { self.error.clone() } else { None },
             created_unix_ms: self.created_unix_ms,
+            wish: self.wish,
             from: self.from.clone(),
         })
     }
@@ -381,7 +386,7 @@ impl Entry {
         if path.as_os_str().is_empty() && s.link.is_none() {
             return None;
         }
-        let mut e = Self::new(id, s.link, path, s.mode, s.from);
+        let mut e = Self::new(id, s.link, path, s.mode, s.wish, s.from);
         (e.start, e.created_unix_ms) = (s.start, s.created_unix_ms);
         if e.state == ItemState::DownloadWaiting && s.download_error.is_some() {
             (e.state, e.error, e.progress) = (ItemState::DownloadFailed, s.download_error, Progress::default());
@@ -486,6 +491,21 @@ pub fn placed(beside: PathBuf, dir: Option<&Path>) -> PathBuf {
         (Some(d), Some(name)) => d.join(name),
         _ => beside,
     }
+}
+
+/// The choices for a video that was sent with a `wish`. AI on a video that wouldn't get it by
+/// itself needs a lot of space for its work; without that, the wish is dropped, not the video.
+pub fn video_choices(offer: &Offer, preferred: &Preferred, wish: Wish, config: &Config) -> Choices {
+    let (usual, wished) = (offer.choices_for(preferred), offer.choices_wished(preferred, wish));
+    if wished == usual || wished.method != Method::Ai {
+        return wished;
+    }
+    let Some(res) = offer.resolution(wished.resolution) else { return usual };
+    let output = options::default_output(&offer.media.path, res.width, res.height, wished.container);
+    let Ok(plan) = offer.plan(&wished, output, &config.realesrgan_model) else { return usual };
+    let base = job::ai_work_base(&config.work_dir, &plan);
+    let fits = job::free_space(&base).is_none_or(|free| job::scratch_fits(job::ai_space_needed(&base, &plan), free));
+    if fits { wished } else { usual }
 }
 
 struct State {
@@ -689,9 +709,9 @@ impl Queue {
     fn spawn_probe(self: &Arc<Self>, id: u64, path: PathBuf) {
         let q = Arc::clone(self);
         let _ = std::thread::Builder::new().name(format!("upscaler-probe-{id}")).spawn(move || {
-            let mode = {
+            let (mode, wish) = {
                 let st = q.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.items.iter().find(|i| i.id == id).map(|i| i.mode).unwrap_or(IngestMode::Queue)
+                st.items.iter().find(|i| i.id == id).map(|i| (i.mode, i.wish)).unwrap_or_default()
             };
             let prefs = (q.prefs)();
             let probed = Media::probe(&q.tools, &path);
@@ -729,7 +749,7 @@ impl Queue {
                         } else if media.is_image() {
                             match picture::Offer::new(&media, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some())) {
                                 Ok(offer) => {
-                                    let c = offer.choices_for(&prefs.picture);
+                                    let c = offer.choices_wished(&prefs.picture, wish);
                                     let (w, h) = c.size.of(media.video.width, media.video.height);
                                     let out = item.place(picture::default_output(&media.path, w, h, c.format));
                                     item.estimate = offer.plan(&c, out.clone()).ok().map(|p| estimate::picture(&p));
@@ -750,7 +770,7 @@ impl Queue {
                             let g = q.gpu();
                             match Offer::new(&media, &g, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some()).with_span2x_model(q.tools.span2x.is_some())) {
                                 Ok(offer) => {
-                                    let c = offer.choices_for(&prefs.choices);
+                                    let c = video_choices(&offer, &prefs.choices, wish, &q.config);
                                     let res = offer.resolution(c.resolution).cloned();
                                     let out = res.map(|r| item.place(options::default_output(&media.path, r.width, r.height, c.container))).unwrap_or_default();
                                     item.estimate = offer.plan(&c, out.clone(), &q.config.realesrgan_model).ok().and_then(|p| estimate::estimate(&p));
@@ -981,7 +1001,7 @@ impl CompanionBackend for Arc<Queue> {
         st.items.iter().map(Entry::snapshot).collect()
     }
 
-    fn ingest_link(&self, url: String, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot> {
+    fn ingest_link(&self, url: String, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot> {
         let url = url.trim().to_string();
         if let Some(why) = fetch::why_not(&self.tools, &url) {
             bail!("{why}");
@@ -997,7 +1017,7 @@ impl CompanionBackend for Arc<Queue> {
                 }
                 // Sent again after it failed: try again, the way it is asked for now.
                 let id = existing.id;
-                existing.mode = mode;
+                (existing.mode, existing.wish) = (mode, wish);
                 existing.start = mode == IngestMode::Upscale;
                 drop(st);
                 self.retry_item(id)?;
@@ -1005,7 +1025,7 @@ impl CompanionBackend for Arc<Queue> {
                 return st.items.iter().find(|i| i.id == id).map(|i| i.snapshot()).context("the item is gone");
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            st.items.push(Entry::new(id, Some(url), PathBuf::new(), mode, from));
+            st.items.push(Entry::new(id, Some(url), PathBuf::new(), mode, wish, from));
             self.broadcast_item(&mut st, id);
             st.items.last().expect("just pushed").snapshot()
         };
@@ -1013,14 +1033,14 @@ impl CompanionBackend for Arc<Queue> {
         Ok(snap)
     }
 
-    fn ingest_file(&self, path: PathBuf, mode: IngestMode, from: Option<Origin>) -> Result<ItemSnapshot> {
+    fn ingest_file(&self, path: PathBuf, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot> {
         if !path.is_file() {
             bail!("{} does not exist", path.display());
         }
         let (id, snap) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            st.items.push(Entry::new(id, None, path.clone(), mode, from));
+            st.items.push(Entry::new(id, None, path.clone(), mode, wish, from));
             self.broadcast_item(&mut st, id);
             (id, st.items.last().expect("just pushed").snapshot())
         };
@@ -1032,7 +1052,7 @@ impl CompanionBackend for Arc<Queue> {
         let id = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            st.items.push(Entry { out_dir: Some(out_dir), ..Entry::new(id, None, path.clone(), IngestMode::Upscale, None) });
+            st.items.push(Entry { out_dir: Some(out_dir), ..Entry::new(id, None, path.clone(), IngestMode::Upscale, Wish::default(), None) });
             self.broadcast_item(&mut st, id);
             id
         };
@@ -1219,7 +1239,7 @@ pub(crate) mod tests {
     pub(crate) struct Fake {
         pub items: Mutex<Vec<ItemSnapshot>>,
         pub watched: Mutex<Vec<(PathBuf, PathBuf)>>,
-        pub links: Mutex<Vec<(String, IngestMode)>>,
+        pub links: Mutex<Vec<(String, IngestMode, Wish)>>,
         pub playlist: Mutex<fetch::Playlist>,
     }
 
@@ -1233,14 +1253,14 @@ pub(crate) mod tests {
         fn items(&self) -> Vec<ItemSnapshot> {
             self.items.lock().unwrap().clone()
         }
-        fn ingest_link(&self, url: String, mode: IngestMode, _: Option<Origin>) -> Result<ItemSnapshot> {
+        fn ingest_link(&self, url: String, mode: IngestMode, wish: Wish, _: Option<Origin>) -> Result<ItemSnapshot> {
             if url.contains("refused") {
                 bail!("no");
             }
-            self.links.lock().unwrap().push((url.clone(), mode));
+            self.links.lock().unwrap().push((url.clone(), mode, wish));
             Ok(ItemSnapshot::placeholder(0, url, mode))
         }
-        fn ingest_file(&self, _: PathBuf, _: IngestMode, _: Option<Origin>) -> Result<ItemSnapshot> {
+        fn ingest_file(&self, _: PathBuf, _: IngestMode, _: Wish, _: Option<Origin>) -> Result<ItemSnapshot> {
             unimplemented!()
         }
         fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()> {
@@ -1300,16 +1320,16 @@ pub(crate) mod tests {
         std::fs::write(&file, b"x").unwrap();
         let link = |n: u8| Some(format!("https://example.com/{n}.mp4"));
 
-        let waiting = Entry::new(1, link(1), PathBuf::new(), IngestMode::DownloadOnly, Some(Origin { phone: "p".into(), key: "k".into() }));
-        let mut failed = Entry::new(2, link(2), PathBuf::new(), IngestMode::Queue, None);
+        let waiting = Entry::new(1, link(1), PathBuf::new(), IngestMode::DownloadOnly, Wish::default(), Some(Origin { phone: "p".into(), key: "k".into() }));
+        let mut failed = Entry::new(2, link(2), PathBuf::new(), IngestMode::Queue, Wish::default(), None);
         (failed.state, failed.error) = (ItemState::DownloadFailed, Some("gone".into()));
-        let mut working = Entry::new(3, None, file.clone(), IngestMode::Queue, None);
+        let mut working = Entry::new(3, None, file.clone(), IngestMode::Queue, Wish::default(), None);
         (working.state, working.start) = (ItemState::Working, true);
-        let mut stopped = Entry::new(4, None, file.clone(), IngestMode::Upscale, None);
+        let mut stopped = Entry::new(4, None, file.clone(), IngestMode::Upscale, Wish::parse(Some("sharp"), Some("4k")), None);
         (stopped.state, stopped.start) = (ItemState::Ready, false);
-        let mut done = Entry::new(5, link(5), file.clone(), IngestMode::Queue, None);
+        let mut done = Entry::new(5, link(5), file.clone(), IngestMode::Queue, Wish::default(), None);
         done.state = ItemState::Done;
-        let deleted = Entry::new(6, None, dir.join("deleted.mp4"), IngestMode::Queue, None);
+        let deleted = Entry::new(6, None, dir.join("deleted.mp4"), IngestMode::Queue, Wish::default(), None);
 
         let path = dir.join("server-queue.toml");
         let mut store = Store::open(&path).unwrap();
@@ -1330,6 +1350,7 @@ pub(crate) mod tests {
         );
         assert_eq!(back[0].from.as_ref().map(|f| f.key.as_str()), Some("k"));
         assert_eq!(back[1].error.as_deref(), Some("gone"));
+        assert_eq!((back[2].wish, back[3].wish), (Wish::default(), Wish::parse(Some("sharp"), Some("4k"))));
 
         std::fs::write(&path, "not toml [").unwrap();
         assert!(Store::open(&path).unwrap().saved.items.is_empty());
