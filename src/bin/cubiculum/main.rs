@@ -74,6 +74,7 @@ fn main() -> eframe::Result {
                 studio::sweep_masks(&all, &app.queue.jobs);
             }
             app.open(files);
+            app.news.watch(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -273,6 +274,7 @@ pub struct App {
     window: Option<Window>,
     pub tools: Option<Result<Tools, String>>,
     pub get_ffmpeg: upscaler::ui::ffmpeg::Getter,
+    pub news: upscaler::ui::news::Notice,
     pub models: Option<Models>,
     /// The choices on the panels, and the settings proper.
     pub s: Settings,
@@ -338,6 +340,7 @@ impl App {
             window,
             tools: None,
             get_ffmpeg: Default::default(),
+            news: Default::default(),
             models: None,
             s,
             gallery: Gallery::open(),
@@ -738,7 +741,7 @@ impl App {
         self.save_queue();
         if self.queue.waiting() == 0 || self.paused {
             let (done, failed) = std::mem::take(&mut self.unseen);
-            if !self.ctx.input(|i| i.focused)
+            if !self.ctx.input(|i| i.viewport().focused.unwrap_or(i.focused))
                 && let Some((title, text)) = notify::summary(done, failed)
                 && !cfg!(test)
             {
@@ -981,11 +984,15 @@ fn load(tools: &Tools, want: &Want) -> anyhow::Result<Vec<Picture>> {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// What goes on without anyone looking: while the window is minimized only this runs, and
+    /// not `ui`.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive();
         self.look_around();
         self.go_on();
+    }
 
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
             self.open(dropped);
@@ -1007,6 +1014,7 @@ impl eframe::App for App {
             }
         }
 
+        self.news.show(ui);
         panels::left(ui, self);
         if self.mode == Mode::Gallery {
             works::details(ui, self);

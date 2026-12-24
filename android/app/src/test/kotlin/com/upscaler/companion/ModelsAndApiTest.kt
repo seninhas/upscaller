@@ -31,6 +31,34 @@ import java.util.concurrent.TimeUnit
 class ModelsAndApiTest {
 
     @Test
+    fun cancellingFindsTheItemByItsKey() = runTest {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val cfg = ServerConfig("127.0.0.1", server.port, "0123456789abcdef")
+        fun item(id: Int, key: String) = """{"id":$id,"key":"$key","name":"f","kind":"video","mode":"upscale","state":"working","stage":"","summary":"","has_thumbnail":false,"has_output":false}"""
+        val list = """{"items":[${item(4, "other")},${item(9, "mine")}]}"""
+        server.enqueue(MockResponse().setBody(list))
+        server.enqueue(MockResponse().setBody("{}"))
+        ApiClient().cancelByKey(cfg, "mine")
+        server.takeRequest()
+        assertEquals("/api/v1/items/9/cancel", server.takeRequest().path)
+        // Finished meanwhile: nothing to stop, and nothing else is.
+        server.enqueue(MockResponse().setBody(list))
+        ApiClient().cancelByKey(cfg, "gone")
+        assertEquals(3, server.requestCount)
+        server.takeRequest()
+        // An upload that is taken back; an older PC doesn't know the first request.
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(MockResponse().setBody(list))
+        server.enqueue(MockResponse().setBody("{}"))
+        ApiClient().dropUpload(cfg, "mine")
+        assertEquals("DELETE /api/v1/ingest/piece", server.takeRequest().let { "${it.method} ${it.path}" })
+        server.takeRequest()
+        assertEquals("/api/v1/items/9/cancel", server.takeRequest().path)
+        server.shutdown()
+    }
+
+    @Test
     fun lanGuardAllowsPrivateLanAndBlocksPublicHosts() {
         assertTrue(LanGuard.isPrivateLanHost("192.168.1.42"))
         assertTrue(LanGuard.isPrivateLanHost("10.0.0.5"))

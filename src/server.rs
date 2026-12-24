@@ -602,6 +602,15 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 None => req.respond(error_response(400, "Expected X-Phone-Id and X-Item-Key")),
             };
         }
+        (Method::Delete, "/api/v1/ingest/piece") => {
+            let _ = match origin(&req) {
+                Some(from) => {
+                    ctx.uploads.forget(&ctx.backend.download_dir(), &from);
+                    req.respond(json_response(200, &serde_json::json!({ "ok": true })))
+                }
+                None => req.respond(error_response(400, "Expected X-Phone-Id and X-Item-Key")),
+            };
+        }
         (Method::Post, "/api/v1/ingest/piece") => handle_piece(req, ctx),
         (Method::Post, "/api/v1/ingest/upload") => handle_upload(req, ctx),
         (Method::Get, "/api/v1/events") => handle_sse(req, ctx),
@@ -1824,6 +1833,16 @@ mod tests {
         assert_eq!(ask(key), 4999);
         assert_eq!(post(key, 4999, 5000, &film[4999..5000]).0, 202);
         assert_eq!(std::fs::read_to_string(dir.join("film (2).mp4")).unwrap(), film[..5000]);
+
+        // Cancelled on the phone while it was being sent: nothing of it stays, or comes after that.
+        let key = "key-4444444444444444";
+        let mut open = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        open.write_all((piece_head(key, 0, size, size) + &film[..100_000]).as_bytes()).unwrap();
+        wait_for_part(&dir, 100_000);
+        assert_eq!(raw_http(srv.port, &head("DELETE /api/v1/ingest/piece", key, "")).0, 200);
+        let _ = open.write_all(&film.as_bytes()[100_000..]);
+        assert_eq!(files(&dir), ["film (2).mp4", "film.mp4"]);
+        assert_eq!(ask(key), 0);
 
         // The limit counts for the whole file, whatever a piece says; and 0 starts over.
         let key = "key-3333333333333333";

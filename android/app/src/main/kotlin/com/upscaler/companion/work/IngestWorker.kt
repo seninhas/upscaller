@@ -22,6 +22,7 @@ import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.MediaStager
 import com.upscaler.companion.data.PcQueueItem
+import com.upscaler.companion.data.PendingIngestDao
 import com.upscaler.companion.data.PendingIngestEntity
 import com.upscaler.companion.data.SentItemEntity
 import kotlinx.coroutines.CancellationException
@@ -29,10 +30,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -85,11 +92,11 @@ class IngestWorker(
         var hadTransientFailure = false
         for ((index, item) in pending.withIndex()) {
             if (isStopped) return Result.retry()
-            val label = "(${index + 1}/${pending.size}) ${item.displayName}"
+            val place = "${index + 1} of ${pending.size}"
             try {
                 if (item.isLink) {
                     val url = item.url ?: continue
-                    setForegroundSafely(buildNotification("Sending link $label", -1))
+                    setForegroundSafely(buildNotification("Sending link $place", -1))
                     // Not cancellable halfway: a link the PC has but the queue still holds
                     // would be sent again.
                     withContext(NonCancellable) {
@@ -107,17 +114,31 @@ class IngestWorker(
                         continue
                     }
                     var lastPct = -1
-                    val taken = app.api.ingestFile(cfg, file, item.displayName, item.mode, item.itemKey, item.wish, resume) { sent, total ->
-                        val pct = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else -1
-                        if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
-                            lastPct = pct
-                            setForegroundSafelyBlocking(
-                                buildNotification(
-                                    "Uploading $label (${Formatters.bytes(sent)} / ${Formatters.bytes(total)})",
-                                    pct
+                    val taken = unlessRemoved(dao, item.id) {
+                        app.api.ingestFile(cfg, file, item.displayName, item.mode, item.itemKey, item.wish, resume) { sent, total ->
+                            val pct = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else -1
+                            if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
+                                lastPct = pct
+                                setForegroundSafelyBlocking(
+                                    buildNotification(
+                                        "Uploading $place (${Formatters.bytes(sent)} / ${Formatters.bytes(total)})",
+                                        pct,
+                                        item,
+                                    )
                                 )
-                            )
+                            }
                         }
+                    }
+                    if (taken == null) {
+                        // The copy first: a full phone has no room to change the list until it is gone.
+                        MediaStager.deleteStagedFile(item)
+                        dao.deleteById(item.id)
+                        try {
+                            app.api.dropUpload(cfg, item.itemKey)
+                        } catch (e: IOException) {
+                            app.diag.add("The PC doesn't know yet that an upload was cancelled: ${e.message.orEmpty()}")
+                        }
+                        continue
                     }
                     MediaStager.deleteStagedFile(item)
                     dao.deleteById(item.id)
@@ -155,6 +176,24 @@ class IngestWorker(
         return if (hadTransientFailure) Result.retry() else Result.success()
     }
 
+    /** What [send] returns, or null if the item was taken off the list meanwhile: then it stops at once. */
+    private suspend fun <T : Any> unlessRemoved(dao: PendingIngestDao, id: Long, send: suspend () -> T): T? = coroutineScope {
+        val sending = async { send() }
+        val watching = launch {
+            combine(dao.observeAll(), stopped) { all, stopped -> id in stopped || all.none { it.id == id } }.first { it }
+            sending.cancel()
+        }
+        try {
+            sending.await()
+        } catch (e: CancellationException) {
+            // Not if the whole job was stopped.
+            ensureActive()
+            null
+        } finally {
+            watching.cancel()
+        }
+    }
+
     /** An older PC says nothing about whose item it is; then there is nothing to follow it by. */
     private suspend fun follow(app: UpscalerApp, taken: PcQueueItem, item: PendingIngestEntity) {
         val key = taken.key?.takeIf { taken.phone == app.prefs.phoneTag } ?: return
@@ -176,22 +215,28 @@ class IngestWorker(
             ForegroundInfo(kind.notifId, notification)
         }
 
-    private fun buildNotification(text: String, percent: Int): Notification =
+    /** With the [item] being uploaded, it can be stopped from here. */
+    private fun buildNotification(text: String, percent: Int, item: PendingIngestEntity? = null): Notification =
         NotificationCompat.Builder(applicationContext, UpscalerApp.CHANNEL_SYNC)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle("Upscaler Companion")
+            .setContentTitle(item?.displayName ?: "Upscaler Companion")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .apply {
                 if (percent in 0..100) setProgress(100, percent, false)
                 else setProgress(0, 0, true)
+                if (item != null) addAction(0, "Cancel", CancelReceiver.upload(applicationContext, item.id, item.displayName))
             }
             .build()
 
     companion object {
         private const val KEY_KIND = "kind"
         private const val KEY_BY_USER = "by_user"
+
+        /** Uploads the user cancelled, until they are off the list. */
+        val stopped = MutableStateFlow(emptySet<Long>())
+
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         /**

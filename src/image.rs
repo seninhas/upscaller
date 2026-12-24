@@ -42,6 +42,16 @@ pub trait TileModel {
     fn run(&mut self, rgb: Vec<u8>) -> Result<Vec<u8>>;
 }
 
+/// `natural` and `sharp`, two versions of one picture, mixed: `strength` percent of `sharp`.
+pub fn mix(natural: &Rgb, sharp: Rgb, strength: u8) -> Rgb {
+    let s = u16::from(strength.min(100));
+    let mut out = sharp;
+    for (o, &n) in out.data.iter_mut().zip(&natural.data) {
+        *o = ((u16::from(n) * (100 - s) + u16::from(*o) * s + 50) / 100) as u8;
+    }
+    out
+}
+
 /// How far tiles overlap, in source pixels: enough to hide the seams of both models.
 pub const OVERLAP: u32 = 32;
 
@@ -173,6 +183,15 @@ pub fn upscale(model: &mut dyn TileModel, img: &Rgb, cancel: &Cancel, progress: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mix_goes_from_one_picture_to_the_other() {
+        let of = |data: &[u8]| Rgb::new(1, 1, data.to_vec()).unwrap();
+        let (n, s) = (of(&[0, 100, 255]), of(&[255, 200, 0]));
+        assert_eq!(mix(&n, s.clone(), 0), n);
+        assert_eq!(mix(&n, s.clone(), 100), s);
+        assert_eq!(mix(&n, s, 60).data, [153, 160, 102]);
+    }
 
     /// Nearest-neighbour 2x: a stand-in model whose right answer is known.
     struct Nearest {

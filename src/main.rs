@@ -50,6 +50,10 @@ struct Picks {
     sharp: bool,
     #[arg(long)]
     natural: bool,
+    /// Pictures: how much of the Sharp style, 0 (Natural) to 100 (Sharp, the default). Between
+    /// them both models run and their results are mixed.
+    #[arg(long, conflicts_with = "natural", value_parser = clap::value_parser!(u8).range(0..=100))]
+    strength: Option<u8>,
     /// Pictures: times the original size, 2 to 4. Default: the recommendation.
     #[arg(long, conflicts_with = "long")]
     scale: Option<u32>,
@@ -442,6 +446,9 @@ fn run_one_file(
     c.smaller = picks.smaller;
     c.clean = picks.clean;
     c.smooth = picks.smooth;
+    if picks.strength.is_some() {
+        bail!("--strength is for pictures; a video is all --sharp or all --natural");
+    }
     if picks.sharp && !offer.sharp_ok {
         bail!("--sharp needs the built-in AI engine (SPAN, not ai_engine = \"realesrgan\") and a video of at most 720p");
     }
@@ -513,11 +520,14 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
     }
     c.method = picks.method.unwrap_or(c.method);
     c.format = picks.format.unwrap_or(c.format);
-    if picks.sharp && !offer.styles {
-        bail!("--sharp needs the built-in AI engine (not ai_engine = \"realesrgan\") and a picture AI can take");
+    if (picks.sharp || picks.strength.is_some()) && !offer.styles {
+        bail!("--sharp and --strength need the built-in AI engine (not ai_engine = \"realesrgan\") and a picture AI can take");
     }
     if picks.sharp || picks.natural {
         c.sharp = picks.sharp;
+    }
+    if let Some(strength) = picks.strength {
+        (c.method, c.sharp, c.strength) = (Method::Ai, true, strength);
     }
     if !offer.sizes.contains(&c.size) {
         bail!("that size is not on offer for this picture; see `upscaler info`");
@@ -529,7 +539,7 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
 
 fn upscale_picture(config: &Config, tools: &Tools, plan: &picture::Plan) -> Result<()> {
     let settings = Settings { tools, realesrgan_model: &config.realesrgan_model, work_dir: &config.work_dir };
-    let how = if plan.sharp() { "AI, Sharp" } else if plan.ai() { "AI" } else { "Fast" };
+    let how = if let Some(s) = plan.mixed() { &format!("AI, Sharp at {s}%") } else if plan.sharp() { "AI, Sharp" } else if plan.ai() { "AI" } else { "Fast" };
     eprintln!("{} -> {} ({} × {}, {how})", plan.input.display(), plan.output.display(), plan.width, plan.height);
     let mut last = String::new();
     let out = job::run_picture(&settings, plan, &Cancel::default(), &mut |p| {

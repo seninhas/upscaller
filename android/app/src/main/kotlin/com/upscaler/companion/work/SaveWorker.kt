@@ -23,6 +23,8 @@ import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.ui.LibraryActivity
 import com.upscaler.companion.ui.PlayerActivity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -51,12 +53,14 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
             // Woken for the tap only, not again and again.
             if (!app.reachPc(wake = runAttemptCount == 0)) throw IOException("Your PC doesn't answer")
             var last = -1
-            GallerySaver.save(applicationContext, key, name, kind) { to ->
-                app.api.downloadFromLibrary(app.vault.current(), key, to) { done, total ->
-                    val pct = if (total > 0) (done * 100 / total).toInt() else -1
-                    if (pct != last) {
-                        last = pct
-                        runCatching { setForegroundAsync(foregroundInfo(progress(name, pct))) }
+            turns.withPermit {
+                GallerySaver.save(applicationContext, key, name, kind) { to ->
+                    app.api.downloadFromLibrary(app.vault.current(), key, to) { done, total ->
+                        val pct = if (total > 0) (done * 100 / total).toInt() else -1
+                        if (pct != last) {
+                            last = pct
+                            runCatching { setForegroundAsync(foregroundInfo(progress(name, pct))) }
+                        }
                     }
                 }
             }
@@ -109,6 +113,9 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
 
     companion object {
         private const val KEY = "key"
+
+        /** Many can be saved with one tap. All at once, each would crawl. */
+        private val turns = Semaphore(2)
 
         /** With growing pauses in between, about seven minutes in all. */
         private const val TRIES = 8

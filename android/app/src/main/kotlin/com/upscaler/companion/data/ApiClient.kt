@@ -264,6 +264,20 @@ class ApiClient(
     suspend fun startItem(cfg: ServerConfig, id: Long) = postSimple(cfg, "/api/v1/items/$id/start")
     suspend fun startAll(cfg: ServerConfig) = postSimple(cfg, "/api/v1/items/start-all")
     suspend fun cancelItem(cfg: ServerConfig, id: Long) = postSimple(cfg, "/api/v1/items/$id/cancel")
+
+    /** Stops the item this phone sent as [key]. One that isn't in the queue any more has ended by itself. */
+    suspend fun cancelByKey(cfg: ServerConfig, key: String) {
+        items(cfg).firstOrNull { it.key == key }?.let { cancelItem(cfg, it.id) }
+    }
+
+    /** The upload [key] was cancelled: the PC drops what it has of it, or stops it if it got all of it just before. */
+    suspend fun dropUpload(cfg: ServerConfig, key: String) {
+        val req = authedRequest(cfg, "/api/v1/ingest/piece").header(KEY_HEADER, key).delete().build()
+        // An older PC doesn't know this, and drops it by itself after three days.
+        client.answer(req) { it.code }
+        cancelByKey(cfg, key)
+    }
+
     suspend fun retryItem(cfg: ServerConfig, id: Long) = postSimple(cfg, "/api/v1/items/$id/retry")
 
     suspend fun removeItem(cfg: ServerConfig, id: Long) = withContext(Dispatchers.IO) {

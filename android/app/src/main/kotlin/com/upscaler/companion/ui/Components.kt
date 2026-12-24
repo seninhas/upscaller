@@ -173,7 +173,19 @@ fun WishBar(app: UpscalerApp, mode: IngestMode, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun <T> WishButton(what: String, all: List<T>, chosen: T?, label: (T) -> String, modifier: Modifier, onChoose: (T?) -> Unit) {
+private fun <T> WishButton(what: String, all: List<T>, chosen: T?, label: (T) -> String, modifier: Modifier, onChoose: (T?) -> Unit) = ChoiceButton(
+    text = "$what · ${chosen?.let(label)?.uppercase() ?: "AUTO"}",
+    all = listOf(null) + all,
+    chosen = chosen,
+    label = { it?.let(label) ?: "As your PC suggests" },
+    usual = chosen == null,
+    modifier = modifier,
+    onChoose = onChoose,
+)
+
+/** A button that opens a list to choose from; paler while the [usual] is chosen. */
+@Composable
+internal fun <T> ChoiceButton(text: String, all: List<T>, chosen: T, label: (T) -> String, usual: Boolean, modifier: Modifier, onChoose: (T) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box(modifier) {
         Row(
@@ -188,8 +200,8 @@ private fun <T> WishButton(what: String, all: List<T>, chosen: T?, label: (T) ->
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "$what · ${chosen?.let(label)?.uppercase() ?: "AUTO"}",
-                color = if (chosen == null) UpscalerColors.Weak else UpscalerColors.Text,
+                text = text,
+                color = if (usual) UpscalerColors.Weak else UpscalerColors.Text,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 maxLines = 1,
@@ -199,11 +211,11 @@ private fun <T> WishButton(what: String, all: List<T>, chosen: T?, label: (T) ->
             Icon(Icons.Default.ExpandMore, contentDescription = null, tint = UpscalerColors.Weak, modifier = Modifier.size(16.dp))
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = UpscalerColors.SurfaceAlt) {
-            (listOf(null) + all).forEach { x ->
+            all.forEach { x ->
                 DropdownMenuItem(
                     text = {
                         Text(
-                            x?.let(label) ?: "As your PC suggests",
+                            label(x),
                             color = if (x == chosen) UpscalerColors.Accent else UpscalerColors.Text,
                             fontSize = 13.sp,
                         )

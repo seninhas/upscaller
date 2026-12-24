@@ -380,7 +380,7 @@ impl App {
     }
 
     /// Called for every frame, before drawing.
-    pub fn auto_tick(&mut self, ui: &egui::Ui) {
+    pub fn auto_tick(&mut self, ctx: &egui::Context) {
         // Playlists whose list hasn't been asked for yet.
         if let Some(tools) = self.tools().cloned() {
             let sign_in = self.prefs.sign_in();
@@ -396,8 +396,8 @@ impl App {
                 });
             }
         }
-        if ui.ctx().input(|i| i.viewport().close_requested()) && !self.auto.close_anyway && self.would_stop() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.auto.close_anyway && self.would_stop() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.auto.closing = true;
         }
         if self.auto.closing && !self.would_stop() {
@@ -419,7 +419,7 @@ impl App {
             self.auto.looked = Some(Instant::now());
             self.auto_spawn("upscaler-comfy-look", || Some(News::ComfyBusy(comfy::users_comfy_busy())));
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(if self.auto.countdown.is_some() { 250 } else { 1000 }));
+        ctx.request_repaint_after(Duration::from_millis(if self.auto.countdown.is_some() { 250 } else { 1000 }));
     }
 
     pub fn auto_modal_open(&self) -> bool {
@@ -814,6 +814,7 @@ fn panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
         if ui.checkbox(&mut updates, "Keep yt-dlp up to date (once a day, and when a download fails)").changed() {
             act(Auto::SetYtdlpUpdates(updates));
         }
+        app.news.switch(ui);
         ui.add_space(8.0);
         if theme::secondary(ui, "Close").clicked() {
             act(Auto::TogglePanel);
@@ -857,7 +858,11 @@ mod tests {
                 input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
             }
             let app = &mut self.app;
-            let mut out = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
+            let mut out = self.ctx.run_ui(input, |ui| {
+                let mut frame = eframe::Frame::_new_kittest();
+                eframe::App::logic(app, ui.ctx(), &mut frame);
+                eframe::App::ui(app, ui, &mut frame);
+            });
             fn walk(s: &egui::Shape, clip: egui::Rect, texts: &mut Vec<(String, egui::Rect)>) {
                 match s {
                     egui::Shape::Text(t) if clip.intersects(t.visual_bounding_rect()) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
@@ -988,6 +993,52 @@ mod tests {
         assert!(!s.shows("1 READY"));
         upscaler::handover::send(&upscaler::prefs::data_dir().unwrap(), &[picture]).unwrap();
         s.wait("1 READY");
+    }
+
+    /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, and a picture of up to a
+    /// megapixel in UPSCALER_TEST_PICTURE.
+    #[test]
+    #[ignore]
+    fn whole_window_sharp_strength_and_new_version() {
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
+        assert!(var("APPDATA").contains("scratchpad"), "this would use your own settings");
+        let mut s = Screen::new();
+        s.app.news = upscaler::ui::news::Notice::of(serde_json::from_str(r#"{"latest":[99,0,0]}"#).unwrap());
+        s.wait("Version 99.0.0 is out.");
+        s.click("SEE WHAT'S NEW");
+        s.click("×");
+        assert!(!s.shows("Version 99.0.0 is out."));
+        while s.app.setup.is_none() {
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+        }
+        s.app.items.clear();
+        s.app.selected = None;
+        s.app.add(vec![var("UPSCALER_TEST_PICTURE").into()]);
+        s.wait("1 READY");
+        s.click("AI NAT");
+        assert!(!s.shows("STRENGTH"));
+        s.click("AI SHARP");
+        s.wait("STRENGTH");
+
+        // The first mix runs what isn't there yet, the next ones only mix.
+        let mut took = Vec::new();
+        for strength in [100, 40, 41, 80] {
+            let since = Instant::now();
+            s.app.items[0].pic.as_mut().unwrap().choices.strength = strength;
+            while s.app.items[0].preview.shown.as_ref().is_none_or(|(k, _, _)| !k.sharp || k.strength != strength) {
+                assert!(since.elapsed() < Duration::from_secs(30) && s.app.items[0].preview.error.is_none(), "{:?}", s.app.items[0].preview.error);
+                std::thread::sleep(Duration::from_millis(5));
+                s.frame(Vec::new(), false);
+            }
+            took.push(since.elapsed());
+        }
+        println!("previews at 100, 40, 41 and 80 took {took:.2?}");
+        s.wait("AI SHARP 80");
+        assert_eq!(s.app.items[0].pic.as_ref().unwrap().made.as_ref().map(|(c, _)| c.strength), Some(80), "Start saves what is shown");
+        for i in &mut s.app.items {
+            i.pic.as_mut().unwrap().drop_made();
+        }
     }
 
     /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg and yt-dlp, UPSCALER_POWER_DRY_RUN,

@@ -317,9 +317,7 @@ pub fn picture_crop_pair(tools: &Tools, plan: &crate::picture::Plan, scratch: &P
             let rgb = crate::image::Rgb::new(sw, sh, out.stdout).context("FFmpeg read the picture at an unexpected size")?;
             let (crop, _, _) = crate::image::crop_center(&rgb, SIDE);
             drop(rgb);
-            let up = onnx::with_tiles(provider, plan.sharp(), onnx::Files::of(tools), |model| {
-                crate::image::upscale(model, &crop, cancel, &mut |_| {})
-            })?;
+            let up = crate::job::picture_ai(provider, plan, onnx::Files::of(tools), &crop, true, cancel, &mut |_| {})?;
             if cancel.is_cancelled() {
                 return Err(Cancelled.into());
             }

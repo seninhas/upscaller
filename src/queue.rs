@@ -333,6 +333,27 @@ impl Store {
 }
 
 impl Entry {
+    /// Stops what is done with it, or keeps that from starting. True if that changed it here and now;
+    /// what runs already tells of its end itself.
+    fn stop(&mut self) -> bool {
+        if let Some(c) = &self.cancel {
+            c.cancel();
+            return false;
+        }
+        match self.state {
+            ItemState::DownloadWaiting => {
+                self.state = ItemState::DownloadFailed;
+                self.error = Some("Cancelled".into());
+            }
+            ItemState::Queued => self.state = ItemState::Ready,
+            // Read to its end, but not started then.
+            ItemState::Analysing => {}
+            _ => return false,
+        }
+        self.start = false;
+        true
+    }
+
     fn new(id: u64, link: Option<String>, path: PathBuf, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Self {
         let (state, stage) = if path.as_os_str().is_empty() { (ItemState::DownloadWaiting, "Waiting to download") } else { (ItemState::Analysing, "Reading file") };
         Self {
@@ -1103,11 +1124,7 @@ impl CompanionBackend for Arc<Queue> {
     fn cancel_item(&self, id: u64) -> Result<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let item = st.items.iter_mut().find(|i| i.id == id).context("item not found")?;
-        if let Some(c) = &item.cancel {
-            c.cancel();
-        } else if item.state == ItemState::Queued {
-            item.state = ItemState::Ready;
-            item.start = false;
+        if item.stop() {
             self.broadcast_item(&mut st, id);
         }
         Ok(())
@@ -1233,6 +1250,31 @@ pub(crate) fn make_thumbnail_png(tools: &Tools, media: &Media) -> Result<Vec<u8>
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn whatever_an_item_waits_for_it_can_be_stopped() {
+        let entry = |state| {
+            let mut e = Entry::new(1, Some("https://e.com/v".into()), PathBuf::from("v.mp4"), IngestMode::Upscale, Wish::default(), None);
+            e.state = state;
+            e
+        };
+        for (before, changed, after) in [
+            (ItemState::DownloadWaiting, true, ItemState::DownloadFailed),
+            (ItemState::Analysing, true, ItemState::Analysing),
+            (ItemState::Queued, true, ItemState::Ready),
+            (ItemState::Done, false, ItemState::Done),
+        ] {
+            let mut e = entry(before);
+            assert!(e.start);
+            assert_eq!((e.stop(), e.state, e.start), (changed, after, !changed));
+            assert_eq!(e.error.as_deref(), (after == ItemState::DownloadFailed).then_some("Cancelled"));
+        }
+        // One that runs says so itself once it has stopped.
+        let mut e = entry(ItemState::Working);
+        let c = Cancel::default();
+        e.cancel = Some(c.clone());
+        assert!(!e.stop() && c.is_cancelled() && e.state == ItemState::Working);
+    }
 
     /// A queue that only notes what it is given.
     #[derive(Default)]

@@ -104,6 +104,16 @@ impl Uploads {
         size_of(&part)
     }
 
+    /// The phone changed its mind: what arrived of the item goes, and any connection still
+    /// sending it writes nothing more.
+    pub fn forget(&self, dir: &Path, from: &Origin) {
+        let part = part_path(dir, from);
+        let slot = self.slot(&part);
+        let mut up = lock(&slot);
+        up.take_over();
+        let _ = std::fs::remove_file(&part);
+    }
+
     /// Takes the item over from any older connection, to write at `offset`; 0 starts over.
     pub fn begin(&self, dir: &Path, from: &Origin, offset: u64) -> Result<Begun> {
         let part = part_path(dir, from);
