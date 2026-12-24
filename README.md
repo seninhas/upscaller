@@ -384,5 +384,11 @@ on DirectML.
 The plan is in [ROADMAP.md](ROADMAP.md), with a GitHub issue for each item. Done so far: the
 test run on the RTX 5070 Ti, the before/after preview, the AI method in chunks, estimates,
 remembered choices and the queue, the tuned quality presets, and SPAN on TensorRT-RTX in
-place of Real-ESRGAN, pictures, and Cubiculum for creating and editing. Still to come:
-downloadable releases.
+place of Real-ESRGAN, pictures, Cubiculum for creating and editing, and downloadable releases.
+
+## Licence
+
+[MIT](LICENSE), for this project's own code. The AI models have their own licences, in
+[assets/onnx/README.md](assets/onnx/README.md). Each download has those of the software built into
+it, in `THIRD-PARTY-LICENCES.txt`. FFmpeg, ComfyUI and ComfyUI's models aren't part of this project
+and have their own licences; Qwen-Image-2.1's allows research and personal use only.

@@ -223,7 +223,7 @@ choices.
 
 Issue: #7
 
-**Status: done, except a licence for the project.** `.github/workflows/release.yml`,
+**Status: done.** `.github/workflows/release.yml`,
 `scripts/package.ps1`, `src/ffmpeg.rs`, `build.rs`. Unlike the plan below, the download uses the
 `curl` and `tar` that come with Windows, and one fixed FFmpeg build with its checksum.
 

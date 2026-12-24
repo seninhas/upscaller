@@ -128,3 +128,5 @@ Results are in the gallery like the window's; `-o` also copies them somewhere.
 | `src/handover.rs` | one window per app, and passing files between them |
 
 How the picture model was chosen is in [ai-editing.md](ai-editing.md).
+
+Cubiculum is under the [MIT licence](../LICENSE), like Upscaler. The models have their own.
