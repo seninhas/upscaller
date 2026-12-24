@@ -1677,6 +1677,29 @@ mod tests {
         (0..).flat_map(|n: u32| format!("{n},").into_bytes()).take(len).map(char::from).collect()
     }
 
+    /// Whoever reaches the port can send these, without a token.
+    #[test]
+    fn huge_announcements_and_endless_headers_do_no_harm() {
+        let dir = std::env::temp_dir().join(format!("upscaler-huge-{}", std::process::id()));
+        let srv = start(DummyBackend::new(&dir), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false).unwrap();
+        let alive = || raw_http(srv.port, "GET /api/v1/ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").0 == 200;
+
+        // A terabyte announced, and hardly anything sent.
+        for size in ["1000000000000", "9223372036854775807", "18446744073709551615"] {
+            let req = format!("POST /api/v1/ingest/file HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {size}\r\n\r\nhello");
+            assert_eq!(raw_http(srv.port, &req).0, 401, "{size}");
+            assert!(alive(), "{size}");
+        }
+
+        // A header that never ends: the server hangs up instead of keeping all of it.
+        let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"GET /api/v1/ping HTTP/1.1\r\nX-Long: ").unwrap();
+        let hung_up = (0..64).any(|_| s.write_all(&[b'a'; 1 << 20]).is_err());
+        assert!(hung_up, "64 MB of header were taken");
+        assert!(alive());
+    }
+
     #[test]
     fn a_cut_upload_goes_on_where_it_stopped() {
         let dir = std::env::temp_dir().join(format!("upscaler-resume-{}", std::process::id()));

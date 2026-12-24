@@ -69,6 +69,10 @@ rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] 
 unsafe_code = "forbid"
 unused_must_use = "deny"
 
+# The published one can be crashed by anyone who reaches the port: see vendor/tiny_http/README.md.
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
