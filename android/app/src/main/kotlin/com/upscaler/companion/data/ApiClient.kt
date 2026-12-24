@@ -270,6 +270,14 @@ class ApiClient(
         items(cfg).firstOrNull { it.key == key }?.let { cancelItem(cfg, it.id) }
     }
 
+    /** The upload [key] was cancelled: the PC drops what it has of it, or stops it if it got all of it just before. */
+    suspend fun dropUpload(cfg: ServerConfig, key: String) {
+        val req = authedRequest(cfg, "/api/v1/ingest/piece").header(KEY_HEADER, key).delete().build()
+        // An older PC doesn't know this, and drops it by itself after three days.
+        client.answer(req) { it.code }
+        cancelByKey(cfg, key)
+    }
+
     suspend fun retryItem(cfg: ServerConfig, id: Long) = postSimple(cfg, "/api/v1/items/$id/retry")
 
     suspend fun removeItem(cfg: ServerConfig, id: Long) = withContext(Dispatchers.IO) {

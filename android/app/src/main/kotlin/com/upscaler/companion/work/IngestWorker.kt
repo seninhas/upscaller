@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -89,11 +90,11 @@ class IngestWorker(
         var hadTransientFailure = false
         for ((index, item) in pending.withIndex()) {
             if (isStopped) return Result.retry()
-            val label = "(${index + 1}/${pending.size}) ${item.displayName}"
+            val place = "${index + 1} of ${pending.size}"
             try {
                 if (item.isLink) {
                     val url = item.url ?: continue
-                    setForegroundSafely(buildNotification("Sending link $label", -1))
+                    setForegroundSafely(buildNotification("Sending link $place", -1))
                     // Not cancellable halfway: a link the PC has but the queue still holds
                     // would be sent again.
                     withContext(NonCancellable) {
@@ -118,7 +119,7 @@ class IngestWorker(
                                 lastPct = pct
                                 setForegroundSafelyBlocking(
                                     buildNotification(
-                                        "Uploading $label (${Formatters.bytes(sent)} / ${Formatters.bytes(total)})",
+                                        "Uploading $place (${Formatters.bytes(sent)} / ${Formatters.bytes(total)})",
                                         pct,
                                         item,
                                     )
@@ -127,8 +128,11 @@ class IngestWorker(
                         }
                     }
                     if (taken == null) {
-                        // The PC may have had all of it just before.
-                        runCatching { app.api.cancelByKey(cfg, item.itemKey) }
+                        try {
+                            app.api.dropUpload(cfg, item.itemKey)
+                        } catch (e: IOException) {
+                            app.diag.add("The PC doesn't know yet that an upload was cancelled: ${e.message.orEmpty()}")
+                        }
                         MediaStager.deleteStagedFile(item)
                         continue
                     }
@@ -211,7 +215,7 @@ class IngestWorker(
     private fun buildNotification(text: String, percent: Int, item: PendingIngestEntity? = null): Notification =
         NotificationCompat.Builder(applicationContext, UpscalerApp.CHANNEL_SYNC)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle("Upscaler Companion")
+            .setContentTitle(item?.displayName ?: "Upscaler Companion")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

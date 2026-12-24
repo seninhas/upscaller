@@ -46,6 +46,15 @@ class ModelsAndApiTest {
         server.enqueue(MockResponse().setBody(list))
         ApiClient().cancelByKey(cfg, "gone")
         assertEquals(3, server.requestCount)
+        server.takeRequest()
+        // An upload that is taken back; an older PC doesn't know the first request.
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(MockResponse().setBody(list))
+        server.enqueue(MockResponse().setBody("{}"))
+        ApiClient().dropUpload(cfg, "mine")
+        assertEquals("DELETE /api/v1/ingest/piece", server.takeRequest().let { "${it.method} ${it.path}" })
+        server.takeRequest()
+        assertEquals("/api/v1/items/9/cancel", server.takeRequest().path)
         server.shutdown()
     }
 
