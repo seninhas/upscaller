@@ -283,9 +283,18 @@ pub fn sweep_masks(works: &[Work], jobs: &[queue::Job]) {
     }
 }
 
+/// The seed for the noise an edit starts from. A picture edited with the noise it was made of comes
+/// out harsh and ignores the request, so the file counts too. The same edit still repeats.
+fn noise_seed(seed: u64, source_print: &str) -> u64 {
+    let of_file = source_print.get(..12).and_then(|p| u64::from_str_radix(p, 16).ok()).unwrap_or(0);
+    // ComfyUI's own window can't show more than 53 bits.
+    seed.wrapping_add(of_file) & ((1 << 53) - 1)
+}
+
 fn make(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Raw> {
     let comfy = || s.comfy.map_err(|e| anyhow::anyhow!("{e}"));
     let source = || request.source.as_deref().context("Choose a picture or video first.");
+    let noise = |seed| anyhow::Ok(noise_seed(seed, &gallery::fingerprint(source()?)?));
     let raw = |path, model: String, warning| Raw { path, model, warning, span: None };
     Ok(match &request.task {
         Task::Picture(c) => {
@@ -297,14 +306,17 @@ fn make(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(P
             raw(m.path, m.model, m.warning)
         }
         Task::Edit(c) => {
+            let c = &edit::Choices { seed: noise(c.seed)?, ..c.clone() };
             let m = edit::run(s.tools, comfy()?, s.scratch, source()?, c, cancel, report)?;
             raw(m.path, "Qwen-Image-2.1".into(), m.warning)
         }
         Task::Animate(c) => {
+            let c = &animate::Choices { seed: noise(c.seed)?, ..c.clone() };
             let m = animate::run(s.tools, comfy()?, s.scratch, source()?, c, cancel, report)?;
             raw(m.path, m.backend_label, m.warning)
         }
         Task::EditVideo(c) => {
+            let c = &video_edit::Choices { seed: noise(c.seed)?, ..c.clone() };
             let m = video_edit::run(s.tools, comfy()?, s.scratch, source()?, c, cancel, report)?;
             Raw { path: m.path, model: m.backend_label, warning: m.warning, span: Some((m.start, m.duration)) }
         }
@@ -359,6 +371,15 @@ fn save(s: &Studio, made: &Raw, request: &Request, adult: bool) -> Result<(PathB
 mod tests {
     use super::*;
     use gallery::tests::work;
+
+    #[test]
+    fn an_edit_never_starts_from_the_noise_its_picture_was_made_of() {
+        let (a, b) = ("0e15f040e4c8c8d0", "285a37f3285a4297");
+        assert_ne!(noise_seed(42, a), 42);
+        assert_ne!(noise_seed(42, a), noise_seed(42, b));
+        assert_ne!(noise_seed(42, a), noise_seed(43, a));
+        assert_eq!(noise_seed(42, a), noise_seed(42, a));
+    }
 
     #[test]
     fn an_imported_file_counts_however_far_back() {

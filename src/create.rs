@@ -104,6 +104,15 @@ impl Default for ClipChoices {
     }
 }
 
+/// Steps for a picture from nothing. With the 8 that do for an edit, a fine grid stays visible;
+/// ComfyUI's own workflow for this model takes 25.
+pub fn picture_steps(quality: Quality) -> u32 {
+    match quality {
+        Quality::Fast => 25,
+        Quality::Best => quality.steps(),
+    }
+}
+
 pub fn picture_workflow(c: &PictureChoices, prefix: &str) -> Value {
     let (width, height) = c.shape.picture_size(c.side);
     let mut w = json!({
@@ -113,7 +122,7 @@ pub fn picture_workflow(c: &PictureChoices, prefix: &str) -> Value {
         "5": {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": ["2", 0], "prompt": c.prompt, "negative_prompt": "", "vae": ["3", 0], "resolution": c.side}},
         "4": {"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
         "6": {"class_type": "KSampler", "inputs": {
-            "model": ["1", 0], "seed": c.seed, "steps": c.quality.steps(), "cfg": c.quality.cfg(),
+            "model": ["1", 0], "seed": c.seed, "steps": picture_steps(c.quality), "cfg": c.quality.cfg(),
             "sampler_name": "euler", "scheduler": "simple",
             "positive": ["5", 0], "negative": ["5", 1], "latent_image": ["4", 0], "denoise": 1.0}},
         "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["3", 0]}},

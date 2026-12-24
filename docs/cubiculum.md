@@ -55,10 +55,16 @@ On an RTX 5070 Ti with 16 GB:
 | | Time |
 |---|---|
 | Picture from text, about 1 MP, Fast, starting ComfyUI | about 45 s |
-| Each further picture | about 4 s |
+| Each further picture | about 9 s |
 | Clip from text, 3 s at 480p, Fast, starting ComfyUI | 83 s |
 | Clip from text, 2 s at 480p, Best | about 4 minutes |
 | Edit with 1, 4 or 9 more pictures, starting ComfyUI | 27 s, 62 s, 135 s |
+
+Fast takes 25 steps for a picture from text and 8 for an edit. With 8, a picture from text showed a
+fine grid; edits didn't, and more steps didn't change them.
+
+The noise an edit starts from depends on the file as well as the seed. Editing a picture with the
+seed it was made with otherwise ruins it: the result is harsh and ignores the request.
 
 A painted edit works on the part of the picture around the paint, so a small place gets the
 model's full detail. The model starts from the picture itself and is only allowed to change what
