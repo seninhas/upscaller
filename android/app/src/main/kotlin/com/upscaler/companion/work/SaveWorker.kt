@@ -8,16 +8,22 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.upscaler.companion.UpscalerApp
+import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.ui.PlayerActivity
 import kotlinx.coroutines.CancellationException
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 /** Saves a finished file from the PC to the gallery, also after the app was left. */
 class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
@@ -28,10 +34,11 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
         val kind = inputData.getString(KIND)
         runCatching { setForeground(foregroundInfo(progress(name, -1))) }
         return try {
-            if (!app.reachPc(wake = true)) error("The PC doesn't answer")
+            // Woken for the tap only, not again and again.
+            if (!app.reachPc(wake = runAttemptCount == 0)) throw IOException("Your PC doesn't answer")
             var last = -1
-            GallerySaver.save(applicationContext, name, kind) { out ->
-                app.api.downloadFromLibrary(app.vault.current(), key, out) { done, total ->
+            GallerySaver.save(applicationContext, key, name, kind) { to ->
+                app.api.downloadFromLibrary(app.vault.current(), key, to) { done, total ->
                     val pct = if (total > 0) (done * 100 / total).toInt() else -1
                     if (pct != last) {
                         last = pct
@@ -45,7 +52,9 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
             throw e
         } catch (e: Exception) {
             app.diag.add("Saving failed: ${e.javaClass.simpleName} ${e.message.orEmpty()}")
-            tell(key, name, kind, "Not saved", e.message ?: "The file didn't arrive")
+            val lost = ApiClient.isLost(e)
+            if (lost && runAttemptCount + 1 < TRIES) return Result.retry()
+            tell(key, name, kind, "Not saved", if (lost) "The connection to your PC was lost. Save it again to go on where it stopped." else e.message ?: "The file didn't arrive")
             Result.failure()
         }
     }
@@ -90,12 +99,17 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
 
     companion object {
         private const val KEY = "key"
+
+        /** With growing pauses in between, about seven minutes in all. */
+        private const val TRIES = 8
         private const val NAME = "name"
         private const val KIND = "kind"
 
         fun enqueue(context: Context, key: String, name: String, kind: String?) {
             val request = OneTimeWorkRequestBuilder<SaveWorker>()
                 .setInputData(workDataOf(KEY to key, NAME to name, KIND to kind))
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.SECONDS)
                 .build()
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork("upscaler_save_$key", ExistingWorkPolicy.KEEP, request)
         }

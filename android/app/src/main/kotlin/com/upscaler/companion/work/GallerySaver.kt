@@ -1,21 +1,31 @@
 package com.upscaler.companion.work
 
+import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.annotation.RequiresApi
 import com.upscaler.companion.UpscalerApp
+import com.upscaler.companion.data.ApiClient
+import com.upscaler.companion.data.Arrived
+import com.upscaler.companion.data.Arriving
+import com.upscaler.companion.data.PartFile
 import com.upscaler.companion.data.PcQueueItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
 import java.io.OutputStream
+import java.util.concurrent.TimeUnit
 
 /**
  * Downloads a finished upscaled (or original downloaded) file from the Windows PC
- * straight into the Android Gallery (`Pictures/Upscaler` or `Movies/Upscaler`).
+ * into the Android Gallery (`Pictures/Upscaler` or `Movies/Upscaler`). It shows up there once it
+ * is whole; what has arrived of it before waits for the next try.
  */
 object GallerySaver {
     suspend fun saveItem(
@@ -25,60 +35,58 @@ object GallerySaver {
     ): String {
         val app = context.applicationContext as UpscalerApp
         val filename = item.outputName ?: item.name.ifBlank { "upscaled_${item.id}" }
-        return save(context, filename, item.kind) { app.api.downloadOutput(app.vault.current(), item.id, it, onProgress) }
+        return save(context, "item-${item.id}", filename, item.kind) { app.api.downloadOutput(app.vault.current(), item.id, it, onProgress) }
     }
 
-    /** Saves what [download] writes as [filename], and says where it went. */
+    /**
+     * Saves what [download] gets as [filename], and says where it went. If the connection is
+     * lost, saving it again under the same [id] goes on from there.
+     */
     suspend fun save(
         context: Context,
+        id: String,
         filename: String,
         kind: String?,
-        download: suspend (OutputStream) -> Unit,
+        download: suspend (Arriving) -> Unit,
     ): String = withContext(Dispatchers.IO) {
         val isImage = kind == "image" || filename.lowercase().let {
             it.endsWith(".png") || it.endsWith(".jpg") || it.endsWith(".jpeg") || it.endsWith(".webp") || it.endsWith(".avif")
         }
-        val mime = guessMime(filename, isImage)
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val collection = if (isImage) {
-                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            } else {
-                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val notes = File(context.filesDir, "saving").apply { mkdirs() }
+            val old = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(3)
+            notes.listFiles()?.filter { it.name != id && it.lastModified() < old }?.forEach { PendingEntry(context.contentResolver, it).discard() }
+            val entry = PendingEntry(context.contentResolver, File(notes, id), filename, isImage)
+            keepIfLost(entry::discard) {
+                download(entry)
+                entry.publish()
             }
-            val relPath = if (isImage) "${Environment.DIRECTORY_PICTURES}/Upscaler" else "${Environment.DIRECTORY_MOVIES}/Upscaler"
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
-                put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-            val resolver = context.contentResolver
-            val uri = resolver.insert(collection, values) ?: error("Could not create MediaStore entry")
-            try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    download(out)
-                } ?: error("Could not open MediaStore output stream")
-                values.clear()
-                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-                "Saved to $relPath/$filename"
-            } catch (e: Exception) {
-                resolver.delete(uri, null, null)
-                throw e
-            }
+            "Saved to ${PendingEntry.folder(isImage)}/$filename"
         } else {
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(
-                    if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
-                ),
-                "Upscaler"
-            ).apply { mkdirs() }
-            val out = File(dir, filename)
-            FileOutputStream(out).use { stream ->
-                download(stream)
+            // On the same storage as the gallery, but where it doesn't look.
+            val part = File(File(context.externalCacheDir ?: context.cacheDir, "saving").apply { mkdirs() }, id)
+            val arriving = PartFile(part)
+            val target = File(
+                Environment.getExternalStoragePublicDirectory(if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES),
+                "Upscaler/$filename",
+            )
+            keepIfLost(arriving::delete) {
+                download(arriving)
+                target.parentFile?.mkdirs()
+                check(part.renameTo(target)) { "The file couldn't be put into ${target.parent}" }
+                arriving.delete()
             }
-            "Saved to ${out.absolutePath}"
+            MediaScannerConnection.scanFile(context, arrayOf(target.path), null, null)
+            "Saved to ${target.absolutePath}"
+        }
+    }
+
+    private suspend fun keepIfLost(discard: () -> Unit, work: suspend () -> Unit) {
+        try {
+            work()
+        } catch (e: Exception) {
+            if (e !is CancellationException && !ApiClient.isLost(e)) discard()
+            throw e
         }
     }
 
@@ -94,4 +102,63 @@ object GallerySaver {
             "mov" -> "video/quicktime"
             else -> if (isImage) "image/png" else "video/mp4"
         }
+}
+
+/**
+ * An entry of the gallery that only this app sees until it is published. [note] keeps which one it
+ * is, and the version of the file it is part of. Android removes forgotten ones after a week.
+ */
+@RequiresApi(Build.VERSION_CODES.Q)
+private class PendingEntry(
+    private val resolver: ContentResolver,
+    private val note: File,
+    private val filename: String = "",
+    private val isImage: Boolean = false,
+) : Arriving {
+    private fun noted(): Pair<Uri, String>? {
+        val lines = runCatching { note.readLines() }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
+        return Uri.parse(lines[0]) to lines.getOrElse(1) { "" }
+    }
+
+    override fun arrived(): Arrived? {
+        val (uri, version) = noted() ?: return null
+        if (version.isEmpty()) return null
+        // Gone if Android or the user removed it.
+        val bytes = runCatching { resolver.openFileDescriptor(uri, "r")?.use { it.statSize } }.getOrNull() ?: return null
+        return Arrived(bytes, version)
+    }
+
+    override fun open(from: Long, version: String?): OutputStream {
+        if (from == 0L) {
+            discard()
+            val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+                put(MediaStore.MediaColumns.MIME_TYPE, GallerySaver.guessMime(filename, isImage))
+                put(MediaStore.MediaColumns.RELATIVE_PATH, folder(isImage))
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = if (isImage) MediaStore.Images.Media.getContentUri(volume) else MediaStore.Video.Media.getContentUri(volume)
+            val uri = resolver.insert(collection, values) ?: error("Could not create MediaStore entry")
+            note.writeText("$uri\n${version.orEmpty()}")
+        }
+        val (uri, _) = noted() ?: error("Could not create MediaStore entry")
+        return resolver.openOutputStream(uri, if (from == 0L) "w" else "wa") ?: error("Could not open MediaStore output stream")
+    }
+
+    fun publish() {
+        val (uri, _) = noted() ?: error("The file is gone")
+        val changed = resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+        check(changed > 0) { "The file is gone" }
+        note.delete()
+    }
+
+    fun discard() {
+        noted()?.let { (uri, _) -> runCatching { resolver.delete(uri, null, null) } }
+        note.delete()
+    }
+
+    companion object {
+        fun folder(isImage: Boolean) = if (isImage) "${Environment.DIRECTORY_PICTURES}/Upscaler" else "${Environment.DIRECTORY_MOVIES}/Upscaler"
+    }
 }

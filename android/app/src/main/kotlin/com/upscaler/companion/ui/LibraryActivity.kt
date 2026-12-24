@@ -73,14 +73,12 @@ import com.upscaler.companion.data.CopyPreset
 import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.LibraryItem
 import com.upscaler.companion.data.ServerConfig
+import com.upscaler.companion.data.fetchFinished
 import com.upscaler.companion.work.GallerySaver
 import com.upscaler.companion.work.SaveWorker
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
 
 /** What this phone sent and the PC has finished: play, save, share or make it smaller. */
 class LibraryActivity : ComponentActivity() {
@@ -220,18 +218,7 @@ private fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
 
 /** Fetches the file into the app's cache and hands it to another app. */
 private suspend fun share(app: UpscalerApp, context: Context, item: LibraryItem, onProgress: (Float) -> Unit) {
-    val file = withContext(Dispatchers.IO) {
-        val root = File(context.cacheDir, "shared").apply { mkdirs() }
-        // What was shared before has long been taken by the other app.
-        root.listFiles()?.filter { it.lastModified() < System.currentTimeMillis() - 3_600_000 }?.forEach { it.deleteRecursively() }
-        val target = File(File(root, item.key).apply { mkdirs() }, item.name.replace(Regex("[\\\\/:*?\"<>|]"), "_"))
-        if (target.length() != item.bytes) {
-            target.outputStream().use { out ->
-                app.api.downloadFromLibrary(app.vault.current(), item.key, out) { done, total -> if (total > 0) onProgress(done.toFloat() / total) }
-            }
-        }
-        target
-    }
+    val file = fetchFinished(app, item.key, item.name, item.bytes) { done, total -> if (total > 0) onProgress(done.toFloat() / total) }
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
     val send = Intent(Intent.ACTION_SEND)
         .setType(GallerySaver.guessMime(item.name, item.isImage))

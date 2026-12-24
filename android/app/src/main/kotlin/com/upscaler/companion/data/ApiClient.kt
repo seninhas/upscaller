@@ -1,7 +1,12 @@
 package com.upscaler.companion.data
 
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -18,12 +23,13 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
-import java.io.OutputStream
 import java.util.concurrent.TimeUnit
 
 class ApiClient(
     private val client: OkHttpClient = defaultHttpClient(),
     private val phoneId: String = "",
+    /** Files are sent in pieces of this size. The PC has each one on disk when it says so. */
+    private val pieceBytes: Long = 64L * 1024 * 1024,
 ) {
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val binaryType = "application/octet-stream".toMediaType()
@@ -47,6 +53,29 @@ class ApiClient(
     fun headers(cfg: ServerConfig): Map<String, String> {
         requireLan(cfg)
         return mapOf("Authorization" to "Bearer ${cfg.token}", PHONE_HEADER to phoneId)
+    }
+
+    /**
+     * Stopping the coroutine ends the connection too: the next try then has the file to itself,
+     * instead of sharing it with one that still waits for the network.
+     */
+    private suspend fun <T> OkHttpClient.answer(req: Request, read: suspend (Response) -> T): T = coroutineScope {
+        val call = newCall(req)
+        val stopper = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                call.cancel()
+            }
+        }
+        try {
+            call.execute().use { read(it) }
+        } catch (e: IOException) {
+            ensureActive()
+            throw e
+        } finally {
+            stopper.cancel()
+        }
     }
 
     fun libraryUrl(cfg: ServerConfig, key: String, part: String) = "${cfg.baseUrl}/api/v1/library/$key/$part"
@@ -110,11 +139,12 @@ class ApiClient(
         }
     }
 
-    suspend fun ingestLink(cfg: ServerConfig, url: String, mode: IngestMode, key: String = ""): PcQueueItem =
+    suspend fun ingestLink(cfg: ServerConfig, url: String, mode: IngestMode, key: String = "", wish: Wish = Wish()): PcQueueItem =
         withContext(Dispatchers.IO) {
             val payload = JSONObject()
                 .put("url", url)
                 .put("mode", mode.wire)
+                .put(wish)
                 .toString()
             val req = authedRequest(cfg, "/api/v1/ingest/link")
                 .apply { if (key.isNotEmpty()) header(KEY_HEADER, key) }
@@ -126,8 +156,30 @@ class ApiClient(
             }
         }
 
+    /** Part of [file], streamed without loading it into memory. */
+    private inner class FilePart(val file: File, val from: Long, val length: Long, val onProgress: (at: Long) -> Unit) : RequestBody() {
+        override fun contentType() = binaryType
+        override fun contentLength() = length
+        override fun writeTo(sink: BufferedSink) {
+            FileInputStream(file).use { input ->
+                input.channel.position(from)
+                val buf = ByteArray(64 * 1024)
+                var sent = 0L
+                while (sent < length) {
+                    val n = input.read(buf, 0, minOf(buf.size.toLong(), length - sent).toInt())
+                    if (n <= 0) break
+                    sink.write(buf, 0, n)
+                    sent += n
+                    onProgress(from + sent)
+                }
+                sink.flush()
+            }
+        }
+    }
+
     /**
-     * Streams a staged file to the PC in 64 KB chunks without loading the file into RAM.
+     * Sends a staged file. With [resume], for a PC that has [AppPrefs.RESUME], it goes on where an
+     * earlier try with the same [key] stopped.
      */
     suspend fun ingestFile(
         cfg: ServerConfig,
@@ -135,43 +187,57 @@ class ApiClient(
         filename: String,
         mode: IngestMode,
         key: String = "",
+        wish: Wish = Wish(),
+        resume: Boolean = false,
         onProgress: (sentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): PcQueueItem = withContext(Dispatchers.IO) {
         val total = file.length()
-        val body = object : RequestBody() {
-            override fun contentType() = binaryType
-            override fun contentLength() = total
-            override fun writeTo(sink: BufferedSink) {
-                FileInputStream(file).use { input ->
-                    val buf = ByteArray(64 * 1024)
-                    var sent = 0L
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        sink.write(buf, 0, n)
-                        sent += n
-                        onProgress(sent, total)
-                    }
-                    sink.flush()
-                }
-            }
-        }
         val uploadClient = client.newBuilder()
             .writeTimeout(10, TimeUnit.MINUTES)
             .readTimeout(2, TimeUnit.MINUTES)
             .build()
-        val req = authedRequest(cfg, "/api/v1/ingest/upload")
+        fun request(path: String, from: Long, length: Long) = authedRequest(cfg, path)
             .header("X-Filename", filename)
             .apply { if (key.isNotEmpty()) header(KEY_HEADER, key) }
             .header("X-Mode", mode.wire)
+            .apply {
+                wish.style?.let { header("X-Style", it.wire) }
+                wish.size?.let { header("X-Size", it.wire) }
+            }
             // Hear about a refusal (too large, wrong token) before sending the file, not after.
             .header("Expect", "100-continue")
-            .post(body)
-            .build()
-        uploadClient.newCall(req).execute().use { resp ->
-            val text = requireOkBody(resp)
-            parseItem(JSONObject(text))
+            .post(FilePart(file, from, length) { onProgress(it, total) })
+
+        var at = (if (resume && key.isNotEmpty()) arrivedOnPc(cfg, key) else null)
+            ?: return@withContext uploadClient.answer(request("/api/v1/ingest/upload", 0, total).build()) { parseItem(JSONObject(requireOkBody(it))) }
+        var corrected = 0
+        var taken: PcQueueItem? = null
+        while (taken == null) {
+            // More than there is can't be this file.
+            if (at > total) at = 0
+            val req = request("/api/v1/ingest/piece", at, minOf(pieceBytes, total - at))
+                .header("X-Offset", "$at")
+                .header("X-File-Size", "$total")
+                .build()
+            uploadClient.answer(req) { resp ->
+                if (resp.code == 202) {
+                    taken = parseItem(JSONObject(requireOkBody(resp)))
+                    return@answer
+                }
+                val text = resp.body?.string().orEmpty()
+                val next = runCatching { JSONObject(text).getLong("offset") }.getOrNull()
+                // The PC knows best where to go on, but it has to get somewhere.
+                if (next == null || !(resp.code == 200 && next > at) && !(resp.code == 409 && corrected++ < 3)) throw refusal(resp.code, text)
+                at = next
+            }
         }
+        taken!!
+    }
+
+    /** How much of an item the PC has from an earlier try; null if it can't go on from there. */
+    private suspend fun arrivedOnPc(cfg: ServerConfig, key: String): Long? {
+        val req = authedRequest(cfg, "/api/v1/ingest/piece").header(KEY_HEADER, key).get().build()
+        return client.answer(req) { resp -> if (resp.code == 404) null else JSONObject(requireOkBody(resp)).getLong("offset") }
     }
 
     /** The PC answered with an error. */
@@ -219,9 +285,9 @@ class ApiClient(
     suspend fun downloadOutput(
         cfg: ServerConfig,
         id: Long,
-        output: OutputStream,
+        to: Arriving,
         onProgress: (done: Long, total: Long) -> Unit = { _, _ -> },
-    ): String = download(cfg, "/api/v1/items/$id/output", output, onProgress)
+    ) = download(cfg, "/api/v1/items/$id/output", to, onProgress)
 
     suspend fun library(cfg: ServerConfig): List<LibraryItem> = withContext(Dispatchers.IO) {
         client.newCall(authedRequest(cfg, "/api/v1/library").get().build()).execute().use { resp ->
@@ -247,8 +313,8 @@ class ApiClient(
     }
 
     /** Follows it, or changes what is done with its new videos. */
-    suspend fun follow(cfg: ServerConfig, url: String, mode: IngestMode): Follow = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("url", url).put("mode", mode.wire).toString().toRequestBody(jsonType)
+    suspend fun follow(cfg: ServerConfig, url: String, mode: IngestMode, wish: Wish = Wish()): Follow = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("url", url).put("mode", mode.wire).put(wish).toString().toRequestBody(jsonType)
         patient(2).newCall(authedRequest(cfg, "/api/v1/follows").post(body).build()).execute().use { resp ->
             parseFollow(JSONObject(requireOkBody(resp)))
         }
@@ -282,39 +348,74 @@ class ApiClient(
     suspend fun downloadFromLibrary(
         cfg: ServerConfig,
         key: String,
-        output: OutputStream,
+        to: Arriving,
         onProgress: (done: Long, total: Long) -> Unit = { _, _ -> },
-    ): String = download(cfg, "/api/v1/library/$key/file", output, onProgress)
+    ) = download(cfg, "/api/v1/library/$key/file", to, onProgress)
 
+    /** Gets a file, or only what is missing of it if it is still the same one on the PC. */
     private suspend fun download(
         cfg: ServerConfig,
         path: String,
-        output: OutputStream,
+        to: Arriving,
         onProgress: (done: Long, total: Long) -> Unit,
-    ): String = withContext(Dispatchers.IO) {
-        val dlClient = client.newBuilder().readTimeout(10, TimeUnit.MINUTES).build()
-        val req = authedRequest(cfg, path).get().build()
-        dlClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) requireOkBody(resp)
-            val contentType = resp.header("Content-Type") ?: "application/octet-stream"
-            val body = resp.body ?: throw IOException("Empty download body")
-            val total = body.contentLength()
-            body.byteStream().use { input ->
-                val buf = ByteArray(64 * 1024)
-                var copied = 0L
-                while (true) {
-                    ensureActive()
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    output.write(buf, 0, n)
-                    copied += n
-                    onProgress(copied, total)
+    ): Unit = withContext(Dispatchers.IO) {
+        val slow = patient(1)
+        val here = to.arrived()?.takeIf { it.bytes > 0 }
+        if (here != null) {
+            val req = authedRequest(cfg, path).header("Range", "bytes=${here.bytes}-").header("If-Range", here.version).get().build()
+            val done = slow.answer(req) { resp ->
+                val same = resp.header("ETag") == here.version
+                val range = resp.header("Content-Range").orEmpty()
+                when {
+                    resp.code == 206 && same && range.startsWith("bytes ${here.bytes}-") -> receive(resp, to, here.bytes, onProgress)
+                    // Nothing is missing: only the end of the last try was.
+                    resp.code == 416 && same && range == "bytes */${here.bytes}" -> onProgress(here.bytes, here.bytes)
+                    resp.code == 200 -> receive(resp, to, 0, onProgress)
+                    // A PC that can't say whether it is the same file.
+                    resp.code == 206 || resp.code == 416 -> return@answer false
+                    else -> requireOkBody(resp)
                 }
-                output.flush()
+                true
             }
-            contentType
+            if (done) return@withContext
+        }
+        slow.answer(authedRequest(cfg, path).get().build()) { resp ->
+            if (!resp.isSuccessful) requireOkBody(resp)
+            receive(resp, to, 0, onProgress)
         }
     }
+
+    private suspend fun receive(resp: Response, to: Arriving, from: Long, onProgress: (done: Long, total: Long) -> Unit) {
+        val body = resp.body ?: throw IOException("Empty download body")
+        val total = body.contentLength().let { if (it < 0) -1 else from + it }
+        var at = from
+        val opened = try {
+            to.open(from, resp.header("ETag"))
+        } catch (e: IOException) {
+            throw noRoom(e)
+        }
+        opened.use { output ->
+            body.byteStream().use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    try {
+                        output.write(buf, 0, n)
+                    } catch (e: IOException) {
+                        throw noRoom(e)
+                    }
+                    at += n
+                    onProgress(at, total)
+                }
+            }
+        }
+        if (total >= 0 && at != total) throw IOException("The connection was lost")
+    }
+
+    /** Not a lost connection, so not an [IOException]: trying again wouldn't help. */
+    private fun noRoom(e: IOException) = IllegalStateException("This phone can't store the file. Is there enough free space?", e)
 
     fun subscribeEvents(
         cfg: ServerConfig,
@@ -367,16 +468,27 @@ class ApiClient(
 
     private fun requireOkBody(resp: Response): String {
         val text = resp.body?.string().orEmpty()
-        if (!resp.isSuccessful) {
-            val err = runCatching { JSONObject(text).optString("error") }.getOrNull()
-            throw PcException(resp.code, err?.takeIf { it.isNotBlank() } ?: "Server returned HTTP ${resp.code}")
-        }
+        if (!resp.isSuccessful) throw refusal(resp.code, text)
         return text
+    }
+
+    private fun refusal(code: Int, body: String): PcException {
+        val err = runCatching { JSONObject(body).optString("error") }.getOrNull()
+        return PcException(code, err?.takeIf { it.isNotBlank() } ?: "Server returned HTTP $code")
     }
 
     companion object {
         private const val PHONE_HEADER = "X-Phone-Id"
         private const val KEY_HEADER = "X-Item-Key"
+
+        /** Whether trying again may help: the connection was lost, or the PC had trouble of its own. */
+        fun isLost(e: Throwable): Boolean =
+            if (e is PcException) e.code >= 500 || e.code == 408 || e.code == 429 else e is IOException
+
+        private fun JSONObject.put(wish: Wish) = apply {
+            wish.style?.let { put("style", it.wire) }
+            wish.size?.let { put("size", it.wire) }
+        }
 
         private fun JSONObject.text(name: String) = if (isNull(name)) null else optString(name).takeIf { it.isNotBlank() }
 
@@ -400,6 +512,7 @@ class ApiClient(
             url = o.optString("url", ""),
             title = o.text("title") ?: o.optString("url", ""),
             mode = IngestMode.fromWire(o.optString("mode")),
+            wish = Wish.fromWire(o.text("style"), o.text("size")),
             error = o.text("error"),
         )
 

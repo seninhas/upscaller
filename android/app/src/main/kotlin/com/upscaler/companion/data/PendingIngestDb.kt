@@ -45,7 +45,10 @@ data class PendingIngestEntity(
     @ColumnInfo(defaultValue = "0") val refused: Boolean = false,
     /** Its name for good, also on the PC: an item sent twice by accident is one item there. */
     @ColumnInfo(defaultValue = "") val itemKey: String = UUID.randomUUID().toString(),
+    val wishStyle: String? = null,
+    val wishSize: String? = null,
 ) {
+    val wish: Wish get() = Wish.fromWire(wishStyle, wishSize)
     val mode: IngestMode get() = IngestMode.fromWire(modeWire)
     val isLink: Boolean get() = kind == KIND_LINK
     val isMedia: Boolean get() = kind == KIND_MEDIA
@@ -106,29 +109,36 @@ interface PendingIngestDao {
     @Query("UPDATE pending_ingest SET refused = 0, lastError = NULL WHERE refused = 1")
     suspend fun clearRefusals()
 
-    @Query("UPDATE pending_ingest SET modeWire = :mode, refused = 0, lastError = NULL WHERE id = :id")
-    suspend fun askAgain(id: Long, mode: String)
+    @Query("UPDATE pending_ingest SET modeWire = :mode, wishStyle = :style, wishSize = :size, refused = 0, lastError = NULL WHERE id = :id")
+    suspend fun askAgain(id: Long, mode: String, style: String?, size: String?)
 
     @Query("DELETE FROM pending_ingest WHERE id = :id")
     suspend fun deleteById(id: Long)
 }
 
-@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 3, exportSchema = false)
+@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 4, exportSchema = false)
 abstract class PendingIngestDb : RoomDatabase() {
     abstract fun dao(): PendingIngestDao
 
     companion object {
-        private val MIGRATION_1_2 = object : Migration(1, 2) {
+        internal val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE pending_ingest ADD COLUMN refused INTEGER NOT NULL DEFAULT 0")
             }
         }
 
-        private val MIGRATION_2_3 = object : Migration(2, 3) {
+        internal val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE pending_ingest ADD COLUMN itemKey TEXT NOT NULL DEFAULT ''")
                 db.execSQL("UPDATE pending_ingest SET itemKey = lower(hex(randomblob(16)))")
                 db.execSQL("CREATE TABLE IF NOT EXISTS sent_item (itemKey TEXT NOT NULL, name TEXT NOT NULL, sentAtMs INTEGER NOT NULL, PRIMARY KEY(itemKey))")
+            }
+        }
+
+        internal val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN wishStyle TEXT")
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN wishSize TEXT")
             }
         }
 
@@ -141,7 +151,7 @@ abstract class PendingIngestDb : RoomDatabase() {
                     context.applicationContext,
                     PendingIngestDb::class.java,
                     "pending_ingest.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().also { instance = it }
             }
     }
 }
@@ -151,7 +161,7 @@ abstract class PendingIngestDb : RoomDatabase() {
  * readable until the phone connects to home Wi-Fi and uploads them to the Windows PC.
  */
 object MediaStager {
-    suspend fun stageUri(context: Context, uri: Uri, mode: IngestMode): PendingIngestEntity =
+    suspend fun stageUri(context: Context, uri: Uri, mode: IngestMode, wish: Wish): PendingIngestEntity =
         withContext(Dispatchers.IO) {
             val cr = context.contentResolver
             val mime = cr.getType(uri)
@@ -186,6 +196,8 @@ object MediaStager {
                 mimeType = mime,
                 sizeBytes = totalBytes,
                 modeWire = mode.wire,
+                wishStyle = wish.style?.wire,
+                wishSize = wish.size?.wire,
             )
         }
 

@@ -18,14 +18,23 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -34,8 +43,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import com.upscaler.companion.UpscalerApp
+import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.ServerConfig
+import com.upscaler.companion.data.Style
+import com.upscaler.companion.data.WishedSize
 import okhttp3.OkHttpClient
 
 /**
@@ -148,6 +160,64 @@ fun modeShortLabel(mode: IngestMode): String = when (mode) {
 /**
  * Sharp 4dp industrial segmented track (`DL ONLY` | `QUEUE` | `UPSCALE`) matching desktop `theme::segmented`.
  */
+/** Style and size for Auto-upscale. Where there is nothing to choose, it isn't there. */
+@Composable
+fun WishBar(app: UpscalerApp, mode: IngestMode, modifier: Modifier = Modifier) {
+    val features by app.prefs.features.collectAsState()
+    val wish by app.prefs.wish.collectAsState()
+    if (!AppPrefs.offersWishes(mode, features)) return
+    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        WishButton("STYLE", Style.entries, wish.style, Style::label, Modifier.weight(1f)) { app.prefs.setWish(wish.copy(style = it)) }
+        WishButton("SIZE", WishedSize.entries, wish.size, WishedSize::label, Modifier.weight(1f)) { app.prefs.setWish(wish.copy(size = it)) }
+    }
+}
+
+@Composable
+private fun <T> WishButton(what: String, all: List<T>, chosen: T?, label: (T) -> String, modifier: Modifier, onChoose: (T?) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box(modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(32.dp)
+                .clip(UpscalerRadii.Sharp)
+                .background(UpscalerColors.Bg)
+                .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
+                .clickable(role = Role.DropdownList) { open = true }
+                .padding(horizontal = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "$what · ${chosen?.let(label)?.uppercase() ?: "AUTO"}",
+                color = if (chosen == null) UpscalerColors.Weak else UpscalerColors.Text,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(Icons.Default.ExpandMore, contentDescription = null, tint = UpscalerColors.Weak, modifier = Modifier.size(16.dp))
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = UpscalerColors.SurfaceAlt) {
+            (listOf(null) + all).forEach { x ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            x?.let(label) ?: "As your PC suggests",
+                            color = if (x == chosen) UpscalerColors.Accent else UpscalerColors.Text,
+                            fontSize = 13.sp,
+                        )
+                    },
+                    onClick = {
+                        open = false
+                        onChoose(x)
+                    },
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun SegmentedModeBar(
     selected: IngestMode,

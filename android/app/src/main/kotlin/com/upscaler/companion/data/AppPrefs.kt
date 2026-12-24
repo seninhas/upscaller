@@ -27,6 +27,11 @@ class AppPrefs(context: Context) {
     private val _wakePc = MutableStateFlow(prefs.getBoolean("wake_pc", false))
     val wakePc: StateFlow<Boolean> = _wakePc.asStateFlow()
 
+    private val _wish = MutableStateFlow(Wish.fromWire(prefs.getString("wish_style", null), prefs.getString("wish_size", null)))
+
+    /** The style and size last chosen for Auto-upscale. */
+    val wish: StateFlow<Wish> = _wish.asStateFlow()
+
     private val _features = MutableStateFlow(prefs.getStringSet("features", emptySet()).orEmpty().toSet())
 
     /** What the paired PC's version can do. Empty until it was reached once. */
@@ -46,6 +51,14 @@ class AppPrefs(context: Context) {
         prefs.edit().putBoolean("auto_save", on).apply()
         _autoSave.value = on
     }
+
+    fun setWish(wish: Wish) {
+        prefs.edit().putString("wish_style", wish.style?.wire).putString("wish_size", wish.size?.wire).apply()
+        _wish.value = wish
+    }
+
+    /** What to send along with [mode]: only what the user could see and choose there. */
+    fun wishFor(mode: IngestMode): Wish = if (offersWishes(mode, features.value)) wish.value else Wish()
 
     fun setWakePc(on: Boolean) {
         prefs.edit().putBoolean("wake_pc", on).apply()
@@ -75,6 +88,10 @@ class AppPrefs(context: Context) {
         const val LIBRARY = "library"
         const val PLAYLIST = "playlist"
         const val FOLLOW = "follow"
+        const val RESUME = "resume"
+        const val WISHES = "wishes"
+
+        fun offersWishes(mode: IngestMode, features: Set<String>) = mode == IngestMode.UPSCALE && WISHES in features
 
         /** The same as `phone_tag` in library.rs. */
         fun phoneTagOf(id: String): String = MessageDigest.getInstance("SHA-256")

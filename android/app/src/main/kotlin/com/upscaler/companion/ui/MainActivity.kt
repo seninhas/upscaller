@@ -76,7 +76,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -104,6 +103,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import coil.compose.AsyncImage
 import com.upscaler.companion.R
 import com.upscaler.companion.UpscalerApp
@@ -119,13 +121,16 @@ import com.upscaler.companion.data.PairingUri
 import com.upscaler.companion.data.PcHealth
 import com.upscaler.companion.data.PcQueueItem
 import com.upscaler.companion.data.PendingIngestEntity
+import com.upscaler.companion.data.ReconnectPause
 import com.upscaler.companion.data.SentItemEntity
 import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.ShareTextParser
 import com.upscaler.companion.work.GallerySaver
 import com.upscaler.companion.work.IngestWorker
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : ComponentActivity() {
     /** From a link that opened the app. Any web page can hold one, so it needs the user's OK. */
@@ -229,7 +234,8 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
     var pcItems by remember { mutableStateOf<List<PcQueueItem>>(emptyList()) }
     var health by remember { mutableStateOf<PcHealth?>(null) }
     var sseConnected by remember { mutableStateOf(false) }
-    var sseRetryTick by remember { mutableIntStateOf(0) }
+    val reconnect = remember { Channel<Unit>(Channel.CONFLATED) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val isOnline = sseConnected || health != null
     val imageLoader = remember(config.token) { rememberAuthedImageLoader(context, config) }
 
@@ -275,7 +281,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
             var count = 0
             for (uri in uris) {
                 runCatching {
-                    val entity = MediaStager.stageUri(context, uri, mode)
+                    val entity = MediaStager.stageUri(context, uri, mode, app.prefs.wishFor(mode))
                     app.db.dao().insert(entity)
                     count++
                 }
@@ -300,42 +306,59 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
         onDispose { app.discovery.stop() }
     }
 
-    DisposableEffect(config.host, config.port, config.token, sseRetryTick) {
-        var source: okhttp3.sse.EventSource? = null
-        if (config.isPaired && LanGuard.isPrivateLanHost(config.host)) {
-            scope.launch {
-                health = runCatching { app.health(config) }.getOrNull()
-                if (health != null && pending.isNotEmpty()) {
-                    IngestWorker.enqueue(context)
-                }
-            }
-            source = app.api.subscribeEvents(
-                cfg = config,
-                onSnapshot = { items -> pcItems = items },
-                onUpdated = { updated ->
-                    pcItems = if (pcItems.any { it.id == updated.id }) {
-                        pcItems.map { if (it.id == updated.id) updated else it }
-                    } else {
-                        pcItems + updated
-                    }
-                },
-                onRemoved = { id -> pcItems = pcItems.filterNot { it.id == id } },
-                onStateChanged = { connected ->
-                    sseConnected = connected
-                    if (!connected) {
-                        scope.launch {
-                            delay(4000)
-                            sseRetryTick++
-                        }
-                    }
-                },
-            )
-        } else {
+    LaunchedEffect(config.host, config.port, config.token) {
+        if (!config.isPaired || !LanGuard.isPrivateLanHost(config.host)) {
             health = null
             pcItems = emptyList()
-            sseConnected = false
+            return@LaunchedEffect
         }
-        onDispose { source?.cancel() }
+        // Only while the screen is visible. Coming back to it connects at once.
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val pause = ReconnectPause()
+            while (true) {
+                launch {
+                    health = runCatching { app.health(config) }.getOrNull()
+                    if (health != null && pending.isNotEmpty()) {
+                        IngestWorker.enqueue(context)
+                    }
+                }
+                val lost = CompletableDeferred<Unit>()
+                // A connection that was given up has nothing to say any more.
+                fun news(change: () -> Unit) {
+                    if (!lost.isCompleted) change()
+                }
+                val source = app.api.subscribeEvents(
+                    cfg = config,
+                    onSnapshot = { items -> news { pcItems = items } },
+                    onUpdated = { updated ->
+                        news {
+                            pcItems = if (pcItems.any { it.id == updated.id }) {
+                                pcItems.map { if (it.id == updated.id) updated else it }
+                            } else {
+                                pcItems + updated
+                            }
+                        }
+                    },
+                    onRemoved = { id -> news { pcItems = pcItems.filterNot { it.id == id } } },
+                    onStateChanged = { connected ->
+                        if (connected) {
+                            news { sseConnected = true }
+                            pause.reset()
+                        } else {
+                            lost.complete(Unit)
+                        }
+                    },
+                )
+                try {
+                    lost.await()
+                } finally {
+                    lost.complete(Unit)
+                    source?.cancel()
+                    sseConnected = false
+                }
+                withTimeoutOrNull(pause.next()) { reconnect.receive() }
+            }
+        }
     }
 
     fun sendLinks(urls: List<String>) {
@@ -403,6 +426,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
                     showPcSheet = true
                 },
                 onRefresh = {
+                    reconnect.trySend(Unit)
                     scope.launch {
                         if (config.isPaired) {
                             health = runCatching { app.health(config) }.getOrNull()
@@ -423,6 +447,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
         ) {
             // Pinned Quick-Ingest Command Strip
             QuickIngestCommandStrip(
+                app = app,
                 urlInput = urlInput,
                 onUrlChange = {
                     urlInput = it
@@ -778,6 +803,7 @@ private fun CommandDeckTopBar(
 
 @Composable
 private fun QuickIngestCommandStrip(
+    app: UpscalerApp,
     urlInput: String,
     onUrlChange: (String) -> Unit,
     mode: IngestMode,
@@ -1030,6 +1056,7 @@ private fun QuickIngestCommandStrip(
                         )
                     }
                 }
+                WishBar(app, mode)
             }
             HorizontalDivider(thickness = 1.dp, color = UpscalerColors.Border)
         }
