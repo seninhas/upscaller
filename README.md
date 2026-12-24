@@ -243,7 +243,9 @@ restart. Following and watching work while the window or the background server i
 **The background server's items**, mostly from your phone, have their own section under the
 window's queue, with the same controls. The window, the background server and the command line
 use the graphics card one at a time, in the order they asked; the others show "Waiting for the
-other job".
+other job". When programs outside Upscaler have filled the card's memory, the window says so
+before you start an AI video, which can then take several times as long. Pictures aren't
+affected.
 
 **yt-dlp** updates itself once a day when nothing is downloading, and when a download fails for
 an unclear reason, which is then tried once more. The switch is under **Auto**.

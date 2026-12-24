@@ -440,6 +440,21 @@ impl Server {
         cancel: &Cancel,
         report: &mut dyn FnMut(Progress),
     ) -> Result<PromptResult> {
+        let entry = self.finish(family, workflow, prep_label, step_prefix, cancel, report)?;
+        let lora_misses = self.console.lock().map(|c| c.lora_misses).unwrap_or(0);
+        let path = finished_media(&entry, &self.output_dir(), &self.tail())?;
+        Ok(PromptResult { path, lora_misses })
+    }
+
+    /// The same for a workflow whose `node` shows a text.
+    pub fn submit_for_text(&mut self, family: &'static str, workflow: Value, node: &str, prep_label: &str, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<String> {
+        let entry = self.finish(family, workflow, prep_label, "", cancel, report)?;
+        succeeded(&entry, &self.tail())?;
+        Ok(entry["outputs"][node]["text"][0].as_str().context("ComfyUI gave no text")?.to_string())
+    }
+
+    /// Runs a workflow to its end and returns its `/history/{id}` entry.
+    fn finish(&mut self, family: &'static str, workflow: Value, prep_label: &str, step_prefix: &str, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Value> {
         self.ensure_family(family);
         if let Ok(mut c) = self.console.lock() {
             c.step = None;
@@ -457,11 +472,9 @@ impl Server {
             if !self.alive() {
                 bail!("ComfyUI stopped while running:\n{}", self.tail());
             }
-            let history = json_call(self.port, "GET", &format!("/history/{id}"), None)?;
-            if let Some(entry) = history.get(&id) {
-                let lora_misses = self.console.lock().map(|c| c.lora_misses).unwrap_or(0);
-                let path = finished_media(entry, &self.output_dir(), &self.tail())?;
-                return Ok(PromptResult { path, lora_misses });
+            let mut history = json_call(self.port, "GET", &format!("/history/{id}"), None)?;
+            if let Some(entry) = history.get_mut(&id) {
+                return Ok(entry.take());
             }
             let step = self.console.lock().ok().and_then(|c| c.step);
             let (stage, fraction) = match step {
@@ -475,8 +488,8 @@ impl Server {
     }
 }
 
-/// Extracts the first saved output file (video, gif, or image) from a ComfyUI `/history/{id}` entry.
-pub fn finished_media(entry: &Value, out_dir: &Path, tail: &str) -> Result<PathBuf> {
+/// Why a `/history/{id}` entry says the workflow failed, if it did.
+fn succeeded(entry: &Value, tail: &str) -> Result<()> {
     let status = &entry["status"];
     if status["status_str"].as_str() != Some("success") {
         let why = status["messages"]
@@ -488,6 +501,12 @@ pub fn finished_media(entry: &Value, out_dir: &Path, tail: &str) -> Result<PathB
             .unwrap_or_else(|| tail.to_string());
         bail!("ComfyUI failed: {why}");
     }
+    Ok(())
+}
+
+/// Extracts the first saved output file (video, gif, or image) from a ComfyUI `/history/{id}` entry.
+pub fn finished_media(entry: &Value, out_dir: &Path, tail: &str) -> Result<PathBuf> {
+    succeeded(entry, tail)?;
     let item = entry["outputs"]
         .as_object()
         .into_iter()
@@ -559,25 +578,37 @@ fn announce(port: u16) {
 /// Asks the ComfyUIs that the app's other programs keep to let go of the graphics memory.
 /// Called when this program gets its turn, so they are idle.
 pub(crate) fn free_others() {
-    let Some(own) = announced(std::process::id()) else { return };
-    let Some(files) = own.parent().and_then(|d| std::fs::read_dir(d).ok()) else { return };
-    for f in files.flatten().map(|e| e.path()) {
-        let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if f == own || !name.starts_with("comfyui-") || !name.ends_with(".port") {
-            continue;
-        }
-        let port = std::fs::read_to_string(&f).ok().and_then(|t| t.trim().parse::<u16>().ok());
-        // Nothing there any more, or something else took the port: forget it.
-        let alive = port.is_some_and(|p| http(p, "GET", "/system_stats", None).is_ok_and(|(s, body)| s == 200 && body.contains("comfyui_version")));
+    for (file, port) in others() {
         match port {
-            Some(p) if alive => {
+            Some(p) => {
                 let _ = http(p, "POST", "/free", Some(&json!({ "unload_models": true, "free_memory": true })));
             }
-            _ => {
-                let _ = std::fs::remove_file(&f);
+            None => {
+                let _ = std::fs::remove_file(&file);
             }
         }
     }
+}
+
+/// The files in which the app's other programs wrote down their ComfyUI's port. No port: nothing
+/// is there any more, or something else took it.
+fn others() -> Vec<(PathBuf, Option<u16>)> {
+    let Some(own) = announced(std::process::id()) else { return Vec::new() };
+    let Some(files) = own.parent().and_then(|d| std::fs::read_dir(d).ok()) else { return Vec::new() };
+    let ours = |f: &PathBuf| {
+        let name = f.file_name().unwrap_or_default().to_string_lossy();
+        *f != own && name.starts_with("comfyui-") && name.ends_with(".port")
+    };
+    let alive = |p: &u16| http(*p, "GET", "/system_stats", None).is_ok_and(|(s, body)| s == 200 && body.contains("comfyui_version"));
+    let port = |f: &PathBuf| std::fs::read_to_string(f).ok().and_then(|t| t.trim().parse::<u16>().ok()).filter(alive);
+    files.flatten().map(|e| e.path()).filter(ours).map(|f| { let p = port(&f); (f, p) }).collect()
+}
+
+/// Whether a ComfyUI that the app's programs keep may have models on the card. Its own figures
+/// don't tell: it reported 0.6 GB while it used about 10.
+pub(crate) fn may_hold_memory() -> bool {
+    let own = SERVER.try_lock().map_or(true, |s| s.as_ref().is_some_and(|s| s.loaded_family.is_some()));
+    own || others().iter().any(|(_, port)| port.is_some())
 }
 
 /// Whether the ComfyUI kept by this program is starting or working.

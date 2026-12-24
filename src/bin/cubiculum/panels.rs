@@ -224,6 +224,9 @@ fn run_row(ui: &mut egui::Ui, app: &mut App, ready: &Result<(), String>) {
     if let Some(why) = &app.problem {
         ui.label(RichText::new(why).color(BAD).size(11.5));
     }
+    if ready.is_ok() && app.running.is_none() {
+        upscaler::ui::crowded(ui, upscaler::vram::CREATE_NEEDS_MB);
+    }
     let label = match (app.running.is_some() || app.queue.waiting() > 0, app.mode) {
         (true, _) => "ADD TO QUEUE",
         (false, Mode::Create) => "CREATE",
@@ -438,7 +441,8 @@ fn edit_panel(ui: &mut egui::Ui, app: &mut App) {
     source_row(ui, app);
     let c = &mut app.s.edit;
     let hint = if c.refs.is_empty() { "What to change (\"make the sky stormy\", \"remove the car\")" } else { "Name the pictures by number (\"put on the hat from picture 2\")" };
-    prompt(ui, "What to change", hint, &mut c.prompt);
+    ui.add_enabled_ui(app.writing.is_none(), |ui| prompt(ui, "What to change", hint, &mut c.prompt));
+    write_out_row(ui, app);
     where_row(ui, app);
     let c = &mut app.s.edit;
 
@@ -465,6 +469,48 @@ fn edit_panel(ui: &mut egui::Ui, app: &mut App) {
     picture_quality(ui, &mut c.quality, false);
     let none = Vec::new();
     lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.picture_loras), "Qwen-Image-2.1");
+}
+
+/// The prompt rewriter, for who has its model.
+fn write_out_row(ui: &mut egui::Ui, app: &mut App) {
+    if !app.models.as_ref().and_then(|m| m.comfy.as_ref().ok()).is_some_and(upscaler::rewrite::available) {
+        return;
+    }
+    ui.horizontal(|ui| {
+        if let Some(w) = &app.writing {
+            if theme::micro_btn(ui, "STOP").clicked() {
+                w.cancel.cancel();
+            }
+            let stage = if w.cancel.is_cancelled() { "Stopping" } else { &w.stage };
+            ui.label(theme::mono(format!("{stage} · {}", units::duration(w.since.elapsed().as_secs_f64())), 10.5, TEXT));
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            return;
+        }
+        let part = app.s.edit.area.is_some() || app.s.edit.mask.is_some() || app.source().and_then(|s| s.mask.as_ref()).is_some_and(|p| !p.mask.is_empty());
+        let why_not = if app.running.is_some() || (app.queue.waiting() > 0 && !app.paused) {
+            Some("After the queue is done")
+        } else if part {
+            Some("Only for edits of the whole picture: it can't see what you marked")
+        } else if app.source().is_none() {
+            Some("Open a picture first")
+        } else if app.s.edit.prompt.trim().is_empty() {
+            Some("Say in a few words what to change first")
+        } else {
+            None
+        };
+        let r = ui.add_enabled(why_not.is_none(), theme::micro_button("WRITE IT OUT"));
+        let r = r.on_hover_text("Looks at the picture and turns your few words into a detailed request, which you can change before you edit. Helps most with text in a picture, \"only one of these\" and new colours. Takes up to a minute.");
+        if r.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() {
+            app.write_out();
+        }
+        if let Some((before, after)) = &app.written
+            && *after == app.s.edit.prompt
+            && theme::micro_btn(ui, "UNDO").on_hover_text(before).clicked()
+        {
+            app.s.edit.prompt.clone_from(before);
+            app.written = None;
+        }
+    });
 }
 
 /// Limits a change to a part: painted, boxed, or from a file.

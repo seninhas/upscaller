@@ -391,7 +391,7 @@ features aimed at sexual edits of real, identifiable people or anything involvin
 
 This now lives in Cubiculum (item 14), with a mask brush. The command is `cubiculum-cli edit`.
 
-**Still open.** Whether the prompt rewriter helps; stable-diffusion.cpp once it edits with 2.1.
+**Still open.** stable-diffusion.cpp once it edits with 2.1.
 
 ## 14. Cubiculum: an app of its own for creating and editing
 
@@ -405,7 +405,9 @@ no history, and no way to start from nothing.
 reference pictures, takes side by side, a queue that survives a restart, and a gallery that
 remembers how everything was made. Upscaler no longer has these; the two hand files to each other.
 
-**Still open.** Whether the prompt rewriter helps; clips that follow the description more closely;
+**Since then.** **Write it out**: Qwen's own prompt rewriter as a button, after measuring where it helps.
+
+**Still open.** Clips that follow the description more closely;
 a painted place that moves with the subject; the Turbo picture model.
 
 ## 15. The phone app: transfers, zoom and wishes

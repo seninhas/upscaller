@@ -286,11 +286,18 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
 // Bottom action bar
 
 pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    // Before a preview is on the card too: then nobody can tell whose memory it is.
+    upscaler::vram::glance();
     if app.items.is_empty() && app.auto.server.as_ref().is_none_or(|s| s.items.is_empty()) {
         return;
     }
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(14, 8)).stroke(Stroke::new(1.0, BORDER));
     egui::Panel::bottom("bottom").frame(frame).show(ui, |ui| {
+        // Pictures make do with what is left.
+        let with_ai = app.items.iter().filter(|i| matches!(i.status, Status::Ready) && i.pic.is_none() && i.choices.method == Method::Ai);
+        if !app.running && let Some(needs) = with_ai.map(|i| upscaler::vram::video_needs_mb(i.choices.sharp)).max() {
+            upscaler::ui::crowded(ui, needs);
+        }
         ui.horizontal(|ui| {
             let ready: Vec<&Item> = app.items.iter().filter(|i| matches!(i.status, Status::Ready) && i.blocker(&app.config).is_none()).collect();
             let queued: Vec<&Item> = app.items.iter().filter(|i| matches!(i.status, Status::Queued)).collect();

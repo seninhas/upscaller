@@ -94,6 +94,10 @@ enum Cmd {
         /// for more.
         #[arg(long = "ref", value_name = "FILE")]
         refs: Vec<PathBuf>,
+        /// First have the prompt written out in detail, by Qwen-Image-2.1's prompt rewriter. Helps
+        /// with text in a picture, "only one of these" and new colours. Takes up to a minute.
+        #[arg(long, conflicts_with_all = ["mask", "area"])]
+        write_out: bool,
         #[command(flatten)]
         common: Common,
     },
@@ -187,7 +191,8 @@ fn run(cli: Cli) -> Result<()> {
     let comfy = Comfy::find(&config.comfyui, &config.comfyui_models)?;
     let side = |s: u32| if edit::SIZES.contains(&s) { Ok(s) } else { Err(anyhow::anyhow!("--size must be one of {:?}", edit::SIZES)) };
     let mut splice = false;
-    let (task, source, common) = match cli.command {
+    let mut rewrite = false;
+    let (mut task, source, common) = match cli.command {
         Cmd::Check => {
             println!("Pictures:   {}", comfy.describe());
             println!("Clips:      {}", comfy.describe_wan());
@@ -216,7 +221,8 @@ fn run(cli: Cli) -> Result<()> {
             let c = create::ClipChoices { prompt, negative_prompt: negative, shape, length: duration, resolution: size, quality, seed: common.seed, lora, model: None };
             (Task::Clip(c), None, common)
         }
-        Cmd::Edit { input, prompt, quality, size, mask, area, refs, common } => {
+        Cmd::Edit { input, prompt, quality, size, mask, area, refs, write_out, common } => {
+            rewrite = write_out;
             if refs.len() > edit::MAX_REFS {
                 bail!("at most {} --ref pictures", edit::MAX_REFS);
             }
@@ -246,6 +252,20 @@ fn run(cli: Cli) -> Result<()> {
     let (scratch, folder) = (job::scratch_dir(&config.work_dir), settings.folder());
     let s = Studio { tools: &tools, comfy: Ok(&comfy), scratch: &scratch, gallery: &gallery, folder: &folder, adult: settings.adult };
 
+    if rewrite {
+        let mut last = String::new();
+        let request = Request { task: task.clone(), source: source.clone(), group: None };
+        let text = studio::write_out(&s, &request, &Cancel::default(), &mut |p| {
+            if p.stage != last {
+                eprintln!("{}", p.stage);
+                last = p.stage;
+            }
+        })?;
+        eprintln!("written out: {text}");
+        if let Task::Edit(c) = &mut task {
+            c.prompt = text;
+        }
+    }
     let group = (common.takes > 1).then(upscaler::library::new_key);
     for take in 0..common.takes {
         let mut task = task.clone();
@@ -272,6 +292,11 @@ fn numbered(path: &Path, n: u8) -> PathBuf {
 }
 
 fn one(s: &Studio, request: &Request) -> Result<studio::gallery::Work> {
+    if !matches!(request.task, Task::Frame { .. } | Task::Splice { .. })
+        && let Some(text) = upscaler::vram::crowd().and_then(|c| c.warning(upscaler::vram::CREATE_NEEDS_MB))
+    {
+        eprintln!("{text}");
+    }
     let mut last = String::new();
     let made = studio::run(s, request, &Cancel::default(), &mut |p| {
         if p.stage != last {
