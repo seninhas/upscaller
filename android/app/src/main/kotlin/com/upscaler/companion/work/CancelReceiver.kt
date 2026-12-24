@@ -4,12 +4,15 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.database.sqlite.SQLiteException
 import androidx.core.app.NotificationCompat
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.MediaStager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
@@ -33,7 +36,7 @@ class CancelReceiver : BroadcastReceiver() {
                     NotificationCompat.Builder(app, UpscalerApp.CHANNEL_DONE)
                         .setSmallIcon(android.R.drawable.stat_notify_error)
                         .setContentTitle("Not cancelled: $name")
-                        .setContentText("Your PC didn't answer. Try again, or stop it there.")
+                        .setContentText(if (upload >= 0) "The phone couldn't stop it. Try again." else "Your PC didn't answer. Try again, or stop it there.")
                         .setAutoCancel(true)
                         .build(),
                 )
@@ -43,12 +46,27 @@ class CancelReceiver : BroadcastReceiver() {
         }
     }
 
-    /** The worker that sends it notices that it is gone from the list, and stops. */
+    /**
+     * Stops the worker that sends it, and takes it off the list. A phone without any space left
+     * can't change the list until the worker has let go of the copy it was sending.
+     */
     private suspend fun stopUpload(app: UpscalerApp, id: Long) {
         val dao = app.db.dao()
         val item = dao.getAll().firstOrNull { it.id == id } ?: return
-        dao.deleteById(id)
-        MediaStager.deleteStagedFile(item)
+        IngestWorker.stopped.update { it + id }
+        try {
+            MediaStager.deleteStagedFile(item)
+            while (true) {
+                try {
+                    dao.deleteById(id)
+                    return
+                } catch (_: SQLiteException) {
+                    delay(250)
+                }
+            }
+        } finally {
+            IngestWorker.stopped.update { it - id }
+        }
     }
 
     private suspend fun stopOnPc(app: UpscalerApp, key: String) {

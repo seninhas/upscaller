@@ -33,6 +33,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -128,12 +130,14 @@ class IngestWorker(
                         }
                     }
                     if (taken == null) {
+                        // The copy first: a full phone has no room to change the list until it is gone.
+                        MediaStager.deleteStagedFile(item)
+                        dao.deleteById(item.id)
                         try {
                             app.api.dropUpload(cfg, item.itemKey)
                         } catch (e: IOException) {
                             app.diag.add("The PC doesn't know yet that an upload was cancelled: ${e.message.orEmpty()}")
                         }
-                        MediaStager.deleteStagedFile(item)
                         continue
                     }
                     MediaStager.deleteStagedFile(item)
@@ -176,7 +180,7 @@ class IngestWorker(
     private suspend fun <T : Any> unlessRemoved(dao: PendingIngestDao, id: Long, send: suspend () -> T): T? = coroutineScope {
         val sending = async { send() }
         val watching = launch {
-            dao.observeAll().first { all -> all.none { it.id == id } }
+            combine(dao.observeAll(), stopped) { all, stopped -> id in stopped || all.none { it.id == id } }.first { it }
             sending.cancel()
         }
         try {
@@ -229,6 +233,10 @@ class IngestWorker(
     companion object {
         private const val KEY_KIND = "kind"
         private const val KEY_BY_USER = "by_user"
+
+        /** Uploads the user cancelled, until they are off the list. */
+        val stopped = MutableStateFlow(emptySet<Long>())
+
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         /**
