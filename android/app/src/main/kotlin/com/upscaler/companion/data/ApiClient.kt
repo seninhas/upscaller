@@ -264,6 +264,12 @@ class ApiClient(
     suspend fun startItem(cfg: ServerConfig, id: Long) = postSimple(cfg, "/api/v1/items/$id/start")
     suspend fun startAll(cfg: ServerConfig) = postSimple(cfg, "/api/v1/items/start-all")
     suspend fun cancelItem(cfg: ServerConfig, id: Long) = postSimple(cfg, "/api/v1/items/$id/cancel")
+
+    /** Stops the item this phone sent as [key]. One that isn't in the queue any more has ended by itself. */
+    suspend fun cancelByKey(cfg: ServerConfig, key: String) {
+        items(cfg).firstOrNull { it.key == key }?.let { cancelItem(cfg, it.id) }
+    }
+
     suspend fun retryItem(cfg: ServerConfig, id: Long) = postSimple(cfg, "/api/v1/items/$id/retry")
 
     suspend fun removeItem(cfg: ServerConfig, id: Long) = withContext(Dispatchers.IO) {

@@ -1739,6 +1739,7 @@ private fun PcTelemetrySheet(
 
             PcSwitches(app)
             BubbleSwitch(app)
+            TileRow()
             OutlinedButton(
                 modifier = Modifier.fillMaxWidth().height(40.dp),
                 shape = UpscalerRadii.Sharp,

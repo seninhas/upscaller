@@ -1162,10 +1162,18 @@ impl App {
                 if let Some(Item { status: Status::Working(w) | Status::Downloading(w), .. }) = self.item_mut(id) {
                     w.cancel.cancel();
                     w.cancelling = true;
-                } else if let Some(item) = self.item_mut(id)
-                    && matches!(item.status, Status::Queued)
-                {
-                    item.status = Status::Ready;
+                } else if let Some(item) = self.item_mut(id) {
+                    match item.status {
+                        Status::Queued => item.status = Status::Ready,
+                        // As with one that has begun.
+                        Status::DownloadWaiting => self.handle(Action::Remove(id)),
+                        // Read, but not started then.
+                        Status::Analysing if item.remote_mode == Some(IngestMode::Upscale) => {
+                            item.remote_mode = Some(IngestMode::Queue);
+                            self.save_queue();
+                        }
+                        _ => {}
+                    }
                 }
             }
             RemoteCmd::Retry(id) => {

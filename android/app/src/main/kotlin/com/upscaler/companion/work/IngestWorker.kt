@@ -22,6 +22,7 @@ import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.MediaStager
 import com.upscaler.companion.data.PcQueueItem
+import com.upscaler.companion.data.PendingIngestDao
 import com.upscaler.companion.data.PendingIngestEntity
 import com.upscaler.companion.data.SentItemEntity
 import kotlinx.coroutines.CancellationException
@@ -29,6 +30,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -107,17 +111,26 @@ class IngestWorker(
                         continue
                     }
                     var lastPct = -1
-                    val taken = app.api.ingestFile(cfg, file, item.displayName, item.mode, item.itemKey, item.wish, resume) { sent, total ->
-                        val pct = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else -1
-                        if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
-                            lastPct = pct
-                            setForegroundSafelyBlocking(
-                                buildNotification(
-                                    "Uploading $label (${Formatters.bytes(sent)} / ${Formatters.bytes(total)})",
-                                    pct
+                    val taken = unlessRemoved(dao, item.id) {
+                        app.api.ingestFile(cfg, file, item.displayName, item.mode, item.itemKey, item.wish, resume) { sent, total ->
+                            val pct = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else -1
+                            if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
+                                lastPct = pct
+                                setForegroundSafelyBlocking(
+                                    buildNotification(
+                                        "Uploading $label (${Formatters.bytes(sent)} / ${Formatters.bytes(total)})",
+                                        pct,
+                                        item,
+                                    )
                                 )
-                            )
+                            }
                         }
+                    }
+                    if (taken == null) {
+                        // The PC may have had all of it just before.
+                        runCatching { app.api.cancelByKey(cfg, item.itemKey) }
+                        MediaStager.deleteStagedFile(item)
+                        continue
                     }
                     MediaStager.deleteStagedFile(item)
                     dao.deleteById(item.id)
@@ -155,6 +168,24 @@ class IngestWorker(
         return if (hadTransientFailure) Result.retry() else Result.success()
     }
 
+    /** What [send] returns, or null if the item was taken off the list meanwhile: then it stops at once. */
+    private suspend fun <T : Any> unlessRemoved(dao: PendingIngestDao, id: Long, send: suspend () -> T): T? = coroutineScope {
+        val sending = async { send() }
+        val watching = launch {
+            dao.observeAll().first { all -> all.none { it.id == id } }
+            sending.cancel()
+        }
+        try {
+            sending.await()
+        } catch (e: CancellationException) {
+            // Not if the whole job was stopped.
+            ensureActive()
+            null
+        } finally {
+            watching.cancel()
+        }
+    }
+
     /** An older PC says nothing about whose item it is; then there is nothing to follow it by. */
     private suspend fun follow(app: UpscalerApp, taken: PcQueueItem, item: PendingIngestEntity) {
         val key = taken.key?.takeIf { taken.phone == app.prefs.phoneTag } ?: return
@@ -176,7 +207,8 @@ class IngestWorker(
             ForegroundInfo(kind.notifId, notification)
         }
 
-    private fun buildNotification(text: String, percent: Int): Notification =
+    /** With the [item] being uploaded, it can be stopped from here. */
+    private fun buildNotification(text: String, percent: Int, item: PendingIngestEntity? = null): Notification =
         NotificationCompat.Builder(applicationContext, UpscalerApp.CHANNEL_SYNC)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle("Upscaler Companion")
@@ -186,6 +218,7 @@ class IngestWorker(
             .apply {
                 if (percent in 0..100) setProgress(100, percent, false)
                 else setProgress(0, 0, true)
+                if (item != null) addAction(0, "Cancel", CancelReceiver.upload(applicationContext, item.id, item.displayName))
             }
             .build()
 

@@ -23,6 +23,11 @@
     <string name="bubble_permission_open">Open settings</string>
     <string name="bubble_permission_cancel">Not now</string>
     <string name="bubble_permission_missing">The bubble needs permission to show over other apps</string>
+    <string name="tile_label">Send link</string>
+    <string name="tile_setting">Quick Settings tile</string>
+    <string name="tile_setting_text">Copy a link, swipe down and tap the tile to send it.</string>
+    <string name="tile_setting_by_hand">Copy a link, swipe down and tap the tile to send it. To add it, swipe down twice, tap the pencil and drag \u201CSend link\u201D up.</string>
+    <string name="tile_add">ADD TILE</string>
     <string name="check_open">CHECK THIS PHONE</string>
     <string name="check_title">Check this phone</string>
     <string name="check_intro">Tests what the floating bubble needs and sends the result to Upscaler on your PC. Copy a link in another app first, then run it. The phone goes to its home screen for about 15 seconds and comes back by itself: don\'t touch it meanwhile. Your links, copied text and pairing token are never part of the result.</string>

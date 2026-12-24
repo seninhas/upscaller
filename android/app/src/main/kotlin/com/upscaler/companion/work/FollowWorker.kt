@@ -73,7 +73,7 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
     override suspend fun doWork(): Result {
         dao.forgetSentBefore(System.currentTimeMillis() - TimeUnit.DAYS.toMillis(7))
         if (dao.sent().isEmpty() || !app.vault.current().isPaired) return Result.success()
-        val mayStay = runCatching { setForeground(foregroundInfo(progress("Waiting for ${app.vault.current().pcName}…", null))) }.isSuccess
+        val mayStay = runCatching { setForeground(foregroundInfo(progress("Waiting for ${app.vault.current().pcName}…", null, null))) }.isSuccess
         val done = if (mayStay) follow() else withTimeoutOrNull(8 * 60_000L) { follow() } ?: false
         if (!done && dao.sent().isNotEmpty()) enqueue(applicationContext, later = true)
         return Result.success()
@@ -167,7 +167,7 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
         if (busy.isEmpty() && waiting == left) return End.NOTHING_MOVES
         busy.maxByOrNull { it.fraction ?: -1f }?.let { item ->
             val more = if (busy.size > 1) " · ${busy.size - 1} more" else ""
-            show(item.stage.ifBlank { "Waiting its turn" } + more, item.fraction)
+            show(item.stage.ifBlank { "Waiting its turn" } + more, item.fraction, item)
         }
         return null
     }
@@ -217,7 +217,7 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
     private suspend fun failed(row: SentItemEntity, error: String?) {
         dao.deleteSent(row.itemKey)
         // Someone stopped it: that is no news.
-        if (error == "Cancelled") return
+        if (error.equals("Cancelled", ignoreCase = true)) return
         val why = error ?: "Open the app to see why."
         notify(
             applicationContext,
@@ -238,23 +238,26 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
     )
 
     /** At most once a second, and only when there is something new. */
-    private fun show(text: String, fraction: Float?) {
+    private fun show(text: String, fraction: Float?, item: PcQueueItem? = null) {
         val line = text + (fraction?.let { " · ${(it.coerceIn(0f, 1f) * 100).toInt()}%" } ?: "")
+        val what = line + item?.key
         val now = SystemClock.elapsedRealtime()
-        if (line == shown.first || now - shown.second < 1_000) return
-        shown = line to now
-        runCatching { setForegroundAsync(foregroundInfo(progress(line, fraction))) }
+        if (what == shown.first || now - shown.second < 1_000) return
+        shown = what to now
+        runCatching { setForegroundAsync(foregroundInfo(progress(line, fraction, item))) }
     }
 
-    private fun progress(text: String, fraction: Float?): Notification =
+    /** With the [item] it is about, so that it is clear what Cancel stops. */
+    private fun progress(text: String, fraction: Float?, item: PcQueueItem?): Notification =
         NotificationCompat.Builder(applicationContext, UpscalerApp.CHANNEL_FOLLOW)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("Your PC is working")
+            .setContentTitle(item?.name ?: "Your PC is working")
             .setContentText(text)
             .setContentIntent(screen("main", Intent(applicationContext, MainActivity::class.java)))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, ((fraction ?: 0f) * 100).toInt(), fraction == null)
+            .apply { item?.key?.let { addAction(0, "Cancel", CancelReceiver.onPc(applicationContext, it, item.name)) } }
             .build()
 
     private fun foregroundInfo(n: Notification): ForegroundInfo =

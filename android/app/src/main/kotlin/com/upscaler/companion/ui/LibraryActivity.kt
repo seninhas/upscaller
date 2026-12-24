@@ -5,11 +5,13 @@ import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,10 +28,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -37,6 +45,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,14 +58,19 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,6 +87,9 @@ import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.CopyPreset
 import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.LibraryItem
+import com.upscaler.companion.data.LibraryKind
+import com.upscaler.companion.data.LibrarySort
+import com.upscaler.companion.data.LibraryView
 import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.fetchFinished
 import com.upscaler.companion.work.GallerySaver
@@ -101,6 +119,25 @@ private fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
     var status by remember { mutableStateOf<String?>("Connecting to your PC…") }
     var problem by remember { mutableStateOf<String?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var kind by rememberSaveable { mutableStateOf(LibraryKind.ALL) }
+    var sort by rememberSaveable { mutableStateOf(LibrarySort.NEWEST) }
+    var picking by rememberSaveable { mutableStateOf(false) }
+    var picked by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    val withGallery = rememberGalleryAccess()
+    val shown = remember(items, query, kind, sort) { LibraryView(query, kind, sort).of(items.orEmpty()) }
+    // Only what is in sight: nothing hidden by the search is saved or removed.
+    val chosen = shown.filter { it.key in picked }
+
+    fun stopPicking() {
+        picking = false
+        picked = emptyList()
+    }
+
+    fun toggle(key: String) {
+        picked = if (key in picked) picked - key else picked + key
+    }
+    BackHandler(enabled = picking, onBack = ::stopPicking)
 
     LaunchedEffect(attempt, config) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -146,11 +183,44 @@ private fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
         topBar = {
             Surface(color = UpscalerColors.Panel) {
                 Column(Modifier.fillMaxWidth().statusBarsPadding()) {
-                    Row(Modifier.fillMaxWidth().height(54.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = UpscalerColors.Text)
+                    Row(
+                        Modifier.fillMaxWidth().height(54.dp).padding(end = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconButton(onClick = if (picking) ::stopPicking else onBack) {
+                            if (picking) {
+                                Icon(Icons.Default.Close, contentDescription = "Stop selecting", tint = UpscalerColors.Text)
+                            } else {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = UpscalerColors.Text)
+                            }
                         }
-                        Text("Library", color = UpscalerColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text(
+                            if (picking) "${chosen.size} selected" else "Library",
+                            color = UpscalerColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (picking) {
+                            val all = shown.isNotEmpty() && chosen.size == shown.size
+                            CompactActionButton(label = if (all) "NONE" else "ALL", accent = false, onClick = { picked = if (all) emptyList() else shown.map { it.key } })
+                            CompactActionButton(label = "SAVE", accent = true, enabled = chosen.any { it.isReady }, onClick = {
+                                val ready = chosen.filter { it.isReady }
+                                withGallery({
+                                    ready.forEach { SaveWorker.enqueue(context, it.key, it.name, it.kind) }
+                                    stopPicking()
+                                }, {})
+                            })
+                            CompactActionButton(label = "REMOVE", accent = false, enabled = chosen.isNotEmpty(), onClick = {
+                                val gone = chosen
+                                stopPicking()
+                                act { cfg ->
+                                    gone.forEach { app.api.removeFromLibrary(cfg, it.key) }
+                                    Toast.makeText(context, "Off the list. The files stay on your PC.", Toast.LENGTH_SHORT).show()
+                                }
+                            })
+                        } else if (!items.isNullOrEmpty()) {
+                            CompactActionButton(label = "SELECT", accent = false, onClick = { picking = true })
+                        }
                     }
                     HorizontalDivider(thickness = 1.dp, color = UpscalerColors.Border)
                 }
@@ -178,8 +248,27 @@ private fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
                     }
                 }
             }
-            val shown = items
-            if (shown != null && shown.isEmpty() && problem == null) {
+            if (!items.isNullOrEmpty()) {
+                item(key = "find") {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SearchField(query, onChange = { query = it })
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ChoiceButton("SHOW · ${kind.label.uppercase()}", LibraryKind.entries, kind, LibraryKind::label, kind == LibraryKind.ALL, Modifier.weight(1f)) { kind = it }
+                            ChoiceButton("SORT · ${sort.label.uppercase()}", LibrarySort.entries, sort, LibrarySort::label, sort == LibrarySort.NEWEST, Modifier.weight(1f)) { sort = it }
+                        }
+                    }
+                }
+                if (shown.isEmpty()) {
+                    item(key = "none") {
+                        Text(
+                            "Nothing here matches.",
+                            color = UpscalerColors.Weak, fontSize = 13.sp, textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(28.dp),
+                        )
+                    }
+                }
+            }
+            if (items?.isEmpty() == true && problem == null) {
                 item(key = "empty") {
                     Text(
                         "Nothing here yet. What you send from this phone appears here once your PC has finished it.",
@@ -188,9 +277,14 @@ private fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
                     )
                 }
             }
-            items(shown.orEmpty(), key = { it.key }) { item ->
+            items(shown, key = { it.key }) { item ->
                 LibraryRow(
                     item = item,
+                    picked = if (picking) item.key in picked else null,
+                    onPick = {
+                        picking = true
+                        toggle(item.key)
+                    },
                     thumbnail = { modifier ->
                         AsyncImage(
                             model = app.api.libraryUrl(config, item.key, "thumbnail"),
@@ -227,10 +321,13 @@ private suspend fun share(app: UpscalerApp, context: Context, item: LibraryItem,
     context.startActivity(Intent.createChooser(send, null))
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun LibraryRow(
     item: LibraryItem,
+    /** Null unless items are being selected. */
+    picked: Boolean?,
+    onPick: () -> Unit,
     thumbnail: @Composable (Modifier) -> Unit,
     onPlay: () -> Unit,
     onShare: suspend (onProgress: (Float) -> Unit) -> Unit,
@@ -246,13 +343,31 @@ private fun LibraryRow(
         .collectAsState(initial = emptyList())
     val save = saves.lastOrNull()?.state
 
-    Surface(shape = UpscalerRadii.Sharp, color = UpscalerColors.Panel, border = BorderStroke(1.dp, UpscalerColors.Border)) {
+    Surface(
+        shape = UpscalerRadii.Sharp,
+        color = UpscalerColors.Panel,
+        border = BorderStroke(1.dp, if (picked == true) UpscalerColors.Accent else UpscalerColors.Border),
+        modifier = if (picked == null) {
+            Modifier.combinedClickable(onLongClickLabel = "Select", onLongClick = onPick, onClick = {})
+        } else {
+            Modifier.toggleable(value = picked, role = Role.Checkbox, onValueChange = { onPick() })
+        },
+    ) {
         Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     Modifier.size(width = 80.dp, height = 48.dp).clip(UpscalerRadii.Sharp).background(UpscalerColors.SurfaceAlt)
                         .border(1.dp, UpscalerColors.Divider, UpscalerRadii.Sharp)
-                        .clickable(enabled = item.isReady, onClickLabel = "Play", onClick = onPlay),
+                        .then(
+                            if (picked != null) {
+                                Modifier
+                            } else {
+                                Modifier.combinedClickable(
+                                    onClickLabel = "Play", onLongClickLabel = "Select",
+                                    onLongClick = onPick, onClick = { if (item.isReady) onPlay() },
+                                )
+                            }
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -260,6 +375,11 @@ private fun LibraryRow(
                         contentDescription = null, tint = UpscalerColors.Weak, modifier = Modifier.size(18.dp),
                     )
                     if (item.isReady) thumbnail(Modifier.fillMaxSize())
+                    if (picked == true) {
+                        Box(Modifier.fillMaxSize().background(UpscalerColors.Accent.copy(alpha = 0.6f)), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Check, contentDescription = null, tint = UpscalerColors.OnAccent, modifier = Modifier.size(24.dp))
+                        }
+                    }
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(item.name, color = UpscalerColors.Text, fontWeight = FontWeight.Medium, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -278,7 +398,7 @@ private fun LibraryRow(
             }
             item.error?.let { Text("No copy was made: $it", color = UpscalerColors.Bad, fontSize = 12.sp) }
             sharing?.let { Bar(it) }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (picked == null) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (item.isReady) {
                     CompactActionButton(label = if (item.isImage) "VIEW" else "PLAY", accent = true, onClick = onPlay)
                     CompactActionButton(
@@ -331,6 +451,34 @@ private fun LibraryRow(
             }
         }
     }
+}
+
+@Composable
+private fun SearchField(value: String, onChange: (String) -> Unit) {
+    val focus = LocalFocusManager.current
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        modifier = Modifier.fillMaxWidth(),
+        placeholder = { Text("Search by name", color = UpscalerColors.Weak, fontSize = 13.sp) },
+        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = UpscalerColors.Weak, modifier = Modifier.size(18.dp)) },
+        trailingIcon = if (value.isEmpty()) {
+            null
+        } else {
+            { IconButton(onClick = { onChange("") }) { Icon(Icons.Default.Close, contentDescription = "Clear search", tint = UpscalerColors.Weak) } }
+        },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+        textStyle = TextStyle(fontSize = 13.sp),
+        shape = UpscalerRadii.Sharp,
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = UpscalerColors.Accent, unfocusedBorderColor = UpscalerColors.Border,
+            focusedContainerColor = UpscalerColors.Bg, unfocusedContainerColor = UpscalerColors.Bg,
+            focusedTextColor = UpscalerColors.Text, unfocusedTextColor = UpscalerColors.Text,
+            cursorColor = UpscalerColors.Accent,
+        ),
+    )
 }
 
 @Composable
