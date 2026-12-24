@@ -64,6 +64,10 @@ A painted edit works on the part of the picture around the paint, so a small pla
 model's full detail. The model starts from the picture itself and is only allowed to change what
 is under the paint; then that part is laid over the original with a soft edge of a few pixels.
 
+A painted place in a video works the same way: the rest of the clip stays as it was, and only the
+place itself is put back at the video's full size. The place doesn't move with the picture. If the
+model leaves out what you asked for, paint a larger place or lower the strength.
+
 ## Adult content
 
 Off when you install it: requests for it are refused. You can turn it on in **Settings** after

@@ -971,6 +971,7 @@ mod tests {
         s.app.items.clear();
         s.app.selected = None;
         s.app.add(vec![var("UPSCALER_TEST_PICTURE").into()]);
+        s.frame(Vec::new(), false);
         s.wait("1 READY");
         assert!(!s.shows("CLEAN UP AN AREA") && !s.shows("AI EDIT") && !s.shows("ANIMATE"));
 
@@ -982,6 +983,8 @@ mod tests {
         assert_eq!(cubiculum.take(), Some(vec![picture.clone()]));
         s.app.items.clear();
         s.app.selected = None;
+        s.frame(Vec::new(), false);
+        assert!(!s.shows("1 READY"));
         upscaler::handover::send(&upscaler::prefs::data_dir().unwrap(), &[picture]).unwrap();
         s.wait("1 READY");
     }

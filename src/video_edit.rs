@@ -389,6 +389,43 @@ impl Comfy {
 // ---------------------------------------------------------------------------------------
 // Workflow JSON Builders
 
+/// How much of [`Choices::strength`] applies under a mask. At full strength the model carries on
+/// with what is around the mask and takes no notice of the request.
+const MASKED_STRENGTH: f32 = 0.4;
+
+/// Makes a VACE workflow change only what is white in `mask`.
+fn only_under_mask(w: &mut Value, mask: &str, has_ref: bool, (width, height): (u32, u32), length: u32, strength: f32) {
+    // One mask picture counts for the first frame only; the rest would be free to change.
+    w["31"] = json!({"class_type": "LoadImage", "inputs": {"image": mask}});
+    w["33"] = json!({"class_type": "RepeatImageBatch", "inputs": {"image": ["31", 0], "amount": length}});
+    w["32"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["33", 0], "channel": "red"}});
+    // Grey under the mask asks for something new there; otherwise the model keeps what it sees.
+    w["34"] = json!({"class_type": "EmptyImage", "inputs": {"width": width, "height": height, "batch_size": 1, "color": 0x80_80_80}});
+    w["35"] = json!({"class_type": "ImageCompositeMasked", "inputs": {"destination": ["6", 0], "source": ["34", 0], "x": 0, "y": 0, "resize_source": false, "mask": ["32", 0]}});
+    w["9"]["inputs"]["control_video"] = json!(["35", 0]);
+    w["9"]["inputs"]["control_masks"] = json!(["32", 0]);
+    w["9"]["inputs"]["strength"] = json!(strength * MASKED_STRENGTH);
+    // It starts from the clip itself, so that what it makes fits in with the rest.
+    w["36"] = json!({"class_type": "VAEEncode", "inputs": {"pixels": ["6", 0], "vae": ["4", 0]}});
+    let mut start = json!(["36", 0]);
+    if has_ref {
+        // The reference picture takes the place of a first frame, which is cut off at the end.
+        w["37"] = json!({"class_type": "ImageScale", "inputs": {"image": ["30", 0], "upscale_method": "bilinear", "width": width, "height": height, "crop": "center"}});
+        w["38"] = json!({"class_type": "VAEEncode", "inputs": {"pixels": ["37", 0], "vae": ["4", 0]}});
+        w["39"] = json!({"class_type": "LatentConcat", "inputs": {"samples1": ["38", 0], "samples2": ["36", 0], "dim": "t"}});
+        start = json!(["39", 0]);
+    }
+    w["40"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["31", 0], "channel": "red"}});
+    w["41"] = json!({"class_type": "SetLatentNoiseMask", "inputs": {"samples": start, "mask": ["40", 0]}});
+    w["12"]["inputs"]["latent_image"] = json!(["41", 0]);
+    if w.get("13").is_some() {
+        // The second model gets a half-made clip, not the original: it must not be held to it.
+        w["42"] = json!({"class_type": "SolidMask", "inputs": {"value": 1.0, "width": width, "height": height}});
+        w["43"] = json!({"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["12", 0], "mask": ["42", 0]}});
+        w["13"]["inputs"]["latent_image"] = json!(["43", 0]);
+    }
+}
+
 /// Builds a ComfyUI API workflow JSON for AI Video Editing.
 ///
 /// `inputs = (clip_file, ref_image, mask_image)` are filenames inside ComfyUI's input folder,
@@ -452,15 +489,7 @@ pub fn workflow(
                 w["9"]["inputs"]["reference_image"] = json!(["30", 0]);
             }
             if let Some(mask_img) = mask_image {
-                w["31"] = json!({"class_type": "LoadImage", "inputs": {"image": mask_img}});
-                // One mask picture counts for the first frame only; the rest would be free to change.
-                w["33"] = json!({"class_type": "RepeatImageBatch", "inputs": {"image": ["31", 0], "amount": length}});
-                w["32"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["33", 0], "channel": "red"}});
-                // Grey under the mask asks for something new there; otherwise it keeps what it sees.
-                w["34"] = json!({"class_type": "EmptyImage", "inputs": {"width": width, "height": height, "batch_size": 1, "color": 0x80_80_80}});
-                w["35"] = json!({"class_type": "ImageCompositeMasked", "inputs": {"destination": ["6", 0], "source": ["34", 0], "x": 0, "y": 0, "resize_source": false, "mask": ["32", 0]}});
-                w["9"]["inputs"]["control_video"] = json!(["35", 0]);
-                w["9"]["inputs"]["control_masks"] = json!(["32", 0]);
+                only_under_mask(&mut w, mask_img, ref_image.is_some(), (width, height), length, strength);
             }
 
             let mut high_ref = json!(["1", 0]);
@@ -518,15 +547,7 @@ pub fn workflow(
                 w["9"]["inputs"]["reference_image"] = json!(["30", 0]);
             }
             if let Some(mask_img) = mask_image {
-                w["31"] = json!({"class_type": "LoadImage", "inputs": {"image": mask_img}});
-                // One mask picture counts for the first frame only; the rest would be free to change.
-                w["33"] = json!({"class_type": "RepeatImageBatch", "inputs": {"image": ["31", 0], "amount": length}});
-                w["32"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["33", 0], "channel": "red"}});
-                // Grey under the mask asks for something new there; otherwise it keeps what it sees.
-                w["34"] = json!({"class_type": "EmptyImage", "inputs": {"width": width, "height": height, "batch_size": 1, "color": 0x80_80_80}});
-                w["35"] = json!({"class_type": "ImageCompositeMasked", "inputs": {"destination": ["6", 0], "source": ["34", 0], "x": 0, "y": 0, "resize_source": false, "mask": ["32", 0]}});
-                w["9"]["inputs"]["control_video"] = json!(["35", 0]);
-                w["9"]["inputs"]["control_masks"] = json!(["32", 0]);
+                only_under_mask(&mut w, mask_img, ref_image.is_some(), (width, height), length, strength);
             }
             if let Some(lora) = &c.lora {
                 w["20"] = json!({"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": lora.name, "strength_model": lora.strength}});
@@ -572,8 +593,9 @@ pub fn workflow(
 // FFmpeg Pre-Trim, Audio Mux & Full-Video Splice
 
 /// FFmpeg arguments to trim `[start, start+duration]` and scale to exact Wan `(w, h)` @ `fps`.
-pub fn prepare_clip_args(src: &Path, start: f64, duration: f64, (w, h): (u32, u32), fps: f32, dst: &Path) -> Vec<String> {
-    let vf = format!("scale={w}:{h}:flags=lanczos:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps},format=yuv420p");
+pub fn prepare_clip_args(src: &Path, start: f64, duration: f64, (w, h): (u32, u32), fps: f32, frames: u32, dst: &Path) -> Vec<String> {
+    // The model works on a set number of frames; the last one is held if the clip is short.
+    let vf = format!("scale={w}:{h}:flags=lanczos:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps},tpad=stop_mode=clone:stop_duration=1,format=yuv420p");
     vec![
         "-hide_banner".into(),
         "-nostdin".into(),
@@ -588,6 +610,8 @@ pub fn prepare_clip_args(src: &Path, start: f64, duration: f64, (w, h): (u32, u3
         src.display().to_string(),
         "-vf".into(),
         vf,
+        "-frames:v".into(),
+        frames.to_string(),
         "-an".into(),
         "-c:v".into(),
         "libx264".into(),
@@ -771,7 +795,7 @@ fn run_on_server(
     report(Progress { stage: "Preparing video clip".into(), ..Progress::default() });
     let out = tools
         .ffmpeg()
-        .args(prepare_clip_args(video, start, duration, size, backend.fps(), &clip_path))
+        .args(prepare_clip_args(video, start, duration, size, backend.fps(), length, &clip_path))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -967,6 +991,9 @@ mod tests {
         assert_eq!(w["9"]["inputs"]["reference_image"], json!(["30", 0]));
         assert_eq!(w["9"]["inputs"]["control_masks"], json!(["32", 0]));
         assert_eq!((&w["32"]["inputs"]["image"], &w["33"]["inputs"]["amount"]), (&json!(["33", 0]), &json!(49)));
+        // Both samplers start from the clip; the reference picture stands in for a first frame.
+        assert_eq!((&w["12"]["inputs"]["latent_image"], &w["13"]["inputs"]["latent_image"]), (&json!(["41", 0]), &json!(["43", 0])));
+        assert_eq!((&w["41"]["inputs"]["samples"], &w["43"]["inputs"]["samples"]), (&json!(["39", 0]), &json!(["12", 0])));
         assert_eq!(w["32"]["class_type"], "ImageToMask");
         assert_eq!(w["12"]["inputs"]["steps"], 4);
         assert_eq!(w["14"]["class_type"], "TrimVideoLatent");
@@ -977,7 +1004,7 @@ mod tests {
 
     #[test]
     fn ffmpeg_pre_trim_audio_mux_and_splice_builders_are_valid() {
-        let prep = prepare_clip_args(Path::new("a.mkv"), 10.0, 3.0, (848, 480), 16.0, Path::new("in.mp4")).join(" ");
+        let prep = prepare_clip_args(Path::new("a.mkv"), 10.0, 3.0, (848, 480), 16.0, 49, Path::new("in.mp4")).join(" ");
         assert!(prep.contains("-ss 10.000 -t 3.000"));
         assert!(prep.contains("fps=16"));
 
