@@ -449,7 +449,7 @@ fn edit_panel(ui: &mut egui::Ui, app: &mut App) {
     if let Some(n) = gone {
         c.refs.remove(n);
     }
-    if c.refs.len() < edit::MAX_REFS && theme::micro_btn(ui, "ADD…").on_hover_text("To take something from: a face, clothes, a style. The open picture is picture 1.").clicked() {
+    if c.refs.len() < edit::MAX_REFS && theme::micro_btn(ui, "ADD…").on_hover_text("To take something from: clothes, an object, a style. The open picture is picture 1. Each one makes the edit slower: about a minute with 4, over 2 minutes with 9.").clicked() {
         let more = rfd::FileDialog::new().set_title("Pictures to take something from").add_filter("Pictures", upscaler::media::IMAGE_EXTENSIONS).pick_files().unwrap_or_default();
         c.refs.extend(more);
         c.refs.truncate(edit::MAX_REFS);

@@ -41,9 +41,8 @@ download_dir = ""
 # or the path of a cookies.txt file exported from your browser. Empty: as a guest.
 sign_in_browser = ""
 
-# For AI editing of pictures (`upscaler edit`, and Edit in the window): ComfyUI's folder (the
-# one with main.py) and its models folder, with Qwen-Image-2.1 in it. Empty: what Comfy
-# Desktop installed.
+# For smoother motion, and Cubiculum: ComfyUI's folder (the one
+# with main.py) and its models folder. Empty: what Comfy Desktop installed.
 comfyui = ""
 comfyui_models = ""
 

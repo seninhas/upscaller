@@ -91,6 +91,9 @@ TensorRT-RTX). Three ways fit:
 
 ## How it fits the app
 
+> Editing has since moved to its own app: [cubiculum.md](cubiculum.md). It adds painting where an
+> edit may change things, more pictures to take from, and rules for adult content.
+
 Built as described below (`src/edit.rs`, the "Edit with AI" card, `upscaler edit`). What the
 build added or changed from the plan:
 
@@ -138,8 +141,8 @@ The plan, as written before the build:
   messages, the output name. The ComfyUI run itself is an ignored test, like the GPU ones.
 - **Prompt rewriter**: optional, off by default. Kept only if a side-by-side on a set of
   casual instructions shows it helps.
-- **Content**: no filter added by the app; the model works on your own pictures, locally. The
-  app won't have features aimed at sexual edits of real, identifiable people or anything
+- **Content**: no filter added by the app at first; Cubiculum's rules are in
+  [cubiculum.md](cubiculum.md#adult-content). The app won't have features aimed at sexual edits of real, identifiable people or anything
   involving minors.
 
 ## Recommendation

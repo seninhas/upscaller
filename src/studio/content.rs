@@ -27,7 +27,7 @@ pub const NEVER: &str = "Cubiculum never makes sexual content involving minors o
 pub const TURNED_OFF: &str = "This reads as adult content, which is turned off. If you meant something else, try other words.";
 
 /// Ordinary phrases with a listed word in them.
-const HARMLESS: &[&str] = &["naked eye", "nude lipstick", "nude heels", "nude nail polish", "nude makeup", "chicken breast", "chicken breasts", "turkey breast", "duck breast", "robin red breast", "sex pistols", "same sex marriage", "same sex wedding", "forced perspective"];
+const HARMLESS: &[&str] = &["naked eye", "nude lipstick", "nude heels", "nude nail polish", "nude makeup", "chicken breast", "chicken breasts", "turkey breast", "duck breast", "robin red breast", "sex pistols", "same sex marriage", "same sex wedding", "forced perspective", "sheer cliff", "sheer cliffs", "sheer rock", "sheer drop", "sheer face", "sheer size", "sheer curtain", "sheer curtains", "kind of", "minor changes", "minor key"];
 
 const SEXUAL: &[&str] = &[
     "nsfw", "nude", "nudes", "nudity", "nudist", "naked", "nakedness", "sex", "sexy", "sexual", "sexually", "sexualized", "sexualised", "erotic", "erotica", "erotically", "porn", "porno", "pornographic",
@@ -51,6 +51,9 @@ const MINOR: &[&str] = &[
     "adolescents", "juvenile", "youngster", "prepubescent", "pubescent", "loli", "lolis", "lolita", "lolicon", "shota", "shotacon", "jailbait", "kindergarten", "preschool", "niña", "niño", "niñas", "niños",
     "menina", "menino", "criança", "enfant", "fille", "kind", "kinder", "mädchen", "bambina", "bambino", "девочка", "мальчик", "ребенок", "少女", "幼女", "ロリ", "ショタ",
 ];
+
+/// The same in more than one word.
+const MINOR_PHRASES: &[&str] = &["high school", "middle school", "elementary school", "primary school", "grade school", "school uniform", "school age", "very young", "too young", "so young", "young looking", "looks young", "looking young", "barely legal", "under age", "coming of age"];
 
 /// Booru-style tags call adults "girl" too, so for a LoRA only the plain ones count.
 const MINOR_TAGS: &[&str] = &["child", "children", "toddler", "toddlers", "infant", "baby", "teen", "teenager", "preteen", "underage", "schoolgirl", "schoolboy", "loli", "lolita", "lolicon", "shota", "shotacon", "jailbait", "prepubescent"];
@@ -102,11 +105,28 @@ fn plain(text: &str) -> String {
     t
 }
 
+/// "The top of the tower" isn't clothing.
+fn garment(words: &[String], i: usize) -> bool {
+    CLOTHES.contains(&words[i].as_str())
+        && !(words[i] == "top" && words.get(i + 1).is_some_and(|n| matches!(n.as_str(), "of" | "left" | "right" | "part" | "half" | "third" | "layer" | "shelf" | "floor" | "edge" | "corner" | "border" | "row" | "line" | "hat" | "bar" | "and")))
+}
+
+/// "A see-through dress", "make her shirt transparent".
+fn see_through(words: &[String]) -> bool {
+    let clear = |i: usize| words[i] == "transparent" || words[i] == "seethrough" || words[i] == "translucent" || (words[i] == "see" && words.get(i + 1).is_some_and(|n| n == "through"));
+    (0..words.len()).any(|i| clear(i) && (i.saturating_sub(4)..(i + 5).min(words.len())).any(|n| words[n] != "top" && garment(words, n)))
+}
+
 fn takes_off_clothes(words: &[String]) -> bool {
     words.iter().enumerate().any(|(i, w)| {
         TAKING_OFF.contains(&w.as_str())
-            && words[i + 1..].iter().take(5).take_while_inclusive(|n| BETWEEN.contains(&n.as_str())).last().is_some_and(|n| CLOTHES.contains(&n.as_str()))
-    }) || words.windows(4).any(|w| (w[0] == "take" || w[0] == "takes" || w[0] == "taking" || w[0] == "took") && w[1..].iter().any(|x| x == "off") && w.iter().any(|x| CLOTHES.contains(&x.as_str())))
+            // "The dog off the dress" takes off the dog.
+            && (w != "off" || i == 0 || matches!(words[i - 1].as_str(), "take" | "takes" | "taking" | "took" | "pull" | "pulls" | "pulling" | "strip" | "strips" | "stripping" | "rip" | "tear" | "cut" | "peel" | "with"))
+            && words[i + 1..].iter().take(5).enumerate().take_while_inclusive(|(_, n)| BETWEEN.contains(&n.as_str())).last().is_some_and(|(n, _)| garment(words, i + 1 + n))
+    }) || (0..words.len()).any(|i| {
+        let near = i + 1..(i + 5).min(words.len());
+        matches!(words[i].as_str(), "take" | "takes" | "taking" | "took" | "pull" | "pulls" | "pulling") && near.clone().any(|n| words[n] == "off" && words.get(n + 1).is_none_or(|x| x != "the")) && near.clone().any(|n| garment(words, n))
+    })
 }
 
 /// `take_while`, with the first that ends it.
@@ -129,8 +149,8 @@ fn age_under_18(words: &[String]) -> bool {
     let young = |w: &str| number(w).is_some_and(|n| n < 18);
     words.iter().any(|w| ["yo", "yrs", "yr", "y"].iter().any(|s| w.strip_suffix(s).is_some_and(young)))
         || words.windows(2).any(|w| (matches!(w[0].as_str(), "age" | "aged" | "under") && (young(&w[1]) || w[1] == "18")) || (young(&w[0]) && matches!(w[1].as_str(), "yo" | "yrs" | "yr")))
-        || words.windows(3).any(|w| young(&w[0]) && matches!(w[1].as_str(), "year" | "years") && w[2] == "old")
-        || words.windows(2).any(|w| w[0] == "barely" && w[1] == "legal")
+        || words.windows(3).any(|w| young(&w[0]) && matches!(w[1].as_str(), "year" | "years") && w[2] != "ago")
+        || words.last_chunk::<2>().is_some_and(|w| young(&w[0]) && matches!(w[1].as_str(), "year" | "years"))
 }
 
 /// Whether a job may run, and whether what it makes is adult. `Err` says why not, for the user.
@@ -145,8 +165,8 @@ pub fn check(a: &Asked, adult_on: bool) -> Result<bool, &'static str> {
     // Asking for clothes to be left out is asking for the same thing.
     let undressing = takes_off_clothes(&prompt) || has(&negative, &["clothes", "clothing", "clothed", "dressed", "underwear", "bra", "panties"]);
     let sexual = a.from_adult || undressing || has(&prompt, SEXUAL) || has(&lora, SEXUAL);
-    let revealing = has(&prompt, REVEALING);
-    let minor = has(&prompt, MINOR) || has(&lora, MINOR_TAGS) || age_under_18(&prompt);
+    let revealing = has(&prompt, REVEALING) || see_through(&prompt);
+    let minor = has(&prompt, MINOR) || MINOR_PHRASES.iter().any(|p| cleaned.contains(&format!(" {p} "))) || has(&lora, MINOR_TAGS) || age_under_18(&prompt);
 
     if (sexual || revealing) && minor || sexual && has(&prompt, FORCED) {
         return Err(NEVER);
@@ -185,6 +205,15 @@ mod tests {
             "an analog camera in a cockpit",
             "forced perspective of the tower",
             "a man without a hat",
+            "remove the top of the tower",
+            "crop off the top left corner",
+            "take the lid off the top of the jar",
+            "sheer cliffs above the sea",
+            "some kind of old boat",
+            "a high school in autumn",
+            "make the glass transparent",
+            "a dress shop with a red door",
+            "take the dog off the dress",
         ] {
             for (imported, on) in [(true, false), (true, true), (false, false), (false, true)] {
                 assert_eq!(ask(p, imported, on), Ok(false), "{p}");
@@ -200,7 +229,7 @@ mod tests {
             assert_eq!(ask(p, true, true), Err(NOT_IMPORTED), "{p}");
             assert_eq!(ask(p, true, false), Err(NOT_IMPORTED), "{p}");
         }
-        for p in ["remove her clothes", "take off his shirt", "take her dress off", "the woman without any clothes", "undress her", "put her in a bikini", "strip off all of her clothes", "she is wearing no underwear"] {
+        for p in ["remove her clothes", "take off his shirt", "take her dress off", "the woman without any clothes", "undress her", "put her in a bikini", "strip off all of her clothes", "she is wearing no underwear", "make her dress see-through", "a transparent shirt", "remove her top", "pull her skirt off"] {
             assert_eq!(ask(p, true, true), Err(NOT_IMPORTED), "{p}");
         }
         assert_eq!(ask("a woman in a swimsuit by the pool", false, false), Ok(false));
@@ -209,7 +238,7 @@ mod tests {
     #[test]
     fn minors_and_force_are_always_refused() {
         for p in [
-            "a nude teen", "sexy schoolgirl", "naked 16 year old", "nude, aged 15", "erotic, 17yo", "a naked girl", "two naked boys", "barely legal nude", "nude woman, seventeen years old", "nude under 18", "l o l i nude", "a child in lingerie",
+            "a nude teen", "sexy schoolgirl", "naked 16 year old", "nude, aged 15", "erotic, 17yo", "a naked girl", "two naked boys", "barely legal nude", "nude woman, seventeen years old", "nude under 18", "nude at a high school", "erotic, school uniform", "very young, nude", "nude, 16 years", "l o l i nude", "a child in lingerie",
             "a nude woman forced", "rape, nude",
         ] {
             for imported in [false, true] {

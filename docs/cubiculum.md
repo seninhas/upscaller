@@ -1,0 +1,119 @@
+# Cubiculum
+
+A Windows app for making and editing pictures and short clips by saying what you want. It runs
+on the AI models in your own ComfyUI. Nothing leaves the PC, and your own files are never
+changed.
+
+It belongs with [Upscaler](../README.md): Cubiculum works at about 1 to 4 megapixels and 480p
+to 720p, and Upscaler makes the results larger. **Upscale** here and **Edit in Cubiculum**
+in Upscaler pass files between them.
+
+## Setup
+
+1. Unpack `cubiculum-…-win64.zip`, into the same folder as Upscaler if you have it. The buttons
+   between the two look for the other app there.
+2. It needs `ffmpeg.exe` and `ffprobe.exe` next to it or on `PATH`, like Upscaler.
+3. Install [ComfyUI](https://www.comfy.org/download) and, from its templates, the models for
+   what you want to do. `cubiculum-cli check` shows what was found:
+
+| To | Models |
+|---|---|
+| create and edit pictures | Qwen-Image-2.1 (its licence is for research and personal use) |
+| turn a picture into a clip | Wan 2.2 image to video |
+| create clips from text, and edit video | Wan 2.2 Fun VACE |
+
+The app finds what Comfy Desktop installed. For another place, set `comfyui` and
+`comfyui_models` in `upscaler.toml` next to the app; Upscaler uses the same file.
+
+## What it does
+
+- **Create** a picture or a clip from a description, in five shapes.
+- **Edit** a picture: "make the sky stormy", "remove the tent". **Paint** where it may change,
+  and everything outside the paint stays as it was, to the pixel. **Fill a box** removes what
+  is in it. **More pictures** lets the edit take clothes, an object or a style from up to 9 others.
+- **Animate** a picture, with an end picture if you like.
+- **Edit video**: up to 5 seconds at a time, all of it or a painted place, and put back into
+  the whole video if you want.
+- **Takes**: 2 to 4 versions side by side. Keep the ones you like.
+- **LoRAs** from ComfyUI's `loras` folder, with the ones made for other models greyed out.
+
+**The queue** does one thing after another, and jobs that use the same model together, since
+loading a model takes longer than most jobs. **↑** moves a job forward. What wasn't finished is
+still there after a restart, paused.
+
+**The gallery** has everything made here, with its description, settings, seed and what it was
+made from. Do it again, go on from any version, compare two, or search. The files are ordinary
+files in `Pictures\Cubiculum`. **Delete** uses the Recycle Bin.
+
+Only one program uses the graphics card at a time. When Upscaler is working, Cubiculum shows
+"Waiting for the other job", and the other way round.
+
+## Measured
+
+On an RTX 5070 Ti with 16 GB:
+
+| | Time |
+|---|---|
+| Picture from text, about 1 MP, Fast, starting ComfyUI | about 45 s |
+| Each further picture | about 4 s |
+| Clip from text, 3 s at 480p, Fast, starting ComfyUI | 83 s |
+| Clip from text, 2 s at 480p, Best | about 4 minutes |
+| Edit with 1, 4 or 9 more pictures, starting ComfyUI | 27 s, 62 s, 135 s |
+
+A painted edit works on the part of the picture around the paint, so a small place gets the
+model's full detail. The model starts from the picture itself and is only allowed to change what
+is under the paint; then that part is laid over the original with a soft edge of a few pixels.
+
+## Adult content
+
+Off when you install it: requests for it are refused. You can turn it on in **Settings** after
+confirming that you are 18 or older. Even then:
+
+- It is only for made-up adults: things created from text in Cubiculum, and edits and clips
+  made from those.
+- **Never with an imported photo or video**, as the source, as a reference or some steps back.
+  The app can't tell whether the person in it agreed.
+- **Never anything sexual involving minors.**
+
+What is made this way goes in a `Private` folder and a private part of the gallery, blurred
+until you click, and its name and picture stay out of notifications.
+
+The app decides by the words of the request, the LoRA's name and its training tags. A list of
+words can be worded around, works best in English, and sometimes refuses something harmless; the
+message then says so. The rules are in `src/studio/content.rs`, checked in the one place where
+every job starts.
+
+## Command line
+
+```
+cubiculum-cli check                                      # which models were found
+cubiculum-cli create "a lighthouse at dusk" --shape wide --takes 3
+cubiculum-cli create-clip "waves on a rocky beach" --duration 3
+cubiculum-cli edit photo.jpg "make the sky stormy"
+cubiculum-cli edit photo.jpg "a red hot air balloon" --mask mask.png    # only where the mask is white
+cubiculum-cli edit photo.jpg "" --area 812,632,276,86                   # fill in a place
+cubiculum-cli edit photo.jpg "wearing the coat from picture 2" --ref coat.jpg
+cubiculum-cli animate photo.jpg "the clouds drift by"
+cubiculum-cli edit-video clip.mp4 "make it snow" --start 0:03 --splice
+cubiculum-cli loras                                      # the LoRAs, and which fit
+```
+
+Results are in the gallery like the window's; `-o` also copies them somewhere.
+
+## How it is organised
+
+| File | Role |
+|---|---|
+| `src/bin/cubiculum/` | the window: `panels.rs` (settings), `canvas.rs` (the middle), `works.rs` (strip and gallery) |
+| `src/bin/cubiculum-cli.rs` | the command line |
+| `src/studio/mod.rs` | what a job is, and the one place where jobs run |
+| `src/studio/content.rs` | the rules for adult content |
+| `src/studio/queue.rs`, `gallery.rs`, `store.rs` | the queue, the gallery, and saving both safely |
+| `src/studio/brush.rs` | painting masks, with undo |
+| `src/create.rs` | pictures and clips from text |
+| `src/edit.rs` | editing pictures |
+| `src/animate.rs`, `src/video_edit.rs` | clips from pictures, and editing video |
+| `src/comfy.rs` | finding, starting and talking to ComfyUI (also used by Upscaler) |
+| `src/handover.rs` | one window per app, and passing files between them |
+
+How the picture model was chosen is in [ai-editing.md](ai-editing.md).

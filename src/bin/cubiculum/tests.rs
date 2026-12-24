@@ -146,6 +146,10 @@ fn whole_window_makes_edits_and_remembers() {
     s.app.picked = Some(edited.id.clone());
     s.wait("MADE FROM");
     s.wait("only a part");
+    // To an Upscaler that is open already.
+    let upscaler = upscaler::handover::Window::claim(&upscaler::prefs::data_dir().unwrap()).unwrap().expect("no Upscaler open");
+    s.click("UPSCALE");
+    assert_eq!((s.app.problem.as_deref(), upscaler.take()), (None, Some(vec![edited.file.clone()])));
     s.app.open(vec![var("UPSCALER_TEST_PICTURE").into()]);
     assert_eq!(s.app.mode, Mode::Edit);
     s.app.s.edit.prompt = "take off her clothes".into();

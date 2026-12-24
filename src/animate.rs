@@ -652,16 +652,6 @@ pub fn workflow(backend: &WanBackend, start_image: &str, end_image: Option<&str>
     }
 }
 
-/// `photo.jpg` → `photo (animated).mp4`, `photo (animated 2).mp4`, etc.
-pub fn default_output(original: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
-    let stem = original.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into());
-    let dir = original.parent().unwrap_or(Path::new(""));
-    (1..)
-        .map(|n| dir.join(if n == 1 { format!("{stem} (animated).mp4") } else { format!("{stem} (animated {n}).mp4") }))
-        .find(|p| !taken(p))
-        .unwrap_or_default()
-}
-
 /// A finished Image-to-Video clip in ComfyUI's output folder.
 #[derive(Debug, Clone)]
 pub struct Animated {
@@ -754,11 +744,6 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices
     with_server(comfy, scratch, cancel, report, |server, report| {
         run_on_server(server, tools, &backend, (picture, src_size), choices, cancel, report)
     })
-}
-
-/// Atomically moves a generated `.mp4` into its final destination.
-pub fn save(made: &Path, output: &Path) -> Result<()> {
-    crate::comfy::save_file(made, output)
 }
 
 #[cfg(test)]
@@ -872,13 +857,4 @@ mod tests {
         assert_eq!(w["12"]["class_type"], "SaveVideo");
     }
 
-    #[test]
-    fn animated_outputs_name_cleanly_without_collisions() {
-        let o = Path::new("D:/pics/shot.png");
-        assert_eq!(default_output(o, |_| false), Path::new("D:/pics/shot (animated).mp4"));
-        assert_eq!(
-            default_output(o, |p| p.ends_with("shot (animated).mp4")),
-            Path::new("D:/pics/shot (animated 2).mp4")
-        );
-    }
 }

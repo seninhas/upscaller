@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use crate::job::{Cancel, Cancelled};
 use crate::media::{Dynamic, Media};
 use crate::onnx;
-use crate::options::{AiEngine, Method, Plan, Provider, fit};
+use crate::options::{AiEngine, Method, Plan, Provider};
 use crate::tools::{self, Tools};
 
 /// An 8-bit RGBA picture, row by row.
@@ -439,11 +439,6 @@ fn picture_at(tools: &Tools, input: &Path, (w, h): (u32, u32), flags: &str) -> R
 pub fn fit_box(width: u32, height: u32, box_w: f32, box_h: f32) -> (f32, f32) {
     let k = (box_w / width.max(1) as f32).min(box_h / height.max(1) as f32);
     (width as f32 * k, height as f32 * k)
-}
-
-/// The output size for the short side `short`, as the job would make it.
-pub fn output_size(media: &Media, short: u32) -> (u32, u32) {
-    fit(media.video.width, media.video.height, short)
 }
 
 #[cfg(test)]

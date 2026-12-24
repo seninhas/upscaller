@@ -147,6 +147,8 @@ enum Cmd {
         #[command(flatten)]
         common: Common,
     },
+    /// Show what was found: ComfyUI and its models.
+    Check,
     /// List the LoRAs in ComfyUI's loras folder, and whether each fits the picture model.
     Loras,
 }
@@ -186,6 +188,13 @@ fn run(cli: Cli) -> Result<()> {
     let side = |s: u32| if edit::SIZES.contains(&s) { Ok(s) } else { Err(anyhow::anyhow!("--size must be one of {:?}", edit::SIZES)) };
     let mut splice = false;
     let (task, source, common) = match cli.command {
+        Cmd::Check => {
+            println!("Pictures:   {}", comfy.describe());
+            println!("Clips:      {}", comfy.describe_wan());
+            println!("Edit video: {}", comfy.describe_v2v());
+            println!("From text:  {}", comfy.clip_models().first().map_or("needs one of the video models".into(), |m| format!("pictures and clips ({})", m.label())));
+            return Ok(());
+        }
         Cmd::Loras => {
             for f in comfy.loras() {
                 let how = match f.fit.note() {
@@ -241,9 +250,10 @@ fn run(cli: Cli) -> Result<()> {
     for take in 0..common.takes {
         let mut task = task.clone();
         task.set_seed(common.seed.wrapping_add(take.into()));
+        let mask = task.mask().map(PathBuf::from);
         let mut made = one(&s, &Request { task, source: source.clone(), group: group.clone() })?;
         if let (true, Some((start, duration))) = (splice, made.span) {
-            made = one(&s, &Request { task: Task::Splice { clip: made.file, start, duration }, source: source.clone(), group: None })?;
+            made = one(&s, &Request { task: Task::Splice { clip: made.file, start, duration, mask }, source: source.clone(), group: None })?;
         }
         if let Some(to) = &common.output {
             let to = if take == 0 { to.clone() } else { numbered(to, take + 1) };

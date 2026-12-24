@@ -846,7 +846,7 @@ mod tests {
         fn new() -> Self {
             let ctx = egui::Context::default();
             theme::install(&ctx);
-            let app = App::new(&ctx);
+            let app = App::new(&ctx, upscaler::handover::Window::claim(&upscaler::prefs::data_dir().unwrap()).unwrap());
             Self { app, ctx, texts: Vec::new(), commands: Vec::new(), at: Instant::now() }
         }
 
@@ -920,7 +920,7 @@ mod tests {
     /// picture, both 640 × 480, in UPSCALER_TEST_CLIP and UPSCALER_TEST_PICTURE.
     #[test]
     #[ignore]
-    fn whole_window_marks_a_place_to_clean_up() {
+    fn whole_window_marks_a_place_and_hands_over() {
         let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
         assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
         let near = |a: Option<upscaler::options::Area>| {
@@ -972,16 +972,18 @@ mod tests {
         s.app.selected = None;
         s.app.add(vec![var("UPSCALER_TEST_PICTURE").into()]);
         s.wait("1 READY");
-        s.click("AI EDIT");
-        s.click("DRAW A BOX");
-        s.wait("MARK THE PLACE, THEN RUN AI EDIT");
-        s.drag_over_preview();
-        near(s.app.items[0].pic.as_ref().unwrap().edit.choices.area);
-        assert!(s.shows("DRAW AGAIN"));
-        s.click("DRAW AGAIN");
-        s.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], false);
-        s.wait("DRAW AGAIN");
-        near(s.app.items[0].pic.as_ref().unwrap().edit.choices.area);
+        assert!(!s.shows("CLEAN UP AN AREA") && !s.shows("AI EDIT") && !s.shows("ANIMATE"));
+
+        // To Cubiculum, which has a window already, and back from it.
+        let picture = s.app.items[0].path.clone();
+        let cubiculum = upscaler::handover::Window::claim(&upscaler::studio::data_dir().unwrap()).unwrap().expect("no Cubiculum open");
+        s.click("EDIT IN CUBICULUM");
+        assert_eq!(s.app.items[0].hand_error, None);
+        assert_eq!(cubiculum.take(), Some(vec![picture.clone()]));
+        s.app.items.clear();
+        s.app.selected = None;
+        upscaler::handover::send(&upscaler::prefs::data_dir().unwrap(), &[picture]).unwrap();
+        s.wait("1 READY");
     }
 
     /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg and yt-dlp, UPSCALER_POWER_DRY_RUN,

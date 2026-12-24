@@ -437,7 +437,8 @@ impl App {
         }
         self.work_on(first);
         if is_picture && self.mode == Mode::Edit {
-            self.s.edit.refs.extend(files.filter(|p| self::is_picture(p)).take(edit::MAX_REFS));
+            let room = edit::MAX_REFS.saturating_sub(self.s.edit.refs.len());
+            self.s.edit.refs.extend(files.filter(|p| self::is_picture(p)).take(room));
         }
     }
 
@@ -714,6 +715,15 @@ impl App {
             self.problem = Some(format!("{e:#}"));
         }
         self.read_gallery();
+    }
+
+    /// Opens a result in Upscaler, in the window it has or a new one.
+    pub fn send_to_upscaler(&mut self, file: &Path) {
+        let program = std::env::current_exe().map(|p| p.with_file_name("upscaler-gui.exe")).unwrap_or_default();
+        let sent = upscaler::prefs::data_dir().ok_or_else(|| anyhow::anyhow!("There is no settings folder.")).and_then(|d| handover::open_in(&d, &program, &[file.to_path_buf()]));
+        if let Err(e) = sent {
+            self.problem = Some(format!("Upscaler didn't open: {e:#}"));
+        }
     }
 
     /// Puts the files in the Recycle Bin and takes the works off the list.

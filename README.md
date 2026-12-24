@@ -10,6 +10,9 @@ selected. A before/after preview shows what you'll get, and an estimate says how
 will be and how long it will take. Press **Start all** and the queue runs one item after
 another.
 
+Its companion, **Cubiculum**, makes and edits pictures and short clips from what you describe, on
+the AI models in your own ComfyUI: [docs/cubiculum.md](docs/cubiculum.md).
+
 ## The 5070 Ti and the rest of this PC
 
 The app is built for this PC: an RTX 5070 Ti with 16 GB, a Ryzen 7 9800X3D and 32 GB of RAM.
@@ -148,7 +151,7 @@ of PNG frames, so scratch space stays at about 10 GB however long the video is.
    cargo build --release --locked
    ```
    This produces `target\release\upscaler-gui.exe` (the app) and `target\release\upscaler.exe`
-   (the command line).
+   (the command line), and Cubiculum's `cubiculum.exe` and `cubiculum-cli.exe`.
 
 ## Using the app
 
@@ -206,7 +209,8 @@ date stamp or a scratch, and fills it in from what is around it, before upscalin
 shows it before and after, and the original is never changed. It suits small marks on a plain
 background; over detail it leaves a soft patch. It is for 8-bit SDR video you add yourself, one
 at a time: it isn't offered for downloads, files from a phone or the watched folder, and it
-never looks for marks on its own. Pictures have the same button under **AI edit**.
+never looks for marks on its own. For pictures, use
+**Fill a box** in Cubiculum.
 
 **Smoother motion.** Under **Motion**, **Smoother** doubles the frame rate before upscaling: 24
 frames a second become 48, and 30 become 60. An AI model (RIFE) in your own ComfyUI makes a
@@ -265,36 +269,12 @@ keep the colour profile; WebP and AVIF are written as sRGB.
 
 How it works, and what was measured, is in [docs/image-upscaling.md](docs/image-upscaling.md).
 
-### Editing pictures with AI
+### Creating and editing with AI
 
-**Edit with AI**, under a picture's preview, changes it from a sentence: "make the sky
-stormy", "remove the tent", "make it a snowy winter day". It uses Qwen-Image-2.1 in your own
-ComfyUI ([Comfy Desktop](https://www.comfy.org/download)): the app finds it, starts it in the
-background on a free local port, and stops it when the app closes. Nothing leaves the PC.
-The model isn't part of the app (its licence is for research and personal use); download it
-in ComfyUI from the Qwen Image 2.1 edit template. `upscaler check` says whether it is ready.
-
-- **Fast** (8 steps) or **Best** (40 steps, the model's defaults: a little more contrast).
-- **Size**: the edit is made at about 1, 2.4 or 4.2 megapixels, keeping the picture's shape.
-- **LoRA**: any LoRA made for Qwen-Image-2.1 in ComfyUI's `loras` folder, at a strength from
-  0 to 2, to add a style, a subject or a kind of content the base model doesn't do well. The
-  app reads each file's header and greys out LoRAs made for other models; if ComfyUI still
-  can't use some of a LoRA's layers, the edit says so. The last LoRA used is remembered.
-- **Clean up an area**: draw a box, and the AI fills it in; the prompt can stay empty. Only the
-  box changes. For pictures you add yourself, like the one for video above.
-- **Try another** gives another take on the same request. **Keep** saves it as
-  `name (edited).png` next to the original (which is never changed) and adds it to the queue,
-  ready to upscale. **Discard** throws it away.
-
-| 1600 × 900 photo, edited at about 1 MP | Time |
-|---|---|
-| First edit (starts ComfyUI, loads the model) | 21–24 s |
-| Next edits, Fast | 5–9 s |
-| Best | 39 s |
-
-The app adds no content filter: it works on your own pictures, locally. It has no features
-aimed at sexual edits of real, identifiable people, or anything involving minors. How it
-works is in [docs/ai-editing.md](docs/ai-editing.md).
+This moved to its own app, Cubiculum, with a queue, a gallery, painting and creating from text:
+[docs/cubiculum.md](docs/cubiculum.md). **Edit in Cubiculum**, above the preview, opens the
+video or picture there, or the finished file once there is one. Cubiculum's
+**Upscale** button brings a result back here to make it larger.
 
 The output is written as `….partial.mkv` and renamed only when it is complete, so a file
 with the finished name is always a complete file.
@@ -316,11 +296,6 @@ upscaler run   https://www.youtube.com/watch?v=...   # download first, then upsc
 upscaler run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
 upscaler run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale or --long, --format
 upscaler run   https://example.com/photo.png   # a direct link to a picture works too
-upscaler edit  photo.jpg "make the sky stormy"   # AI edit in your ComfyUI: "photo (edited).png"
-upscaler edit  photo.jpg "remove the tent" --quality best --size 1536 --seed 7 --mask mask.png
-upscaler edit  photo.jpg "" --area 812,632,276,86   # fill in a marked place
-upscaler edit  photo.jpg "..." --lora my-style --lora-strength 0.8   # a LoRA from ComfyUI's loras folder
-upscaler loras                      # the LoRAs there, and whether each fits Qwen-Image-2.1
 upscaler download <link>            # only download, into the download folder
 upscaler copy  movie.mkv --for phone   # a small MP4: phone, 25mb or 10mb
 upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
@@ -358,10 +333,10 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/bin/upscaler-gui/auto.rs` | the background server's items, playlists, followed channels, the watched folder's settings and "when done" |
 | `src/bin/upscaler-daemon.rs` | low-energy, windowless Windows background companion daemon |
 | `src/bin/upscaler-gui/views.rs` | the window's screens and panels |
-| `src/bin/upscaler-gui/compare.rs` | the before/after viewer (divider, zoom, pan) |
-| `src/bin/upscaler-gui/theme.rs` | colours, fonts and the shared widgets |
+| `src/ui/compare.rs` | the before/after viewer (divider, zoom, pan) |
+| `src/ui/theme.rs` | colours, fonts and the shared widgets |
 | `src/prefs.rs` | remembered choices and unfinished queue persistence, shared by the window and the background server |
-| `src/main.rs` | the command line (`check`, `info`, `run`, `edit`, `serve`, `watch`, …) |
+| `src/main.rs` | the command line (`check`, `info`, `run`, `serve`, `watch`, …) |
 | `src/queue.rs` | shared headless ingestion, download and upscaling queue |
 | `src/report.rs` | self-check reports sent by the phone |
 | `src/server.rs` | Wi-Fi LAN HTTP/1.1 + SSE + Range companion server, QR pairing, mDNS |
@@ -384,13 +359,16 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/preview.rs` | thumbnails and the before/after frames |
 | `src/estimate.rs` | output size and time, from the measurements above |
 | `src/tools.rs` | finding FFmpeg, yt-dlp, and what runs the AI method |
-| `src/edit.rs` | AI editing: finding ComfyUI, starting it, the Qwen-Image-2.1 workflow, its progress |
+| `src/comfy.rs` | finding ComfyUI, starting it, its progress |
+| `src/handover.rs` | one window per app, and passing files to Cubiculum and back |
 | `src/fetch.rs` | downloading from a link (FFmpeg for direct links to videos and pictures, yt-dlp for web pages) |
 | `src/library.rs` | what each phone sent and where the finished file is |
 | `src/share.rs` | small copies: sizes, bitrates and the FFmpeg arguments |
 | `src/notify.rs` | Windows notifications |
 | `src/wake.rs` | the address a phone needs to wake this PC, and staying awake for its items |
 | `src/watch.rs` | detecting when a file in the watched folder has finished copying |
+
+Cubiculum's own files are listed in [docs/cubiculum.md](docs/cubiculum.md).
 
 `cargo test` runs without a GPU or FFmpeg. `cargo test -- --ignored` also runs the AI model
 on DirectML.

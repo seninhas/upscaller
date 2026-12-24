@@ -453,7 +453,13 @@ pub fn workflow(
             }
             if let Some(mask_img) = mask_image {
                 w["31"] = json!({"class_type": "LoadImage", "inputs": {"image": mask_img}});
-                w["32"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["31", 0], "channel": "red"}});
+                // One mask picture counts for the first frame only; the rest would be free to change.
+                w["33"] = json!({"class_type": "RepeatImageBatch", "inputs": {"image": ["31", 0], "amount": length}});
+                w["32"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["33", 0], "channel": "red"}});
+                // Grey under the mask asks for something new there; otherwise it keeps what it sees.
+                w["34"] = json!({"class_type": "EmptyImage", "inputs": {"width": width, "height": height, "batch_size": 1, "color": 0x80_80_80}});
+                w["35"] = json!({"class_type": "ImageCompositeMasked", "inputs": {"destination": ["6", 0], "source": ["34", 0], "x": 0, "y": 0, "resize_source": false, "mask": ["32", 0]}});
+                w["9"]["inputs"]["control_video"] = json!(["35", 0]);
                 w["9"]["inputs"]["control_masks"] = json!(["32", 0]);
             }
 
@@ -513,7 +519,13 @@ pub fn workflow(
             }
             if let Some(mask_img) = mask_image {
                 w["31"] = json!({"class_type": "LoadImage", "inputs": {"image": mask_img}});
-                w["32"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["31", 0], "channel": "red"}});
+                // One mask picture counts for the first frame only; the rest would be free to change.
+                w["33"] = json!({"class_type": "RepeatImageBatch", "inputs": {"image": ["31", 0], "amount": length}});
+                w["32"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["33", 0], "channel": "red"}});
+                // Grey under the mask asks for something new there; otherwise it keeps what it sees.
+                w["34"] = json!({"class_type": "EmptyImage", "inputs": {"width": width, "height": height, "batch_size": 1, "color": 0x80_80_80}});
+                w["35"] = json!({"class_type": "ImageCompositeMasked", "inputs": {"destination": ["6", 0], "source": ["34", 0], "x": 0, "y": 0, "resize_source": false, "mask": ["32", 0]}});
+                w["9"]["inputs"]["control_video"] = json!(["35", 0]);
                 w["9"]["inputs"]["control_masks"] = json!(["32", 0]);
             }
             if let Some(lora) = &c.lora {
@@ -587,6 +599,19 @@ pub fn prepare_clip_args(src: &Path, start: f64, duration: f64, (w, h): (u32, u3
     ]
 }
 
+/// The edited clip over the one it was made from, as far as the mask is white. All three have
+/// the same size.
+fn keep_outside_args(clip: &Path, edited: &Path, mask: &Path, fps: f32, duration: f64, out: &Path) -> Vec<String> {
+    let mut v: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"].map(String::from).into();
+    v.push(clip.display().to_string());
+    v.extend(["-i".into(), edited.display().to_string()]);
+    v.extend(["-loop".into(), "1".into(), "-framerate".into(), format!("{fps}"), "-t".into(), format!("{:.3}", duration + 1.0), "-i".into(), mask.display().to_string()]);
+    let filter = "[2:v]format=gray,gblur=sigma=3[m];[1:v]format=yuva420p[e];[e][m]alphamerge[fg];[0:v][fg]overlay=shortest=1:format=yuv420,format=yuv420p[out]";
+    v.extend(["-filter_complex", filter, "-map", "[out]", "-c:v", "libx264", "-crf", "14", "-preset", "medium", "-movflags", "+faststart"].map(String::from));
+    v.push(out.display().to_string());
+    v
+}
+
 /// FFmpeg arguments to mux the trimmed source audio onto ComfyUI's silent edited `.mp4`.
 pub fn mux_audio_args(edited_video: &Path, original: &Path, start: f64, duration: f64, out: &Path) -> Vec<String> {
     vec![
@@ -629,6 +654,7 @@ pub fn splice_args(
     (start, duration): (f64, f64),
     ((orig_w, orig_h), orig_fps, total_duration): ((u32, u32), f64, f64),
     pixel_aspect: Option<&str>,
+    mask: Option<&Path>,
     out: &Path,
 ) -> Vec<String> {
     let end = (start + duration).min(total_duration);
@@ -644,9 +670,17 @@ pub fn splice_args(
         concat_inputs.push_str("[vpre]");
         n_segs += 1;
     }
-    filter.push_str(&format!(
-        "[1:v]scale={orig_w}:{orig_h}:flags=lanczos,fps={orig_fps:.4},setpts=PTS-STARTPTS,setsar={sar},format=yuv420p[ved];"
-    ));
+    // Exactly as long as what it replaces, or the sound after it would be out of step.
+    let edited = format!("[1:v]scale={orig_w}:{orig_h}:flags=lanczos,fps={orig_fps:.4},setpts=PTS-STARTPTS,setsar={sar},tpad=stop_mode=clone:stop_duration=1,trim=duration={:.3}", end - start);
+    filter.push_str(&if mask.is_some() {
+        // Only the masked part comes from the edited clip, which is smaller than the original.
+        format!(
+            "{edited},format=yuva420p[e];[2:v]scale={orig_w}:{orig_h},setsar={sar},format=gray,gblur=sigma={:.1}[m];[e][m]alphamerge[fg];[0:v]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS,fps={orig_fps:.4},setsar={sar},format=yuv420p[bg];[bg][fg]overlay=shortest=1:format=yuv420,format=yuv420p[ved];",
+            (f64::from(orig_h) / 160.0).max(2.0)
+        )
+    } else {
+        format!("{edited},format=yuv420p[ved];")
+    });
     concat_inputs.push_str("[ved]");
     n_segs += 1;
     if has_after {
@@ -656,66 +690,16 @@ pub fn splice_args(
     }
     filter.push_str(&format!("{concat_inputs}concat=n={n_segs}:v=1:a=0[vout]"));
 
-    vec![
-        "-hide_banner".into(),
-        "-nostdin".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-y".into(),
-        "-i".into(),
-        original.display().to_string(),
-        "-i".into(),
-        edited_clip.display().to_string(),
-        "-filter_complex".into(),
-        filter,
-        "-map".into(),
-        "[vout]".into(),
-        "-map".into(),
-        "0:a?".into(),
-        "-c:v".into(),
-        "libx264".into(),
-        "-crf".into(),
-        "17".into(),
-        "-preset".into(),
-        "medium".into(),
-        "-c:a".into(),
-        "aac".into(),
-        "-b:a".into(),
-        "192k".into(),
-        "-movflags".into(),
-        "+faststart".into(),
-        out.display().to_string(),
-    ]
-}
-
-/// `clip.mkv` → `clip (edited).mp4`, `clip (edited 2).mp4`, etc.
-pub fn default_output(original: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
-    let stem = original.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into());
-    let dir = original.parent().unwrap_or(Path::new(""));
-    (1..)
-        .map(|n| dir.join(if n == 1 { format!("{stem} (edited).mp4") } else { format!("{stem} (edited {n}).mp4") }))
-        .find(|p| !taken(p))
-        .unwrap_or_default()
-}
-
-/// `clip.mkv` → `clip (spliced).mp4`, `clip (spliced 2).mp4`, etc.
-pub fn default_spliced_output(original: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
-    let stem = original.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into());
-    let dir = original.parent().unwrap_or(Path::new(""));
-    (1..)
-        .map(|n| dir.join(if n == 1 { format!("{stem} (spliced).mp4") } else { format!("{stem} (spliced {n}).mp4") }))
-        .find(|p| !taken(p))
-        .unwrap_or_default()
-}
-
-/// `clip.mkv` → `clip (frame).png`, `clip (frame 2).png`, etc.
-pub fn default_frame_output(original: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
-    let stem = original.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into());
-    let dir = original.parent().unwrap_or(Path::new(""));
-    (1..)
-        .map(|n| dir.join(if n == 1 { format!("{stem} (frame).png") } else { format!("{stem} (frame {n}).png") }))
-        .find(|p| !taken(p))
-        .unwrap_or_default()
+    let mut v: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"].map(String::from).into();
+    v.push(original.display().to_string());
+    v.extend(["-i".into(), edited_clip.display().to_string()]);
+    if let Some(mask) = mask {
+        v.extend(["-loop".into(), "1".into(), "-framerate".into(), format!("{orig_fps:.4}"), "-t".into(), format!("{:.3}", duration + 1.0), "-i".into(), mask.display().to_string()]);
+    }
+    v.extend(["-filter_complex".into(), filter]);
+    v.extend(["-map", "[vout]", "-map", "0:a?", "-c:v", "libx264", "-crf", "17", "-preset", "medium", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
+    v.push(out.display().to_string());
+    v
 }
 
 /// Extracts a single full-resolution PNG frame from `video` at `at_secs`, useful as a
@@ -823,6 +807,20 @@ fn run_on_server(
     let prefix = format!("v2v-out-{stamp}");
     let wf = workflow(backend, (&clip_name, ref_name.as_deref(), mask_name.as_deref()), size, length, choices, &prefix);
     let res = server.submit_and_wait("wan-v2v", wf, "Loading Wan 2.2 VACE model", "Editing video", cancel, report);
+    // Outside the mask the clip stays as it was.
+    let res = res.and_then(|mut res| {
+        if let Some(mask) = &mask_name {
+            let kept = res.path.with_extension("kept.mp4");
+            let args = keep_outside_args(&server.input_dir().join(&clip_name), &res.path, &server.input_dir().join(mask), backend.fps(), duration, &kept);
+            let out = tools.ffmpeg().args(args).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+            let _ = std::fs::remove_file(&res.path);
+            if !out.status.success() {
+                bail!("FFmpeg could not put the edit in place: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            res.path = kept;
+        }
+        Ok(res)
+    });
     for f in cleanups {
         let _ = std::fs::remove_file(f);
     }
@@ -883,14 +881,9 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, video: &Path, choices: 
     Ok(edited)
 }
 
-/// Atomically saves a generated clip to `output`.
-pub fn save(made: &Path, output: &Path) -> Result<()> {
-    crate::comfy::save_file(made, output)
-}
-
 /// Splices an edited short clip back into `original` at `[start, start+duration]`, writing
 /// atomically to `output`.
-pub fn splice(tools: &Tools, original: &Path, edited_clip: &Path, start: f64, duration: f64, output: &Path) -> Result<()> {
+pub fn splice(tools: &Tools, original: &Path, edited_clip: &Path, (start, duration): (f64, f64), mask: Option<&Path>, output: &Path) -> Result<()> {
     let media = crate::media::Media::probe(tools, original)?;
     let total = media.duration.context("cannot splice into a video without known duration")?;
     if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -899,7 +892,7 @@ pub fn splice(tools: &Tools, original: &Path, edited_clip: &Path, start: f64, du
     let partial = crate::job::partial_path(output);
     let out = tools
         .ffmpeg()
-        .args(splice_args(original, edited_clip, (start, duration), ((media.video.width, media.video.height), media.video.fps.max(1.0), total), media.video.pixel_aspect.as_deref(), &partial))
+        .args(splice_args(original, edited_clip, (start, duration), ((media.video.width, media.video.height), media.video.fps.max(1.0), total), media.video.pixel_aspect.as_deref(), mask, &partial))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -970,9 +963,10 @@ mod tests {
         assert_eq!(w["5"]["class_type"], "LoadVideo");
         assert_eq!(w["6"]["class_type"], "GetVideoComponents");
         assert_eq!(w["9"]["class_type"], "WanVaceToVideo");
-        assert_eq!(w["9"]["inputs"]["control_video"], json!(["6", 0]));
+        assert_eq!(w["9"]["inputs"]["control_video"], json!(["35", 0]));
         assert_eq!(w["9"]["inputs"]["reference_image"], json!(["30", 0]));
         assert_eq!(w["9"]["inputs"]["control_masks"], json!(["32", 0]));
+        assert_eq!((&w["32"]["inputs"]["image"], &w["33"]["inputs"]["amount"]), (&json!(["33", 0]), &json!(49)));
         assert_eq!(w["32"]["class_type"], "ImageToMask");
         assert_eq!(w["12"]["inputs"]["steps"], 4);
         assert_eq!(w["14"]["class_type"], "TrimVideoLatent");
@@ -990,14 +984,17 @@ mod tests {
         let mux = mux_audio_args(Path::new("ed.mp4"), Path::new("a.mkv"), 10.0, 3.0, Path::new("out.mp4")).join(" ");
         assert!(mux.contains("-map 0:v:0 -map 1:a:0?"));
 
-        let sp = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((1920, 1080), 30.0, 25.0), None, Path::new("sp.mp4")).join(" ");
+        let sp = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((1920, 1080), 30.0, 25.0), None, None, Path::new("sp.mp4")).join(" ");
         assert!(sp.contains("concat=n=3:v=1:a=0[vout]"), "{sp}");
         assert!(sp.contains("-map 0:a?"));
         assert_eq!(sp.matches("setsar=1,").count(), 3, "{sp}");
-        let dvd = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((720, 480), 30.0, 25.0), Some("8/9"), Path::new("sp.mp4")).join(" ");
+        let dvd = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((720, 480), 30.0, 25.0), Some("8/9"), None, Path::new("sp.mp4")).join(" ");
         assert_eq!(dvd.matches("setsar=8/9,").count(), 3, "{dvd}");
 
-        let sp_start = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (0.0, 3.0), ((1920, 1080), 30.0, 10.0), None, Path::new("sp.mp4")).join(" ");
+        // With a mask, only what is under it comes from the edited clip.
+        let part = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((1920, 1080), 30.0, 25.0), None, Some(Path::new("m.png")), Path::new("sp.mp4")).join(" ");
+        assert!(part.contains("-i m.png") && part.contains("[bg][fg]overlay=shortest=1") && part.contains("trim=start=10.000:end=13.000") && part.contains("trim=duration=3.000"), "{part}");
+        let sp_start = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (0.0, 3.0), ((1920, 1080), 30.0, 10.0), None, None, Path::new("sp.mp4")).join(" ");
         assert!(sp_start.contains("concat=n=2:v=1:a=0[vout]"), "{sp_start}");
     }
 
@@ -1020,7 +1017,7 @@ mod tests {
         for (size, sar) in [("1920x1080", "1"), ("1280x720", "1"), ("848x480", "1"), ("720x480", "8/9")] {
             let (original, out) = (dir.join("original.mkv"), dir.join("out.mp4"));
             make(&format!("testsrc2=s={size}:r=30,setsar={sar}"), 10, &original);
-            splice(&tools, &original, &clip, 2.0, 3.0, &out).unwrap_or_else(|e| panic!("{size}: {e:#}"));
+            splice(&tools, &original, &clip, (2.0, 3.0), None, &out).unwrap_or_else(|e| panic!("{size}: {e:#}"));
             let (a, b) = (crate::media::Media::probe(&tools, &original).unwrap(), crate::media::Media::probe(&tools, &out).unwrap());
             assert_eq!((a.video.width, a.video.height, a.video.pixel_aspect), (b.video.width, b.video.height, b.video.pixel_aspect), "{size}");
             assert!((b.duration.unwrap() - 10.0).abs() < 0.1, "{size}: {:?}", b.duration);
@@ -1028,10 +1025,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn output_names_avoid_collisions() {
-        let p = Path::new("D:/vids/clip.mkv");
-        assert_eq!(default_output(p, |_| false), Path::new("D:/vids/clip (edited).mp4"));
-        assert_eq!(default_spliced_output(p, |_| false), Path::new("D:/vids/clip (spliced).mp4"));
-    }
 }

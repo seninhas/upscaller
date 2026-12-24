@@ -213,6 +213,9 @@ fn menu(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
     if item(ui, if w.favourite { "Not a favourite" } else { "Favourite" }) {
         app.update_work(&w.id, |w| w.favourite = !w.favourite);
     }
+    if item(ui, "Send to Upscaler") {
+        app.send_to_upscaler(&w.file);
+    }
     if item(ui, "Show in folder") {
         shell::reveal(&w.file);
     }
@@ -254,7 +257,7 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
             && source.is_file()
             && theme::micro_btn(ui, "PUT BACK INTO THE VIDEO").on_hover_text("Makes a new video with this piece in place. The original isn't changed.").clicked()
         {
-            app.add(vec![Request { task: Task::Splice { clip: w.file.clone(), start, duration }, source: Some(source.clone()), group: None }], None);
+            app.add(vec![Request { task: Task::Splice { clip: w.file.clone(), start, duration, mask: w.task.mask().map(Into::into) }, source: Some(source.clone()), group: None }], None);
         }
         if w.task.seed().is_some() {
             if theme::micro_btn(ui, "ANOTHER TAKE").on_hover_text("The same again with another seed").clicked() {
@@ -266,6 +269,9 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
         }
         if theme::micro_btn(ui, if w.favourite { "★" } else { "☆" }).on_hover_text("Favourite").clicked() {
             app.update_work(&w.id, |w| w.favourite = !w.favourite);
+        }
+        if theme::micro_btn(ui, "UPSCALE").on_hover_text("Opens it in Upscaler, to make it larger").clicked() {
+            app.send_to_upscaler(&w.file);
         }
         if theme::micro_btn(ui, "FOLDER").on_hover_text(w.file.display().to_string()).clicked() {
             shell::reveal(&w.file);

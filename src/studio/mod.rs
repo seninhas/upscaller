@@ -45,7 +45,14 @@ pub enum Task {
     /// One frame of a video, as a picture.
     Frame { at: f64 },
     /// An edited piece put back into the video it came from.
-    Splice { clip: PathBuf, start: f64, duration: f64 },
+    Splice {
+        clip: PathBuf,
+        start: f64,
+        duration: f64,
+        /// Only the part the clip was allowed to change comes from it.
+        #[serde(default)]
+        mask: Option<PathBuf>,
+    },
 }
 
 impl Task {
@@ -128,6 +135,7 @@ impl Task {
         match self {
             Task::Edit(c) => c.mask.as_deref(),
             Task::EditVideo(c) => c.mask.as_deref(),
+            Task::Splice { mask, .. } => mask.as_deref(),
             _ => None,
         }
     }
@@ -305,10 +313,10 @@ fn make(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(P
             video_edit::extract_frame(s.tools, source()?, *at, &to)?;
             raw(to, String::new(), None)
         }
-        Task::Splice { clip, start, duration } => {
+        Task::Splice { clip, start, duration, mask } => {
             report(Progress { stage: "Putting the clip back".into(), ..Progress::default() });
             let to = scratch_file(s.scratch, "mp4")?;
-            video_edit::splice(s.tools, source()?, clip, *start, *duration, &to)?;
+            video_edit::splice(s.tools, source()?, clip, (*start, *duration), mask.as_deref().filter(|m| m.is_file()), &to)?;
             raw(to, String::new(), None)
         }
     })
@@ -389,7 +397,7 @@ mod tests {
             Task::Edit(edit::Choices { area: Some(crate::options::Area { x: 1, y: 2, w: 3, h: 4 }), ..Default::default() }),
             Task::Animate(Default::default()),
             Task::EditVideo(Default::default()),
-            Task::Splice { clip: "a.mp4".into(), start: 1.0, duration: 2.0 },
+            Task::Splice { clip: "a.mp4".into(), start: 1.0, duration: 2.0, mask: None },
         ] {
             assert_eq!(serde_json::from_str::<Task>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
         }
