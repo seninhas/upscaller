@@ -298,7 +298,7 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
         fn refresh(&mut self) {
             let items = self.queue.items();
             if let Some((title, text)) = self.watcher.update(items.iter().filter(|i| i.error.as_deref() != Some("Cancelled")).map(|i| (i.id, i.state))) {
-                std::thread::spawn(move || upscaler::notify::show(&title, &text));
+                std::thread::spawn(move || upscaler::notify::show(upscaler::APP_NAME, &title, &text));
             }
             let st = summarize_queue(&self.host_ip, self.port, &items);
             self.status_item.set_text(&st.status_line);

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub use crate::comfy::{Comfy, Fit, LORA_STRENGTH, Lora, LoraFile, free_vram, lora_fit, parse_step, server_running, stop_server, with_server};
@@ -20,7 +21,7 @@ pub const TEXT_ENCODER: &str = "qwen3vl_8b_int8_convrot.safetensors";
 pub const VAE: &str = "qwen_image_2.1_vae_bf16.safetensors";
 
 /// Fast or careful.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize, Deserialize)]
 pub enum Quality {
     /// 8 steps without guidance: about 5–9 s for a 1 MP picture on an RTX 5070 Ti.
     #[default]
@@ -63,7 +64,8 @@ impl Quality {
 /// keeping its shape.
 pub const SIZES: [u32; 3] = [1024, 1536, 2048];
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Choices {
     pub prompt: String,
     pub quality: Quality,
@@ -75,11 +77,16 @@ pub struct Choices {
     pub mask: Option<PathBuf>,
     /// A place the user marked to be filled in; everything around it stays as it is.
     pub area: Option<Area>,
+    /// More pictures to take things from: "the jacket from the second picture".
+    pub refs: Vec<PathBuf>,
 }
+
+/// How many of those there can be.
+pub const MAX_REFS: usize = 9;
 
 impl Default for Choices {
     fn default() -> Self {
-        Self { prompt: String::new(), quality: Quality::Fast, side: 1024, seed: 42, lora: None, mask: None, area: None }
+        Self { prompt: String::new(), quality: Quality::Fast, side: 1024, seed: 42, lora: None, mask: None, area: None, refs: Vec::new() }
     }
 }
 
@@ -110,7 +117,7 @@ impl Comfy {
 }
 
 /// The ComfyUI workflow (API form) for one Qwen-Image-2.1 edit of `input`.
-pub fn workflow(input: &str, c: &Choices, prefix: &str) -> Value {
+pub fn workflow(input: &str, refs: &[String], c: &Choices, prefix: &str) -> Value {
     let mut w = json!({
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": DIFFUSION_MODEL, "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": TEXT_ENCODER, "type": "qwen_image"}},
@@ -127,6 +134,11 @@ pub fn workflow(input: &str, c: &Choices, prefix: &str) -> Value {
         "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["3", 0]}},
         "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": prefix}},
     });
+    for (n, name) in refs.iter().enumerate() {
+        let node = format!("r{n}");
+        w["5"]["inputs"][format!("images.image_{}", n + 2)] = json!([node, 0]);
+        w[node] = json!({"class_type": "LoadImage", "inputs": {"image": name}});
+    }
     match &c.lora {
         Some(lora) => {
             w["9"]["inputs"]["lora_name"] = json!(lora.name);
@@ -162,29 +174,43 @@ fn lora_warning(choices: &Choices, misses: usize) -> Option<String> {
     (misses > 0).then(|| format!("ComfyUI couldn't use {misses} layers of the LoRA {}: it may be made for another model, so it may have had little or no effect.", lora.name))
 }
 
-fn run_on_server(server: &mut Server, tools: &Tools, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
-    if choices.prompt.trim().is_empty() {
-        bail!("Say what to change first.");
-    }
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let name = format!("edit-{stamp}.png");
-    let input = server.input_dir().join(&name);
+fn to_png(tools: &Tools, picture: &Path, to: &Path) -> Result<()> {
     let out = tools
         .ffmpeg()
         .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
         .arg(picture)
         .args(["-frames:v", "1", "-update", "1"])
-        .arg(&input)
+        .arg(to)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
         .context("starting FFmpeg")?;
     if !out.status.success() {
-        bail!("FFmpeg could not read the picture: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("FFmpeg could not read {}: {}", picture.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+fn run_on_server(server: &mut Server, tools: &Tools, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
+    if choices.prompt.trim().is_empty() {
+        bail!("Say what to change first.");
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let mut names = Vec::new();
+    let mut sent = Ok(());
+    for (n, p) in std::iter::once(picture).chain(choices.refs.iter().take(MAX_REFS).map(PathBuf::as_path)).enumerate() {
+        let name = format!("edit-{stamp}-{n}.png");
+        sent = to_png(tools, p, &server.input_dir().join(&name));
+        names.push(name);
+        if sent.is_err() {
+            break;
+        }
     }
     let prefix = format!("edited-{stamp}");
-    let res = server.submit_and_wait("qwen-edit", workflow(&name, choices, &prefix), "Preparing the edit", "Editing", cancel, report);
-    let _ = std::fs::remove_file(&input);
+    let res = sent.and_then(|()| server.submit_and_wait("qwen-edit", workflow(&names[0], &names[1..], choices, &prefix), "Preparing the edit", "Editing", cancel, report));
+    for n in &names {
+        let _ = std::fs::remove_file(server.input_dir().join(n));
+    }
     let res = res?;
     Ok(Edited { path: res.path, warning: lora_warning(choices, res.lora_misses) })
 }
@@ -353,8 +379,8 @@ mod tests {
 
     #[test]
     fn the_workflow_wires_the_picture_into_the_edit() {
-        let c = Choices { prompt: "make the sky stormy".into(), quality: Quality::Best, side: 1536, seed: 7, lora: None, mask: None, area: None };
-        let w = workflow("in.png", &c, "edited-1");
+        let c = Choices { prompt: "make the sky stormy".into(), quality: Quality::Best, side: 1536, seed: 7, lora: None, mask: None, refs: Vec::new(), area: None };
+        let w = workflow("in.png", &[], &c, "edited-1");
         assert!(w.get("9").is_none(), "no LoRA node without a LoRA");
         assert_eq!(w["6"]["inputs"]["model"], json!(["1", 0]));
         assert_eq!(w["4"]["inputs"]["image"], "in.png");
@@ -366,14 +392,14 @@ mod tests {
         assert_eq!(w["6"]["inputs"]["seed"], 7);
         assert_eq!(w["6"]["inputs"]["latent_image"], json!(["5", 2]));
         assert_eq!(w["8"]["inputs"]["filename_prefix"], "edited-1");
-        let fast = workflow("in.png", &Choices::default(), "p");
+        let fast = workflow("in.png", &[], &Choices::default(), "p");
         assert_eq!((fast["6"]["inputs"]["steps"].as_u64(), fast["6"]["inputs"]["cfg"].as_f64()), (Some(8), Some(1.0)));
     }
 
     #[test]
     fn a_lora_goes_between_the_model_and_the_sampler() {
         let c = Choices { prompt: "x".into(), lora: Some(Lora { name: "styles\\film.safetensors".into(), strength: 0.75 }), ..Choices::default() };
-        let w = workflow("in.png", &c, "p");
+        let w = workflow("in.png", &[], &c, "p");
         assert_eq!(w["9"]["class_type"], "LoraLoaderModelOnly");
         assert_eq!(w["9"]["inputs"]["model"], json!(["1", 0]));
         assert_eq!(w["9"]["inputs"]["lora_name"], "styles\\film.safetensors");

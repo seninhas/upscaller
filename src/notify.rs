@@ -6,26 +6,26 @@ use crate::queue::ItemState;
 
 /// Shows a notification. Never fails the caller: at worst it isn't shown.
 #[cfg(windows)]
-pub fn show(title: &str, text: &str) {
+pub fn show(app: &'static str, title: &str, text: &str) {
     use tauri_winrt_notification::{Duration, Toast};
-    register();
-    if let Err(e) = Toast::new(crate::APP_NAME).title(title).text1(text).duration(Duration::Short).show() {
+    register(app);
+    if let Err(e) = Toast::new(app).title(title).text1(text).duration(Duration::Short).show() {
         tracing::warn!("notification: {e}");
     }
 }
 
 #[cfg(not(windows))]
-pub fn show(title: &str, text: &str) {
+pub fn show(_app: &'static str, title: &str, text: &str) {
     tracing::info!("{title}: {text}");
 }
 
 /// Windows shows notifications only from programs it knows by name.
 #[cfg(windows)]
-fn register() {
+fn register(app: &'static str) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let key = format!(r"HKCU\Software\Classes\AppUserModelId\{}", crate::APP_NAME);
-        let out = crate::tools::command("reg".as_ref()).args(["add", &key, "/v", "DisplayName", "/d", crate::APP_NAME, "/f"]).output();
+        let key = format!(r"HKCU\Software\Classes\AppUserModelId\{app}");
+        let out = crate::tools::command("reg".as_ref()).args(["add", &key, "/v", "DisplayName", "/d", app, "/f"]).output();
         if !out.is_ok_and(|o| o.status.success()) {
             tracing::warn!("could not register for notifications");
         }

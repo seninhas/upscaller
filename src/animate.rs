@@ -3,12 +3,14 @@
 //! Automatically detects open-weights and community uncensored Wan 2.2 models in ComfyUI's
 //! `models/` folder (including Wan 2.2 14B High+Low noise pairs, single-file Rapid/AIO merges,
 //! and Wan 2.2 TI2V-5B) plus optional 4-step LightX2V/Lightning LoRAs and user LoRAs.
-//! Passes prompts verbatim with zero content filtering.
+//! Prompts go to the model as they are; what may be asked for is decided before, in
+//! [`crate::studio::content`].
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::comfy::{Comfy, Lora, LoraFile, Server, list_safetensors, safetensors_header, with_server};
@@ -19,7 +21,7 @@ use crate::tools::Tools;
 pub const DEFAULT_NEGATIVE: &str = "blurry, static, frozen, distorted anatomy, deformed hands, low quality, jpeg artifacts, watermark, text";
 
 /// Generation speed vs. fidelity preset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize, Deserialize)]
 pub enum Quality {
     /// Uses 4-step Lightning/LightX2V LoRAs if installed (or fewer steps): fast iteration.
     #[default]
@@ -39,13 +41,13 @@ impl Quality {
     pub fn blurb(self) -> &'static str {
         match self {
             Quality::Fast => "4 steps with Lightning/Rapid models, or 12–16 steps standard.",
-            Quality::Best => "20–28 full steps for highest motion coherence.",
+            Quality::Best => "20–28 full steps for the steadiest motion. Takes several minutes.",
         }
     }
 }
 
 /// Target clip length in seconds (snapped to Wan's `4n + 1` frame requirement).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize, Deserialize)]
 pub enum Length {
     #[clap(name = "2")]
     S2,
@@ -77,7 +79,7 @@ impl Length {
 }
 
 /// Target short-side resolution for generation (upscale to 4K afterwards via Upscaler's queue).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize, Deserialize)]
 pub enum Resolution {
     #[default]
     #[clap(name = "480")]
@@ -105,7 +107,8 @@ impl Resolution {
 }
 
 /// User choices for one Image-to-Video generation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Choices {
     pub prompt: String,
     pub negative_prompt: String,

@@ -1,0 +1,204 @@
+//! Everything made in Cubiculum: where it is, how it was made, and what it was made from.
+//!
+//! The list is `%APPDATA%\Cubiculum\gallery.json`; the files are in `Pictures\Cubiculum`.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::Task;
+use super::store::Store;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Work {
+    pub id: String,
+    pub file: PathBuf,
+    /// Its contents when it was made. A file that no longer matches counts as imported.
+    pub sha256: String,
+    pub made_unix: u64,
+    pub task: Task,
+    pub source: Option<PathBuf>,
+    /// Takes of the same request share this.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// The works it was made from.
+    #[serde(default)]
+    pub parents: Vec<String>,
+    /// An imported file was part of it, directly or some steps back.
+    pub imported: bool,
+    #[serde(default)]
+    pub adult: bool,
+    #[serde(default)]
+    pub favourite: bool,
+    pub width: u32,
+    pub height: u32,
+    /// Clips only.
+    #[serde(default)]
+    pub seconds: Option<f64>,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub warning: Option<String>,
+    /// An edited piece of a longer video: where it goes (start and length in seconds).
+    #[serde(default)]
+    pub span: Option<(f64, f64)>,
+}
+
+impl Work {
+    pub fn is_clip(&self) -> bool {
+        self.seconds.is_some()
+    }
+
+    pub fn matches(&self, search: &str) -> bool {
+        let text = format!("{} {} {}", self.task.prompt(), self.task.label(), self.file.file_name().unwrap_or_default().to_string_lossy()).to_lowercase();
+        search.to_lowercase().split_whitespace().all(|w| text.contains(w))
+    }
+}
+
+pub fn fingerprint(file: &Path) -> Result<String> {
+    let mut f = std::fs::File::open(file).with_context(|| format!("opening {}", file.display()))?;
+    let (mut hash, mut buffer) = (Sha256::new(), vec![0u8; 1 << 20]);
+    loop {
+        let n = f.read(&mut buffer).with_context(|| format!("reading {}", file.display()))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[derive(Debug, Clone)]
+pub struct Gallery {
+    store: Store,
+}
+
+impl Gallery {
+    pub fn at(path: PathBuf) -> Self {
+        Self { store: Store::at(path) }
+    }
+
+    pub fn open() -> Option<Self> {
+        super::data_dir().map(|d| Self::at(d.join("gallery.json")))
+    }
+
+    /// Oldest first.
+    pub fn all(&self) -> Result<Vec<Work>> {
+        self.store.read()
+    }
+
+    pub fn changed(&self) -> Option<std::time::SystemTime> {
+        self.store.changed()
+    }
+
+    pub fn add(&self, work: Work) -> Result<()> {
+        self.store.change(|all: &mut Vec<Work>| all.push(work))
+    }
+
+    pub fn update(&self, id: &str, f: impl FnOnce(&mut Work)) -> Result<()> {
+        self.store.change(|all: &mut Vec<Work>| {
+            if let Some(w) = all.iter_mut().find(|w| w.id == id) {
+                f(w);
+            }
+        })
+    }
+
+    /// Takes it off the list; the file is up to the caller.
+    pub fn forget(&self, id: &str) -> Result<()> {
+        self.store.change(|all: &mut Vec<Work>| all.retain(|w| w.id != id))
+    }
+}
+
+/// The work a file is, if it was made here and is still what it was then.
+pub fn made_here<'a>(all: &'a [Work], file: &Path) -> Option<&'a Work> {
+    // A copy elsewhere is the same picture, so the contents decide and not the place.
+    let bytes = std::fs::metadata(file).ok()?.len();
+    if !all.iter().any(|w| w.bytes == bytes) {
+        return None;
+    }
+    let print = fingerprint(file).ok()?;
+    all.iter().find(|w| w.sha256 == print)
+}
+
+/// A name for a new file from what was asked, free in `dir`. Adult ones say nothing.
+pub fn file_name(dir: &Path, prompt: &str, label: &str, adult: bool, extension: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    let about = if adult { String::new() } else { short(prompt) };
+    let base = if about.is_empty() { label.to_string() } else { about };
+    (1u32..).map(|n| dir.join(if n == 1 { format!("{base}.{extension}") } else { format!("{base} {n}.{extension}") })).find(|p| !taken(p)).unwrap_or_default()
+}
+
+fn short(prompt: &str) -> String {
+    let mut out = String::new();
+    for w in prompt.split(|c: char| !(c.is_alphanumeric() || c == '-')).filter(|w| !w.is_empty()) {
+        if out.chars().count() + w.chars().count() > 48 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    // Names Windows keeps for itself.
+    let reserved = ["con", "prn", "aux", "nul"].contains(&out.to_lowercase().as_str()) || (out.len() == 4 && ["com", "lpt"].iter().any(|r| out.to_lowercase().starts_with(r)));
+    if reserved { format!("{out} picture") } else { out }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn work(id: &str, imported: bool, adult: bool) -> Work {
+        Work {
+            id: id.into(), file: format!("{id}.png").into(), sha256: String::new(), made_unix: 1, task: Task::Edit(crate::edit::Choices { prompt: "Stormy sky".into(), ..Default::default() }), source: None, group: None, parents: vec![], imported, adult,
+            favourite: false, width: 64, height: 64, seconds: None, bytes: 0, model: String::new(), warning: None, span: None,
+        }
+    }
+
+    #[test]
+    fn works_are_kept_changed_and_forgotten() {
+        let dir = std::env::temp_dir().join(format!("cubiculum-gallery-{}", std::process::id()));
+        let g = Gallery::at(dir.join("a").join("gallery.json"));
+        assert!(g.all().unwrap().is_empty());
+        g.add(work("a", true, false)).unwrap();
+        g.add(work("b", false, false)).unwrap();
+        g.update("a", |w| w.favourite = true).unwrap();
+        let all = Gallery::at(dir.join("a").join("gallery.json")).all().unwrap();
+        assert!(all.len() == 2 && all[0].favourite && all[0].matches("sky STORMY") && !all[0].matches("rain"));
+        g.forget("a").unwrap();
+        assert_eq!(g.all().unwrap().len(), 1);
+        // One that can't be read is left for the user to look at.
+        std::fs::write(dir.join("a").join("gallery.json"), "{oops").unwrap();
+        assert!(g.add(work("c", false, false)).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("a").join("gallery.json")).unwrap(), "{oops");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_swapped_file_is_no_longer_ours() {
+        let dir = std::env::temp_dir().join(format!("cubiculum-prints-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, copy) = (dir.join("a.png"), dir.join("copy.png"));
+        std::fs::write(&file, b"made here").unwrap();
+        let all = [Work { file: file.clone(), sha256: fingerprint(&file).unwrap(), bytes: 9, ..work("a", false, false) }];
+        std::fs::copy(&file, &copy).unwrap();
+        assert!(made_here(&all, &file).is_some() && made_here(&all, &copy).is_some());
+        std::fs::write(&file, b"my photo!").unwrap();
+        assert!(made_here(&all, &file).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn names_are_short_free_and_discreet() {
+        let d = Path::new("d");
+        assert_eq!(file_name(d, "A stormy sky: over / the sea?", "edit", false, "png", |_| false), d.join("A stormy sky over the sea.png"));
+        assert_eq!(file_name(d, "sky", "edit", false, "png", |p| p.ends_with("sky.png")), d.join("sky 2.png"));
+        assert_eq!(file_name(d, "something private", "picture", true, "png", |_| false), d.join("picture.png"));
+        assert_eq!(file_name(d, "con", "picture", false, "png", |_| false), d.join("con picture.png"));
+        assert!(file_name(d, &"long ".repeat(50), "x", false, "png", |_| false).to_string_lossy().len() < 60);
+    }
+}

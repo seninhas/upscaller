@@ -384,6 +384,47 @@ pub fn original_picture(tools: &Tools, path: &Path, size: (u32, u32)) -> Result<
     picture_at(tools, path, size, "area")
 }
 
+/// A picture at `size`, enlarged as a viewer would, shrunk like [`picture_pair`]'s.
+pub fn at_size(tools: &Tools, path: &Path, size: (u32, u32)) -> Result<Picture> {
+    picture_at(tools, path, size, "bicubic")
+}
+
+/// The frame at `at` seconds, at most `longest` pixels on its longer side.
+pub fn frame(tools: &Tools, media: &Media, at: f64, longest: u32) -> Result<Picture> {
+    let (w, h) = shrunk(media, longest);
+    let last = media.duration.map_or(0.0, |d| (d - 0.1).max(0.0));
+    grab(tools, &media.path, at.clamp(0.0, last), &to_screen(media, media.video.interlaced), &screen_scale(media, w, h), w, h)
+}
+
+/// Every frame of a short clip, at most `longest` pixels on its longer side.
+pub fn clip_frames(tools: &Tools, media: &Media, longest: u32) -> Result<Vec<Picture>> {
+    let (w, h) = shrunk(media, longest);
+    let mut vf = to_screen(media, media.video.interlaced);
+    if !vf.is_empty() {
+        vf.push(',');
+    }
+    vf.push_str(&format!("{},format=rgba", screen_scale(media, w, h)));
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]).arg(&media.path);
+    let out = cmd.args(["-map", "0:v:0", "-vf", &vf, "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+    let size = w as usize * h as usize * 4;
+    if !out.status.success() || out.stdout.len() < size {
+        bail!("FFmpeg could not read the clip: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout.chunks_exact(size).map(|f| Picture { width: w, height: h, rgba: f.to_vec() }).collect())
+}
+
+fn shrunk(media: &Media, longest: u32) -> (u32, u32) {
+    let (w, h) = (media.video.width.max(1), media.video.height.max(1));
+    let k = (f64::from(longest) / f64::from(w.max(h))).min(1.0);
+    let side = |v: u32| ((f64::from(v) * k) as u32).max(2) & !1;
+    (side(w), side(h))
+}
+
+fn screen_scale(media: &Media, w: u32, h: u32) -> String {
+    format!("scale={w}:{h}:flags=bilinear:in_color_matrix={}:out_range=full", matrix(media))
+}
+
 fn picture_at(tools: &Tools, input: &Path, (w, h): (u32, u32), flags: &str) -> Result<Picture> {
     let k = (f64::from(PICTURE_PREVIEW_MAX) / f64::from(w.max(h).max(1))).min(1.0);
     let (dw, dh) = (((f64::from(w) * k).round() as u32).max(1), ((f64::from(h) * k).round() as u32).max(1));

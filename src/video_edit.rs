@@ -4,13 +4,14 @@
 //! `WanVaceToVideo` → `TrimVideoLatent` → `CreateVideo` → `SaveVideo`) with **Wan 2.2 Fun VACE
 //! 14B FP8** (reusing UMT5-XXL, Wan 2.1 VAE, and 4-step LightX2V LoRAs) — supporting prompt
 //! restyling, reference-image subject/outfit anchoring, and masked region inpainting with zero
-//! custom nodes and zero prompt filtering. Also auto-detects **Lucy Edit 1.1** (5B instruction
+//! custom nodes. Also auto-detects **Lucy Edit 1.1** (5B instruction
 //! V2V) when its model and `LucyConditionConcatNode` custom node are installed.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::animate::{self, DEFAULT_NEGATIVE, Quality, Resolution};
@@ -25,7 +26,8 @@ pub const DEFAULT_CLIP_SECONDS: f64 = 3.0;
 pub const STRENGTH_RANGE: std::ops::RangeInclusive<f32> = 0.2..=1.0;
 
 /// User choices for one AI video edit pass.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Choices {
     pub prompt: String,
     pub negative_prompt: String,

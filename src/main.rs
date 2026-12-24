@@ -444,7 +444,7 @@ fn run(cli: Cli) -> Result<()> {
             let output = output.unwrap_or_else(|| edit::default_output(&input, Path::exists));
             let with = lora.as_ref().map(|l| format!(", LoRA {} at {}", l.name, l.strength)).unwrap_or_default();
             let with_mask = mask.as_ref().map(|m| format!(", mask {}", m.display())).unwrap_or_default();
-            let choices = edit::Choices { prompt, quality, side: size, seed, lora, mask, area };
+            let choices = edit::Choices { prompt, quality, side: size, seed, lora, mask, area, refs: Vec::new() };
             eprintln!("{} -> {} ({}{with}{with_mask})", input.display(), output.display(), quality.label());
             let mut last = String::new();
             let made = edit::run(&tools, &comfy, &job::scratch_dir(&config.work_dir), &input, &choices, &Cancel::default(), &mut |p| {

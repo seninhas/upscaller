@@ -2290,7 +2290,7 @@ fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
                 (Method::Ai, false) => "AI",
             };
             let after_label = format!("{method} · {}", short_name(key.resolution));
-            let pair = compare::Pair { before: before.id(), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("SRC", &after_label) };
+            let pair = compare::Pair { before: Some(before.id()), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("SRC", &after_label), overlay: None };
             let v = &offer.media.video;
             item.preview.view.marking &= item.editable();
             if let Some(area) = show_marking(ui, &mut item.preview.view, &pair, canvas_h, item.choices.clean, (v.width, v.height)) {
@@ -2396,7 +2396,7 @@ fn picture_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) 
     {
         let aspect = r.size.0 as f32 / r.size.1.max(1) as f32;
         let after_lbl = format!("EDITED · {}×{}", r.size.0, r.size.1);
-        let pair = compare::Pair { before: r.before.id(), after: r.after.id(), aspect, after_px: r.after.size()[0] as u32, labels: ("SRC", &after_lbl) };
+        let pair = compare::Pair { before: Some(r.before.id()), after: r.after.id(), aspect, after_px: r.after.size()[0] as u32, labels: ("SRC", &after_lbl), overlay: None };
         let v = &p.offer.media.video;
         if let Some(area) = show_marking(ui, &mut p.edit.view, &pair, canvas_h, p.edit.choices.area, (v.width, v.height)) {
             p.edit.choices.area = area;
@@ -2418,7 +2418,7 @@ fn picture_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) 
     {
         let v = &p.offer.media.video;
         let size = (v.width, v.height);
-        let pair = compare::Pair { before: original.id(), after: original.id(), aspect: size.0 as f32 / size.1.max(1) as f32, after_px: original.size()[0] as u32, labels: ("SRC", "SRC") };
+        let pair = compare::Pair { before: Some(original.id()), after: original.id(), aspect: size.0 as f32 / size.1.max(1) as f32, after_px: original.size()[0] as u32, labels: ("SRC", "SRC"), overlay: None };
         if let Some(area) = show_marking(ui, &mut p.edit.view, &pair, canvas_h, p.edit.choices.area, size) {
             p.edit.choices.area = area;
             p.edit.choices.mask = None;
@@ -2443,7 +2443,7 @@ fn picture_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) 
                 (Method::Ai, false) => "AI",
             };
             let after_label = if key.quick_crop { format!("{method} · 1:1 CROP") } else { format!("{method} · {}PX", key.resolution) };
-            let pair = compare::Pair { before: before.id(), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("SRC", &after_label) };
+            let pair = compare::Pair { before: Some(before.id()), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("SRC", &after_label), overlay: None };
             compare::show(ui, &mut item.preview.view, &pair, canvas_h);
         }
         None => {

@@ -1,0 +1,277 @@
+//! `cubiculum-cli`: Cubiculum without its window, for scripts. The same engine, rules and
+//! gallery as the window: what is made here shows up there.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+
+use upscaler::comfy::{Comfy, Lora, LoraFile};
+use upscaler::config::Config;
+use upscaler::job::{self, Cancel};
+use upscaler::studio::{self, Request, Studio, Task, gallery::Gallery, settings::Settings};
+use upscaler::tools::Tools;
+use upscaler::{animate, create, edit, options, units, video_edit};
+
+#[derive(Parser)]
+#[command(name = "cubiculum-cli", version, about = "Create and edit pictures and short clips with the models in your own ComfyUI")]
+struct Cli {
+    /// Upscaler's settings file, for where FFmpeg and ComfyUI are (default: UPSCALER_CONFIG,
+    /// then upscaler.toml next to the app or here).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(clap::Args)]
+struct Common {
+    /// Also copy the result here. It is always in the gallery and in Pictures\Cubiculum.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Another seed gives another take.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// How many takes to make, each with the next seed.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=8))]
+    takes: u8,
+    /// A LoRA from ComfyUI's loras folder, by file name (see `cubiculum-cli loras`).
+    #[arg(long)]
+    lora: Option<String>,
+    /// How strongly the LoRA applies: 1 as trained, 0 to 2.
+    #[arg(long, default_value_t = 1.0)]
+    lora_strength: f32,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Make a picture from a description, e.g. `cubiculum-cli create "a lighthouse at dusk"`.
+    Create {
+        prompt: String,
+        #[arg(long, value_enum, default_value_t = create::Shape::Square)]
+        shape: create::Shape,
+        /// About this many pixels square: 1024, 1536 or 2048.
+        #[arg(long, default_value_t = 1024)]
+        size: u32,
+        #[arg(long, value_enum, default_value_t = edit::Quality::Fast)]
+        quality: edit::Quality,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Make a short clip from a description.
+    CreateClip {
+        prompt: String,
+        #[arg(long, default_value = animate::DEFAULT_NEGATIVE)]
+        negative: String,
+        #[arg(long, value_enum, default_value_t = create::Shape::Wide)]
+        shape: create::Shape,
+        #[arg(long, value_enum, default_value_t = animate::Length::S3)]
+        duration: animate::Length,
+        #[arg(long, value_enum, default_value_t = animate::Resolution::P480)]
+        size: animate::Resolution,
+        #[arg(long, value_enum, default_value_t = animate::Quality::Fast)]
+        quality: animate::Quality,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Change a picture by saying what to change.
+    Edit {
+        input: PathBuf,
+        prompt: String,
+        #[arg(long, value_enum, default_value_t = edit::Quality::Fast)]
+        quality: edit::Quality,
+        #[arg(long, default_value_t = 1024)]
+        size: u32,
+        /// Only change what is white in this picture.
+        #[arg(long, value_name = "FILE")]
+        mask: Option<PathBuf>,
+        /// Fill in this area from what is around it, as x,y,width,height in pixels. The prompt may
+        /// then be empty ("").
+        #[arg(long, value_name = "X,Y,W,H", conflicts_with = "mask")]
+        area: Option<options::Area>,
+        /// Another picture to take something from ("the hat from the second picture"). Repeat it
+        /// for more.
+        #[arg(long = "ref", value_name = "FILE")]
+        refs: Vec<PathBuf>,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Turn a picture into a clip.
+    Animate {
+        input: PathBuf,
+        /// What should move, and how.
+        prompt: String,
+        #[arg(long, default_value = animate::DEFAULT_NEGATIVE)]
+        negative: String,
+        #[arg(long, value_enum, default_value_t = animate::Length::S3)]
+        duration: animate::Length,
+        #[arg(long, value_enum, default_value_t = animate::Resolution::P480)]
+        size: animate::Resolution,
+        #[arg(long, value_enum, default_value_t = animate::Quality::Fast)]
+        quality: animate::Quality,
+        /// The picture to end on.
+        #[arg(long, value_name = "FILE")]
+        end_frame: Option<PathBuf>,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Change 1 to 5 seconds of a video by saying what to change.
+    EditVideo {
+        input: PathBuf,
+        prompt: String,
+        #[arg(long, default_value = animate::DEFAULT_NEGATIVE)]
+        negative: String,
+        /// Where to start (SS, MM:SS or HH:MM:SS).
+        #[arg(long, default_value = "0")]
+        start: String,
+        /// Seconds to change, 1 to 5.
+        #[arg(long, default_value_t = 3.0)]
+        duration: f64,
+        #[arg(long, value_enum, default_value_t = animate::Resolution::P480)]
+        size: animate::Resolution,
+        #[arg(long, value_enum, default_value_t = animate::Quality::Fast)]
+        quality: animate::Quality,
+        /// How closely to follow the original movement, 0.2 to 1.
+        #[arg(long, default_value_t = 1.0)]
+        strength: f32,
+        /// A picture of what things should look like.
+        #[arg(long = "ref", value_name = "FILE")]
+        ref_image: Option<PathBuf>,
+        /// Only change what is white in this picture.
+        #[arg(long, value_name = "FILE")]
+        mask: Option<PathBuf>,
+        /// Also put the result back into the whole video.
+        #[arg(long)]
+        splice: bool,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// List the LoRAs in ComfyUI's loras folder, and whether each fits the picture model.
+    Loras,
+}
+
+fn main() -> ExitCode {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "warn".into());
+    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+    let result = run(Cli::parse());
+    // A ComfyUI started on the way would outlive this program.
+    upscaler::comfy::stop_server();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn pick_lora(all: impl FnOnce() -> Vec<LoraFile>, common: &Common, picture_model: bool) -> Result<Option<Lora>> {
+    if !edit::LORA_STRENGTH.contains(&common.lora_strength) {
+        bail!("--lora-strength must be from {} to {}", edit::LORA_STRENGTH.start(), edit::LORA_STRENGTH.end());
+    }
+    let Some(wanted) = &common.lora else { return Ok(None) };
+    let all = all();
+    let found = all.iter().find(|f| f.name.eq_ignore_ascii_case(wanted) || f.label().eq_ignore_ascii_case(wanted));
+    let found = found.with_context(|| format!("no LoRA called {wanted} in ComfyUI's loras folder"))?;
+    if picture_model && !found.fit.usable() {
+        bail!("{}: {}", found.name, found.fit.note().unwrap_or_default());
+    }
+    Ok(Some(Lora { name: found.name.clone(), strength: common.lora_strength }))
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let config = Config::load(cli.config.as_deref())?;
+    let comfy = Comfy::find(&config.comfyui, &config.comfyui_models)?;
+    let side = |s: u32| if edit::SIZES.contains(&s) { Ok(s) } else { Err(anyhow::anyhow!("--size must be one of {:?}", edit::SIZES)) };
+    let mut splice = false;
+    let (task, source, common) = match cli.command {
+        Cmd::Loras => {
+            for f in comfy.loras() {
+                let how = match f.fit.note() {
+                    None => "fits".to_string(),
+                    Some(_) if f.fit.usable() => format!("{} of {} layers fit", f.fit.fits, f.fit.layers),
+                    Some(_) => "made for another model".to_string(),
+                };
+                println!("{}  ({how})", f.name);
+            }
+            return Ok(());
+        }
+        Cmd::Create { prompt, shape, size, quality, common } => {
+            let lora = pick_lora(|| comfy.loras(), &common, true)?;
+            (Task::Picture(create::PictureChoices { prompt, shape, side: side(size)?, quality, seed: common.seed, lora }), None, common)
+        }
+        Cmd::CreateClip { prompt, negative, shape, duration, size, quality, common } => {
+            let models = comfy.clip_models();
+            let lora = pick_lora(|| models.first().map(|m| comfy.loras_for(m.diffusion_model())).unwrap_or_default(), &common, false)?;
+            let c = create::ClipChoices { prompt, negative_prompt: negative, shape, length: duration, resolution: size, quality, seed: common.seed, lora, model: None };
+            (Task::Clip(c), None, common)
+        }
+        Cmd::Edit { input, prompt, quality, size, mask, area, refs, common } => {
+            if refs.len() > edit::MAX_REFS {
+                bail!("at most {} --ref pictures", edit::MAX_REFS);
+            }
+            let lora = pick_lora(|| comfy.loras(), &common, true)?;
+            (Task::Edit(edit::Choices { prompt, quality, side: side(size)?, seed: common.seed, lora, mask, area, refs }), Some(input), common)
+        }
+        Cmd::Animate { input, prompt, negative, duration, size, quality, end_frame, common } => {
+            let inv = comfy.wan_inventory();
+            let lora = pick_lora(|| inv.backends.first().map(|b| comfy.wan_loras(b)).unwrap_or_default(), &common, false)?;
+            let c = animate::Choices { prompt, negative_prompt: negative, length: duration, resolution: size, quality, seed: common.seed, end_frame, lora, backend_id: None };
+            (Task::Animate(c), Some(input), common)
+        }
+        Cmd::EditVideo { input, prompt, negative, start, duration, size, quality, strength, ref_image, mask, splice: back, common } => {
+            splice = back;
+            let start = units::parse_timestamp(&start).map_err(|e| anyhow::anyhow!("invalid --start {start}: {e}"))?;
+            let inv = comfy.v2v_inventory();
+            let lora = pick_lora(|| inv.backends.first().map(|b| comfy.v2v_loras(b)).unwrap_or_default(), &common, false)?;
+            let c = video_edit::Choices { prompt, negative_prompt: negative, start, duration, resolution: size, quality, strength, ref_image, mask, lora, seed: common.seed, backend_id: None };
+            (Task::EditVideo(c), Some(input), common)
+        }
+    };
+    // The gallery remembers where things came from, also when this folder isn't the current one.
+    let source = source.map(|s| std::path::absolute(&s).unwrap_or(s));
+    let settings = Settings::load()?;
+    let tools = Tools::find(&config)?;
+    let gallery = Gallery::open().context("APPDATA isn't set")?;
+    let (scratch, folder) = (job::scratch_dir(&config.work_dir), settings.folder());
+    let s = Studio { tools: &tools, comfy: Ok(&comfy), scratch: &scratch, gallery: &gallery, folder: &folder, adult: settings.adult };
+
+    let group = (common.takes > 1).then(upscaler::library::new_key);
+    for take in 0..common.takes {
+        let mut task = task.clone();
+        task.set_seed(common.seed.wrapping_add(take.into()));
+        let mut made = one(&s, &Request { task, source: source.clone(), group: group.clone() })?;
+        if let (true, Some((start, duration))) = (splice, made.span) {
+            made = one(&s, &Request { task: Task::Splice { clip: made.file, start, duration }, source: source.clone(), group: None })?;
+        }
+        if let Some(to) = &common.output {
+            let to = if take == 0 { to.clone() } else { numbered(to, take + 1) };
+            std::fs::copy(&made.file, &to).with_context(|| format!("copying to {}", to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn numbered(path: &Path, n: u8) -> PathBuf {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    path.with_file_name(match path.extension() {
+        Some(e) => format!("{name} {n}.{}", e.to_string_lossy()),
+        None => format!("{name} {n}"),
+    })
+}
+
+fn one(s: &Studio, request: &Request) -> Result<studio::gallery::Work> {
+    let mut last = String::new();
+    let made = studio::run(s, request, &Cancel::default(), &mut |p| {
+        if p.stage != last {
+            eprintln!("{}", p.stage);
+            last = p.stage;
+        }
+    })?;
+    if let Some(w) = &made.warning {
+        eprintln!("warning: {w}");
+    }
+    println!("{}", made.file.display());
+    Ok(made)
+}
