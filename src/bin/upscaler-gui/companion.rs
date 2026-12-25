@@ -13,6 +13,7 @@ use eframe::egui;
 use upscaler::client::Client;
 use upscaler::config::Config;
 use upscaler::fetch::{self, SignIn};
+use upscaler::job::{Cancel, Progress};
 use upscaler::library::Origin;
 use upscaler::media::Media;
 use upscaler::options::Wish;
@@ -144,6 +145,15 @@ impl GuiBridge {
 }
 
 impl CompanionBackend for GuiBridge {
+    fn make_picture(&self, request: &upscaler::studio::Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+        let tools = self.tools().context("Upscaler is still starting up")?;
+        upscaler::make::produce(&self.config, &tools, request, cancel, report)
+    }
+
+    fn why_no_pictures(&self) -> Option<String> {
+        upscaler::make::why_not(&self.config)
+    }
+
     fn health(&self) -> HealthSnapshot {
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).health.clone()
     }

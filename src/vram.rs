@@ -12,7 +12,9 @@
 //! The window, the background server and the command line are separate programs, so they also
 //! take turns ([`turn`]): a file lock lets only one of them use the card for a job at a time.
 
+use std::cell::Cell;
 use std::fs::{File, TryLockError};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -233,9 +235,11 @@ fn dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME))
 }
 
+const CARD_FILE: &str = "graphics-card.lock";
+
 fn card() -> Option<&'static Card> {
     static CARD: OnceLock<Option<Card>> = OnceLock::new();
-    CARD.get_or_init(|| dir().map(|d| Card::at(&d.join("graphics-card.lock")))).as_ref()
+    CARD.get_or_init(|| dir().map(|d| Card::at(&d.join(CARD_FILE)))).as_ref()
 }
 
 impl Card {
@@ -318,10 +322,41 @@ impl Card {
     }
 }
 
+thread_local! {
+    /// This thread has the card to itself, so what it calls needs no turn of its own.
+    static ALONE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The card for the work of one thread, apart from the other jobs of this program too.
+pub struct Alone {
+    _turn: Turn,
+    /// Counts for the thread it was asked on.
+    _here: PhantomData<*const ()>,
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        ALONE.set(false);
+    }
+}
+
+/// Like [`turn`], but waits for the other jobs of this program as well, and they for it. For
+/// what a phone asks to be made while the window works through its own queue.
+pub fn alone(cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Alone> {
+    static APART: OnceLock<Option<Card>> = OnceLock::new();
+    let turn = turn_on(APART.get_or_init(|| dir().map(|d| Card::at(&d.join(CARD_FILE)))).as_ref(), cancel, report)?;
+    ALONE.set(true);
+    Ok(Alone { _turn: turn, _here: PhantomData })
+}
+
 /// Waits until no other of the app's programs uses the card, and keeps it until the answer is
 /// dropped.
 pub fn turn(cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Turn> {
-    let Some(card) = card() else { return Ok(Turn(None)) };
+    turn_on(if ALONE.get() { None } else { card() }, cancel, report)
+}
+
+fn turn_on(card: Option<&'static Card>, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Turn> {
+    let Some(card) = card else { return Ok(Turn(None)) };
     let mut told = false;
     let mut place = None;
     loop {

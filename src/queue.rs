@@ -213,6 +213,14 @@ pub trait CompanionBackend: Send + Sync {
     }
     /// A self-check report from the phone has been saved.
     fn phone_report(&self, _report: crate::report::PhoneReport) {}
+    /// Makes a picture a phone asked for, and says where it is.
+    fn make_picture(&self, request: &crate::studio::Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf>;
+    /// Why [`Self::make_picture`] can't work on this PC, if so.
+    fn why_no_pictures(&self) -> Option<String>;
+    /// Where the pictures still to be made are kept.
+    fn makes_file(&self) -> Option<PathBuf> {
+        crate::make::store_path()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -974,6 +982,14 @@ impl Queue {
 }
 
 impl CompanionBackend for Arc<Queue> {
+    fn make_picture(&self, request: &crate::studio::Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+        crate::make::produce(&self.config, &self.tools, request, cancel, report)
+    }
+
+    fn why_no_pictures(&self) -> Option<String> {
+        crate::make::why_not(&self.config)
+    }
+
     fn health(&self) -> HealthSnapshot {
         let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1286,6 +1302,15 @@ pub(crate) mod tests {
     }
 
     impl CompanionBackend for Fake {
+        fn make_picture(&self, _: &crate::studio::Request, _: &Cancel, _: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+            unimplemented!()
+        }
+        fn why_no_pictures(&self) -> Option<String> {
+            None
+        }
+        fn makes_file(&self) -> Option<PathBuf> {
+            None
+        }
         fn health(&self) -> HealthSnapshot {
             unimplemented!()
         }

@@ -16,7 +16,7 @@ use upscaler::follow::{Follows, Shown};
 use upscaler::options::Wish;
 use upscaler::power::{self, WhenDone};
 use upscaler::queue::{IngestMode, ItemSnapshot, ItemState};
-use upscaler::{comfy, server, units};
+use upscaler::{comfy, make, server, units};
 
 use crate::theme::{self, ACCENT_HI, BAD, DIVIDER, GOOD, RADIUS, TEXT, WARN, WEAK};
 use crate::{Action, App, Msg, Status};
@@ -371,12 +371,12 @@ impl App {
             matches!(i.status, Status::Analysing | Status::Queued | Status::Working(_) | Status::Downloading(_) | Status::DownloadWaiting) || i.copy.as_ref().is_some_and(|c| c.result.is_none())
         });
         let there = self.auto.server.as_ref().is_some_and(|s| s.receiving > 0 || s.items.iter().any(ItemSnapshot::busy));
-        self.setup.is_some() && !here && !there && !comfy::working() && server::receiving() == 0 && self.auto.pickers.is_empty() && !self.auto.busy
+        self.setup.is_some() && !here && !there && !comfy::working() && !make::busy() && server::receiving() == 0 && self.auto.pickers.is_empty() && !self.auto.busy
     }
 
     /// Something that closing the window would stop.
     fn would_stop(&self) -> bool {
-        self.items.iter().any(|i| matches!(i.status, Status::Working(_) | Status::Downloading(_)) || i.copy.as_ref().is_some_and(|c| c.result.is_none())) || comfy::working() || server::receiving() > 0
+        self.items.iter().any(|i| matches!(i.status, Status::Working(_) | Status::Downloading(_)) || i.copy.as_ref().is_some_and(|c| c.result.is_none())) || comfy::working() || make::busy() || server::receiving() > 0
     }
 
     /// Called for every frame, before drawing.
