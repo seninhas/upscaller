@@ -103,8 +103,8 @@ request out before trying Best.
 **Follow it** was tried on three clips of 3 s: a ball crossing a busy background, a tram coming
 closer until it fills the picture, and a cat that turns, jumps down and walks off, the last two
 from a rough box instead of careful painting. It stayed on all three to the end. Outside the place,
-the video put back together differs from the original no more than any saved again. Following takes
-about 15 s once ComfyUI runs. What the edit makes there is up to the video model: the cat became a
+the video put back together differs from the original no more than any saved again. Following adds
+about 8 s to the edit of a 3 s clip. What the edit makes there is up to the video model: the cat became a
 tabby as asked, but "a dark blue tram" became a truck.
 
 The noise an edit starts from depends on the file as well as the seed. Editing a picture with the
