@@ -89,8 +89,14 @@ class WishTest {
                 it.execute("INSERT INTO pending_ingest VALUES (4, 'media', NULL, '/staged/b', 'b.mp4', 99, 'queue', 1, 0, NULL)")
             }
             val room = db.asRoom()
-            val steps: List<Migration> = listOf(PendingIngestDb.MIGRATION_1_2, PendingIngestDb.MIGRATION_2_3, PendingIngestDb.MIGRATION_3_4, PendingIngestDb.MIGRATION_4_5)
-            assertEquals(listOf(1 to 2, 2 to 3, 3 to 4, 4 to 5), steps.map { it.startVersion to it.endVersion })
+            val steps: List<Migration> = listOf(
+                PendingIngestDb.MIGRATION_1_2,
+                PendingIngestDb.MIGRATION_2_3,
+                PendingIngestDb.MIGRATION_3_4,
+                PendingIngestDb.MIGRATION_4_5,
+                PendingIngestDb.MIGRATION_5_6,
+            )
+            assertEquals(listOf(1 to 2, 2 to 3, 3 to 4, 4 to 5, 5 to 6), steps.map { it.startVersion to it.endVersion })
             steps.take(2).forEach { it.migrate(room) }
             val before = db.rows("SELECT * FROM pending_ingest ORDER BY id")
             steps.drop(2).forEach { it.migrate(room) }
@@ -106,6 +112,8 @@ class WishTest {
             for (c in listOf("wishStyle", "wishSize", "request")) {
                 assertEquals(listOf("TEXT", 0, null), listOf("type", "notnull", "dflt_value").map { columns.getValue(c)[it] })
             }
+            val indexes = db.rows("PRAGMA index_list(pending_ingest)").map { it["name"] }
+            assertTrue("index_pending_ingest_kind_url" in indexes)
         }
     }
 }

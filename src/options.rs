@@ -349,17 +349,14 @@ impl Provider {
 /// What runs the AI method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AiEngine {
-    /// SPAN 4x in ONNX Runtime, frames passed over pipes: no scratch frames on disk.
+    /// SPAN in ONNX Runtime, frames passed over pipes: no scratch frames on disk.
     Span(Provider),
-    /// `realesrgan-ncnn-vulkan` on PNG frames in a scratch folder.
-    RealEsrgan,
 }
 
 impl AiEngine {
     pub fn label(self) -> String {
         match self {
             AiEngine::Span(p) => format!("SPAN on {}", p.label()),
-            AiEngine::RealEsrgan => "Real-ESRGAN".into(),
         }
     }
 }
@@ -645,7 +642,7 @@ impl Offer {
         if known && self.media.dynamic() == Dynamic::Sdr { Ok(()) } else { Err("Only for ordinary 8-bit video: this one would lose colour depth.".into()) }
     }
 
-    pub fn plan(&self, choices: &Choices, output: PathBuf, realesrgan_model: &str) -> Result<Plan> {
+    pub fn plan(&self, choices: &Choices, output: PathBuf) -> Result<Plan> {
         let res = self.resolution(choices.resolution).cloned().ok_or_else(|| anyhow::anyhow!("that size is not on offer"))?;
         if let Some(why) = self.why_not(choices.codec, &res) {
             bail!("{} can't be used for {} × {}: {why}", choices.codec.label(), res.width, res.height);
@@ -689,11 +686,6 @@ impl Offer {
         {
             bail!("{why}");
         }
-        let use_span2x = choices.method == Method::Ai
-            && !choices.sharp
-            && matches!(self.ai_engine, Some(AiEngine::Span(_)))
-            && self.span2x_model
-            && choices.resolution <= self.media.short_side().saturating_mul(2);
         Ok(Plan {
             input: self.media.path.clone(),
             output,
@@ -704,11 +696,6 @@ impl Offer {
             engine: self.engine,
             // The filling runs on the CPU, so the frames start there.
             gpu_decode: self.gpu_decode && choices.clean.is_none(),
-            esrgan_factor: match self.ai_engine {
-                Some(AiEngine::Span(_)) if use_span2x => 2,
-                Some(AiEngine::Span(_)) => 4,
-                _ => esrgan_factor(realesrgan_model, self.media.short_side(), res.short),
-            },
             ai_engine: self.ai_engine,
             split_encode: self.engine == Engine::Nvidia && self.split_encode.contains(&choices.codec),
             span2x_model: self.span2x_model,
@@ -749,16 +736,6 @@ fn hdr_note(dynamic: Dynamic, engine: Engine) -> Option<&'static str> {
     }
 }
 
-/// Smallest factor Real-ESRGAN offers that reaches the target; the GPU scales the rest.
-/// shortcut: the general-photo models (`realesrgan-x4plus*`) only do 4x; the anime video
-/// model does 2, 3 and 4.
-pub fn esrgan_factor(model: &str, source_short: u32, target_short: u32) -> u32 {
-    if model.contains("x4plus") {
-        return 4;
-    }
-    [2, 3, 4].into_iter().find(|&s| source_short * s >= target_short).unwrap_or(4)
-}
-
 /// NVENC's constant-quality level for each format and preset, so a preset means the same
 /// picture quality whichever format it is: VMAF (4K model, against a CPU Lanczos upscale of
 /// the source) of about 98 for Balanced, 99.2 for High and 99.7 for Maximum. All three are
@@ -783,12 +760,6 @@ pub fn nvenc_cq(codec: Codec, quality: Quality) -> u8 {
     }
 }
 
-/// Frames per AI chunk: about 4 GB of upscaled PNGs (at the 1.5 bytes per pixel allowed
-/// for), between 120 and 1000 frames.
-pub fn ai_chunk_frames(esrgan_out_px: u64) -> u64 {
-    (4_000_000_000 / (esrgan_out_px.max(1) * 3 / 2)).clamp(120, 1000)
-}
-
 /// One job, fully decided.
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -800,8 +771,6 @@ pub struct Plan {
     pub height: u32,
     pub engine: Engine,
     pub gpu_decode: bool,
-    /// The AI model's own scale (4 for SPAN; 2 to 4 for Real-ESRGAN's video model).
-    pub esrgan_factor: u32,
     pub ai_engine: Option<AiEngine>,
     /// NVENC splits each frame across the card's two encoders (`-split_encode_mode 2`).
     pub split_encode: bool,
@@ -929,20 +898,16 @@ impl Plan {
         if ten_bit_source { "p010le" } else { "nv12" }
     }
 
-    /// The video filter from decoded frames (or, for AI, upscaled PNGs) to encoder input.
-    pub fn filter(&self, from_png: bool) -> String {
+    /// The video filter from decoded frames to encoder input (Fast path).
+    pub fn filter(&self) -> String {
         let (w, h) = (self.width, self.height);
-        let clean = if from_png { String::new() } else { self.clean_filter() };
-        let deint = self.choices.deinterlace && !from_png;
+        let clean = self.clean_filter();
+        let deint = self.choices.deinterlace;
         let fmt = self.pixel_format();
         let mut f: Vec<String> = Vec::new();
         match self.engine {
             Engine::Nvidia => {
-                if from_png {
-                    // RGB from the model → limited-range BT.709 YUV, on the CPU, then upload.
-                    f.push(format!("scale=out_color_matrix=bt709:out_range=limited,format={}", self.upload_format(self.choices.codec.ten_bit())));
-                    f.push("hwupload".into());
-                } else if !self.gpu_decode {
+                if !self.gpu_decode {
                     f.push(format!("format={}", self.upload_format(self.media.video.bit_depth > 8)));
                     f.push("hwupload".into());
                 }
@@ -955,15 +920,14 @@ impl Plan {
                 if deint {
                     f.push("bwdif=mode=send_field".into());
                 }
-                let matrix = if from_png { ":out_color_matrix=bt709:out_range=limited" } else { "" };
-                f.push(format!("scale={w}:{h}:flags=lanczos{matrix}"));
+                f.push(format!("scale={w}:{h}:flags=lanczos"));
                 f.push(format!("format={fmt}"));
             }
         }
         // FFmpeg takes colour tags from the frames, and untagged frames say "unknown": the
         // tags made up for SD video go on the frames too, or only the matrix sticks. setparams
         // changes no pixels, so it works on frames on the card as well.
-        if !from_png && let Some((primaries, trc, space)) = self.sd_tags() {
+        if let Some((primaries, trc, space)) = self.sd_tags() {
             f.push(format!("setparams=color_primaries={primaries}:color_trc={trc}:colorspace={space}:range=tv"));
         }
         clean + &f.join(",")
@@ -1091,28 +1055,28 @@ impl Plan {
         a.push(self.input.display().to_string());
         a.extend(self.stream_args(0));
         a.push("-vf".into());
-        a.push(self.filter(false));
+        a.push(self.filter());
         a.extend(self.encoder_args());
         a.extend(self.color_args(false));
         a.push(output.display().to_string());
         a
     }
 
-    /// Input YUV matrix for turning the source into RGB for the AI model. Untagged video is
-    /// BT.709 from 720p up and BT.601 below, as players assume.
-    pub(crate) fn source_matrix(&self) -> &'static str {
-        match self.media.video.color.space.as_deref() {
+    /// Input YUV matrix for turning `media` into RGB. Untagged video is BT.709 from 720p up and
+    /// BT.601 below, as players assume.
+    pub(crate) fn source_matrix_for(media: &Media) -> &'static str {
+        match media.video.color.space.as_deref() {
             Some("bt709") => "bt709",
             Some("bt470bg" | "smpte170m") => "bt601",
             Some("bt2020nc" | "bt2020c") => "bt2020",
-            _ if self.media.short_side() >= 720 => "bt709",
+            _ if media.short_side() >= 720 => "bt709",
             _ => "bt601",
         }
     }
 
-    /// Pixels Real-ESRGAN writes per frame.
-    pub fn esrgan_out_px(&self) -> u64 {
-        u64::from(self.media.video.width) * u64::from(self.media.video.height) * u64::from(self.esrgan_factor).pow(2)
+    /// Input YUV matrix for turning the source into RGB for the AI model.
+    pub(crate) fn source_matrix(&self) -> &'static str {
+        Self::source_matrix_for(&self.media)
     }
 
     /// The output's frame rate, as FFmpeg writes it: the source's, or twice that when
@@ -1141,13 +1105,9 @@ impl Plan {
     }
 
     /// Frames per AI chunk (each becomes one segment of the output, and the unit of resuming).
-    /// Real-ESRGAN's chunks are sized by the disk space their PNGs take; SPAN writes no
-    /// frames to disk, so its chunks are a minute of video.
+    /// SPAN writes no frames to disk, so its chunks are a minute of video.
     pub fn ai_chunk(&self) -> u64 {
-        match self.ai_engine {
-            Some(AiEngine::Span(_)) => ((self.ai_rate() * 60.0).round() as u64).clamp(600, 7200),
-            _ => ai_chunk_frames(self.esrgan_out_px()),
-        }
+        ((self.ai_rate() * 60.0).round() as u64).clamp(600, 7200)
     }
 
     /// Frame slots in the video at the AI method's constant rate, by its length.
@@ -1156,31 +1116,44 @@ impl Plan {
         (seconds * self.ai_rate()).ceil() as u64 + 1
     }
 
-    /// AI step 1, per chunk: frames `first..first + count` of the video at a constant rate,
-    /// as numbered PNGs in `dir`.
+    /// The SPAN engine's input: frames `first..first + count` of the video on a constant-rate
+    /// grid, as raw full-range rgb24 on standard output.
     ///
     /// The `fps` filter puts every frame on one fixed grid, slot `n` at `n / rate` seconds
     /// from the start of the file (`-copyts` keeps those times after the seek), and `select`
     /// keeps this chunk's slots. So the chunks fit together exactly, whatever the source's
     /// own timing; a variable-rate source has the odd frame repeated or dropped to even it
     /// out, and the result stays in step with the audio.
-    pub fn extract_chunk_args(&self, dir: &Path, first: u64, count: u64) -> Vec<String> {
-        let mut a = self.frame_grid_args(first, count);
-        // Fast PNG compression: these files live for a minute and the 9800X3D has cores to spare.
-        a.extend(s(&["-compression_level", "1"]));
-        a.push(dir.join("%08d.png").display().to_string());
-        a
-    }
-
-    /// The SPAN engine's input: the same frames as [`Plan::extract_chunk_args`], as raw
-    /// rgb24 on standard output.
     pub fn pipe_read_args(&self, first: u64, count: u64) -> Vec<String> {
-        let mut a = self.frame_grid_args(first, count);
-        // Standard output carries the frames, so no progress lines there.
-        if let Some(i) = a.iter().position(|x| x == "-progress") {
-            a.drain(i..i + 2);
+        let rate = self.ai_rate();
+        let trim_start = self.choices.trim_start.unwrap_or(0.0).max(0.0);
+        let base_time = self.media.start_time + trim_start;
+        // Slot 0 is where the file (or trim) starts, so a video stream that starts after the audio
+        // gets its first frame repeated to fill the gap, and stays in step.
+        let origin = (base_time * rate).round();
+        // Standard output carries the frames, so no `-progress pipe:1`.
+        let mut a = s(&["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats"]);
+        if first > 0 || trim_start > 0.0 {
+            // Seek to a second before the chunk; the decoder starts at the keyframe before that.
+            a.extend(["-ss".to_string(), format!("{:.6}", ((origin + first as f64) / rate - 1.0).max(0.0))]);
         }
-        a.extend(s(&["-f", "rawvideo", "pipe:1"]));
+        a.extend(s(&["-copyts", "-i"]));
+        a.push(self.input.display().to_string());
+        a.extend(s(&["-map", "0:v:0", "-vf"]));
+        let deint = self.clean_filter() + if self.choices.deinterlace { "bwdif=mode=send_field," } else { "" };
+        let from = (origin + first as f64 - 0.5) / rate;
+        let mut to = (origin + (first + count) as f64 - 0.5) / rate;
+        if let Some(end) = self.choices.trim_end {
+            to = to.min(self.media.start_time + end);
+        }
+        // Only the first chunk pads from the start of the file; later ones start mid-stream.
+        let start = if first == 0 { format!(":start_time={base_time:.6}") } else { String::new() };
+        a.push(format!(
+            "{deint}fps={}{start},select='gte(t,{from:.6})*lt(t,{to:.6})',scale=in_color_matrix={}:out_range=full,format=rgb24",
+            self.out_frame_rate(),
+            self.source_matrix()
+        ));
+        a.extend(s(&["-fps_mode", "passthrough", "-frames:v", &count.to_string(), "-f", "rawvideo", "pipe:1"]));
         a
     }
 
@@ -1231,81 +1204,6 @@ impl Plan {
     pub fn smoothed(&self, media: Media) -> Plan {
         let choices = Choices { smooth: false, deinterlace: false, trim_start: None, trim_end: None, clean: None, ..self.choices };
         Plan { input: media.path.clone(), media, choices, gpu_decode: self.engine == Engine::Nvidia, smoother: None, ..self.clone() }
-    }
-
-    /// Frames `first..first + count` on the constant-rate grid, as full-range rgb24, up to
-    /// (not including) the output.
-    fn frame_grid_args(&self, first: u64, count: u64) -> Vec<String> {
-        let rate = self.ai_rate();
-        let trim_start = self.choices.trim_start.unwrap_or(0.0).max(0.0);
-        let base_time = self.media.start_time + trim_start;
-        // Slot 0 is where the file (or trim) starts, so a video stream that starts after the audio
-        // gets its first frame repeated to fill the gap, and stays in step.
-        let origin = (base_time * rate).round();
-        let mut a = Self::common();
-        if first > 0 || trim_start > 0.0 {
-            // Seek to a second before the chunk; the decoder starts at the keyframe before that.
-            a.extend(["-ss".to_string(), format!("{:.6}", ((origin + first as f64) / rate - 1.0).max(0.0))]);
-        }
-        a.extend(s(&["-copyts", "-i"]));
-        a.push(self.input.display().to_string());
-        a.extend(s(&["-map", "0:v:0", "-vf"]));
-        let deint = self.clean_filter() + if self.choices.deinterlace { "bwdif=mode=send_field," } else { "" };
-        let from = (origin + first as f64 - 0.5) / rate;
-        let mut to = (origin + (first + count) as f64 - 0.5) / rate;
-        if let Some(end) = self.choices.trim_end {
-            to = to.min(self.media.start_time + end);
-        }
-        // Only the first chunk pads from the start of the file; later ones start mid-stream.
-        let start = if first == 0 { format!(":start_time={base_time:.6}") } else { String::new() };
-        a.push(format!(
-            "{deint}fps={}{start},select='gte(t,{from:.6})*lt(t,{to:.6})',scale=in_color_matrix={}:out_range=full,format=rgb24",
-            self.out_frame_rate(),
-            self.source_matrix()
-        ));
-        a.extend(s(&["-fps_mode", "passthrough", "-frames:v", &count.to_string()]));
-        a
-    }
-
-
-    /// AI step 2: `realesrgan-ncnn-vulkan` arguments. PNG reading and writing on the CPU is
-    /// what holds this step back, so `-j 8:2:8` gives each eight threads (the 9800X3D has 16).
-    /// Measured on the RTX 5070 Ti, 720p→4K (3x): 1:2:2 (the default) 4.4 fps, 4:2:4 8.5 fps,
-    /// 8:2:8 14.1 fps; 16:4:16 was no faster.
-    pub fn esrgan_args(&self, from: &Path, to: &Path, model: &str) -> Vec<String> {
-        vec![
-            "-i".into(),
-            from.display().to_string(),
-            "-o".into(),
-            to.display().to_string(),
-            "-n".into(),
-            model.into(),
-            "-s".into(),
-            self.esrgan_factor.to_string(),
-            "-f".into(),
-            "png".into(),
-            "-j".into(),
-            "8:2:8".into(),
-        ]
-    }
-
-    /// AI step 3, per chunk: the upscaled PNGs in `dir` encoded to a video-only segment.
-    pub fn segment_args(&self, dir: &Path, segment: &Path) -> Vec<String> {
-        let mut a = Self::common();
-        if self.engine == Engine::Nvidia {
-            a.extend(s(&["-init_hw_device", "cuda=gpu", "-filter_hw_device", "gpu"]));
-        }
-        a.extend(s(&["-framerate", &self.out_frame_rate(), "-i"]));
-        a.push(dir.join("%08d.png").display().to_string());
-        a.extend(s(&["-map", "0:v:0", "-vf"]));
-        a.push(self.filter(true));
-        // The MP4 tag goes on in the last step; Matroska segments have no use for it.
-        let enc = self.encoder_args();
-        let tag = enc.iter().position(|x| x == "-tag:v");
-        a.extend(enc.iter().enumerate().filter(|(i, _)| tag.is_none_or(|t| *i != t && *i != t + 1)).map(|(_, x)| x.clone()));
-        a.extend(self.color_args(true));
-        a.push(segment.display().to_string());
-        a
     }
 
     /// The SPAN engine's output: frames at the final size as raw yuv444p (BT.709, limited
@@ -1435,12 +1333,12 @@ pub(crate) mod tests {
         let mut m = media(640, 480);
         let o = Offer::new(&m, &rtx(), Some(AiEngine::Span(Provider::DirectMl))).unwrap();
         let clean = Some(Area { x: 160, y: 240, w: 160, h: 48 });
-        let fast = o.plan(&Choices { method: Method::Fast, clean, ..o.recommended }, PathBuf::from("o.mkv"), "").unwrap();
-        assert!(!fast.gpu_decode && fast.filter(false).starts_with("delogo=x=160:y=240:w=160:h=48,format=nv12,hwupload,scale_cuda="), "{}", fast.filter(false));
-        let ai = o.plan(&Choices { method: Method::Ai, clean, ..o.recommended }, PathBuf::from("o.mkv"), "").unwrap();
-        assert!(!ai.filter(true).contains("delogo") && ai.pipe_read_args(0, 9).join(" ").contains("-vf delogo=x=160:y=240:w=160:h=48,fps="));
+        let fast = o.plan(&Choices { method: Method::Fast, clean, ..o.recommended }, PathBuf::from("o.mkv")).unwrap();
+        assert!(!fast.gpu_decode && fast.filter().starts_with("delogo=x=160:y=240:w=160:h=48,format=nv12,hwupload,scale_cuda="), "{}", fast.filter());
+        let ai = o.plan(&Choices { method: Method::Ai, clean, ..o.recommended }, PathBuf::from("o.mkv")).unwrap();
+        assert!(ai.pipe_read_args(0, 9).join(" ").contains("-vf delogo=x=160:y=240:w=160:h=48,fps="));
         for outside in [Area { x: 0, y: 5, w: 9, h: 9 }, Area { x: 600, y: 5, w: 40, h: 9 }, Area { x: 5, y: 5, w: u32::MAX, h: 9 }] {
-            assert!(o.plan(&Choices { clean: Some(outside), ..o.recommended }, PathBuf::from("o.mkv"), "").is_err());
+            assert!(o.plan(&Choices { clean: Some(outside), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
         }
         let mut phone = media(1920, 1080);
         phone.turn(-90);
@@ -1451,12 +1349,12 @@ pub(crate) mod tests {
         m.video.pix_fmt = "yuv420p10le".into();
         m.video.bit_depth = 10;
         let deep = Offer::new(&m, &rtx(), None).unwrap();
-        assert!(deep.can_clean().is_err() && deep.plan(&Choices { clean, ..deep.recommended }, PathBuf::from("o.mkv"), "").is_err());
+        assert!(deep.can_clean().is_err() && deep.plan(&Choices { clean, ..deep.recommended }, PathBuf::from("o.mkv")).is_err());
     }
 
     #[test]
     fn low_resolution_sources_get_the_ai_method_when_installed() {
-        let o = Offer::new(&media(640, 480), &rtx(), Some(AiEngine::RealEsrgan)).unwrap();
+        let o = Offer::new(&media(640, 480), &rtx(), Some(AiEngine::Span(Provider::TensorRtRtx))).unwrap();
         assert_eq!(o.recommended.method, Method::Ai);
         assert_eq!(o.recommended.resolution, 1440, "3x is within the AI model's 4x");
         let o = Offer::new(&media(640, 480), &rtx(), None).unwrap();
@@ -1467,7 +1365,7 @@ pub(crate) mod tests {
     fn hdr_rules_out_ai() {
         let mut m = media(1920, 1080);
         m.video.color.transfer = Some("smpte2084".into());
-        let o = Offer::new(&m, &rtx(), Some(AiEngine::RealEsrgan)).unwrap();
+        let o = Offer::new(&m, &rtx(), Some(AiEngine::Span(Provider::TensorRtRtx))).unwrap();
         assert!(o.ai.is_err());
         assert!(o.notes.iter().any(|n| n.contains("HDR")));
     }
@@ -1492,7 +1390,7 @@ pub(crate) mod tests {
         assert_eq!(o.why_not(Codec::H264, uhd), Some("Not for HDR video: this format is 8-bit and would show banding."));
         let mut c = o.recommended;
         c.codec = Codec::H264;
-        assert!(o.plan(&c, PathBuf::from("o.mkv"), "").is_err());
+        assert!(o.plan(&c, PathBuf::from("o.mkv")).is_err());
         // SDR still gets H.264.
         let sdr = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
         assert!(sdr.codecs_for(sdr.resolution(2160).unwrap()).contains(&Codec::H264));
@@ -1526,7 +1424,7 @@ pub(crate) mod tests {
     #[test]
     fn the_fast_path_keeps_frames_on_the_card() {
         let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
-        let plan = o.plan(&o.recommended, PathBuf::from("out.mkv"), "").unwrap();
+        let plan = o.plan(&o.recommended, PathBuf::from("out.mkv")).unwrap();
         let a = plan.fast_args(Path::new("out.partial.mkv")).join(" ");
         assert!(a.contains("-hwaccel cuda -hwaccel_output_format cuda -i in/clip.mkv"), "{a}");
         assert!(a.contains("-vf scale_cuda=w=3840:h=2160:interp_algo=lanczos:format=p010le"), "{a}");
@@ -1544,8 +1442,8 @@ pub(crate) mod tests {
         m.video.interlaced = true;
         let o = Offer::new(&m, &rtx(), None).unwrap();
         assert!(!o.gpu_decode);
-        let plan = o.plan(&o.recommended, PathBuf::from("o.mkv"), "").unwrap();
-        assert_eq!(plan.filter(false), "format=p010le,hwupload,bwdif_cuda=mode=send_field,scale_cuda=w=3840:h=2160:interp_algo=lanczos:format=p010le");
+        let plan = o.plan(&o.recommended, PathBuf::from("o.mkv")).unwrap();
+        assert_eq!(plan.filter(), "format=p010le,hwupload,bwdif_cuda=mode=send_field,scale_cuda=w=3840:h=2160:interp_algo=lanczos:format=p010le");
         assert!(plan.fast_args(Path::new("o.mkv")).join(" ").contains("-init_hw_device cuda=gpu -filter_hw_device gpu -i"));
     }
 
@@ -1568,26 +1466,26 @@ pub(crate) mod tests {
         m.video.frames = Some(250);
         let o = Offer::new(&m, &rtx(), None).unwrap();
         assert!(o.recommended.deinterlace);
-        let plan = o.plan(&o.recommended, PathBuf::from("o.mkv"), "").unwrap();
-        assert!(plan.filter(false).contains("bwdif_cuda=mode=send_field"));
+        let plan = o.plan(&o.recommended, PathBuf::from("o.mkv")).unwrap();
+        assert!(plan.filter().contains("bwdif_cuda=mode=send_field"));
         assert_eq!(plan.out_frame_rate(), "50/1");
         assert_eq!(plan.out_frames(), Some(500));
         let mut c = o.recommended;
         c.deinterlace = false;
-        let plan = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap();
+        let plan = o.plan(&c, PathBuf::from("o.mkv")).unwrap();
         assert_eq!((plan.out_frame_rate().as_str(), plan.out_frames()), ("25/1", Some(250)));
     }
 
     #[test]
-    fn deinterlaced_ai_frames_are_extracted_and_encoded_at_the_field_rate() {
+    fn deinterlaced_ai_frames_are_piped_and_encoded_at_the_field_rate() {
         let mut m = media(720, 576);
         m.video.interlaced = true;
         m.video.frame_rate = "30000/1001".into();
-        let o = Offer::new(&m, &rtx(), Some(AiEngine::RealEsrgan)).unwrap();
-        let plan = o.plan(&o.recommended, PathBuf::from("o.mkv"), "realesr-animevideov3").unwrap();
-        let x = plan.extract_chunk_args(Path::new("f"), 0, 10).join(" ");
+        let o = Offer::new(&m, &rtx(), Some(AiEngine::Span(Provider::TensorRtRtx))).unwrap();
+        let plan = o.plan(&o.recommended, PathBuf::from("o.mkv")).unwrap();
+        let x = plan.pipe_read_args(0, 10).join(" ");
         assert!(x.contains("bwdif=mode=send_field,fps=60000/1001:"), "{x}");
-        assert!(plan.segment_args(Path::new("u"), Path::new("s.mkv")).join(" ").contains("-framerate 60000/1001"));
+        assert!(plan.pipe_segment_args(Path::new("s.mkv")).join(" ").contains("-framerate 60000/1001"));
     }
 
     #[test]
@@ -1630,10 +1528,10 @@ pub(crate) mod tests {
         assert!(o.smaller_ok);
         let mut c = o.recommended;
         c.smaller = true;
-        let a = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap().encoder_args().join(" ");
+        let a = o.plan(&c, PathBuf::from("o.mkv")).unwrap().encoder_args().join(" ");
         assert!(a.contains("-tune uhq -rc vbr -cq 27"), "{a}");
         c.codec = Codec::Hevc;
-        let a = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap().encoder_args().join(" ");
+        let a = o.plan(&c, PathBuf::from("o.mkv")).unwrap().encoder_args().join(" ");
         assert!(a.contains("-tune hq") && a.contains("-cq 23"), "HEVC ignores it: {a}");
         // Cards without uhq never get it, even when it was remembered.
         let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
@@ -1649,7 +1547,7 @@ pub(crate) mod tests {
         let mut c = o.recommended;
         c.method = Method::Ai;
         c.resolution = 2160;
-        let plan = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap();
+        let plan = o.plan(&c, PathBuf::from("o.mkv")).unwrap();
         assert!(plan.sharp());
         assert_eq!(plan.ai_out_size(), (3416, 1920));
         let a = plan.pipe_segment_args(Path::new("seg.mkv")).join(" ");
@@ -1657,7 +1555,7 @@ pub(crate) mod tests {
         assert!(a.contains(&format!("scale_cuda=w={}:h={}:interp_algo=lanczos", plan.width, plan.height)), "{a}");
         // Natural: the model gives the output size itself.
         c.sharp = false;
-        let plan = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap();
+        let plan = o.plan(&c, PathBuf::from("o.mkv")).unwrap();
         assert_eq!(plan.ai_out_size(), (plan.width, plan.height));
         assert!(plan.pipe_segment_args(Path::new("seg.mkv")).join(" ").contains("hwupload,scale_cuda=format="));
         // 720p: offered, not suggested, even when Sharp was remembered.
@@ -1667,14 +1565,14 @@ pub(crate) mod tests {
         // The style is never carried over: a soft 480p video gets Sharp whatever came before.
         let o = Offer::new(&media(854, 480), &rtx(), span).unwrap();
         assert!(o.choices_for(&Preferred::from(&Choices { sharp: false, ..o.recommended })).sharp);
-        // 1080p, or the Real-ESRGAN engine: not offered.
+        // 1080p, or no AI engine: not offered.
         assert!(!Offer::new(&media(1920, 1080), &rtx(), span).unwrap().sharp_ok);
-        assert!(!Offer::new(&media(854, 480), &rtx(), Some(AiEngine::RealEsrgan)).unwrap().sharp_ok);
+        assert!(!Offer::new(&media(854, 480), &rtx(), None).unwrap().sharp_ok);
         // Without its model file, Sharp is shown greyed out and never recommended or planned.
         let o = Offer::new(&media(854, 480), &rtx(), span).unwrap().with_sharp_model(false);
         assert!(o.sharp_ok && o.sharp_model.is_err() && !o.recommended.sharp);
         let c = Choices { method: Method::Ai, sharp: true, ..o.recommended };
-        assert!(o.plan(&c, PathBuf::from("o.mkv"), "x").unwrap_err().to_string().contains("realesrgan-x4plus.onnx"));
+        assert!(o.plan(&c, PathBuf::from("o.mkv")).unwrap_err().to_string().contains("realesrgan-x4plus.onnx"));
         assert!(Offer::new(&media(854, 480), &rtx(), span).unwrap().with_sharp_model(true).recommended.sharp);
     }
 
@@ -1685,7 +1583,7 @@ pub(crate) mod tests {
         let mut c = o.recommended;
         c.container = Container::Mp4;
         c.codec = Codec::Hevc;
-        let a = o.plan(&c, PathBuf::from("o.mp4"), "").unwrap().fast_args(Path::new("o.mp4")).join(" ");
+        let a = o.plan(&c, PathBuf::from("o.mp4")).unwrap().fast_args(Path::new("o.mp4")).join(" ");
         assert!(a.contains("-c:a copy -c:a:0 aac -b:a:0 640k"), "{a}");
         assert!(!a.contains("0:s?"), "{a}");
         assert!(a.contains("-tag:v hvc1"), "{a}");
@@ -1697,7 +1595,7 @@ pub(crate) mod tests {
         let args = |codec| {
             let mut c = o.recommended;
             c.codec = codec;
-            o.plan(&c, PathBuf::from("o.mkv"), "").unwrap().encoder_args().join(" ")
+            o.plan(&c, PathBuf::from("o.mkv")).unwrap().encoder_args().join(" ")
         };
         assert!(args(Codec::Hevc).contains("-tier high -maxrate 160M -bufsize 160M"), "{}", args(Codec::Hevc));
         assert!(!args(Codec::Av1).contains("-maxrate"));
@@ -1714,7 +1612,7 @@ pub(crate) mod tests {
         };
         let tags = |m: &Media| {
             let o = Offer::new(m, &rtx(), None).unwrap();
-            let plan = o.plan(&o.recommended, PathBuf::from("o.mkv"), "").unwrap();
+            let plan = o.plan(&o.recommended, PathBuf::from("o.mkv")).unwrap();
             plan.fast_args(Path::new("o.mkv")).join(" ")
         };
         let ntsc = tags(&untagged(720, 480, 29.97));
@@ -1735,7 +1633,7 @@ pub(crate) mod tests {
         let args = |codec| {
             let mut c = o.recommended;
             c.codec = codec;
-            o.plan(&c, PathBuf::from("o.mkv"), "").unwrap().encoder_args().join(" ")
+            o.plan(&c, PathBuf::from("o.mkv")).unwrap().encoder_args().join(" ")
         };
         assert!(args(Codec::Av1).contains("-split_encode_mode 2"));
         assert!(args(Codec::Hevc).contains("-split_encode_mode 2"));
@@ -1743,28 +1641,24 @@ pub(crate) mod tests {
         // A card whose test encode refused it (or that has one encoder and said so) never
         // gets the flag.
         let single = Offer::new(&media(1920, 1080), &Gpu { split_encode: vec![], ..rtx() }, None).unwrap();
-        let plan = single.plan(&single.recommended, PathBuf::from("o.mkv"), "").unwrap();
+        let plan = single.plan(&single.recommended, PathBuf::from("o.mkv")).unwrap();
         assert!(!plan.encoder_args().join(" ").contains("-split_encode_mode"));
     }
 
     #[test]
-    fn the_ai_path_extracts_upscales_and_reencodes() {
-        let o = Offer::new(&media(640, 480), &rtx(), Some(AiEngine::RealEsrgan)).unwrap();
-        let plan = o.plan(&o.recommended, PathBuf::from("o.mkv"), "realesr-animevideov3").unwrap();
-        assert_eq!(plan.esrgan_factor, 3);
-        let r = plan.esrgan_args(Path::new("f"), Path::new("u"), "realesr-animevideov3").join(" ");
-        assert_eq!(r, "-i f -o u -n realesr-animevideov3 -s 3 -f png -j 8:2:8");
-        let x = plan.extract_chunk_args(Path::new("f"), 0, 100).join(" ");
+    fn the_ai_path_pipes_upscales_and_muxes() {
+        let o = Offer::new(&media(640, 480), &rtx(), Some(AiEngine::Span(Provider::TensorRtRtx))).unwrap();
+        let plan = o.plan(&Choices { sharp: false, ..o.recommended }, PathBuf::from("o.mkv")).unwrap();
+        let x = plan.pipe_read_args(0, 100).join(" ");
         assert!(!x.contains("-ss"), "{x}");
         assert!(x.contains("-copyts -i in"), "{x}");
         assert!(x.contains("fps=24000/1001:start_time=0.000000,select='gte(t,-0.020854)*lt(t,4.149979)',scale=in_color_matrix=bt709:out_range=full,format=rgb24"), "{x}");
-        assert!(x.contains("-frames:v 100"), "{x}");
-        let x = plan.extract_chunk_args(Path::new("f"), 240, 100).join(" ");
+        assert!(x.contains("-frames:v 100 -f rawvideo pipe:1"), "{x}");
+        let x = plan.pipe_read_args(240, 100).join(" ");
         assert!(x.contains("-ss 9.010000 -copyts"), "{x}");
         assert!(x.contains("select='gte(t,9.989146)*lt(t,14.159979)'"), "{x}");
-        let e = plan.segment_args(Path::new("u"), Path::new("s.mkv")).join(" ");
-        assert!(e.contains("-framerate 24000/1001 -i u"), "{e}");
-        assert!(e.contains("-map 0:v:0 -vf scale=out_color_matrix=bt709:out_range=limited,format=p010le,hwupload,scale_cuda=w=1920:h=1440"), "{e}");
+        let e = plan.pipe_segment_args(Path::new("s.mkv")).join(" ");
+        assert!(e.contains("-f rawvideo -pix_fmt yuv444p -s 1920x1440 -framerate 24000/1001 -i pipe:0"), "{e}");
         assert!(!e.contains("0:a"), "{e}");
         let m = plan.mux_args(Path::new("list.txt"), Path::new("o.mkv")).join(" ");
         assert!(m.contains("-f concat -safe 0 -i list.txt -i in"), "{m}");
@@ -1777,16 +1671,9 @@ pub(crate) mod tests {
         let gpu = Gpu { software: vec![Codec::Hevc], ..Gpu::default() };
         let o = Offer::new(&media(1280, 720), &gpu, None).unwrap();
         assert_eq!(o.engine, Engine::Cpu);
-        let a = o.plan(&o.recommended, PathBuf::from("o.mkv"), "").unwrap().fast_args(Path::new("o.mkv")).join(" ");
+        let a = o.plan(&o.recommended, PathBuf::from("o.mkv")).unwrap().fast_args(Path::new("o.mkv")).join(" ");
         assert!(a.contains("scale=3840:2160:flags=lanczos,format=yuv420p10le -c:v libx265 -preset slow -crf 20"), "{a}");
         assert!(!a.contains("cuda"));
-    }
-
-    #[test]
-    fn ai_chunks_hold_about_4_gb_of_frames() {
-        assert_eq!(ai_chunk_frames(3840 * 2160), 321);
-        assert_eq!(ai_chunk_frames(7680 * 4320), 120);
-        assert_eq!(ai_chunk_frames(640 * 480), 1000);
     }
 
     #[test]
@@ -1816,72 +1703,67 @@ pub(crate) mod tests {
         // 1080p -> 4K (2.0x) and 1440p (1.33x): uses span2x when model is present.
         let o = Offer::new(&media(1920, 1080), &rtx(), span).unwrap().with_span2x_model(true);
         let mut c = Choices { method: Method::Ai, resolution: 2160, sharp: false, ..o.recommended };
-        let plan_4k = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap();
+        let plan_4k = o.plan(&c, PathBuf::from("o.mkv")).unwrap();
         assert!(plan_4k.use_span2x());
-        assert_eq!(plan_4k.esrgan_factor, 2);
         c.resolution = 1440;
-        assert!(o.plan(&c, PathBuf::from("o.mkv"), "").unwrap().use_span2x());
+        assert!(o.plan(&c, PathBuf::from("o.mkv")).unwrap().use_span2x());
         // Fast method never uses span2x.
         let fast = Choices { method: Method::Fast, ..c };
-        assert!(!o.plan(&fast, PathBuf::from("o.mkv"), "").unwrap().use_span2x());
+        assert!(!o.plan(&fast, PathBuf::from("o.mkv")).unwrap().use_span2x());
         // Without the model file, span2x stays off.
         let no_model = Offer::new(&media(1920, 1080), &rtx(), span).unwrap().with_span2x_model(false);
-        assert!(!no_model.plan(&c, PathBuf::from("o.mkv"), "").unwrap().use_span2x());
+        assert!(!no_model.plan(&c, PathBuf::from("o.mkv")).unwrap().use_span2x());
         // 720p -> 1440p (2.0x) uses span2x, but 720p -> 4K (3.0x) falls back to 4x SPAN.
         let o720 = Offer::new(&media(1280, 720), &rtx(), span).unwrap().with_span2x_model(true);
-        let p1440 = o720.plan(&Choices { method: Method::Ai, resolution: 1440, sharp: false, ..o720.recommended }, PathBuf::from("o.mkv"), "").unwrap();
-        let p4k = o720.plan(&Choices { method: Method::Ai, resolution: 2160, sharp: false, ..o720.recommended }, PathBuf::from("o.mkv"), "").unwrap();
+        let p1440 = o720.plan(&Choices { method: Method::Ai, resolution: 1440, sharp: false, ..o720.recommended }, PathBuf::from("o.mkv")).unwrap();
+        let p4k = o720.plan(&Choices { method: Method::Ai, resolution: 2160, sharp: false, ..o720.recommended }, PathBuf::from("o.mkv")).unwrap();
         assert!(p1440.use_span2x());
         assert!(!p4k.use_span2x());
         // Sharp never uses span2x.
-        let p_sharp = o720.plan(&Choices { method: Method::Ai, resolution: 1440, sharp: true, ..o720.recommended }, PathBuf::from("o.mkv"), "").unwrap();
+        let p_sharp = o720.plan(&Choices { method: Method::Ai, resolution: 1440, sharp: true, ..o720.recommended }, PathBuf::from("o.mkv")).unwrap();
         assert!(!p_sharp.use_span2x());
-        // Real-ESRGAN engine never uses span2x.
-        let o_esrgan = Offer::new(&media(1280, 720), &rtx(), Some(AiEngine::RealEsrgan)).unwrap().with_span2x_model(true);
-        let p_esrgan = o_esrgan.plan(&Choices { method: Method::Ai, resolution: 1440, sharp: false, ..o_esrgan.recommended }, PathBuf::from("o.mkv"), "realesr-animevideov3").unwrap();
-        assert!(!p_esrgan.use_span2x());
     }
 
     #[test]
     fn trim_validates_bounds_and_applies_ffmpeg_flags() {
         let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
         // Default: no trim flags and full duration.
-        let base = o.plan(&o.recommended, PathBuf::from("o.mkv"), "").unwrap();
+        let base = o.plan(&o.recommended, PathBuf::from("o.mkv")).unwrap();
         assert_eq!(base.trimmed_duration(), Some(10.0));
         let base_args = base.fast_args(Path::new("o.mkv")).join(" ");
         assert!(!base_args.contains("-ss") && !base_args.contains("-to") && !base_args.contains("-copypriorss"), "{base_args}");
 
         // Valid start + end.
         let c = Choices { trim_start: Some(2.0), trim_end: Some(7.5), ..o.recommended };
-        let plan = o.plan(&c, PathBuf::from("o.mkv"), "").unwrap();
+        let plan = o.plan(&c, PathBuf::from("o.mkv")).unwrap();
         assert_eq!(plan.trimmed_duration(), Some(5.5));
         let args = plan.fast_args(Path::new("o.mkv")).join(" ");
         assert!(args.contains("-ss 2.000 -to 7.500 -i in/clip.mkv"), "{args}");
 
         // End clamped to source duration.
-        let mkv = o.plan(&Choices { container: Container::Mkv, ..c }, PathBuf::from("o.mkv"), "").unwrap().fast_args(Path::new("o.mkv")).join(" ");
+        let mkv = o.plan(&Choices { container: Container::Mkv, ..c }, PathBuf::from("o.mkv")).unwrap().fast_args(Path::new("o.mkv")).join(" ");
         assert!(mkv.contains("-copypriorss:a 0"), "{mkv}");
 
-        let clamped = o.plan(&Choices { trim_start: Some(3.0), trim_end: Some(25.0), ..o.recommended }, PathBuf::from("o.mkv"), "").unwrap();
+        let clamped = o.plan(&Choices { trim_start: Some(3.0), trim_end: Some(25.0), ..o.recommended }, PathBuf::from("o.mkv")).unwrap();
         assert_eq!(clamped.trimmed_duration(), Some(7.0));
 
         // Start only.
-        let start_only = o.plan(&Choices { trim_start: Some(4.0), trim_end: None, ..o.recommended }, PathBuf::from("o.mkv"), "").unwrap();
+        let start_only = o.plan(&Choices { trim_start: Some(4.0), trim_end: None, ..o.recommended }, PathBuf::from("o.mkv")).unwrap();
         assert_eq!(start_only.trimmed_duration(), Some(6.0));
         let so_args = start_only.fast_args(Path::new("o.mkv")).join(" ");
         assert!(so_args.contains("-ss 4.000 -i") && !so_args.contains("-to"), "{so_args}");
 
         // End only.
-        let end_only = o.plan(&Choices { trim_start: None, trim_end: Some(4.0), ..o.recommended }, PathBuf::from("o.mkv"), "").unwrap();
+        let end_only = o.plan(&Choices { trim_start: None, trim_end: Some(4.0), ..o.recommended }, PathBuf::from("o.mkv")).unwrap();
         assert_eq!(end_only.trimmed_duration(), Some(4.0));
         let eo_args = end_only.fast_args(Path::new("o.mkv")).join(" ");
         assert!(!eo_args.contains("-ss") && eo_args.contains("-to 4.000 -i"), "{eo_args}");
 
         // Invalid ranges rejected.
-        assert!(o.plan(&Choices { trim_start: Some(-1.0), ..o.recommended }, PathBuf::from("o.mkv"), "").is_err());
-        assert!(o.plan(&Choices { trim_end: Some(-0.5), ..o.recommended }, PathBuf::from("o.mkv"), "").is_err());
-        assert!(o.plan(&Choices { trim_end: Some(0.0), ..o.recommended }, PathBuf::from("o.mkv"), "").is_err());
-        assert!(o.plan(&Choices { trim_start: Some(5.0), trim_end: Some(5.0), ..o.recommended }, PathBuf::from("o.mkv"), "").is_err());
-        assert!(o.plan(&Choices { trim_start: Some(6.0), trim_end: Some(3.0), ..o.recommended }, PathBuf::from("o.mkv"), "").is_err());
+        assert!(o.plan(&Choices { trim_start: Some(-1.0), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
+        assert!(o.plan(&Choices { trim_end: Some(-0.5), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
+        assert!(o.plan(&Choices { trim_end: Some(0.0), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
+        assert!(o.plan(&Choices { trim_start: Some(5.0), trim_end: Some(5.0), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
+        assert!(o.plan(&Choices { trim_start: Some(6.0), trim_end: Some(3.0), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
     }
 }

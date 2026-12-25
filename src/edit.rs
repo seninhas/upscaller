@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub use crate::comfy::{Comfy, Fit, LORA_STRENGTH, Lora, LoraFile, free_vram, lora_fit, parse_step, server_running, stop_server, with_server};
-use crate::comfy::Server;
+pub use crate::comfy::{Comfy, Fit, LORA_STRENGTH, Lora, LoraFile, free_vram, lora_fit, parse_step, stop_server, with_server};
+use crate::comfy::{self, Server, TempFiles};
 use crate::job::{Cancel, Progress};
 use crate::options::Area;
 use crate::tools::Tools;
@@ -125,31 +125,43 @@ pub struct Within {
 }
 
 /// The size `TextEncodeQwenImage21` gives a picture: about `side` × `side`, in steps of 32.
-fn working_size((w, h): (u32, u32), side: u32) -> (u32, u32) {
+pub(crate) fn working_size((w, h): (u32, u32), side: u32) -> (u32, u32) {
     let (area, ratio) = (f64::from(side).powi(2), f64::from(w.max(1)) / f64::from(h.max(1)));
     let snap = |v: f64| ((v / 32.0).round_ties_even().max(1.0) as u32) * 32;
     (snap((area * ratio).sqrt()), snap((area / ratio).sqrt()))
 }
 
-/// The ComfyUI workflow (API form) for one Qwen-Image-2.1 edit of `input`, all of it or what
-/// is `within` a mask.
-pub fn workflow(input: &str, refs: &[String], within: Option<&Within>, c: &Choices, prefix: &str) -> Value {
+/// Shared Qwen-Image-2.1 base graph (loaders, encoder, sampler, decode, save, optional LoRA)
+/// used by both [`workflow`] (image editing) and [`crate::create::picture_workflow`] (text-to-image).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn base_workflow(prompt: &str, side: u32, steps: u32, cfg: f32, seed: u64, latent: Value, lora: Option<&Lora>, prefix: &str) -> Value {
     let mut w = json!({
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": DIFFUSION_MODEL, "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": TEXT_ENCODER, "type": "qwen_image"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": VAE}},
-        "4": {"class_type": "LoadImage", "inputs": {"image": input}},
-        "9": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": "", "strength_model": 1.0}},
         "5": {"class_type": "TextEncodeQwenImage21", "inputs": {
-            "clip": ["2", 0], "prompt": c.prompt, "negative_prompt": "", "vae": ["3", 0],
-            "resolution": c.side, "images.image_1": ["4", 0]}},
+            "clip": ["2", 0], "prompt": prompt, "negative_prompt": "", "vae": ["3", 0],
+            "resolution": side}},
         "6": {"class_type": "KSampler", "inputs": {
-            "model": ["1", 0], "seed": c.seed, "steps": c.quality.steps(), "cfg": c.quality.cfg(),
+            "model": ["1", 0], "seed": seed, "steps": steps, "cfg": cfg,
             "sampler_name": "euler", "scheduler": "simple",
-            "positive": ["5", 0], "negative": ["5", 1], "latent_image": ["5", 2], "denoise": 1.0}},
+            "positive": ["5", 0], "negative": ["5", 1], "latent_image": latent, "denoise": 1.0}},
         "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["3", 0]}},
         "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": prefix}},
     });
+    if let Some(lora) = lora {
+        w["9"] = json!({"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": lora.name, "strength_model": lora.strength}});
+        w["6"]["inputs"]["model"] = json!(["9", 0]);
+    }
+    w
+}
+
+/// The ComfyUI workflow (API form) for one Qwen-Image-2.1 edit of `input`, all of it or what
+/// is `within` a mask.
+pub fn workflow(input: &str, refs: &[String], within: Option<&Within>, c: &Choices, prefix: &str) -> Value {
+    let mut w = base_workflow(&c.prompt, c.side, c.quality.steps(), c.quality.cfg(), c.seed, json!(["5", 2]), c.lora.as_ref(), prefix);
+    w["4"] = json!({"class_type": "LoadImage", "inputs": {"image": input}});
+    w["5"]["inputs"]["images.image_1"] = json!(["4", 0]);
     for (n, name) in refs.iter().enumerate() {
         let node = format!("r{n}");
         w["5"]["inputs"][format!("images.image_{}", n + 2)] = json!([node, 0]);
@@ -166,16 +178,6 @@ pub fn workflow(input: &str, refs: &[String], within: Option<&Within>, c: &Choic
         w["m5"] = json!({"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["m4", 0], "mask": ["m2", 0]}});
         w["6"]["inputs"]["latent_image"] = json!(["m5", 0]);
     }
-    match &c.lora {
-        Some(lora) => {
-            w["9"]["inputs"]["lora_name"] = json!(lora.name);
-            w["9"]["inputs"]["strength_model"] = json!(lora.strength);
-            w["6"]["inputs"]["model"] = json!(["9", 0]);
-        }
-        None => {
-            w.as_object_mut().map(|o| o.remove("9"));
-        }
-    }
     w
 }
 
@@ -189,23 +191,6 @@ pub struct Edited {
 fn lora_warning(choices: &Choices, misses: usize) -> Option<String> {
     let lora = choices.lora.as_ref()?;
     (misses > 0).then(|| format!("ComfyUI couldn't use {misses} layers of the LoRA {}: it may be made for another model, so it may have had little or no effect.", lora.name))
-}
-
-fn to_png(tools: &Tools, picture: &Path, to: &Path) -> Result<()> {
-    let out = tools
-        .ffmpeg()
-        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
-        .arg(picture)
-        .args(["-frames:v", "1", "-update", "1"])
-        .arg(to)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .context("starting FFmpeg")?;
-    if !out.status.success() {
-        bail!("FFmpeg could not read {}: {}", picture.display(), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
 }
 
 /// An edit under a mask, made on the part of the picture around it and put back in place.
@@ -285,30 +270,26 @@ fn run_on_server(server: &mut Server, tools: &Tools, picture: &Path, mask: Optio
         bail!("Say what to change first.");
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let mut temp = TempFiles::new();
     let mut names = Vec::new();
-    let mut sent = Ok(());
     for (n, p) in std::iter::once(picture).chain(choices.refs.iter().take(MAX_REFS).map(PathBuf::as_path)).enumerate() {
         let name = format!("edit-{stamp}-{n}.png");
-        sent = to_png(tools, p, &server.input_dir().join(&name));
+        let dst = server.input_dir().join(&name);
+        temp.push(dst.clone());
+        comfy::prepare_png(tools, p, &dst, None, None, true)?;
         names.push(name);
-        if sent.is_err() {
-            break;
-        }
     }
-    let mut within = None;
-    if let (Some((mask, size, grow)), Ok(())) = (mask, &sent) {
+    let within = if let Some((mask, size, grow)) = mask {
         let name = format!("edit-{stamp}-mask.png");
-        sent = to_png(tools, mask, &server.input_dir().join(&name));
-        names.push(name.clone());
-        within = Some(Within { name, size: working_size(size, choices.side), grow });
-    }
-    let pictures = names.len() - usize::from(within.is_some());
+        let dst = server.input_dir().join(&name);
+        temp.push(dst.clone());
+        comfy::prepare_png(tools, mask, &dst, None, None, true)?;
+        Some(Within { name, size: working_size(size, choices.side), grow })
+    } else {
+        None
+    };
     let prefix = format!("edited-{stamp}");
-    let res = sent.and_then(|()| server.submit_and_wait("qwen-edit", workflow(&names[0], &names[1..pictures], within.as_ref(), choices, &prefix), "Preparing the edit", "Editing", cancel, report));
-    for n in &names {
-        let _ = std::fs::remove_file(server.input_dir().join(n));
-    }
-    let res = res?;
+    let res = server.submit_and_wait(DIFFUSION_MODEL, workflow(&names[0], &names[1..], within.as_ref(), choices, &prefix), "Preparing the edit", "Editing", cancel, report)?;
     Ok(Edited { path: res.path, warning: lora_warning(choices, res.lora_misses) })
 }
 
@@ -371,7 +352,6 @@ fn fill_in(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, area: A
 
 /// Edits `picture` with the kept ComfyUI server.
 pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
-    let _gpu = crate::vram::claim_edit();
     let missing = comfy.missing();
     if !missing.is_empty() {
         bail!("ComfyUI is missing Qwen-Image-2.1's files in {}: {}. Download them in ComfyUI (the Qwen Image 2.1 edit template lists them).", comfy.models.display(), missing.join(", "));
@@ -405,20 +385,9 @@ fn edit_with(tools: &Tools, comfy: &Comfy, scratch: &Path, shown: &Path, picture
         return Ok(Edited { path: made, warning });
     }
     let opaque = made.with_extension("rgb.png");
-    let out = tools
-        .ffmpeg()
-        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
-        .arg(&made)
-        .args(["-frames:v", "1", "-update", "1", "-pix_fmt", "rgb24"])
-        .arg(&opaque)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .context("starting FFmpeg")?;
+    let conv = comfy::prepare_png(tools, &made, &opaque, None, None, false);
     let _ = std::fs::remove_file(&made);
-    if !out.status.success() {
-        bail!("FFmpeg could not save the edit: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
+    conv?;
     Ok(Edited { path: opaque, warning })
 }
 
@@ -428,7 +397,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::comfy::{Console, dechunk, finished_media};
+    use crate::comfy::{Console, dechunk_bytes, finished_media};
     use crate::job::Cancelled;
 
     fn feed(console: &mut Console, text: &str) {
@@ -529,7 +498,7 @@ mod tests {
 
     #[test]
     fn chunked_replies_are_joined() {
-        assert_eq!(dechunk("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"), "hello world");
+        assert_eq!(dechunk_bytes(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"), b"hello world");
     }
 
     #[test]

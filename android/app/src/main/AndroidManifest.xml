@@ -3,12 +3,8 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission
@@ -32,7 +28,8 @@
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
-            android:launchMode="singleTop">
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -85,12 +82,7 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".ui.PairActivity"
-            android:exported="false"
-            android:screenOrientation="portrait" />
-
-        <!-- Link panel of the floating bubble, in a task of its own over the app in use -->
+        <!-- Quick Settings link sheet, in a task of its own over the app in use -->
         <activity
             android:name=".ui.BubbleActivity"
             android:excludeFromRecents="true"
@@ -100,30 +92,12 @@
             android:theme="@style/Theme.UpscalerCompanion.Translucent"
             android:windowSoftInputMode="adjustResize" />
 
-        <activity
-            android:name=".ui.CheckActivity"
-            android:exported="false"
-            android:launchMode="singleTop" />
-
-        <activity
-            android:name=".ui.LibraryActivity"
-            android:exported="false"
-            android:launchMode="singleTop"
-            android:parentActivityName=".ui.MainActivity" />
-
-        <activity
-            android:name=".ui.CreateActivity"
-            android:exported="false"
-            android:launchMode="singleTop"
-            android:parentActivityName=".ui.MainActivity"
-            android:windowSoftInputMode="adjustResize" />
-
         <!-- Handles the screen turning itself, so that playing goes on -->
         <activity
             android:name=".ui.PlayerActivity"
             android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
             android:exported="false"
-            android:parentActivityName=".ui.LibraryActivity" />
+            android:parentActivityName=".ui.MainActivity" />
 
         <receiver
             android:name=".work.SaveReceiver"
@@ -133,7 +107,7 @@
             android:name=".work.CancelReceiver"
             android:exported="false" />
 
-        <!-- Quick Settings: the bubble's panel, one swipe away -->
+        <!-- Quick Settings: send copied links, one swipe away -->
         <service
             android:name=".bubble.SendTile"
             android:exported="true"
@@ -154,15 +128,6 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/shared_files" />
         </provider>
-
-        <service
-            android:name=".bubble.BubbleService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse">
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Shows a floating button, turned on by the user, for sending copied links to their own PC" />
-        </service>
 
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"

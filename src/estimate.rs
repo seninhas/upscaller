@@ -39,9 +39,6 @@ fn cpu_4k_fps(quality: Quality) -> f64 {
     }
 }
 
-/// Real-ESRGAN's output rate in pixels per second: 14.3 fps at 3840 × 2160 (720p at 3×).
-const ESRGAN_PX_PER_S: f64 = 14.3 * PX_4K;
-
 /// SPAN's rate in source pixels per second, end to end with the encoder: 720p60 to 4K ran at
 /// 40 fps on TensorRT-RTX and 20 fps on DirectML (RTX 5070 Ti, AV1 High).
 const SPAN_TENSORRT_SRC_PX_PER_S: f64 = 40.2 * 1280.0 * 720.0;
@@ -101,21 +98,14 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
             Some(AiEngine::Span(Provider::DirectMl)) => (SHARP_DIRECTML_SRC_PX_PER_S / src_px).min(encode_fps),
             _ => (SHARP_TENSORRT_SRC_PX_PER_S / src_px).min(encode_fps),
         },
-        Method::Ai => match plan.ai_engine {
-            Some(AiEngine::Span(provider)) => {
-                let base = match provider {
-                    Provider::TensorRtRtx => SPAN_TENSORRT_SRC_PX_PER_S,
-                    Provider::DirectMl => SPAN_DIRECTML_SRC_PX_PER_S,
-                };
-                let px_per_s = if plan.use_span2x() { base * SPAN2X_SPEEDUP } else { base };
-                (px_per_s / src_px).min(encode_fps)
-            }
-            _ => {
-                // Real-ESRGAN sets the pace; reading frames and encoding run alongside it.
-                let esrgan_px = src_px * f64::from(plan.esrgan_factor).powi(2);
-                (ESRGAN_PX_PER_S / esrgan_px).min(encode_fps)
-            }
-        },
+        Method::Ai => {
+            let base = match plan.ai_engine {
+                Some(AiEngine::Span(Provider::DirectMl)) => SPAN_DIRECTML_SRC_PX_PER_S,
+                _ => SPAN_TENSORRT_SRC_PX_PER_S,
+            };
+            let px_per_s = if plan.use_span2x() { base * SPAN2X_SPEEDUP } else { base };
+            (px_per_s / src_px).min(encode_fps)
+        }
     };
     Some(Estimate { bytes, time: Duration::from_secs_f64(frames / rate.max(0.1)) })
 }
@@ -130,24 +120,16 @@ fn audio_bps(plan: &Plan, i: usize) -> f64 {
     }
 }
 
-/// Peak scratch space for the AI method: two chunks of source frames and two of upscaled
-/// frames as PNG (one being upscaled while the next is read and the last encoded), plus the
-/// finished segments, which add up to about the size of the output. Measured on 720p game
-/// footage: PNGs take 0.86 bytes per pixel for the source frames and 0.92 for the upscaled
-/// ones; grainy film compresses worse, so this allows 1.5.
+/// Peak scratch space for the AI method: the finished segments, which add up to about the
+/// size of the output. SPAN passes frames over pipes, so no frames touch disk.
 pub fn ai_scratch_bytes(plan: &Plan) -> u64 {
-    let src_px = u64::from(plan.media.video.width) * u64::from(plan.media.video.height);
-    let frames = plan.ai_chunk().min(plan.ai_frame_slots());
-    // SPAN passes frames over pipes and writes only the segments.
-    let pngs = if matches!(plan.ai_engine, Some(AiEngine::Span(_))) { 0 } else { 2 * frames * (src_px + plan.esrgan_out_px()) * 3 / 2 };
-    pngs + estimate(plan).map_or(0, |e| e.bytes)
+    estimate(plan).map_or(0, |e| e.bytes)
 }
 
 /// Time and size for one picture. Measured on this PC with photos and video frames:
 /// - The AI in tiles, per source megapixel: SPAN 0.09 s on TensorRT-RTX and 0.12 s on DirectML;
 ///   Sharp (x4plus) about 1 s on either for a whole photo. Loading a model takes about a
 ///   second, once for a run of pictures.
-/// - Real-ESRGAN (ncnn) with x4plus: 4.5 s for 0.9 MP and 5.3 s for 1.4 MP, all told.
 /// - Writing, per output megapixel: AVIF 0.11 s, PNG 0.08 s, WebP 0.05 s, JPEG 0.02 s.
 /// - Size per output pixel: PNG about 1.0 bytes, JPEG 0.1, WebP 0.04, AVIF 0.03. Upscaled
 ///   pictures are smooth and compress well, but they vary a lot.
@@ -172,11 +154,9 @@ pub fn picture(plan: &crate::picture::Plan) -> Estimate {
         2.0 + if plan.ai_engine == Some(AiEngine::Span(Provider::DirectMl)) { 1.12 } else { 1.09 } * src_mp
     } else {
         match (plan.ai_engine, plan.sharp()) {
-            (Some(AiEngine::Span(Provider::TensorRtRtx)), false) => 1.0 + 0.09 * src_mp,
             (Some(AiEngine::Span(Provider::DirectMl)), false) => 1.0 + 0.12 * src_mp,
-            (Some(AiEngine::Span(_)), true) => 1.0 + 1.0 * src_mp,
-            // Real-ESRGAN's ncnn program, with its start and the PNG it reads.
-            _ => 2.5 + 1.6 * src_mp,
+            (_, false) => 1.0 + 0.09 * src_mp,
+            (_, true) => 1.0 + 1.0 * src_mp,
         }
     };
     let seconds = 0.3 + ai + write_s * out_mp;
@@ -193,7 +173,7 @@ mod tests {
         use crate::options::{Container, Offer};
         // The fixture has DTS 5.1 at 1509 kb/s and AAC stereo with no rate given.
         let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
-        let plan = |container| o.plan(&crate::options::Choices { container, ..o.recommended }, "o.mkv".into(), "").unwrap();
+        let plan = |container| o.plan(&crate::options::Choices { container, ..o.recommended }, "o.mkv".into()).unwrap();
         let mkv = plan(Container::Mkv);
         assert_eq!((audio_bps(&mkv, 0), audio_bps(&mkv, 1)), (1_509_000.0, 256_000.0));
         // MP4 can't hold DTS: it becomes 640 kb/s AAC, and the arguments say the same.
@@ -231,8 +211,8 @@ mod tests {
             let o4 = Offer::new(&media(1920, 1080), &rtx(), engine).unwrap().with_span2x_model(false);
             let o2 = Offer::new(&media(1920, 1080), &rtx(), engine).unwrap().with_span2x_model(true);
             let c = Choices { method: Method::Ai, resolution: 2160, sharp: false, ..o4.recommended };
-            let t4 = estimate(&o4.plan(&c, "o.mkv".into(), "").unwrap()).unwrap().time.as_secs_f64();
-            let t2 = estimate(&o2.plan(&c, "o.mkv".into(), "").unwrap()).unwrap().time.as_secs_f64();
+            let t4 = estimate(&o4.plan(&c, "o.mkv".into()).unwrap()).unwrap().time.as_secs_f64();
+            let t2 = estimate(&o2.plan(&c, "o.mkv".into()).unwrap()).unwrap().time.as_secs_f64();
             let ratio = t4 / t2;
             assert!((ratio - SPAN2X_SPEEDUP).abs() < 0.05, "{provider:?}: t4={t4:.3}s, t2={t2:.3}s, ratio={ratio:.3}");
         }
@@ -243,9 +223,9 @@ mod tests {
         use crate::options::tests::{media, rtx};
         use crate::options::{Choices, Offer};
         let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
-        let full = estimate(&o.plan(&o.recommended, "o.mkv".into(), "").unwrap()).unwrap();
+        let full = estimate(&o.plan(&o.recommended, "o.mkv".into()).unwrap()).unwrap();
         let half_choices = Choices { trim_start: Some(2.5), trim_end: Some(7.5), ..o.recommended };
-        let half = estimate(&o.plan(&half_choices, "o.mkv".into(), "").unwrap()).unwrap();
+        let half = estimate(&o.plan(&half_choices, "o.mkv".into()).unwrap()).unwrap();
         let size_ratio = half.bytes as f64 / full.bytes as f64;
         let time_ratio = half.time.as_secs_f64() / full.time.as_secs_f64();
         assert!((size_ratio - 0.5).abs() < 0.02, "size_ratio={size_ratio:.3}");

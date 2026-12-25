@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::animate::{self, DEFAULT_NEGATIVE, Quality, Resolution};
-use crate::comfy::{Comfy, Lora, LoraFile, Server, list_safetensors, with_server};
+use crate::comfy::{
+    self, Comfy, Lora, LoraFile, Server, TempFiles, WanDualParams, WanSingleParams, add_wan_dual_pipeline, add_wan_single_pipeline, find_lightning_pair, find_wan_core, is_lightning_lora,
+    list_safetensors, pair_high_low, short_stem, with_server,
+};
 use crate::job::{Cancel, Progress};
 use crate::tools::Tools;
 
@@ -195,66 +198,16 @@ pub fn clip_window(start: f64, duration: f64, total_duration: Option<f64>) -> (f
 
 /// Computes `4n + 1` frame count for a floating-point duration in seconds.
 pub fn frame_count_f64(seconds: f64, fps: f32) -> u32 {
-    let raw = (seconds as f32 * fps).round().max(9.0) as u32;
-    let n = ((raw.saturating_sub(1)) as f32 / 4.0).round().max(2.0) as u32;
-    n * 4 + 1
+    comfy::frame_count_f64(seconds, fps)
 }
 
 // ---------------------------------------------------------------------------------------
 // Discovery
 
-fn is_high(l: &str) -> bool {
-    l.contains("high_noise") || l.contains("high-noise") || l.contains("_high") || l.contains("-high")
-}
-
-fn is_low(l: &str) -> bool {
-    l.contains("low_noise") || l.contains("low-noise") || l.contains("_low") || l.contains("-low")
-}
-
-fn is_lightning_lora(l: &str) -> bool {
-    (l.contains("wan") || l.contains("i2v") || l.contains("vace"))
-        && (l.contains("lightx2v") || l.contains("lightning") || l.contains("4steps") || l.contains("4-step"))
-}
-
-fn short_stem(rel: &str) -> String {
-    Path::new(rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| rel.to_string())
-}
-
 /// Pure discovery helper operating on relative model listings (unit-testable without disk files).
 pub fn discover_from_lists(diffusion: &[String], text_encoders: &[String], vaes: &[String], loras: &[String], has_lucy_node: bool) -> V2vInventory {
-    let text_encoder = text_encoders
-        .iter()
-        .find(|f| {
-            let l = f.to_lowercase();
-            l.contains("umt5") && l.contains("fp8")
-        })
-        .or_else(|| text_encoders.iter().find(|f| f.to_lowercase().contains("umt5")))
-        .cloned();
-
-    let vae_21 = vaes
-        .iter()
-        .find(|f| {
-            let l = f.to_lowercase();
-            l.contains("wan") && (l.contains("2.1") || l.contains("2_1") || l.contains("21"))
-        })
-        .cloned();
-
-    let vae_22 = vaes
-        .iter()
-        .find(|f| {
-            let l = f.to_lowercase();
-            l.contains("wan") && (l.contains("2.2") || l.contains("2_2") || l.contains("22"))
-        })
-        .cloned();
-
-    let high_lightning = loras.iter().find(|f| {
-        let l = f.to_lowercase();
-        is_lightning_lora(&l) && is_high(&l)
-    }).cloned();
-    let low_lightning = loras.iter().find(|f| {
-        let l = f.to_lowercase();
-        is_lightning_lora(&l) && is_low(&l)
-    }).cloned();
+    let core = find_wan_core(text_encoders, vaes);
+    let (high_lightning, low_lightning) = find_lightning_pair(loras);
 
     let vace_files: Vec<&String> = diffusion.iter().filter(|f| f.to_lowercase().contains("vace")).collect();
     let lucy_files: Vec<&String> = diffusion
@@ -268,33 +221,23 @@ pub fn discover_from_lists(diffusion: &[String], text_encoders: &[String], vaes:
     let mut backends = Vec::new();
     let mut used = std::collections::HashSet::new();
 
-    if let Some(te) = &text_encoder {
+    if let Some(te) = &core.text_encoder {
         // 1) Wan 2.2 Fun VACE 14B High+Low noise pairs
-        if let Some(vae) = &vae_21 {
-            let highs: Vec<&String> = vace_files.iter().copied().filter(|f| is_high(&f.to_lowercase())).collect();
-            let lows: Vec<&String> = vace_files.iter().copied().filter(|f| is_low(&f.to_lowercase())).collect();
-            for h in &highs {
-                let h_key = h.to_lowercase().replace("high_noise", "").replace("high-noise", "").replace("high", "");
-                let matched_low = lows
-                    .iter()
-                    .find(|l| l.to_lowercase().replace("low_noise", "").replace("low-noise", "").replace("low", "") == h_key)
-                    .or_else(|| if highs.len() == 1 && lows.len() == 1 { lows.first() } else { None });
-                if let Some(l) = matched_low {
-                    used.insert((*h).clone());
-                    used.insert((*l).clone());
-                    let stem = short_stem(h).replace("_high_noise", "").replace("-high-noise", "").replace("_high", "").replace("-high", "");
-                    let suffix = if high_lightning.is_some() && low_lightning.is_some() { " (4-step)" } else { "" };
-                    backends.push(V2vBackend::WanVace14B {
-                        id: format!("vace14b:{h}"),
-                        label: format!("{stem}{suffix}"),
-                        high_model: (*h).clone(),
-                        low_model: (*l).clone(),
-                        vae: vae.clone(),
-                        text_encoder: te.clone(),
-                        high_lightning: high_lightning.clone(),
-                        low_lightning: low_lightning.clone(),
-                    });
-                }
+        if let Some(vae) = &core.vae_21 {
+            for (h, l, stem) in pair_high_low(&vace_files) {
+                used.insert(h.clone());
+                used.insert(l.clone());
+                let suffix = if high_lightning.is_some() && low_lightning.is_some() { " (4-step)" } else { "" };
+                backends.push(V2vBackend::WanVace14B {
+                    id: format!("vace14b:{h}"),
+                    label: format!("{stem}{suffix}"),
+                    high_model: h.clone(),
+                    low_model: l.clone(),
+                    vae: vae.clone(),
+                    text_encoder: te.clone(),
+                    high_lightning: high_lightning.clone(),
+                    low_lightning: low_lightning.clone(),
+                });
             }
             for f in &vace_files {
                 if used.contains(*f) {
@@ -315,7 +258,7 @@ pub fn discover_from_lists(diffusion: &[String], text_encoders: &[String], vaes:
 
         // 2) Lucy Edit 1.1 (5B instruction-guided V2V) if model + VAE + custom node present
         if has_lucy_node
-            && let Some(vae) = &vae_22
+            && let Some(vae) = &core.vae_22
         {
             for f in &lucy_files {
                 backends.push(V2vBackend::LucyEdit5B {
@@ -337,13 +280,13 @@ pub fn discover_from_lists(diffusion: &[String], text_encoders: &[String], vaes:
             if !has_lucy_node {
                 missing.push("custom_nodes/Lucy-Edit-ComfyUI (provides LucyConditionConcatNode)".into());
             }
-            if vae_22.is_none() {
+            if core.vae_22.is_none() {
                 missing.push("vae/wan2.2_vae.safetensors".into());
             }
-        } else if vae_21.is_none() {
+        } else if core.vae_21.is_none() {
             missing.push("vae/wan_2.1_vae.safetensors".into());
         }
-        if text_encoder.is_none() {
+        if core.text_encoder.is_none() {
             missing.push("text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors".into());
         }
     }
@@ -447,13 +390,50 @@ fn only_under_mask(w: &mut Value, mask: &str, has_ref: bool, (width, height): (u
     }
 }
 
-/// Builds a ComfyUI API workflow JSON for AI Video Editing.
+/// Adds `WanVaceToVideo` conditioning (`"7"`, `"8"`, `"9"`), optional control video (`"5"`, `"6"`),
+/// optional reference image (`"30"`), and optional mask (`"31"`..`"46"`).
+#[allow(clippy::too_many_arguments)]
+fn add_vace_conditioning(
+    w: &mut Value,
+    (control_video, ref_image, mask_image): (Option<&str>, Option<&str>, Option<&str>),
+    (width, height): (u32, u32),
+    length: u32,
+    prompt: &str,
+    neg: &str,
+    strength: f32,
+) {
+    w["7"] = json!({"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": prompt}});
+    w["8"] = json!({"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": neg}});
+    let mut vace_inputs = json!({
+        "positive": ["7", 0], "negative": ["8", 0], "vae": ["4", 0],
+        "width": width, "height": height, "length": length, "batch_size": 1,
+        "strength": strength
+    });
+    if let Some(clip_file) = control_video {
+        w["5"] = json!({"class_type": "LoadVideo", "inputs": {"file": clip_file}});
+        w["6"] = json!({"class_type": "GetVideoComponents", "inputs": {"video": ["5", 0]}});
+        vace_inputs["control_video"] = json!(["6", 0]);
+    }
+    w["9"] = json!({"class_type": "WanVaceToVideo", "inputs": vace_inputs});
+    if let Some(ref_img) = ref_image {
+        w["30"] = json!({"class_type": "LoadImage", "inputs": {"image": ref_img}});
+        w["9"]["inputs"]["reference_image"] = json!(["30", 0]);
+    }
+    if control_video.is_some()
+        && let Some(mask_img) = mask_image
+    {
+        only_under_mask(w, mask_img, ref_image.is_some(), (width, height), length, strength);
+    }
+}
+
+/// Builds a ComfyUI API workflow JSON for AI Video Editing (or Text-to-Video when `control_video`
+/// is `None` for VACE backends).
 ///
-/// `inputs = (clip_file, ref_image, mask_image)` are filenames inside ComfyUI's input folder,
-/// with `clip_file` already trimmed/scaled to `(width, height)` at `backend.fps()`.
+/// `inputs = (control_video, ref_image, mask_image)` are filenames inside ComfyUI's input folder,
+/// with `control_video` already trimmed/scaled to `(width, height)` at `backend.fps()`.
 pub fn workflow(
     backend: &V2vBackend,
-    (clip_file, ref_image, mask_image): (&str, Option<&str>, Option<&str>),
+    (control_video, ref_image, mask_image): (Option<&str>, Option<&str>, Option<&str>),
     (width, height): (u32, u32),
     length: u32,
     c: &Choices,
@@ -461,76 +441,28 @@ pub fn workflow(
 ) -> Value {
     let neg = c.negative_prompt.as_str();
     let strength = c.strength.clamp(*STRENGTH_RANGE.start(), *STRENGTH_RANGE.end());
+    let mut w = json!({});
 
     match backend {
         V2vBackend::WanVace14B { high_model, low_model, vae, text_encoder, high_lightning, low_lightning, .. } => {
-            let use_lightning = c.quality == Quality::Fast && high_lightning.is_some() && low_lightning.is_some();
-            let (steps, split, cfg) = if use_lightning {
-                (4u32, 2u32, 1.0_f32)
-            } else {
-                match c.quality {
-                    Quality::Fast => (12, 6, 3.5),
-                    Quality::Best => (20, 10, 3.5),
-                }
-            };
-
-            let mut w = json!({
-                "1": {"class_type": "UNETLoader", "inputs": {"unet_name": high_model, "weight_dtype": "default"}},
-                "2": {"class_type": "UNETLoader", "inputs": {"unet_name": low_model, "weight_dtype": "default"}},
-                "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": text_encoder, "type": "wan"}},
-                "4": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
-                "5": {"class_type": "LoadVideo", "inputs": {"file": clip_file}},
-                "6": {"class_type": "GetVideoComponents", "inputs": {"video": ["5", 0]}},
-                "7": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": c.prompt}},
-                "8": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": neg}},
-                "9": {"class_type": "WanVaceToVideo", "inputs": {
-                    "positive": ["7", 0], "negative": ["8", 0], "vae": ["4", 0],
-                    "width": width, "height": height, "length": length, "batch_size": 1,
-                    "strength": strength, "control_video": ["6", 0]}},
-                "10": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 5.0}},
-                "11": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["2", 0], "shift": 5.0}},
-                "12": {"class_type": "KSamplerAdvanced", "inputs": {
-                    "model": ["10", 0], "add_noise": "enable", "noise_seed": c.seed,
-                    "steps": steps, "cfg": cfg, "sampler_name": "euler", "scheduler": "simple",
-                    "positive": ["9", 0], "negative": ["9", 1], "latent_image": ["9", 2],
-                    "start_at_step": 0, "end_at_step": split, "return_with_leftover_noise": "enable"}},
-                "13": {"class_type": "KSamplerAdvanced", "inputs": {
-                    "model": ["11", 0], "add_noise": "disable", "noise_seed": 0,
-                    "steps": steps, "cfg": cfg, "sampler_name": "euler", "scheduler": "simple",
-                    "positive": ["9", 0], "negative": ["9", 1], "latent_image": ["12", 0],
-                    "start_at_step": split, "end_at_step": 10000, "return_with_leftover_noise": "disable"}},
-                "14": {"class_type": "TrimVideoLatent", "inputs": {"samples": ["13", 0], "trim_amount": ["9", 3]}},
-                "15": {"class_type": "VAEDecode", "inputs": {"samples": ["14", 0], "vae": ["4", 0]}},
-                "16": {"class_type": "CreateVideo", "inputs": {"images": ["15", 0], "fps": 16.0}},
-                "17": {"class_type": "SaveVideo", "inputs": {"video": ["16", 0], "filename_prefix": prefix, "format": "mp4"}},
-            });
-
-            if let Some(ref_img) = ref_image {
-                w["30"] = json!({"class_type": "LoadImage", "inputs": {"image": ref_img}});
-                w["9"]["inputs"]["reference_image"] = json!(["30", 0]);
-            }
-            if let Some(mask_img) = mask_image {
-                only_under_mask(&mut w, mask_img, ref_image.is_some(), (width, height), length, strength);
-            }
-
-            let mut high_ref = json!(["1", 0]);
-            let mut low_ref = json!(["2", 0]);
-            if use_lightning
-                && let (Some(hl), Some(ll)) = (high_lightning, low_lightning)
-            {
-                w["20"] = json!({"class_type": "LoraLoaderModelOnly", "inputs": {"model": high_ref, "lora_name": hl, "strength_model": 1.0}});
-                w["21"] = json!({"class_type": "LoraLoaderModelOnly", "inputs": {"model": low_ref, "lora_name": ll, "strength_model": 1.0}});
-                high_ref = json!(["20", 0]);
-                low_ref = json!(["21", 0]);
-            }
-            if let Some(lora) = &c.lora {
-                w["22"] = json!({"class_type": "LoraLoaderModelOnly", "inputs": {"model": high_ref, "lora_name": lora.name, "strength_model": lora.strength}});
-                w["23"] = json!({"class_type": "LoraLoaderModelOnly", "inputs": {"model": low_ref, "lora_name": lora.name, "strength_model": lora.strength}});
-                high_ref = json!(["22", 0]);
-                low_ref = json!(["23", 0]);
-            }
-            w["10"]["inputs"]["model"] = high_ref;
-            w["11"]["inputs"]["model"] = low_ref;
+            add_wan_dual_pipeline(
+                &mut w,
+                &WanDualParams {
+                    high_model,
+                    low_model,
+                    vae,
+                    text_encoder,
+                    high_lightning: high_lightning.as_deref(),
+                    low_lightning: low_lightning.as_deref(),
+                    lora: c.lora.as_ref(),
+                    fast: c.quality == Quality::Fast,
+                    seed: c.seed,
+                    cond_node: "9",
+                    trim_latent: true,
+                    prefix,
+                },
+            );
+            add_vace_conditioning(&mut w, (control_video, ref_image, mask_image), (width, height), length, &c.prompt, neg, strength);
             w
         }
 
@@ -541,39 +473,34 @@ pub fn workflow(
                 (false, Quality::Fast) => (12, 3.5),
                 (false, Quality::Best) => (24, 3.5),
             };
-            let mut w = json!({
-                "1": {"class_type": "UNETLoader", "inputs": {"unet_name": model, "weight_dtype": "default"}},
-                "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": text_encoder, "type": "wan"}},
-                "4": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
-                "5": {"class_type": "LoadVideo", "inputs": {"file": clip_file}},
-                "6": {"class_type": "GetVideoComponents", "inputs": {"video": ["5", 0]}},
-                "7": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": c.prompt}},
-                "8": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": neg}},
-                "9": {"class_type": "WanVaceToVideo", "inputs": {
-                    "positive": ["7", 0], "negative": ["8", 0], "vae": ["4", 0],
-                    "width": width, "height": height, "length": length, "batch_size": 1,
-                    "strength": strength, "control_video": ["6", 0]}},
-                "10": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 5.0}},
-                "12": {"class_type": "KSampler", "inputs": {
-                    "model": ["10", 0], "seed": c.seed, "steps": steps, "cfg": cfg,
-                    "sampler_name": "euler", "scheduler": "simple",
-                    "positive": ["9", 0], "negative": ["9", 1], "latent_image": ["9", 2], "denoise": 1.0}},
-                "14": {"class_type": "TrimVideoLatent", "inputs": {"samples": ["12", 0], "trim_amount": ["9", 3]}},
-                "15": {"class_type": "VAEDecode", "inputs": {"samples": ["14", 0], "vae": ["4", 0]}},
-                "16": {"class_type": "CreateVideo", "inputs": {"images": ["15", 0], "fps": 16.0}},
-                "17": {"class_type": "SaveVideo", "inputs": {"video": ["16", 0], "filename_prefix": prefix, "format": "mp4"}},
-            });
-            if let Some(ref_img) = ref_image {
-                w["30"] = json!({"class_type": "LoadImage", "inputs": {"image": ref_img}});
-                w["9"]["inputs"]["reference_image"] = json!(["30", 0]);
-            }
-            if let Some(mask_img) = mask_image {
-                only_under_mask(&mut w, mask_img, ref_image.is_some(), (width, height), length, strength);
-            }
-            if let Some(lora) = &c.lora {
-                w["20"] = json!({"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": lora.name, "strength_model": lora.strength}});
-                w["10"]["inputs"]["model"] = json!(["20", 0]);
-            }
+            add_wan_single_pipeline(
+                &mut w,
+                WanSingleParams {
+                    model,
+                    vae,
+                    text_encoder,
+                    clip_node: "3",
+                    vae_node: "4",
+                    sampling_node: "10",
+                    sampler_node: "12",
+                    positive: json!(["9", 0]),
+                    negative: json!(["9", 1]),
+                    latent: json!(["9", 2]),
+                    shift: 5.0,
+                    steps,
+                    cfg,
+                    sampler_name: "euler",
+                    seed: c.seed,
+                    fps: 16.0,
+                    trim_node_and_cond: Some(("14", "9")),
+                    decode_node: "15",
+                    video_node: "16",
+                    save_node: "17",
+                    lora: c.lora.as_ref(),
+                    prefix,
+                },
+            );
+            add_vace_conditioning(&mut w, (control_video, ref_image, mask_image), (width, height), length, &c.prompt, neg, strength);
             w
         }
 
@@ -582,29 +509,41 @@ pub fn workflow(
                 Quality::Fast => 25,
                 Quality::Best => 50,
             };
-            let mut w = json!({
-                "1": {"class_type": "UNETLoader", "inputs": {"unet_name": model, "weight_dtype": "default"}},
-                "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": text_encoder, "type": "wan"}},
-                "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
-                "4": {"class_type": "LoadVideo", "inputs": {"file": clip_file}},
-                "5": {"class_type": "GetVideoComponents", "inputs": {"video": ["4", 0]}},
-                "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": c.prompt}},
-                "7": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}},
-                "8": {"class_type": "VAEEncode", "inputs": {"pixels": ["5", 0], "vae": ["3", 0]}},
-                "9": {"class_type": "LucyConditionConcatNode", "inputs": {"positive": ["6", 0], "negative": ["7", 0], "latent": ["8", 0]}},
-                "10": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 5.0}},
-                "11": {"class_type": "KSampler", "inputs": {
-                    "model": ["10", 0], "seed": c.seed, "steps": steps, "cfg": 5.0,
-                    "sampler_name": "euler", "scheduler": "simple",
-                    "positive": ["9", 0], "negative": ["9", 1], "latent_image": ["9", 2], "denoise": 1.0}},
-                "12": {"class_type": "VAEDecode", "inputs": {"samples": ["11", 0], "vae": ["3", 0]}},
-                "13": {"class_type": "CreateVideo", "inputs": {"images": ["12", 0], "fps": 24.0}},
-                "14": {"class_type": "SaveVideo", "inputs": {"video": ["13", 0], "filename_prefix": prefix, "format": "mp4"}},
-            });
-            if let Some(lora) = &c.lora {
-                w["20"] = json!({"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": lora.name, "strength_model": lora.strength}});
-                w["10"]["inputs"]["model"] = json!(["20", 0]);
+            if let Some(clip_file) = control_video {
+                w["4"] = json!({"class_type": "LoadVideo", "inputs": {"file": clip_file}});
+                w["5"] = json!({"class_type": "GetVideoComponents", "inputs": {"video": ["4", 0]}});
             }
+            w["6"] = json!({"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": c.prompt}});
+            w["7"] = json!({"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}});
+            w["8"] = json!({"class_type": "VAEEncode", "inputs": {"pixels": ["5", 0], "vae": ["3", 0]}});
+            w["9"] = json!({"class_type": "LucyConditionConcatNode", "inputs": {"positive": ["6", 0], "negative": ["7", 0], "latent": ["8", 0]}});
+            add_wan_single_pipeline(
+                &mut w,
+                WanSingleParams {
+                    model,
+                    vae,
+                    text_encoder,
+                    clip_node: "2",
+                    vae_node: "3",
+                    sampling_node: "10",
+                    sampler_node: "11",
+                    positive: json!(["9", 0]),
+                    negative: json!(["9", 1]),
+                    latent: json!(["9", 2]),
+                    shift: 5.0,
+                    steps,
+                    cfg: 5.0,
+                    sampler_name: "euler",
+                    seed: c.seed,
+                    fps: 24.0,
+                    trim_node_and_cond: None,
+                    decode_node: "12",
+                    video_node: "13",
+                    save_node: "14",
+                    lora: c.lora.as_ref(),
+                    prefix,
+                },
+            );
             w
         }
     }
@@ -698,6 +637,12 @@ pub fn mux_audio_args(edited_video: &Path, original: &Path, start: f64, duration
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpliceEncoder {
+    Nvenc,
+    X264,
+}
+
 /// FFmpeg arguments that splice `edited_clip` back into `original` at `[start, start+duration]`,
 /// scaling the edited segment to match `original`'s `(orig_w, orig_h)` & `orig_fps` while keeping
 /// the full original audio intact. Every part gets the original's `pixel_aspect` (square if
@@ -710,6 +655,21 @@ pub fn splice_args(
     ((orig_w, orig_h), orig_fps, total_duration): ((u32, u32), f64, f64),
     pixel_aspect: Option<&str>,
     mask: Option<&Path>,
+    out: &Path,
+) -> Vec<String> {
+    splice_args_with_encoder(original, edited_clip, (start, duration), ((orig_w, orig_h), orig_fps, total_duration), pixel_aspect, mask, SpliceEncoder::X264, false, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn splice_args_with_encoder(
+    original: &Path,
+    edited_clip: &Path,
+    (start, duration): (f64, f64),
+    ((orig_w, orig_h), orig_fps, total_duration): ((u32, u32), f64, f64),
+    pixel_aspect: Option<&str>,
+    mask: Option<&Path>,
+    encoder: SpliceEncoder,
+    progress: bool,
     out: &Path,
 ) -> Vec<String> {
     let end = (start + duration).min(total_duration);
@@ -747,14 +707,21 @@ pub fn splice_args(
     }
     filter.push_str(&format!("{concat_inputs}concat=n={n_segs}:v=1:a=0[vout]"));
 
-    let mut v: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"].map(String::from).into();
-    v.push(original.display().to_string());
-    v.extend(["-i".into(), edited_clip.display().to_string()]);
+    let mut v: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y"].map(String::from).into();
+    if progress {
+        v.extend(["-progress".into(), "pipe:1".into()]);
+    }
+    v.extend(["-i".into(), original.display().to_string(), "-i".into(), edited_clip.display().to_string()]);
     if let Some(mask) = mask {
         v.extend(mask_input(mask, &format!("{orig_fps:.4}"), duration));
     }
     v.extend(["-filter_complex".into(), filter]);
-    v.extend(["-map", "[vout]", "-map", "0:a?", "-c:v", "libx264", "-crf", "17", "-preset", "medium", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
+    v.extend(["-map", "[vout]", "-map", "0:a?"].map(String::from));
+    match encoder {
+        SpliceEncoder::Nvenc => v.extend(["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "19", "-rc", "vbr", "-b:v", "0"].map(String::from)),
+        SpliceEncoder::X264 => v.extend(["-c:v", "libx264", "-crf", "17", "-preset", "medium"].map(String::from)),
+    }
+    v.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
     v.push(out.display().to_string());
     v
 }
@@ -793,19 +760,6 @@ pub struct EditedVideo {
     pub warning: Option<String>,
 }
 
-pub(crate) fn prepare_png(tools: &Tools, src: &Path, dst: &Path, resize: Option<(u32, u32)>) -> Result<()> {
-    let mut cmd = tools.ffmpeg();
-    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"]).arg(src);
-    if let Some((w, h)) = resize {
-        cmd.args(["-vf", &format!("scale={w}:{h}:flags=bilinear")]);
-    }
-    let out = cmd.args(["-frames:v", "1", "-update", "1", "-pix_fmt", "rgb24"]).arg(dst).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
-    if !out.status.success() {
-        bail!("FFmpeg could not read {}: {}", src.display(), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
-}
-
 fn run_on_server(
     server: &mut Server,
     tools: &Tools,
@@ -823,8 +777,10 @@ fn run_on_server(
     let length = frame_count_f64(duration, backend.fps());
 
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let mut temp = TempFiles::new();
     let clip_name = format!("v2v-in-{stamp}.mp4");
     let clip_path = server.input_dir().join(&clip_name);
+    temp.push(clip_path.clone());
     report(Progress { stage: "Preparing video clip".into(), ..Progress::default() });
     let out = tools
         .ffmpeg()
@@ -837,14 +793,13 @@ fn run_on_server(
         bail!("FFmpeg could not prepare clip: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
 
-    let mut cleanups = vec![clip_path];
     let ref_name = if let Some(ref_path) = &choices.ref_image
         && backend.supports_vace_controls()
     {
         let n = format!("v2v-ref-{stamp}.png");
         let p = server.input_dir().join(&n);
-        prepare_png(tools, ref_path, &p, None)?;
-        cleanups.push(p);
+        temp.push(p.clone());
+        comfy::prepare_png(tools, ref_path, &p, None, None, false)?;
         Some(n)
     } else {
         None
@@ -855,41 +810,34 @@ fn run_on_server(
         let moving = crate::track::moves(mask_path);
         let n = format!("v2v-mask-{stamp}.{}", if moving { "mp4" } else { "png" });
         let p = server.input_dir().join(&n);
+        temp.push(p.clone());
         if moving {
             let out = tools.ffmpeg().args(prepare_clip_args(mask_path, 0.0, duration + 1.0, size, backend.fps(), length, &p)).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
             if !out.status.success() {
                 bail!("FFmpeg could not prepare the mask: {}", String::from_utf8_lossy(&out.stderr).trim());
             }
         } else {
-            prepare_png(tools, mask_path, &p, Some(size))?;
+            comfy::prepare_png(tools, mask_path, &p, Some(size), None, false)?;
         }
-        cleanups.push(p);
         Some(n)
     } else {
         None
     };
 
     let prefix = format!("v2v-out-{stamp}");
-    let wf = workflow(backend, (&clip_name, ref_name.as_deref(), mask_name.as_deref()), size, length, choices, &prefix);
-    let res = server.submit_and_wait("wan-v2v", wf, "Loading Wan 2.2 VACE model", "Editing video", cancel, report);
+    let wf = workflow(backend, (Some(&clip_name), ref_name.as_deref(), mask_name.as_deref()), size, length, choices, &prefix);
+    let mut res = server.submit_and_wait(backend.id(), wf, "Loading Wan 2.2 VACE model", "Editing video", cancel, report)?;
     // Outside the mask the clip stays as it was.
-    let res = res.and_then(|mut res| {
-        if let Some(mask) = &mask_name {
-            let kept = res.path.with_extension("kept.mp4");
-            let args = keep_outside_args(&server.input_dir().join(&clip_name), &res.path, &server.input_dir().join(mask), backend.fps(), duration, &kept);
-            let out = tools.ffmpeg().args(args).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
-            let _ = std::fs::remove_file(&res.path);
-            if !out.status.success() {
-                bail!("FFmpeg could not put the edit in place: {}", String::from_utf8_lossy(&out.stderr).trim());
-            }
-            res.path = kept;
+    if let Some(mask) = &mask_name {
+        let kept = res.path.with_extension("kept.mp4");
+        let args = keep_outside_args(&clip_path, &res.path, &server.input_dir().join(mask), backend.fps(), duration, &kept);
+        let out = tools.ffmpeg().args(args).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+        let _ = std::fs::remove_file(&res.path);
+        if !out.status.success() {
+            bail!("FFmpeg could not put the edit in place: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
-        Ok(res)
-    });
-    for f in cleanups {
-        let _ = std::fs::remove_file(f);
+        res.path = kept;
     }
-    let res = res?;
     let warning = choices.lora.as_ref().filter(|_| res.lora_misses > 0).map(|l| {
         format!("ComfyUI skipped {} layers of LoRA {}: verify it fits this V2V architecture.", res.lora_misses, l.name)
     });
@@ -898,7 +846,6 @@ fn run_on_server(
 
 /// Runs AI Video Editing on `video` via the shared ComfyUI server and preserves trimmed audio.
 pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, video: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<EditedVideo> {
-    let _gpu = crate::vram::claim_edit();
     let inv = comfy.v2v_inventory();
     let backend = inv
         .pick(choices.backend_id.as_deref())
@@ -941,32 +888,89 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, video: &Path, choices: 
             edited.path = muxed;
         } else {
             let _ = std::fs::remove_file(&muxed);
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let msg = if detail.is_empty() {
+                "Could not preserve the original audio on the edited clip; saved without sound.".to_string()
+            } else {
+                format!("Could not preserve the original audio on the edited clip ({detail}); saved without sound.")
+            };
+            tracing::warn!("{msg}");
+            edited.warning = Some(match edited.warning.take() {
+                Some(prev) => format!("{prev} {msg}"),
+                None => msg,
+            });
         }
     }
     Ok(edited)
 }
 
+fn has_h264_nvenc(tools: &Tools) -> bool {
+    static NVENC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NVENC.get_or_init(|| {
+        tools
+            .ffmpeg()
+            .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=256x256:r=16:d=0.2", "-frames:v", "2", "-pix_fmt", "yuv420p", "-c:v", "h264_nvenc", "-f", "null", "-"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
 /// Splices an edited short clip back into `original` at `[start, start+duration]`, writing
-/// atomically to `output`.
-pub fn splice(tools: &Tools, original: &Path, edited_clip: &Path, (start, duration): (f64, f64), mask: Option<&Path>, output: &Path) -> Result<()> {
+/// atomically to `output` with cancellation, live progress, and `h264_nvenc` acceleration when
+/// available (falling back to `libx264`).
+#[allow(clippy::too_many_arguments)]
+pub fn splice_with_progress(
+    tools: &Tools,
+    original: &Path,
+    edited_clip: &Path,
+    (start, duration): (f64, f64),
+    mask: Option<&Path>,
+    output: &Path,
+    cancel: &Cancel,
+    report: &mut dyn FnMut(Progress),
+) -> Result<()> {
     let media = crate::media::Media::probe(tools, original)?;
     let total = media.duration.context("cannot splice into a video without known duration")?;
     if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
+    let fps = media.video.fps.max(1.0);
+    let total_frames = Some((total * fps).round().max(1.0) as u64);
     let partial = crate::job::partial_path(output);
-    let out = tools
-        .ffmpeg()
-        .args(splice_args(original, edited_clip, (start, duration), ((media.video.width, media.video.height), media.video.fps.max(1.0), total), media.video.pixel_aspect.as_deref(), mask, &partial))
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .context("starting FFmpeg")?;
-    if !out.status.success() {
+    let video_info = ((media.video.width, media.video.height), fps, total);
+    let sar = media.video.pixel_aspect.as_deref();
+
+    let run_encode = |encoder: SpliceEncoder, report: &mut dyn FnMut(Progress)| -> Result<()> {
+        let args = splice_args_with_encoder(original, edited_clip, (start, duration), video_info, sar, mask, encoder, true, &partial);
+        crate::job::ffmpeg(tools.ffmpeg().args(args), "Putting the clip back", total_frames, cancel, report)
+    };
+
+    let res = if has_h264_nvenc(tools) {
+        match run_encode(SpliceEncoder::Nvenc, report) {
+            Ok(()) => Ok(()),
+            Err(e) if e.is::<crate::job::Cancelled>() => Err(e),
+            Err(e) => {
+                tracing::warn!("h264_nvenc splice failed ({e:#}); falling back to libx264");
+                let _ = std::fs::remove_file(&partial);
+                run_encode(SpliceEncoder::X264, report)
+            }
+        }
+    } else {
+        run_encode(SpliceEncoder::X264, report)
+    };
+    if let Err(e) = res {
         let _ = std::fs::remove_file(&partial);
-        bail!("FFmpeg could not splice video: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return Err(e);
     }
     std::fs::rename(&partial, output).with_context(|| format!("renaming {} into place", partial.display()))
+}
+
+/// Splices an edited short clip back into `original` at `[start, start+duration]`, writing
+/// atomically to `output`.
+pub fn splice(tools: &Tools, original: &Path, edited_clip: &Path, (start, duration): (f64, f64), mask: Option<&Path>, output: &Path) -> Result<()> {
+    splice_with_progress(tools, original, edited_clip, (start, duration), mask, output, &Cancel::default(), &mut |_| {})
 }
 
 #[cfg(test)]
@@ -1024,7 +1028,7 @@ mod tests {
             lora: Some(Lora { name: "style.safetensors".into(), strength: 0.7 }),
             ..Choices::default()
         };
-        let w = workflow(&backend, ("in.mp4", Some("ref.png"), Some("mask.png")), (848, 480), 49, &c, "v2v-1");
+        let w = workflow(&backend, (Some("in.mp4"), Some("ref.png"), Some("mask.png")), (848, 480), 49, &c, "v2v-1");
         assert_eq!(w["5"]["class_type"], "LoadVideo");
         assert_eq!(w["6"]["class_type"], "GetVideoComponents");
         assert_eq!(w["9"]["class_type"], "WanVaceToVideo");
@@ -1050,12 +1054,12 @@ mod tests {
             id: s("v"), label: s("V"), high_model: s("h"), low_model: s("l"), vae: s("vae"), text_encoder: s("t"), high_lightning: Some(s("hl")), low_lightning: Some(s("ll")),
         };
         let c = Choices { prompt: "a red coat".into(), ..Default::default() };
-        let w = workflow(&b, ("in.mp4", None, Some("m.mp4")), (848, 480), 49, &c, "p");
+        let w = workflow(&b, (Some("in.mp4"), None, Some("m.mp4")), (848, 480), 49, &c, "p");
         assert_eq!((&w["31"]["class_type"], &w["33"]["class_type"], &w["40"]["inputs"]["image"]), (&json!("LoadVideo"), &json!("GetVideoComponents"), &json!(["33", 0])));
         // A reference picture is one more frame at the start, which the mask needs too.
-        let w = workflow(&b, ("in.mp4", Some("r.png"), Some("m.mp4")), (848, 480), 49, &c, "p");
+        let w = workflow(&b, (Some("in.mp4"), Some("r.png"), Some("m.mp4")), (848, 480), 49, &c, "p");
         assert_eq!((&w["40"]["inputs"]["image"], &w["45"]["inputs"]["amount"]), (&json!(["46", 0]), &json!(4)));
-        let still = workflow(&b, ("in.mp4", None, Some("m.png")), (848, 480), 49, &c, "p");
+        let still = workflow(&b, (Some("in.mp4"), None, Some("m.png")), (848, 480), 49, &c, "p");
         assert_eq!((&still["31"]["class_type"], &still["33"]["inputs"]["amount"]), (&json!("LoadImage"), &json!(49)));
 
         let of = |mask: &str| splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((1920, 1080), 30.0, 25.0), None, Some(Path::new(mask)), Path::new("o.mp4")).join(" ");
@@ -1085,6 +1089,9 @@ mod tests {
         assert!(part.contains("-i m.png") && part.contains("[bg][fg]overlay=shortest=1") && part.contains("trim=start=10.000:end=13.000") && part.contains("trim=duration=3.000"), "{part}");
         let sp_start = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (0.0, 3.0), ((1920, 1080), 30.0, 10.0), None, None, Path::new("sp.mp4")).join(" ");
         assert!(sp_start.contains("concat=n=2:v=1:a=0[vout]"), "{sp_start}");
+
+        let nvenc = splice_args_with_encoder(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((1920, 1080), 30.0, 25.0), None, None, SpliceEncoder::Nvenc, true, Path::new("sp.mp4")).join(" ");
+        assert!(nvenc.contains("-progress pipe:1") && nvenc.contains("-c:v h264_nvenc"), "{nvenc}");
     }
 
     /// Splices generated clips for real: `UPSCALER_RELEASE=<folder with ffmpeg.exe> cargo test

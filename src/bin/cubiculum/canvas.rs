@@ -1,6 +1,7 @@
 //! The middle of the window: the picture or video that is worked on, or what came out.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
@@ -9,7 +10,7 @@ use upscaler::studio::Task;
 use upscaler::studio::brush::Mask;
 use upscaler::studio::gallery::Work;
 use upscaler::ui::compare::{self, Pair};
-use upscaler::ui::theme::{self, ACCENT, ACCENT_SOFT, BAD, BORDER, RADIUS, SURFACE, TEXT, WARN, WEAK};
+use upscaler::ui::theme::{self, ACCENT, BAD, BORDER, RADIUS, SURFACE, TEXT, WARN, WEAK};
 use upscaler::units;
 
 use crate::{App, Ask, Mode, PLAYS_HERE, Painting, Stage, Want, name_of, panels, works};
@@ -52,14 +53,26 @@ fn frame_with(ui: &mut egui::Ui, height: f32, text: &str, color: Color32) {
 }
 
 fn source(ui: &mut egui::Ui, app: &mut App) {
+    let video = app.mode == Mode::EditVideo;
+    if video
+        && let Some(s) = app.video.as_mut()
+        && let Some(until) = s.scrub_until
+    {
+        let now = Instant::now();
+        if now >= until {
+            s.shown_at = s.at;
+            s.scrub_until = None;
+        } else {
+            ui.ctx().request_repaint_after(until.saturating_duration_since(now));
+        }
+    }
     let Some(s) = app.source() else {
         welcome(ui, app);
         return;
     };
-    let (path, name, media, error, at) = (s.path.clone(), s.name(), s.media.clone(), s.error.clone(), s.at);
+    let (path, name, media, error, at, shown_at) = (s.path.clone(), s.name(), s.media.clone(), s.error.clone(), s.at, s.shown_at);
     let about = media.as_ref().map(|m| format!("{}×{}{}", m.video.width, m.video.height, m.duration.filter(|_| !m.is_image()).map(|d| format!(" · {}", units::duration(d))).unwrap_or_default())).unwrap_or_default();
     head(ui, app, &name, &about);
-    let video = app.mode == Mode::EditVideo;
     let height = ui.available_height() - if video { 40.0 } else { 4.0 };
     if let Some(why) = error {
         frame_with(ui, height, &why, BAD);
@@ -70,7 +83,7 @@ fn source(ui: &mut egui::Ui, app: &mut App) {
         return;
     };
     let size = (media.video.width, media.video.height);
-    let want = Want::Full(path.clone(), if video { (at * 10.0).round() as u64 * 100 } else { 0 });
+    let want = Want::Full(path.clone(), if video { (shown_at * 10.0).round() as u64 * 100 } else { 0 });
     // While scrubbing, the frame before stays until the next is there.
     let texture = app.look(&want).or_else(|| app.last_frame.as_ref().filter(|(p, _)| *p == path).map(|(_, t)| t.clone()));
     match texture {
@@ -106,7 +119,14 @@ fn scrubber(ui: &mut egui::Ui, app: &mut App, total: f64) {
         let path = s.path.clone();
         ui.label(theme::mono(units::duration(s.at), 11.0, TEXT));
         ui.spacing_mut().slider_width = (ui.available_width() - 210.0).max(80.0);
-        ui.add(egui::Slider::new(&mut s.at, 0.0..=total.max(0.1)).show_value(false));
+        let r = ui.add(egui::Slider::new(&mut s.at, 0.0..=total.max(0.1)).show_value(false));
+        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+            s.shown_at = s.at;
+            s.scrub_until = None;
+        } else if r.changed() {
+            s.scrub_until = Some(Instant::now() + Duration::from_millis(150));
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
         let at = s.at;
         if theme::micro_btn(ui, "SAVE FRAME").on_hover_text("Keep this frame as a picture, to edit and use under LOOK LIKE").clicked() {
             app.add(vec![upscaler::studio::Request { task: Task::Frame { at }, source: Some(path.clone()), group: None }], None);
@@ -335,18 +355,4 @@ fn welcome(ui: &mut egui::Ui, app: &mut App) {
             }
         });
     });
-}
-
-pub fn drop_overlay(ui: &egui::Ui) {
-    let ctx = ui.ctx();
-    if ctx.input(|i| i.raw.hovered_files.is_empty()) {
-        return;
-    }
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-overlay")));
-    let rect = ctx.content_rect();
-    painter.rect_filled(rect, 0, Color32::from_rgba_unmultiplied(15, 16, 18, 210));
-    painter.rect_stroke(rect.shrink(10.0), RADIUS, Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
-    let r = Rect::from_center_size(rect.center(), Vec2::new(320.0, 64.0));
-    painter.rect_filled(r, RADIUS, ACCENT_SOFT);
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Drop to work on it", egui::FontId::proportional(18.0), Color32::WHITE);
 }

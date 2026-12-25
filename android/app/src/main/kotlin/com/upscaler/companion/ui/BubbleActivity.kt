@@ -13,7 +13,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -29,13 +28,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.sp
 import com.upscaler.companion.R
 import com.upscaler.companion.UpscalerApp
-import com.upscaler.companion.bubble.BubbleService
 import com.upscaler.companion.data.ShareTextParser
-import kotlinx.coroutines.CompletableDeferred
 
 /**
- * The sheet behind the floating bubble: the link just copied, ready to send. An activity of its
- * own task, so the app underneath stays the one the user was in.
+ * Translucent clipboard send sheet launched by the Quick Settings "Send link" tile.
+ * Runs in its own task so the app underneath stays the one the user was in.
  */
 class BubbleActivity : ComponentActivity() {
     private var linkText by mutableStateOf("")
@@ -48,7 +45,6 @@ class BubbleActivity : ComponentActivity() {
             linkText = it.getString(KEY_LINK).orEmpty()
             clipboardRead = it.getBoolean(KEY_READ)
         }
-        rehearsal?.opened?.complete(Unit)
         setContent {
             UpscalerTheme {
                 val config by app.vault.config.collectAsState()
@@ -65,13 +61,7 @@ class BubbleActivity : ComponentActivity() {
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        BubbleService.panelOpen.value = true
-    }
-
     override fun onStop() {
-        BubbleService.panelOpen.value = false
         super.onStop()
         // Left behind with Home, it would come back with the old link instead of the one just copied.
         if (!isChangingConfigurations) finish()
@@ -88,19 +78,7 @@ class BubbleActivity : ComponentActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus || clipboardRead) return
         clipboardRead = true
-        val clip = runCatching { getSystemService(ClipboardManager::class.java).primaryClip }.getOrNull()
-        val found = when {
-            clip == null -> Clip.EMPTY
-            ShareTextParser.linksOnly(textOf(clip)).isEmpty() -> Clip.NO_LINK
-            else -> Clip.LINK
-        }
-        (application as UpscalerApp).diag.add("Panel opened, clipboard: ${found.name.lowercase()}")
-        rehearsal?.let {
-            it.focused.complete(found)
-            finish()
-            return
-        }
-        if (clip == null) return
+        val clip = runCatching { getSystemService(ClipboardManager::class.java).primaryClip }.getOrNull() ?: return
         if (linkText.isEmpty()) linkText = ShareTextParser.linksOnly(textOf(clip))
     }
 
@@ -112,15 +90,7 @@ class BubbleActivity : ComponentActivity() {
         finish()
     }
 
-    enum class Clip { LINK, NO_LINK, EMPTY }
-
-    /** Set while the phone check opens the panel, which then only looks and closes again. */
-    class Rehearsal(val opened: CompletableDeferred<Unit>, val focused: CompletableDeferred<Clip>)
-
     companion object {
-        @Volatile
-        var rehearsal: Rehearsal? = null
-
         private const val KEY_LINK = "link"
         private const val KEY_READ = "clipboard_read"
     }
@@ -153,16 +123,6 @@ private fun LinkField(value: String, onChange: (String) -> Unit) {
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
         textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
         shape = UpscalerRadii.Sharp,
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = UpscalerColors.Accent,
-            unfocusedBorderColor = UpscalerColors.Border,
-            focusedContainerColor = UpscalerColors.Bg,
-            unfocusedContainerColor = UpscalerColors.Bg,
-            focusedTextColor = UpscalerColors.Text,
-            unfocusedTextColor = UpscalerColors.Text,
-            focusedLabelColor = UpscalerColors.Accent,
-            unfocusedLabelColor = UpscalerColors.Weak,
-            cursorColor = UpscalerColors.Accent,
-        ),
+        colors = upscalerTextFieldColors(),
     )
 }

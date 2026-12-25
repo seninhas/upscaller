@@ -49,6 +49,32 @@ class PartFile(private val file: File) : Arriving {
 }
 
 private val fetching = ConcurrentHashMap<String, Mutex>()
+private const val SHARED_CACHE_MAX_AGE_MS = 30L * 60 * 1000
+private const val SHARED_CACHE_MAX_BYTES = 250L * 1024 * 1024
+
+private fun sweepSharedCache(root: File, keepKey: String) {
+    val now = System.currentTimeMillis()
+    val others = root.listFiles()?.filter { it.name != keepKey }.orEmpty()
+    val remaining = mutableListOf<Triple<File, Long, Long>>()
+    for (dir in others) {
+        val files = dir.walk().toList()
+        val lastMod = files.maxOfOrNull { it.lastModified() } ?: 0L
+        if (lastMod < now - SHARED_CACHE_MAX_AGE_MS) {
+            dir.deleteRecursively()
+        } else {
+            val size = files.filter { it.isFile }.sumOf { it.length() }
+            remaining += Triple(dir, lastMod, size)
+        }
+    }
+    var total = remaining.sumOf { it.third }
+    if (total > SHARED_CACHE_MAX_BYTES) {
+        for ((dir, _, size) in remaining.sortedBy { it.second }) {
+            if (total <= SHARED_CACHE_MAX_BYTES) break
+            dir.deleteRecursively()
+            total -= size
+        }
+    }
+}
 
 /**
  * Brings a finished file into the app's cache, for another app or the picture viewer, and goes on
@@ -64,8 +90,7 @@ suspend fun fetchFinished(
     // Sharing it and looking at it may want the same file at once.
     fetching.getOrPut(key) { Mutex() }.withLock {
         val root = File(app.cacheDir, "shared").apply { mkdirs() }
-        // What was fetched before has long been taken by the other app.
-        root.listFiles()?.filter { dir -> dir.name != key && dir.walk().maxOf { it.lastModified() } < System.currentTimeMillis() - 3_600_000 }?.forEach { it.deleteRecursively() }
+        sweepSharedCache(root, keepKey = key)
         val target = File(File(root, key).apply { mkdirs() }, name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "file" })
         if (bytes != null && target.isFile && target.length() == bytes) return@withLock target
         for (left in 2 downTo 0) {

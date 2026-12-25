@@ -7,8 +7,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -16,24 +15,34 @@ use serde::{Deserialize, Serialize};
 use crate::fetch;
 use crate::follow::Follows;
 use crate::media::{IMAGE_EXTENSIONS, VIDEO_EXTENSIONS};
-use crate::prefs::Prefs;
+use crate::prefs::{self, Prefs};
 use crate::queue::{CompanionBackend, ItemState};
 use crate::watch::{Seen, Watcher};
 
-/// How often to look into the watched folder; without one, how often to see if there is one.
+/// How often to look into the watched folder when enabled.
 const LOOK: Duration = Duration::from_secs(5);
-const REST: Duration = Duration::from_secs(20);
-/// How often to see whether a followed channel or yt-dlp is due.
+/// How often to see whether a followed channel, yt-dlp, or a newly enabled watched folder is due.
 const DUE: Duration = Duration::from_secs(60);
+/// Brief wait while the app is still locating tools on startup.
+const STARTUP_WAIT: Duration = Duration::from_secs(1);
 
 /// The thread doing the chores, until this is dropped.
 pub struct Chores {
-    stop: Arc<AtomicBool>,
+    signal: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Chores {
+    /// Wakes the chores thread immediately (e.g. after watch folder settings change).
+    pub fn wake(&self) {
+        self.signal.1.notify_all();
+    }
 }
 
 impl Drop for Chores {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        let mut stop = self.signal.0.lock().unwrap_or_else(|e| e.into_inner());
+        *stop = true;
+        self.signal.1.notify_all();
     }
 }
 
@@ -49,55 +58,68 @@ fn lock(name: &str) -> Option<File> {
     f.try_lock().ok().map(|()| f)
 }
 
-/// Starts doing the chores for `backend`'s queue.
+/// Starts doing the chores for `backend`'s queue on a single condvar-timed thread.
 pub fn start(backend: Arc<dyn CompanionBackend>, prefs: fn() -> Prefs) -> Chores {
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = Arc::clone(&stop);
-    let channels = (Arc::clone(&backend), Arc::clone(&stop));
-    let _ = std::thread::Builder::new().name("upscaler-follow".into()).spawn(move || {
-        let (backend, stop) = channels;
-        let mut last: Option<Instant> = None;
-        while !stop.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(500));
-            if last.is_some_and(|l| l.elapsed() < DUE) {
-                continue;
-            }
-            // Still starting up.
-            let Some(tools) = backend.tools() else { continue };
-            last = Some(Instant::now());
-            if let Some(_alone) = lock("follows-check.lock")
-                && let Some(follows) = Follows::open()
-                && let Err(e) = follows.check(&*backend, false)
-            {
-                tracing::warn!("followed channels: {e:#}");
-            }
-            fetch::update_daily(&tools);
-        }
-    });
-    let _ = std::thread::Builder::new().name("upscaler-watch".into()).spawn(move || {
-        let mut last: Option<(Instant, Duration)> = None;
+    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_signal = Arc::clone(&signal);
+    let _ = std::thread::Builder::new().name("upscaler-chores".into()).spawn(move || {
+        let mut next_follow = Instant::now();
+        let mut next_watch = Instant::now();
         let mut folder: Option<Folder> = None;
-        while !stopped.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(500));
-            if last.is_some_and(|(at, wait)| at.elapsed() < wait) || backend.tools().is_none() {
-                continue;
+        loop {
+            let wait = {
+                let Some(tools) = backend.tools() else {
+                    let guard = worker_signal.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        return;
+                    }
+                    let (guard, _) = worker_signal.1.wait_timeout(guard, STARTUP_WAIT).unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        return;
+                    }
+                    continue;
+                };
+                let now = Instant::now();
+                if now >= next_watch {
+                    let set = prefs().watch;
+                    if folder.as_ref().is_some_and(|f| !set.on || set.folder.as_deref() != Some(&f.path)) {
+                        folder = None;
+                    }
+                    if folder.is_none()
+                        && let Some(d) = dir()
+                    {
+                        folder = Folder::open(&set, &d.join("watched.toml"));
+                    }
+                    if let Some(f) = &mut folder {
+                        f.look(&*backend, &set.output_dir().unwrap_or_default());
+                    }
+                    next_watch = Instant::now() + if folder.is_some() { LOOK } else { DUE };
+                }
+                if Instant::now() >= next_follow {
+                    if let Some(_alone) = lock("follows-check.lock")
+                        && let Some(follows) = Follows::open()
+                        && let Err(e) = follows.check(&*backend, false)
+                    {
+                        tracing::warn!("followed channels: {e:#}");
+                    }
+                    fetch::update_daily(&tools);
+                    next_follow = Instant::now() + DUE;
+                }
+                next_watch.min(next_follow).saturating_duration_since(Instant::now())
+            };
+            let guard = worker_signal.0.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                return;
             }
-            let set = prefs().watch;
-            if folder.as_ref().is_some_and(|f| !set.on || set.folder.as_deref() != Some(&f.path)) {
-                folder = None;
-            }
-            if folder.is_none()
-                && let Some(d) = dir()
-            {
-                folder = Folder::open(&set, &d.join("watched.toml"));
-            }
-            last = Some((Instant::now(), if folder.is_some() { LOOK } else { REST }));
-            if let Some(f) = &mut folder {
-                f.look(&*backend, &set.output_dir().unwrap_or_default());
+            if !wait.is_zero() {
+                let (guard, _) = worker_signal.1.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    return;
+                }
             }
         }
     });
-    Chores { stop }
+    Chores { signal }
 }
 
 /// The watched folder, as set in the window.
@@ -185,8 +207,7 @@ impl Folder {
     }
 
     fn save(&self) {
-        let part = self.file.with_extension("partial.toml");
-        let done = toml::to_string_pretty(&self.kept).map_err(std::io::Error::other).and_then(|t| std::fs::write(&part, t)).and_then(|()| std::fs::rename(&part, &self.file));
+        let done = toml::to_string_pretty(&self.kept).map_err(std::io::Error::other).and_then(|t| prefs::atomic_write(&self.file, t));
         if let Err(e) = done {
             tracing::warn!("could not save {}: {e}", self.file.display());
         }

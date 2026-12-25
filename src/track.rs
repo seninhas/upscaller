@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::animate;
-use crate::comfy::{Comfy, with_server};
+use crate::comfy::{self, Comfy, TempFiles, with_server};
 use crate::job::{Cancel, Progress};
 use crate::tools::Tools;
 use crate::video_edit::{Choices, V2vBackend, clip_window, frame_count_f64, prepare_clip_args};
@@ -164,20 +164,17 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, video: &Path, painted: 
     let (start, duration) = clip_window(c.start, c.duration, media.duration);
     let size = animate::target_size(media.video.width, media.video.height, c.resolution.short_side(), backend.spatial_step());
     let fps = V2vBackend::fps(backend);
-    let _gpu = crate::vram::claim_edit();
     let found = with_server(comfy, scratch, cancel, report, |server, report| {
         report(Progress { stage: "Preparing video clip".into(), ..Progress::default() });
         let key = crate::library::new_key();
         let (clip, mask) = (format!("follow-{key}.mp4"), format!("follow-{key}.png"));
-        let result = (|| {
-            ffmpeg(tools, prepare_clip_args(video, start, duration, size, fps, frame_count_f64(duration, fps), &server.input_dir().join(&clip)))?;
-            crate::video_edit::prepare_png(tools, painted, &server.input_dir().join(&mask), Some(size))?;
-            server.submit_and_wait("sam3", workflow(&clip, &mask, fps, &format!("follow-{key}")), "Loading the model that follows", "Following it", cancel, report)
-        })();
-        for f in [&clip, &mask] {
-            let _ = std::fs::remove_file(server.input_dir().join(f));
-        }
-        result
+        let (clip_path, mask_path) = (server.input_dir().join(&clip), server.input_dir().join(&mask));
+        let mut temp = TempFiles::new();
+        temp.push(clip_path.clone());
+        temp.push(mask_path.clone());
+        ffmpeg(tools, prepare_clip_args(video, start, duration, size, fps, frame_count_f64(duration, fps), &clip_path))?;
+        comfy::prepare_png(tools, painted, &mask_path, Some(size), None, false)?;
+        server.submit_and_wait(MODEL, workflow(&clip, &mask, fps, &format!("follow-{key}")), "Loading the model that follows", "Following it", cancel, report)
     })?;
     if let Some(dir) = to.parent() {
         std::fs::create_dir_all(dir)?;

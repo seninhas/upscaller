@@ -18,23 +18,25 @@ pub struct Config {
     pub ffmpeg: PathBuf,
     /// `ffprobe.exe`. Empty: next to `ffmpeg.exe`, then `PATH`.
     pub ffprobe: PathBuf,
-    /// What runs the AI method: "auto" (SPAN in ONNX Runtime, on TensorRT-RTX when its files
-    /// are next to the app, else DirectML), or "realesrgan" (`realesrgan-ncnn-vulkan`, e.g.
-    /// with its anime model).
-    pub ai_engine: AiPreference,
+    /// Deprecated: `realesrgan-ncnn-vulkan` was retired; accepted and ignored so legacy
+    /// `upscaler.toml` files still load.
+    #[serde(default, skip_serializing)]
+    pub ai_engine: Option<String>,
     /// Folder with NVIDIA's TensorRT-RTX files for ONNX Runtime
     /// (`onnxruntime_providers_nv_tensorrt_rtx.dll` and the DLLs beside it). Empty: the
     /// `tensorrt-rtx` folder next to the app.
     pub tensorrt_rtx: PathBuf,
-    /// `realesrgan-ncnn-vulkan.exe`, for the AI method. Empty: next to the app, then `PATH`.
+    /// Deprecated: accepted and ignored for legacy `upscaler.toml` files.
+    #[serde(default, skip_serializing)]
     pub realesrgan: PathBuf,
-    /// "realesr-animevideov3" does 2x/3x/4x; "realesrgan-x4plus" is 4x only.
+    /// Deprecated: accepted and ignored for legacy `upscaler.toml` files.
+    #[serde(default, skip_serializing)]
     pub realesrgan_model: String,
-    /// Where the AI method keeps its work. Empty: SPAN's finished segments go in a folder
-    /// beside the output, and Real-ESRGAN's PNG frames in the system temp folder.
+    /// Where the AI method keeps its work. Empty: finished segments go in a folder beside the
+    /// output.
     pub work_dir: PathBuf,
-    /// The folder with `realesrgan-x4plus.onnx`, the Sharp AI style's model. Empty: `models`
-    /// next to the app.
+    /// The folder with the ONNX AI models (`span4x-*.onnx`, `realesrgan-x4plus.onnx`, and
+    /// optional `span2x-*.onnx`). Empty: `models` next to the app.
     pub models: PathBuf,
     /// `yt-dlp.exe`, for videos from web pages. Empty: next to the app, then `PATH`.
     pub ytdlp: PathBuf,
@@ -94,14 +96,6 @@ impl Default for Companion {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AiPreference {
-    #[default]
-    Auto,
-    Realesrgan,
-}
-
 /// Defaults for `upscaler watch`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -124,10 +118,10 @@ impl Default for Config {
         Self {
             ffmpeg: PathBuf::new(),
             ffprobe: PathBuf::new(),
-            ai_engine: AiPreference::Auto,
+            ai_engine: None,
             tensorrt_rtx: PathBuf::new(),
             realesrgan: PathBuf::new(),
-            realesrgan_model: "realesr-animevideov3".into(),
+            realesrgan_model: String::new(),
             work_dir: PathBuf::new(),
             models: PathBuf::new(),
             ytdlp: PathBuf::new(),
@@ -219,5 +213,18 @@ mod tests {
     #[test]
     fn unknown_keys_are_refused() {
         assert!(toml::from_str::<Config>("qualty = 3").is_err());
+    }
+
+    #[test]
+    fn legacy_realesrgan_keys_parse_and_are_ignored() {
+        let legacy = r#"
+            ai_engine = "realesrgan"
+            realesrgan = 'C:\tools\realesrgan-ncnn-vulkan.exe'
+            realesrgan_model = "realesr-animevideov3"
+        "#;
+        let config: Config = toml::from_str(legacy).unwrap();
+        let serialized = config.to_toml().unwrap();
+        assert!(!serialized.contains("ai_engine"));
+        assert!(!serialized.contains("realesrgan"));
     }
 }

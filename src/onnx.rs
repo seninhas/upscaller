@@ -28,18 +28,17 @@ use crate::tools::TENSORRT_RTX_PLUGIN;
 pub const OUT_SIZE_SENTINEL: [i64; 4] = [1, 3, 7_777_001, 7_777_002];
 
 /// TensorRT-RTX has no antialiased resize, so its version resizes with a cubic filter.
-const TENSORRT_MODEL: &[u8] = include_bytes!("../assets/onnx/span4x-tensorrt.onnx");
+pub const SPAN4X_TENSORRT_FILE: &str = "span4x-tensorrt.onnx";
 /// DirectML runs a cubic resize on the CPU (13 s a frame at 4K), so its version is bilinear
 /// with antialiasing, which suits the 0.75x shrink from 4x to 3x.
-const DIRECTML_MODEL: &[u8] = include_bytes!("../assets/onnx/span4x-directml.onnx");
+pub const SPAN4X_DIRECTML_FILE: &str = "span4x-directml.onnx";
 
 /// The Sharp style: Real-ESRGAN x4plus (BSD-3), much sharper on soft video and about ten
 /// times slower than SPAN. Its output stays at 4x (no resize inside), so this one file serves
 /// both runtimes, and the encoder's FFmpeg resizes the frames.
 /// It has both outputs: yuv444p for video and rgb24 for images.
 ///
-/// At 33.5 MB it is 40 times the size of SPAN, so it is a file beside the app (in
-/// [`crate::tools::MODELS_FOLDER`]) rather than built into both programs.
+/// Stored beside the app in [`crate::tools::MODELS_FOLDER`] rather than embedded in every binary.
 pub const X4PLUS_FILE: &str = "realesrgan-x4plus.onnx";
 /// Optional native 2× SPAN model for TensorRT-RTX, placed beside `x4plus` in `models/`.
 pub const SPAN2X_TENSORRT_FILE: &str = "span2x-tensorrt.onnx";
@@ -47,7 +46,15 @@ pub const SPAN2X_TENSORRT_FILE: &str = "span2x-tensorrt.onnx";
 pub const SPAN2X_DIRECTML_FILE: &str = "span2x-directml.onnx";
 /// SPAN for images: 4x with no resize and rgb24 out, one file for both runtimes. A separate
 /// file because an unused output still costs SPAN about 15% on video.
-const SPAN_RGB_MODEL: &[u8] = include_bytes!("../assets/onnx/span4x-rgb.onnx");
+pub const SPAN4X_RGB_FILE: &str = "span4x-rgb.onnx";
+
+/// File name of the 4× SPAN video model for `provider` in [`crate::tools::MODELS_FOLDER`].
+pub fn span4x_file(provider: Provider) -> &'static str {
+    match provider {
+        Provider::TensorRtRtx => SPAN4X_TENSORRT_FILE,
+        Provider::DirectMl => SPAN4X_DIRECTML_FILE,
+    }
+}
 
 /// File name of the optional 2× SPAN model for `provider` in [`crate::tools::MODELS_FOLDER`].
 pub fn span2x_file(provider: Provider) -> &'static str {
@@ -58,7 +65,7 @@ pub fn span2x_file(provider: Provider) -> &'static str {
 }
 
 /// Which SPAN model scale to run for video: native 2× when available and target ≤ 2× source,
-/// otherwise the built-in 4× model.
+/// otherwise the 4× model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SpanScale {
     X2,
@@ -66,19 +73,24 @@ pub enum SpanScale {
     X4,
 }
 
-/// Loads an external 2× SPAN model from `path` and patches [`OUT_SIZE_SENTINEL`] with `out_w` × `out_h`.
-pub fn load_span2x_bytes(path: &Path, out_w: u32, out_h: u32) -> Result<Vec<u8>> {
+/// Loads an external SPAN model from `path` and patches [`OUT_SIZE_SENTINEL`] with `out_w` × `out_h`.
+pub fn load_span_bytes(path: &Path, out_w: u32, out_h: u32) -> Result<Vec<u8>> {
     let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     patch_size(&raw, out_w, out_h)
 }
 
-/// The model for `provider` with the output size filled in.
+/// Loads an external 2× SPAN model from `path` and patches [`OUT_SIZE_SENTINEL`] with `out_w` × `out_h`.
+pub fn load_span2x_bytes(path: &Path, out_w: u32, out_h: u32) -> Result<Vec<u8>> {
+    load_span_bytes(path, out_w, out_h)
+}
+
+/// The 4× SPAN video model for `provider` with the output size filled in, loaded from
+/// [`crate::tools::MODELS_FOLDER`] (or `assets/onnx` in dev/test builds).
 pub fn model_bytes(provider: Provider, out_w: u32, out_h: u32) -> Result<Vec<u8>> {
-    let template = match provider {
-        Provider::TensorRtRtx => TENSORRT_MODEL,
-        Provider::DirectMl => DIRECTML_MODEL,
-    };
-    patch_size(template, out_w, out_h)
+    let file = span4x_file(provider);
+    let path = crate::tools::find_model(Path::new(""), file)
+        .with_context(|| format!("The 4× SPAN model ({file}) was not found in \"{}\".", crate::tools::MODELS_FOLDER))?;
+    load_span_bytes(&path, out_w, out_h)
 }
 
 fn patch_size(template: &[u8], out_w: u32, out_h: u32) -> Result<Vec<u8>> {
@@ -142,17 +154,26 @@ impl Output {
     }
 }
 
-/// The model files outside the program: TensorRT-RTX's folder, the Sharp model, and optional 2× SPAN.
+/// The model files outside the program: TensorRT-RTX's folder, the Sharp model, SPAN 4× models,
+/// and optional 2× SPAN.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Files<'a> {
     pub tensorrt_rtx: Option<&'a Path>,
     pub x4plus: Option<&'a Path>,
+    pub span4x: Option<&'a Path>,
+    pub span4x_rgb: Option<&'a Path>,
     pub span2x: Option<&'a Path>,
 }
 
 impl<'a> Files<'a> {
     pub fn of(tools: &'a crate::tools::Tools) -> Self {
-        Self { tensorrt_rtx: tools.tensorrt_rtx.as_deref(), x4plus: tools.x4plus.as_deref(), span2x: tools.span2x.as_deref() }
+        Self {
+            tensorrt_rtx: tools.tensorrt_rtx.as_deref(),
+            x4plus: tools.x4plus.as_deref(),
+            span4x: tools.span4x.as_deref(),
+            span4x_rgb: tools.span4x_rgb.as_deref(),
+            span2x: tools.span2x.as_deref(),
+        }
     }
 }
 
@@ -184,17 +205,27 @@ impl Upscaler {
             bail!("this AI model gives 4x pictures, not {out_w} × {out_h}");
         }
         // Only SPAN for video is patched (its output size); the others load as they are.
-        let model: std::borrow::Cow<[u8]> = match (sharp, scale, output) {
+        let model: Vec<u8> = match (sharp, scale, output) {
             (true, _, _) => {
                 let path = files.x4plus.with_context(x4plus_missing)?;
-                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?.into()
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?
             }
-            (false, _, Output::Rgb) => SPAN_RGB_MODEL.into(),
+            (false, _, Output::Rgb) => {
+                let path = files
+                    .span4x_rgb
+                    .map(Path::to_path_buf)
+                    .or_else(|| crate::tools::find_model(Path::new(""), SPAN4X_RGB_FILE))
+                    .with_context(|| format!("The SPAN picture model ({SPAN4X_RGB_FILE}) was not found in \"{}\".", crate::tools::MODELS_FOLDER))?;
+                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?
+            }
             (false, SpanScale::X2, Output::Yuv) => {
                 let path = files.span2x.with_context(|| format!("2× SPAN model ({}) was not found", span2x_file(provider)))?;
-                load_span2x_bytes(path, out_w, out_h)?.into()
+                load_span2x_bytes(path, out_w, out_h)?
             }
-            (false, SpanScale::X4, Output::Yuv) => model_bytes(provider, out_w, out_h)?.into(),
+            (false, SpanScale::X4, Output::Yuv) => match files.span4x {
+                Some(path) => load_span_bytes(path, out_w, out_h)?,
+                None => model_bytes(provider, out_w, out_h)?,
+            },
         };
         let err = |e: ort::Error<_>| anyhow::anyhow!("{e}");
         let mut builder = Session::builder(&env).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -232,9 +263,14 @@ impl Upscaler {
         self.in_len
     }
 
-    /// One borrowed rgb24 frame in (zero extra copy), the upscaled frame out as yuv444p or
-    /// rgb24 (as opened).
-    pub fn run_ref(&mut self, rgb: &[u8]) -> Result<Vec<u8>> {
+    /// Bytes in one output frame (yuv444p or rgb24, as opened).
+    pub fn out_len(&self) -> usize {
+        self.out_len
+    }
+
+    /// One borrowed rgb24 frame in (zero extra copy), writing the upscaled frame into `out`
+    /// (reusing its allocation) as yuv444p or rgb24 (as opened).
+    pub fn run_ref_into(&mut self, rgb: &[u8], out: &mut Vec<u8>) -> Result<()> {
         if rgb.len() != self.in_len {
             bail!("a frame of {} bytes, expected {}", rgb.len(), self.in_len);
         }
@@ -244,7 +280,17 @@ impl Upscaler {
         if data.len() != self.out_len {
             bail!("the AI model gave {} bytes, expected {}", data.len(), self.out_len);
         }
-        Ok(data.to_vec())
+        out.clear();
+        out.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// One borrowed rgb24 frame in (zero extra copy), the upscaled frame out as yuv444p or
+    /// rgb24 (as opened).
+    pub fn run_ref(&mut self, rgb: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.out_len);
+        self.run_ref_into(rgb, &mut out)?;
+        Ok(out)
     }
 
     /// One rgb24 frame in, the upscaled frame out as yuv444p or rgb24 (as opened).
@@ -283,6 +329,9 @@ impl crate::image::TileModel for Tiles {
     }
     fn run(&mut self, rgb: Vec<u8>) -> Result<Vec<u8>> {
         self.model.run(rgb)
+    }
+    fn run_into(&mut self, rgb: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        self.model.run_ref_into(rgb, out)
     }
 }
 
@@ -338,20 +387,26 @@ pub fn release_kept() {
 }
 
 /// yuv444p (BT.709, limited range) to RGBA, for showing a frame in the window.
+/// Uses Q16 integer fixed-point BT.709 conversion for fast per-pixel throughput.
 pub fn yuv444_to_rgba(yuv: &[u8], width: u32, height: u32) -> Vec<u8> {
     let n = width as usize * height as usize;
     let (y, rest) = yuv.split_at(n.min(yuv.len()));
     let (u, v) = rest.split_at(n.min(rest.len()));
-    let mut out = Vec::with_capacity(n * 4);
-    for i in 0..n.min(u.len()).min(v.len()) {
-        let yy = (f32::from(y[i]) - 16.0) * (255.0 / 219.0);
-        let cb = (f32::from(u[i]) - 128.0) * (255.0 / 224.0);
-        let cr = (f32::from(v[i]) - 128.0) * (255.0 / 224.0);
-        let r = yy + 1.5748 * cr;
-        let g = yy - 0.187_324 * cb - 0.468_124 * cr;
-        let b = yy + 1.8556 * cb;
-        out.extend([r, g, b].map(|c| c.round().clamp(0.0, 255.0) as u8));
-        out.push(255);
+    let count = n.min(u.len()).min(v.len());
+    let mut out = vec![0u8; count * 4];
+    const C_Y: i32 = 76_309;   // round(255 / 219 * 65536)
+    const C_RV: i32 = 117_489; // round(1.5748 * 255 / 224 * 65536)
+    const C_GU: i32 = 13_976;  // round(0.187324 * 255 / 224 * 65536)
+    const C_GV: i32 = 34_925;  // round(0.468124 * 255 / 224 * 65536)
+    const C_BU: i32 = 138_440; // round(1.8556 * 255 / 224 * 65536)
+    for (px, ((&yv, &uv), &vv)) in out.as_chunks_mut::<4>().0.iter_mut().zip(y[..count].iter().zip(&u[..count]).zip(&v[..count])) {
+        let yy = C_Y * (i32::from(yv) - 16) + 32_768;
+        let cb = i32::from(uv) - 128;
+        let cr = i32::from(vv) - 128;
+        px[0] = ((yy + C_RV * cr) >> 16).clamp(0, 255) as u8;
+        px[1] = ((yy - C_GU * cb - C_GV * cr) >> 16).clamp(0, 255) as u8;
+        px[2] = ((yy + C_BU * cb) >> 16).clamp(0, 255) as u8;
+        px[3] = 255;
     }
     out
 }
@@ -362,14 +417,13 @@ mod tests {
 
     #[test]
     fn the_output_size_is_patched_into_both_models() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/onnx");
         for p in [Provider::TensorRtRtx, Provider::DirectMl] {
+            let expected_len = std::fs::metadata(dir.join(span4x_file(p))).unwrap().len() as usize;
             let m = model_bytes(p, 3840, 2160).unwrap();
             let want: Vec<u8> = [1i64, 3, 2160, 3840].iter().flat_map(|v| v.to_le_bytes()).collect();
             assert_eq!(m.windows(want.len()).filter(|w| *w == want.as_slice()).count(), 1);
-            assert_eq!(m.len(), match p {
-                Provider::TensorRtRtx => TENSORRT_MODEL.len(),
-                Provider::DirectMl => DIRECTML_MODEL.len(),
-            });
+            assert_eq!(m.len(), expected_len);
         }
         assert!(patch_size(b"no placeholder", 1, 1).is_err());
     }
@@ -437,8 +491,10 @@ mod tests {
         for provider in providers {
             for sharp in [false, true] {
                 for tile in [256, 512, 768] {
-                    let x4plus = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/onnx").join(X4PLUS_FILE);
-                    let files = Files { tensorrt_rtx: trt.as_deref(), x4plus: Some(&x4plus), span2x: None };
+                    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/onnx");
+                    let x4plus = dir.join(X4PLUS_FILE);
+                    let span4x_rgb = dir.join(SPAN4X_RGB_FILE);
+                    let files = Files { tensorrt_rtx: trt.as_deref(), x4plus: Some(&x4plus), span4x: None, span4x_rgb: Some(&span4x_rgb), span2x: None };
                     let mut m = Tiles::open(provider, sharp, files, tile).unwrap();
                     m.run(vec![0; (tile * tile * 3) as usize]).unwrap(); // warm up
                     let t = std::time::Instant::now();

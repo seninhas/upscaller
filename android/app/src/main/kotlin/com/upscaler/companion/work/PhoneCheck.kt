@@ -2,41 +2,32 @@ package com.upscaler.companion.work
 
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
-import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.PowerManager
-import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.upscaler.companion.BuildConfig
 import com.upscaler.companion.UpscalerApp
-import com.upscaler.companion.bubble.BubbleService
 import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.Check
 import com.upscaler.companion.data.CheckStatus
 import com.upscaler.companion.data.LanGuard
 import com.upscaler.companion.data.PhoneReport
-import com.upscaler.companion.ui.BubbleActivity
-import com.upscaler.companion.ui.CheckActivity
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * Checks everything the floating bubble depends on, and rehearses it for real: goes to the home
- * screen, has the bubble tap itself, and sees whether its panel opens and can read the clipboard.
- * Then sends the outcome to the PC, for phones that can't be connected to it by cable.
+ * Checks network, PC pairing, permissions, battery, queue health, and recent process exits,
+ * then sends the outcome to the PC for phones that can't be connected by cable.
  */
 class PhoneCheck(private val app: UpscalerApp) {
     data class State(val step: String? = null, val report: PhoneReport? = null, val delivery: String? = null, val delivered: Boolean = false)
@@ -60,7 +51,6 @@ class PhoneCheck(private val app: UpscalerApp) {
         section("PC") { withContext(Dispatchers.IO) { pc() } }
         section("Permissions", ::permissions)
         section("Battery", ::battery)
-        section("Bubble") { rehearse() }
         section("Waiting items", ::queue)
         section("Earlier stops", ::exits)
         val report = PhoneReport(
@@ -143,15 +133,10 @@ class PhoneCheck(private val app: UpscalerApp) {
     }
 
     private fun permissions(): List<Check> = listOf(
-        if (Settings.canDrawOverlays(app)) {
-            Check("Display over other apps", CheckStatus.OK, "Allowed")
-        } else {
-            Check("Display over other apps", CheckStatus.FAIL, "Not allowed. Turn the bubble on in the app to be taken there.")
-        },
         if (NotificationManagerCompat.from(app).areNotificationsEnabled()) {
             Check("Notifications", CheckStatus.OK, "Allowed")
         } else {
-            Check("Notifications", CheckStatus.INFO, "Off. The bubble works, but without its Hide button.")
+            Check("Notifications", CheckStatus.INFO, "Off. Uploads still work, but completion notifications will not appear.")
         },
     )
 
@@ -164,78 +149,13 @@ class PhoneCheck(private val app: UpscalerApp) {
         return buildList {
             add(
                 when {
-                    restricted -> Check("Battery", CheckStatus.FAIL, "Restricted: Android may stop the bubble. In App info, Battery, choose Unrestricted.")
+                    restricted -> Check("Battery", CheckStatus.FAIL, "Restricted: Android may stop background sync. In App info, Battery, choose Unrestricted.")
                     unrestricted -> Check("Battery", CheckStatus.OK, "Unrestricted")
-                    strict -> Check("Battery", CheckStatus.WARN, "Optimised. ${Build.MANUFACTURER} phones often stop such apps. If the bubble disappears, choose Unrestricted in App info, Battery.")
+                    strict -> Check("Battery", CheckStatus.WARN, "Optimised. ${Build.MANUFACTURER} phones often pause background jobs. If uploads stall, choose Unrestricted in App info, Battery.")
                     else -> Check("Battery", CheckStatus.OK, "Optimised, which is normally fine")
                 }
             )
             if (power.isPowerSaveMode) add(Check("Battery Saver", CheckStatus.WARN, "On. It can delay sending."))
-        }
-    }
-
-    private suspend fun rehearse(): List<Check> {
-        if (!Settings.canDrawOverlays(app)) return listOf(Check("Bubble", CheckStatus.FAIL, "Not tested: it may not show over other apps."))
-        val wasOn = app.bubble.enabled.value
-        app.diag.add("Rehearsal started, bubble was ${if (wasOn) "on" else "off"}")
-        if (!wasOn) app.bubble.setEnabled(true)
-        val opened = CompletableDeferred<Unit>()
-        val focused = CompletableDeferred<BubbleActivity.Clip>()
-        return try {
-            withContext(Dispatchers.Main) {
-                BubbleService.startIfEnabled(app)
-                delay(1000)
-                // Longer than the 10 s in which Android still lets an app that just left the screen open things.
-                state.value = State(step = "Testing the bubble. Leave the phone alone for 15 seconds.")
-                app.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                delay(11_000)
-                val away = !CheckActivity.visible.value
-                val probe = CompletableDeferred<BubbleService.Probe>()
-                BubbleActivity.rehearsal = BubbleActivity.Rehearsal(opened, focused)
-                BubbleService.probes.emit(probe)
-                val seen = withTimeoutOrNull(3000) { probe.await() }
-                val clip = if (seen == null) null else withTimeoutOrNull(5000) { focused.await() }
-                BubbleActivity.rehearsal = null
-                app.startActivity(
-                    Intent(app, CheckActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                )
-                val back = withTimeoutOrNull(3000) { CheckActivity.visible.first { it } } != null
-                buildList {
-                    if (!away) add(Check("Home screen", CheckStatus.WARN, "The app stayed in front, so the test below was easier than real use."))
-                    add(
-                        when {
-                            seen == null -> Check("Bubble", CheckStatus.FAIL, "It isn't running. The phone stopped it or never let it start.")
-                            !seen.visible || !seen.drawn -> Check("Bubble", CheckStatus.FAIL, "Running but not on screen: ${seen.detail}")
-                            else -> Check("Bubble", CheckStatus.OK, "On screen over the home screen: ${seen.detail}")
-                        }
-                    )
-                    if (seen != null) {
-                        add(
-                            when {
-                                clip != null -> Check("Bubble panel", CheckStatus.OK, "Opened from the home screen")
-                                opened.isCompleted -> Check("Bubble panel", CheckStatus.FAIL, "Opened but never got focus, so it can't read a copied link.")
-                                else -> Check(
-                                    "Bubble panel", CheckStatus.FAIL,
-                                    "The phone blocked it from opening${seen.tapError?.let { " ($it)" }.orEmpty()}. Look in App info for a permission such as \"Open new windows while running in the background\".",
-                                )
-                            }
-                        )
-                    }
-                    when (clip) {
-                        null -> {}
-                        BubbleActivity.Clip.LINK -> add(Check("Clipboard", CheckStatus.OK, "Readable, and holds a link"))
-                        BubbleActivity.Clip.NO_LINK -> add(Check("Clipboard", CheckStatus.OK, "Readable, though it holds no link now"))
-                        BubbleActivity.Clip.EMPTY -> add(Check("Clipboard", CheckStatus.WARN, "Empty, or the phone hides it. Copy a link in another app and run the check again."))
-                    }
-                    if (!back) add(Check("Returning to the app", CheckStatus.WARN, "The phone didn't let the app come back by itself."))
-                }
-            }
-        } finally {
-            BubbleActivity.rehearsal = null
-            if (!wasOn) {
-                app.bubble.setEnabled(false)
-                BubbleService.stop(app)
-            }
         }
     }
 

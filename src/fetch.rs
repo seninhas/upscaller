@@ -97,6 +97,105 @@ pub fn is_link(text: &str) -> bool {
     (t.starts_with("https://") || t.starts_with("http://")) && t.len() > 10 && !t.contains(char::is_whitespace)
 }
 
+/// Rejects loopback (`127.0.0.0/8`, `::1`, `localhost`, `0.0.0.0`, `::`) and link-local
+/// (`169.254.0.0/16`, `fe80::/10`) URLs submitted through the LAN companion API to prevent SSRF.
+pub fn check_companion_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !is_link(trimmed) {
+        bail!("That is not a web link.");
+    }
+    let after_scheme = trimmed.split_once("://").map_or("", |(_, r)| r);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        bail!("That is not a web link.");
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        bail!("Localhost links are not allowed over the LAN companion API.");
+    }
+    let blocked_v4 = |v4: std::net::Ipv4Addr| v4.is_loopback() || v4.is_unspecified() || v4.is_link_local();
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => blocked_v4(v4),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped().is_some_and(blocked_v4)
+            }
+        };
+        if blocked {
+            bail!("Loopback and link-local addresses are not allowed over the LAN companion API.");
+        }
+    } else if let Some(v4) = parse_nonstandard_ipv4(&host)
+        && blocked_v4(v4)
+    {
+        bail!("Loopback and link-local addresses are not allowed over the LAN companion API.");
+    }
+    Ok(())
+}
+
+/// Parses shorthand or numeric IPv4 hostnames (`127.1`, `0`, `2130706433`, `0x7f000001`).
+fn parse_nonstandard_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parse_part = |s: &str| -> Option<u32> {
+        if let Some(hex) = s.strip_prefix("0x") {
+            u32::from_str_radix(hex, 16).ok()
+        } else if s.starts_with('0') && s.len() > 1 {
+            u32::from_str_radix(s, 8).ok()
+        } else {
+            s.parse().ok()
+        }
+    };
+    let parts: Vec<u32> = host.split('.').map(parse_part).collect::<Option<_>>()?;
+    let ip = match parts.as_slice() {
+        [a] => *a,
+        [a, b] if *a <= 0xff && *b <= 0xff_ffff => (a << 24) | b,
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => (a << 24) | (b << 16) | (c << 8) | d,
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(ip))
+}
+
+/// Whether `name` begins with a Windows reserved DOS device name (even before multiple dots,
+/// e.g. `NUL.tar.gz`, `COM9`, `CONIN$`).
+pub(crate) fn is_windows_reserved(name: &str) -> bool {
+    let head = name.split('.').next().unwrap_or(name).trim_end();
+    matches!(
+        head.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Marks what [`named_link`] adds to a link.
 const NAMED: &str = "#upscaler-name=";
 
@@ -842,7 +941,13 @@ pub fn direct_name(url: &str) -> String {
     let safe = |name: &str| {
         let safe: String = name.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
         let safe = safe.trim().trim_end_matches('.').chars().take(150).collect::<String>();
-        if safe.is_empty() { "video".to_string() } else { safe }
+        if safe.is_empty() {
+            "video".to_string()
+        } else if is_windows_reserved(&safe) {
+            format!("file_{safe}")
+        } else {
+            safe
+        }
     };
     if let (_, Some((name, _))) = unname(url) {
         return safe(name.rsplit_once('.').map_or(&name, |(stem, _)| stem));
@@ -1022,6 +1127,35 @@ mod tests {
         assert_eq!(direct_name("https://example.com/films/Big%20Buck%20Bunny.mp4?x=1"), "Big Buck Bunny");
         assert_eq!(direct_name("https://cdn.example.com/show/ep1/index.m3u8"), "cdn.example.com ep1 index");
         assert_eq!(direct_name("https://www.example.com/a:b*c.mp4"), "a_b_c");
+        assert_eq!(direct_name("https://example.com/COM9.mp4"), "file_COM9");
+        assert_eq!(direct_name("https://example.com/NUL.tar.gz"), "file_NUL.tar");
+        assert_eq!(direct_name("https://example.com/CONIN$.png"), "file_CONIN$");
+    }
+
+    #[test]
+    fn companion_ssrf_urls_are_rejected() {
+        for bad in [
+            "http://127.0.0.1:7865/api/v1/health",
+            "http://127.0.1.2/clip.mp4",
+            "http://[::1]:8080/video.mp4",
+            "http://localhost/video.mp4",
+            "https://sub.localhost/video.mp4",
+            "http://0.0.0.0/video.mp4",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]/video.mp4",
+            "http://[::ffff:127.0.0.1]/video.mp4",
+            "http://127.1/video.mp4",
+            "http://2130706433/video.mp4",
+        ] {
+            assert!(check_companion_url(bad).is_err(), "expected SSRF rejection for {bad}");
+        }
+        for good in [
+            "https://www.youtube.com/watch?v=YE7VzlLtp-4",
+            "https://example.com/films/clip.mp4",
+            "http://192.168.1.20/clip.mp4",
+        ] {
+            assert!(check_companion_url(good).is_ok(), "expected allowed URL {good}");
+        }
     }
 
     #[test]
@@ -1045,14 +1179,9 @@ mod tests {
         Tools {
             ffmpeg: PathBuf::from(r"C:\app\ffmpeg.exe"),
             ffprobe: PathBuf::from(r"C:\app\ffprobe.exe"),
-            realesrgan: None,
-            tensorrt_rtx: None,
-            x4plus: None,
-            span2x: None,
-            ai: None,
             ytdlp: Some(PathBuf::from(r"C:\app\yt-dlp.exe")),
             deno: Some(PathBuf::from(r"C:\app\deno.exe")),
-            gallery_dl: None,
+            ..Tools::none()
         }
     }
 

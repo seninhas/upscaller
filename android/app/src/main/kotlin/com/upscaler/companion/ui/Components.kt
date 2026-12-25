@@ -1,6 +1,5 @@
 package com.upscaler.companion.ui
 
-import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,19 +10,29 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -34,6 +43,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -41,14 +52,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.ImageLoader
+import com.upscaler.companion.R
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.IngestMode
-import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.Style
 import com.upscaler.companion.data.WishedSize
-import okhttp3.OkHttpClient
 
 /**
  * Shared M3 · Cold Steel + Signal Red UI building blocks (1:1 parity with desktop `theme.rs`).
@@ -63,13 +72,125 @@ fun BrandMark(modifier: Modifier = Modifier) {
         contentAlignment = Alignment.Center,
     ) {
         Icon(
-            imageVector = Icons.Default.ArrowUpward,
+            painter = painterResource(R.drawable.ic_arrow_upward),
             contentDescription = null,
             tint = UpscalerColors.OnAccent,
             modifier = Modifier.size(17.dp),
         )
     }
 }
+
+@Composable
+fun UpscalerTopBar(
+    title: String,
+    onBack: () -> Unit,
+    navigationIcon: ImageVector = Icons.AutoMirrored.Filled.ArrowBack,
+    navigationDescription: String = "Back",
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    Surface(color = UpscalerColors.Panel) {
+        Column(Modifier.fillMaxWidth().statusBarsPadding()) {
+            Row(
+                Modifier.fillMaxWidth().height(54.dp).padding(end = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(navigationIcon, contentDescription = navigationDescription, tint = UpscalerColors.Text)
+                }
+                Text(
+                    text = title,
+                    color = UpscalerColors.Text,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                actions()
+            }
+            HorizontalDivider(thickness = 1.dp, color = UpscalerColors.Border)
+        }
+    }
+}
+
+@Composable
+fun UpscalerProgressBar(
+    fraction: Float?,
+    modifier: Modifier = Modifier,
+) {
+    val barModifier = modifier
+        .fillMaxWidth()
+        .height(3.dp)
+        .clip(RoundedCornerShape(1.dp))
+    if (fraction == null) {
+        LinearProgressIndicator(
+            modifier = barModifier,
+            color = UpscalerColors.Accent,
+            trackColor = UpscalerColors.Divider,
+        )
+    } else {
+        LinearProgressIndicator(
+            progress = { fraction.coerceIn(0f, 1f) },
+            modifier = barModifier,
+            color = UpscalerColors.Accent,
+            trackColor = UpscalerColors.Divider,
+            gapSize = 0.dp,
+            drawStopIndicator = {},
+        )
+    }
+}
+
+@Composable
+fun UpscalerSwitchRow(
+    title: String,
+    text: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onChange: (Boolean) -> Unit,
+    more: @Composable () -> Unit = {},
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = UpscalerRadii.Sharp,
+        color = UpscalerColors.Bg,
+        border = BorderStroke(1.dp, UpscalerColors.Border),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(title, color = UpscalerColors.Text, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                    Text(text, color = UpscalerColors.Weak, fontSize = 11.sp, lineHeight = 15.sp)
+                }
+                Switch(
+                    checked = checked,
+                    onCheckedChange = null,
+                    enabled = enabled,
+                    colors = SwitchDefaults.colors(checkedTrackColor = UpscalerColors.Accent),
+                )
+            }
+            more()
+        }
+    }
+}
+
+@Composable
+fun upscalerTextFieldColors(containerColor: Color = UpscalerColors.Bg): TextFieldColors =
+    OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = UpscalerColors.Accent,
+        unfocusedBorderColor = UpscalerColors.Border,
+        focusedContainerColor = containerColor,
+        unfocusedContainerColor = containerColor,
+        focusedTextColor = UpscalerColors.Text,
+        unfocusedTextColor = UpscalerColors.Text,
+        focusedLabelColor = UpscalerColors.Accent,
+        unfocusedLabelColor = UpscalerColors.Weak,
+        cursorColor = UpscalerColors.Accent,
+    )
 
 @Composable
 fun UpscalerCard(
@@ -145,6 +266,48 @@ fun SectionHeader(text: String, modifier: Modifier = Modifier, color: Color = Up
     )
 }
 
+@Composable
+internal fun CompactActionButton(
+    label: String,
+    accent: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val bg = when {
+        accent && enabled -> UpscalerColors.Accent
+        accent -> UpscalerColors.AccentSoft
+        else -> UpscalerColors.SurfaceAlt
+    }
+    val borderColor = when {
+        accent && enabled -> UpscalerColors.Accent
+        else -> UpscalerColors.Border
+    }
+    val textColor = when {
+        accent && enabled -> UpscalerColors.OnAccent
+        enabled -> UpscalerColors.Text
+        else -> UpscalerColors.Weak
+    }
+    Box(
+        modifier = Modifier
+            .height(28.dp)
+            .clip(UpscalerRadii.Sharp)
+            .background(bg)
+            .border(1.dp, borderColor, UpscalerRadii.Sharp)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 9.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = textColor,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.5.sp,
+        )
+    }
+}
+
 private val OrderedModes: List<Pair<IngestMode, String>> = listOf(
     IngestMode.DOWNLOAD_ONLY to "DL ONLY",
     IngestMode.QUEUE to "QUEUE",
@@ -205,7 +368,12 @@ internal fun <T> ChoiceButton(text: String, all: List<T>, chosen: T, label: (T) 
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Icon(Icons.Default.ExpandMore, contentDescription = null, tint = UpscalerColors.Weak, modifier = Modifier.size(16.dp))
+            Icon(
+                painter = painterResource(R.drawable.ic_expand_more),
+                contentDescription = null,
+                tint = UpscalerColors.Weak,
+                modifier = Modifier.size(16.dp),
+            )
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = UpscalerColors.SurfaceAlt) {
             all.forEach { x ->
@@ -275,26 +443,6 @@ internal fun <T> Segments(all: List<Pair<T, String>>, selected: T, modifier: Mod
             }
         }
     }
-}
-
-/**
- * Coil ImageLoader that injects the paired PC's Bearer token for `/api/v1/items/{id}/thumbnail`.
- */
-fun rememberAuthedImageLoader(context: Context, config: ServerConfig): ImageLoader {
-    val phoneId = (context.applicationContext as UpscalerApp).prefs.phoneId
-    val client = OkHttpClient.Builder()
-        .addInterceptor { chain ->
-            val req = chain.request().newBuilder()
-                .header("Authorization", "Bearer ${config.token}")
-                .header("X-Phone-Id", phoneId)
-                .build()
-            chain.proceed(req)
-        }
-        .build()
-    return ImageLoader.Builder(context.applicationContext)
-        .okHttpClient(client)
-        .crossfade(true)
-        .build()
 }
 
 fun prettyState(state: String): Pair<String, Color> = when (state) {

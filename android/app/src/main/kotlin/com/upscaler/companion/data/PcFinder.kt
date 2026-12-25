@@ -1,6 +1,5 @@
 package com.upscaler.companion.data
 
-import android.content.Context
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -16,27 +15,26 @@ import javax.crypto.spec.SecretKeySpec
  * that it knows the pairing token. Until then nothing secret is sent to it.
  */
 class PcFinder(
-    context: Context,
     private val vault: TokenVault,
     private val api: ApiClient,
+    private val discovery: LanDiscovery,
     private val diag: DiagLog,
 ) {
-    private val appContext = context.applicationContext
     private val lock = Mutex()
 
     /** Looks around for up to [timeoutMs]; true if the paired PC was found and its address saved. */
     suspend fun find(timeoutMs: Long = 8_000): Boolean = lock.withLock {
         if (!vault.current().isPaired) return false
+        // Fast path: check any PCs already discovered by the shared LAN discovery instance.
+        for (pc in discovery.found.value) {
+            if (follow(pc)) return true
+        }
         val seen = Channel<DiscoveredPc>(Channel.UNLIMITED)
-        val discovery = LanDiscovery(appContext)
-        discovery.start { seen.trySend(it) }
-        try {
+        discovery.acquire { seen.trySend(it) }.use {
             withTimeoutOrNull(timeoutMs) {
                 for (pc in seen) if (follow(pc)) return@withTimeoutOrNull true
                 false
             } ?: false
-        } finally {
-            discovery.stop()
         }
     }
 

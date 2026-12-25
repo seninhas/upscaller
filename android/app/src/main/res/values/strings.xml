@@ -2,27 +2,9 @@
 <resources>
     <string name="app_name">Upscaler Companion</string>
     <string name="share_label">Send to Upscaler PC</string>
-    <string name="bubble_channel">Floating bubble</string>
-    <string name="bubble_channel_text">Shown while the floating bubble is on.</string>
-    <string name="bubble_running">Floating bubble is on</string>
-    <string name="bubble_running_text">Copy a link, then tap the bubble to send it to your PC.</string>
-    <string name="bubble_hide">Hide bubble</string>
-    <string name="bubble_idle">Send a link to your PC</string>
-    <string name="bubble_sent">Link sent to your PC</string>
-    <plurals name="bubble_waiting">
-        <item quantity="one">Send a link to your PC. %d link waiting</item>
-        <item quantity="other">Send a link to your PC. %d links waiting</item>
-    </plurals>
     <string name="bubble_link">LINK</string>
     <string name="bubble_no_link">Copy a link first, or type one</string>
     <string name="bubble_clear">Clear link</string>
-    <string name="bubble_setting">Floating bubble</string>
-    <string name="bubble_setting_text">Stays over other apps. Copy a link, then tap it to send.</string>
-    <string name="bubble_permission_title">Allow the bubble over other apps</string>
-    <string name="bubble_permission_text">Android needs your permission to show the bubble over other apps. On the next screen, find Upscaler Companion, allow it, then come back.</string>
-    <string name="bubble_permission_open">Open settings</string>
-    <string name="bubble_permission_cancel">Not now</string>
-    <string name="bubble_permission_missing">The bubble needs permission to show over other apps</string>
     <string name="tile_label">Send link</string>
     <string name="tile_setting">Quick Settings tile</string>
     <string name="tile_setting_text">Copy a link, swipe down and tap the tile to send it.</string>
@@ -30,7 +12,7 @@
     <string name="tile_add">ADD TILE</string>
     <string name="check_open">CHECK THIS PHONE</string>
     <string name="check_title">Check this phone</string>
-    <string name="check_intro">Tests what the floating bubble needs and sends the result to Upscaler on your PC. Copy a link in another app first, then run it. The phone goes to its home screen for about 15 seconds and comes back by itself: don\'t touch it meanwhile. Your links, copied text and pairing token are never part of the result.</string>
+    <string name="check_intro">Checks Wi-Fi, PC pairing, permissions, battery settings, and waiting sync jobs, then sends the result to Upscaler on your PC. Your links, copied text and pairing token are never part of the result.</string>
     <string name="check_run">Run check</string>
     <string name="check_again">Run again</string>
     <string name="check_share">Share</string>

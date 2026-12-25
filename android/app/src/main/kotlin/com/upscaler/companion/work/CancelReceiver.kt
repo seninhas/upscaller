@@ -52,7 +52,7 @@ class CancelReceiver : BroadcastReceiver() {
      */
     private suspend fun stopUpload(app: UpscalerApp, id: Long) {
         val dao = app.db.dao()
-        val item = dao.getAll().firstOrNull { it.id == id } ?: return
+        val item = dao.getById(id) ?: return
         IngestWorker.stopped.update { it + id }
         try {
             MediaStager.deleteStagedFile(item)

@@ -1,11 +1,8 @@
 package com.upscaler.companion.ui
 
 import android.net.Uri
-import android.os.Bundle
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -14,7 +11,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,21 +18,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -67,21 +55,12 @@ import com.upscaler.companion.data.Wish
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-/** Asks the PC for a picture: from a description, or a photo with something changed. */
-class CreateActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContent {
-            UpscalerTheme { CreateScreen(application as UpscalerApp, onBack = ::finish) }
-        }
-    }
-}
-
 /** As many characters as the PC takes (`MAX_PROMPT` in make.rs). */
 private const val MAX_PROMPT = 4000
 
+/** Asks the PC for a picture: from a description, or a photo with something changed. */
 @Composable
-private fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
+fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var fromPhoto by rememberSaveable { mutableStateOf(false) }
@@ -115,19 +94,7 @@ private fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
 
     Scaffold(
         containerColor = UpscalerColors.Bg,
-        topBar = {
-            Surface(color = UpscalerColors.Panel) {
-                Column(Modifier.fillMaxWidth().statusBarsPadding()) {
-                    Row(Modifier.fillMaxWidth().height(54.dp).padding(end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = UpscalerColors.Text)
-                        }
-                        Text("Create", color = UpscalerColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    }
-                    HorizontalDivider(thickness = 1.dp, color = UpscalerColors.Border)
-                }
-            }
-        },
+        topBar = { UpscalerTopBar(title = "Create", onBack = onBack) },
     ) { pad ->
         Column(
             Modifier.fillMaxSize().padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(14.dp).navigationBarsPadding(),
@@ -173,13 +140,7 @@ private fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                     textStyle = TextStyle(color = UpscalerColors.Text, fontSize = 15.sp),
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                     shape = UpscalerRadii.Sharp,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = UpscalerColors.Accent,
-                        unfocusedBorderColor = UpscalerColors.Border,
-                        cursorColor = UpscalerColors.Accent,
-                        focusedContainerColor = UpscalerColors.Panel,
-                        unfocusedContainerColor = UpscalerColors.Panel,
-                    ),
+                    colors = upscalerTextFieldColors(containerColor = UpscalerColors.Panel),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }

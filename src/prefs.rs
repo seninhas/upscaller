@@ -6,13 +6,36 @@
 //! written by hand and never touched by the app). Settings saved under the app's old name,
 //! `%APPDATA%\Video Upscaler`, are read when the new file doesn't exist yet.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::fetch::{Browser, SignIn};
 use crate::options::Preferred;
 use crate::picture;
+
+/// Writes `bytes` to a sibling `.partial` file and renames it into place with retry on transient
+/// Windows sharing/access errors, so concurrent readers never observe a half-written file.
+pub(crate) fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let part = path.with_file_name(format!("{name}.partial.{}", std::process::id()));
+    std::fs::write(&part, bytes)?;
+    let mut tries = 0;
+    while let Err(e) = std::fs::rename(&part, path) {
+        tries += 1;
+        let transient = e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32));
+        if !transient || tries >= 20 {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -68,11 +91,7 @@ impl Prefs {
 
     pub fn save(&self) {
         let Some(p) = path() else { return };
-        let result = p
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| toml::to_string_pretty(self).map_err(std::io::Error::other))
-            .and_then(|text| std::fs::write(&p, text));
+        let result = toml::to_string_pretty(self).map_err(std::io::Error::other).and_then(|text| atomic_write(&p, text));
         if let Err(e) = result {
             tracing::warn!("could not save {}: {e}", p.display());
         }
@@ -120,11 +139,7 @@ impl SavedQueue {
             let _ = std::fs::remove_file(&p);
             return;
         }
-        let result = p
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| toml::to_string_pretty(self).map_err(std::io::Error::other))
-            .and_then(|text| std::fs::write(&p, text));
+        let result = toml::to_string_pretty(self).map_err(std::io::Error::other).and_then(|text| atomic_write(&p, text));
         if let Err(e) = result {
             tracing::warn!("could not save {}: {e}", p.display());
         }

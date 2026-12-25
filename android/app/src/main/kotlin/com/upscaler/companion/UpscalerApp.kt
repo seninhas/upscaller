@@ -8,18 +8,22 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import com.upscaler.companion.bubble.BubblePrefs
+import android.net.Uri
+import coil.ImageLoader
+import coil.ImageLoaderFactory
 import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.DiagLog
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.LanDiscovery
+import com.upscaler.companion.data.LanGuard
 import com.upscaler.companion.data.LinkRules
 import com.upscaler.companion.data.MakeRequest
-import com.upscaler.companion.data.PendingIngestDb
+import com.upscaler.companion.data.MediaStager
 import com.upscaler.companion.data.PcFinder
 import com.upscaler.companion.data.PcHealth
 import com.upscaler.companion.data.PcWaker
+import com.upscaler.companion.data.PendingIngestDb
 import com.upscaler.companion.data.PendingIngestEntity
 import com.upscaler.companion.data.SentItemEntity
 import com.upscaler.companion.data.ServerConfig
@@ -27,14 +31,16 @@ import com.upscaler.companion.data.TokenVault
 import com.upscaler.companion.work.FollowWorker
 import com.upscaler.companion.work.IngestWorker
 import com.upscaler.companion.work.PhoneCheck
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
-class UpscalerApp : Application() {
+class UpscalerApp : Application(), ImageLoaderFactory {
     lateinit var vault: TokenVault
         private set
     lateinit var db: PendingIngestDb
@@ -43,22 +49,18 @@ class UpscalerApp : Application() {
         private set
     lateinit var discovery: LanDiscovery
         private set
-
     lateinit var finder: PcFinder
         private set
-
-    lateinit var bubble: BubblePrefs
-        private set
-
     lateinit var diag: DiagLog
         private set
-
     lateinit var prefs: AppPrefs
         private set
-
     lateinit var waker: PcWaker
         private set
     val phoneCheck by lazy { PhoneCheck(this) }
+
+    /** True while MainActivity's command deck holds an active foreground SSE connection. */
+    val foregroundDeckActive = AtomicBoolean(false)
 
     /** Fires each time the PC accepts a link. */
     val linkSent = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
@@ -67,23 +69,42 @@ class UpscalerApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        diag = DiagLog(this).apply {
-            watchCrashes()
-            add("App process started")
-        }
+        diag = DiagLog(this).apply { watchCrashes() }
+        appScope.launch { diag.add("App process started") }
         vault = TokenVault(this)
-        bubble = BubblePrefs(this)
         db = PendingIngestDb.get(this)
         prefs = AppPrefs(this)
         api = ApiClient(phoneId = prefs.phoneId)
         waker = PcWaker(api, diag)
         discovery = LanDiscovery(this)
-        finder = PcFinder(this, vault, api, diag)
+        finder = PcFinder(vault, api, discovery, diag)
         createNotificationChannels()
         registerWifiSyncTrigger()
     }
 
-    /** Outlives the screen it is started from, as the check leaves the app for a while. */
+    override fun newImageLoader(): ImageLoader {
+        val authClient = api.httpClient.newBuilder()
+            .addInterceptor { chain ->
+                val orig = chain.request()
+                val cfg = vault.current()
+                val req = if (cfg.isPaired && LanGuard.isPrivateLanHost(orig.url.host)) {
+                    orig.newBuilder()
+                        .header("Authorization", "Bearer ${cfg.token}")
+                        .header(ApiClient.PHONE_HEADER, prefs.phoneId)
+                        .build()
+                } else {
+                    orig
+                }
+                chain.proceed(req)
+            }
+            .build()
+        return ImageLoader.Builder(this)
+            .okHttpClient(authClient)
+            .crossfade(true)
+            .build()
+    }
+
+    /** Outlives the screen it is started from while the phone check completes and reports to PC. */
     fun startPhoneCheck() {
         appScope.launch { phoneCheck.run() }
     }
@@ -111,6 +132,32 @@ class UpscalerApp : Application() {
             }
         }
         IngestWorker.enqueue(this, IngestWorker.Kind.LINKS, byUser = true)
+    }
+
+    /** Stages local media URIs into app-private storage and starts uploading them. Returns staged count. */
+    suspend fun stageMedia(uris: List<Uri>, mode: IngestMode): Int {
+        if (uris.isEmpty()) return 0
+        val dao = db.dao()
+        val wish = prefs.wishFor(mode)
+        var count = 0
+        var lastError: Exception? = null
+        for (uri in uris) {
+            try {
+                val entity = MediaStager.stageUri(this, uri, mode, wish)
+                dao.insert(entity)
+                count++
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        if (count > 0) {
+            IngestWorker.enqueue(this, IngestWorker.Kind.FILES, byUser = true)
+        } else if (lastError != null) {
+            throw lastError
+        }
+        return count
     }
 
     /** Whether [urls] is one page with pictures to choose from. Takes the PC a second or two. */
@@ -185,6 +232,15 @@ class UpscalerApp : Application() {
         }
     }
 
+    /** Resumes background follow tracking once the foreground deck closes, if items remain in flight. */
+    fun resumeFollowIfNeeded() {
+        appScope.launch {
+            if (vault.current().isPaired && db.dao().sent().isNotEmpty()) {
+                FollowWorker.enqueue(this@UpscalerApp)
+            }
+        }
+    }
+
     private fun createNotificationChannels() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
@@ -205,16 +261,6 @@ class UpscalerApp : Application() {
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_DONE, "Finished", NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description = "When something you sent is ready, or didn't work."
-            }
-        )
-        nm.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_BUBBLE,
-                getString(R.string.bubble_channel),
-                NotificationManager.IMPORTANCE_MIN
-            ).apply {
-                description = getString(R.string.bubble_channel_text)
-                setShowBadge(false)
             }
         )
     }
@@ -243,8 +289,14 @@ class UpscalerApp : Application() {
 
     companion object {
         const val CHANNEL_SYNC = "upscaler_sync"
-        const val CHANNEL_BUBBLE = "upscaler_bubble"
         const val CHANNEL_FOLLOW = "upscaler_follow"
         const val CHANNEL_DONE = "upscaler_done"
+
+        const val NOTIF_SYNC = 4101
+        const val NOTIF_SYNC_DONE = 4102
+        const val NOTIF_SYNC_MAKE = 4103
+        const val NOTIF_DONE = 4104
+        const val NOTIF_FOLLOW = 4105
+        const val NOTIF_SAVE_BASE = 5000
     }
 }

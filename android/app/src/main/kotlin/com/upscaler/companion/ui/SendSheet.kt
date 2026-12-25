@@ -20,9 +20,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,24 +34,26 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.upscaler.companion.R
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.LinkRules
-import com.upscaler.companion.data.MediaStager
-import com.upscaler.companion.work.IngestWorker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
- * The "send to PC" bottom sheet behind the share sheet and the floating bubble.
+ * The "send to PC" bottom sheet behind the share sheet and Quick Settings tile.
  *
  * @param linkField replaces the read-only link preview, for a caller whose link can be edited
  * @param openApp set when nothing can be sent until the phone is paired: replaces sending
@@ -71,19 +70,18 @@ fun SendSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val cfg by app.vault.config.collectAsState()
-    var mode by remember { mutableStateOf(cfg.defaultMode) }
+    var mode by rememberSaveable { mutableStateOf(cfg.defaultMode) }
     var pcOnline by remember { mutableStateOf<Boolean?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val features by app.prefs.features.collectAsState()
-    var choosing by remember { mutableStateOf<String?>(null) }
+    var choosing by rememberSaveable { mutableStateOf<String?>(null) }
+    var pictures by rememberSaveable { mutableStateOf(false) }
     val collection = urls.singleOrNull()?.takeIf { openApp == null && uris.isEmpty() && pcOnline == true && canChoose(urls, features) }
 
     LaunchedEffect(cfg.host, cfg.port, cfg.token) {
         pcOnline = if (cfg.isPaired) app.api.ping(cfg) else false
     }
-
-    var pictures by remember { mutableStateOf(false) }
 
     choosing?.let { PlaylistDialog(app, it, mode, onClose = { choosing = null }, onDone = onClose, pictures = pictures) }
 
@@ -159,8 +157,8 @@ fun SendSheet(
 
                 // Target preview boxes
                 if (linkField != null) {
-                linkField()
-            } else if (urls.isNotEmpty()) {
+                    linkField()
+                } else if (urls.isNotEmpty()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -179,7 +177,7 @@ fun SendSheet(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Link,
+                                painter = painterResource(R.drawable.ic_link),
                                 contentDescription = null,
                                 tint = UpscalerColors.Accent,
                                 modifier = Modifier.size(18.dp),
@@ -223,7 +221,7 @@ fun SendSheet(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = Icons.Default.PhotoLibrary,
+                                painter = painterResource(R.drawable.ic_photo_library),
                                 contentDescription = null,
                                 tint = UpscalerColors.Accent,
                                 modifier = Modifier.size(18.dp),
@@ -330,12 +328,8 @@ fun SendSheet(
                                     }
                                     app.vault.updateDefaultMode(mode)
                                     app.queueLinks(urls, mode)
-                                    if (uris.isNotEmpty()) {
-                                        val dao = app.db.dao()
-                                        for (uri in uris) dao.insert(MediaStager.stageUri(context, uri, mode, app.prefs.wishFor(mode)))
-                                        IngestWorker.enqueue(context, IngestWorker.Kind.FILES, byUser = true)
-                                    }
-                                    val total = urls.size + uris.size
+                                    val stagedCount = app.stageMedia(uris, mode)
+                                    val total = urls.size + stagedCount
                                     val msg = if (pcOnline == true) {
                                         "Sent $total item(s) to ${cfg.pcName}"
                                     } else {
@@ -343,6 +337,8 @@ fun SendSheet(
                                     }
                                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                     onClose()
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (e: Exception) {
                                     busy = false
                                     error = e.message ?: "Failed to queue items"

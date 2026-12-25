@@ -31,9 +31,6 @@ program. The AI now runs in ONNX Runtime, like the video AI.
    scaled separately with Lanczos and put back exactly.
 4. The file is written as `….partial` and renamed when complete.
 
-For Sharp with `ai_engine = "realesrgan"` in `upscaler.toml`, Real-ESRGAN's own program runs
-on a PNG in a scratch folder instead (it tiles by itself).
-
 ### The strength of Sharp
 
 SPAN and x4plus are too different to mix inside, so between 0 and 100 both run and their results
@@ -132,7 +129,8 @@ tiles; 133 KB).
 
 ## Still open
 
-- Gallery pages (many pictures behind one link) through `gallery-dl`.
 - A quick crop preview for very large pictures; today the preview is the whole job.
 - More models for pictures, such as 4x-UltraSharp, after a side-by-side check.
-- AI editing by text prompt: researched separately (roadmap item 13).
+- AI editing by text prompt: researched separately (roadmap item 13) and now built in Cubiculum.
+
+*(Gallery pages — many pictures behind one link — are now built via `gallery-dl` in `src/gallery_page.rs`.)*

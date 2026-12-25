@@ -73,17 +73,6 @@ struct Picks {
     format: Option<picture::Format>,
 }
 
-/// Whatever was asked of a command that moved to Cubiculum.
-#[derive(clap::Args)]
-struct Moved {
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
-    _rest: Vec<std::ffi::OsString>,
-}
-
-fn moved(command: &str) -> String {
-    format!("Creating and editing moved to Cubiculum. Use the same command there: cubiculum-cli {command} … (cubiculum-cli {command} --help lists its options).")
-}
-
 #[derive(Subcommand)]
 enum Cmd {
     /// Show the graphics card and which encoders work.
@@ -129,18 +118,6 @@ enum Cmd {
         #[arg(long = "for", value_enum, default_value_t = share::Preset::Phone)]
         preset: share::Preset,
     },
-    /// Moved to cubiculum-cli
-    #[command(hide = true, disable_help_flag = true)]
-    Edit(Moved),
-    /// Moved to cubiculum-cli
-    #[command(hide = true, disable_help_flag = true)]
-    Animate(Moved),
-    /// Moved to cubiculum-cli
-    #[command(hide = true, disable_help_flag = true)]
-    EditVideo(Moved),
-    /// Moved to cubiculum-cli
-    #[command(hide = true, disable_help_flag = true)]
-    Loras(Moved),
     /// Upscale every video and picture that settles in a folder, until stopped (settings from
     /// [watch]; pictures get the recommended size and keep their format).
     Watch {
@@ -228,7 +205,7 @@ fn run(cli: Cli) -> Result<()> {
             let port = port.unwrap_or(config.companion.port);
             let mode = mode.unwrap_or(config.companion.default_mode);
             let lan_ip = server::local_lan_ip();
-            let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Upscaler PC".into());
+            let host = upscaler::queue::host_name();
             let uri = server::pairing_uri(&host, &lan_ip, port, &token);
             println!("Upscaler Companion Server");
             println!("  LAN URL:   http://{lan_ip}:{port}");
@@ -258,7 +235,6 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Check => {
             let tools = Tools::find(&config)?;
             println!("FFmpeg:      {}", tools.ffmpeg_version());
-            println!("Real-ESRGAN: {}", tools.realesrgan.as_ref().map_or("not installed".into(), |p| p.display().to_string()));
             println!("TensorRT:    {}", tools.tensorrt_rtx.as_ref().map_or("not found (the AI method uses DirectML)".into(), |p| p.display().to_string()));
             println!("AI method:   {}", tools.ai.map_or("unavailable".into(), |a| a.label()));
             println!(
@@ -332,10 +308,6 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", file.display());
             Ok(())
         }
-        Cmd::Edit(_) => bail!(moved("edit")),
-        Cmd::Animate(_) => bail!(moved("animate")),
-        Cmd::EditVideo(_) => bail!(moved("edit-video")),
-        Cmd::Loras(_) => bail!(moved("loras")),
         Cmd::Copy { input, preset } => {
             let tools = Tools::find(&config)?;
             let out = share::make(&tools, &input, preset, &Cancel::default(), &mut |p| {
@@ -426,7 +398,7 @@ fn run_one_file(
             bail!("--start and --end are for videos; this is a picture");
         }
         if picks.clean.is_some() {
-            bail!("--clean is for videos; for a picture use `upscaler edit --area`");
+            bail!("--clean is for videos; for a picture use `cubiculum-cli edit --area`");
         }
         return run_picture(config, tools, &media, output, picks);
     }
@@ -453,7 +425,7 @@ fn run_one_file(
         bail!("--strength is for pictures; a video is all --sharp or all --natural");
     }
     if picks.sharp && !offer.sharp_ok {
-        bail!("--sharp needs the built-in AI engine (SPAN, not ai_engine = \"realesrgan\") and a video of at most 720p");
+        bail!("--sharp needs an AI runtime and a video of at most 720p");
     }
     if picks.sharp
         && let Err(why) = &offer.sharp_model
@@ -467,7 +439,7 @@ fn run_one_file(
     c.trim_end = trim_end;
     let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
     let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container));
-    let plan = offer.plan(&c, output, &config.realesrgan_model)?;
+    let plan = offer.plan(&c, output)?;
     upscale(config, tools, &plan)
 }
 
@@ -524,7 +496,7 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
     c.method = picks.method.unwrap_or(c.method);
     c.format = picks.format.unwrap_or(c.format);
     if (picks.sharp || picks.strength.is_some()) && !offer.styles {
-        bail!("--sharp and --strength need the built-in AI engine (not ai_engine = \"realesrgan\") and a picture AI can take");
+        bail!("--sharp and --strength need an AI runtime and a picture AI can take");
     }
     if picks.sharp || picks.natural {
         c.sharp = picks.sharp;
@@ -541,7 +513,7 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
 }
 
 fn upscale_picture(config: &Config, tools: &Tools, plan: &picture::Plan) -> Result<()> {
-    let settings = Settings { tools, realesrgan_model: &config.realesrgan_model, work_dir: &config.work_dir };
+    let settings = Settings { tools, work_dir: &config.work_dir };
     let how = if let Some(s) = plan.mixed() { &format!("AI, Sharp at {s}%") } else if plan.sharp() { "AI, Sharp" } else if plan.ai() { "AI" } else { "Fast" };
     eprintln!("{} -> {} ({} × {}, {how})", plan.input.display(), plan.output.display(), plan.width, plan.height);
     let mut last = String::new();
@@ -631,7 +603,7 @@ fn upscale(config: &Config, tools: &Tools, plan: &options::Plan) -> Result<()> {
     {
         eprintln!("{text}");
     }
-    let settings = Settings { tools, realesrgan_model: &config.realesrgan_model, work_dir: &config.work_dir };
+    let settings = Settings { tools, work_dir: &config.work_dir };
     eprintln!("{} -> {} ({} × {}, {})", plan.input.display(), plan.output.display(), plan.width, plan.height, plan.encoder_name());
     let mut last = -1i32;
     let out = job::run(&settings, plan, &Cancel::default(), &mut |p| {
@@ -695,7 +667,7 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
                 let res = offer.resolution(c.resolution).context("no size on offer")?.clone();
                 let name = options::default_output(&file, res.width, res.height, c.container);
                 let target = output.join(name.file_name().context("output name")?);
-                upscale(config, &tools, &offer.plan(&c, target, &config.realesrgan_model)?)
+                upscale(config, &tools, &offer.plan(&c, target)?)
             })();
             if let Err(e) = result {
                 eprintln!("error: {}: {e:#}; not retried unless the file changes", file.display());

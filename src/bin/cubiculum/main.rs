@@ -140,8 +140,11 @@ pub struct Source {
     pub path: PathBuf,
     pub media: Option<Arc<Media>>,
     pub error: Option<String>,
-    /// Seconds into a video.
+    /// Seconds into a video (live slider readout).
     pub at: f64,
+    /// Debounced timestamp used for frame extraction so dragging doesn't flood FFmpeg.
+    pub shown_at: f64,
+    pub scrub_until: Option<Instant>,
     /// Which parts may change, once something is painted.
     pub mask: Option<Painting>,
 }
@@ -153,7 +156,7 @@ pub struct Painting {
 
 impl Source {
     fn new(path: PathBuf) -> Self {
-        Self { path, media: None, error: None, at: 0.0, mask: None }
+        Self { path, media: None, error: None, at: 0.0, shown_at: 0.0, scrub_until: None, mask: None }
     }
 
     pub fn name(&self) -> String {
@@ -317,7 +320,9 @@ pub struct App {
     pub s: Settings,
     gallery: Option<Gallery>,
     pub works: Vec<Arc<Work>>,
+    pub works_version: u64,
     works_changed: Option<SystemTime>,
+    pub shown_cache: works::ShownCache,
     pub queue: Queue,
     /// Jobs from the last run wait until the user says so.
     pub paused: bool,
@@ -352,6 +357,7 @@ pub struct App {
     looks: Looks,
     pub last_frame: Option<(PathBuf, egui::TextureHandle)>,
     looked_for_mail: Instant,
+    last_idle_check: Instant,
 }
 
 impl App {
@@ -384,7 +390,9 @@ impl App {
             s,
             gallery: Gallery::open(),
             works: Vec::new(),
+            works_version: 0,
             works_changed: None,
+            shown_cache: works::ShownCache::default(),
             paused: queue.waiting() > 0,
             queue,
             running: None,
@@ -412,6 +420,7 @@ impl App {
             looks: Looks { all: HashMap::new(), waiting: Vec::new(), loading: 0, turn: 0 },
             last_frame: None,
             looked_for_mail: Instant::now(),
+            last_idle_check: Instant::now(),
         };
         app.read_gallery();
         app.find_programs();
@@ -445,7 +454,10 @@ impl App {
             return;
         }
         match g.all() {
-            Ok(all) => self.works = all.into_iter().map(Arc::new).collect(),
+            Ok(all) => {
+                self.works = all.into_iter().map(Arc::new).collect();
+                self.works_version = self.works_version.wrapping_add(1);
+            }
             Err(e) => self.problem = Some(format!("{e:#}")),
         }
         self.works_changed = changed;
@@ -929,19 +941,26 @@ impl App {
         }
     }
 
-    /// Puts the files in the Recycle Bin and takes the works off the list.
+    /// Puts the files in the Recycle Bin in a single batch shell call and takes the works off the list.
     pub fn delete(&mut self, ids: Vec<String>) {
         let Some(gallery) = self.gallery.clone() else { return };
         let files: Vec<(String, PathBuf)> = ids.iter().filter_map(|id| self.work(id)).map(|w| (w.id.clone(), w.file.clone())).collect();
         self.spawn(move |tx| {
-            let mut result = Ok(());
+            let paths: Vec<PathBuf> = files.iter().map(|(_, p)| p.clone()).collect();
             let mut gone = Vec::new();
-            for (id, file) in files {
-                match shell::recycle(&file).and_then(|()| gallery.forget(&id).map_err(|e| format!("{e:#}"))) {
-                    Ok(()) => gone.push(id),
-                    Err(e) => result = Err(e),
+            let result = match shell::recycle_many(&paths) {
+                Ok(()) => {
+                    let mut res = Ok(());
+                    for (id, _) in files {
+                        match gallery.forget(&id).map_err(|e| format!("{e:#}")) {
+                            Ok(()) => gone.push(id),
+                            Err(e) => res = Err(e),
+                        }
+                    }
+                    res
                 }
-            }
+                Err(e) => Err(e),
+            };
             let _ = tx.send(Msg::Deleted(gone, result));
         });
     }
@@ -1036,8 +1055,16 @@ impl App {
             }
             self.looks.loading += 1;
             let tools = tools.clone();
+            let want_path = match &want {
+                Want::Thumb(p) | Want::Blur(p) | Want::Full(p, _) | Want::Sized(p, _) | Want::Clip(p) => p,
+            };
+            let known_media = [&self.video, &self.picture]
+                .into_iter()
+                .flatten()
+                .find(|s| s.path == *want_path)
+                .and_then(|s| s.media.clone());
             self.spawn(move |tx| {
-                let result = load(&tools, &want).map_err(|e| format!("{e:#}"));
+                let result = load(&tools, &want, known_media.as_deref()).map_err(|e| format!("{e:#}"));
                 let _ = tx.send(Msg::Looked(want, result));
             });
         }
@@ -1080,9 +1107,13 @@ impl App {
         }
     }
 
-    /// Mail from a second start or from Upscaler, and what the command line added.
+    /// Mail from a second start or from Upscaler, what the command line added, and idle ComfyUI shutdown.
     fn look_around(&mut self) {
         self.ctx.request_repaint_after(handover::LOOK);
+        if self.last_idle_check.elapsed() >= Duration::from_secs(30) && self.running.is_none() && self.writing.is_none() && self.following.is_none() {
+            self.last_idle_check = Instant::now();
+            self.spawn(|_| upscaler::comfy::stop_if_idle(Duration::from_secs(300)));
+        }
         if self.looked_for_mail.elapsed() < handover::LOOK {
             return;
         }
@@ -1100,19 +1131,26 @@ pub fn is_picture(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| upscaler::media::IMAGE_EXTENSIONS.iter().any(|i| i.eq_ignore_ascii_case(e)))
 }
 
-fn load(tools: &Tools, want: &Want) -> anyhow::Result<Vec<Picture>> {
+fn load(tools: &Tools, want: &Want, known_media: Option<&Media>) -> anyhow::Result<Vec<Picture>> {
     let path = match want {
         Want::Thumb(p) | Want::Blur(p) | Want::Full(p, _) | Want::Sized(p, _) | Want::Clip(p) => p,
     };
-    let media = Media::probe(tools, path)?;
+    let probed;
+    let media = match known_media {
+        Some(m) => m,
+        None => {
+            probed = Media::probe(tools, path)?;
+            &probed
+        }
+    };
     Ok(match want {
-        Want::Thumb(_) if media.is_image() => vec![preview::thumbnail(tools, &media, 320, 240)?],
-        Want::Thumb(_) => vec![preview::frame(tools, &media, media.duration.unwrap_or(0.0) * 0.1, 320)?],
-        Want::Blur(_) => vec![preview::thumbnail(tools, &media, 8, 8)?],
-        Want::Full(_, ms) if !media.is_image() => vec![preview::frame(tools, &media, *ms as f64 / 1000.0, 1280)?],
+        Want::Thumb(_) if media.is_image() => vec![preview::thumbnail(tools, media, 320, 240)?],
+        Want::Thumb(_) => vec![preview::frame(tools, media, media.duration.unwrap_or(0.0) * 0.1, 320)?],
+        Want::Blur(_) => vec![preview::thumbnail(tools, media, 8, 8)?],
+        Want::Full(_, ms) if !media.is_image() => vec![preview::frame(tools, media, *ms as f64 / 1000.0, 1280)?],
         Want::Full(..) => vec![preview::original_picture(tools, path, (media.video.width, media.video.height))?],
         Want::Sized(_, size) => vec![preview::at_size(tools, path, *size)?],
-        Want::Clip(_) => preview::clip_frames(tools, &media, 960)?,
+        Want::Clip(_) => preview::clip_frames(tools, media, 960)?,
     })
 }
 
@@ -1158,7 +1196,7 @@ impl eframe::App for App {
             canvas::show(ui, self);
         }
         panels::modals(ui, self);
-        canvas::drop_overlay(ui);
+        upscaler::ui::drop_overlay(ui, "Drop to work on it");
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
