@@ -322,13 +322,7 @@ fn film(s: &Studio, command: FilmCmd) -> Result<()> {
             let works = s.gallery.all()?;
             if let Some(n) = shot {
                 let n = n.checked_sub(1).filter(|n| *n < f.shots.len()).with_context(|| format!("{} has {} shots", f.name, f.shots.len()))?;
-                let request = if pictures { f.ask_still(n, &works)? } else { f.ask_clip(n, &works)? };
-                one(s, &request)?;
-                // The new take is the one on show, as in the window.
-                let picked = if pictures { &mut f.shots[n].still } else { &mut f.shots[n].clip };
-                if picked.take().is_some() {
-                    films.save(&f)?;
-                }
+                one(s, &if pictures { f.ask_still(n, &works)? } else { f.ask_clip(n, &works)? })?;
                 return Ok(());
             }
             for n in f.stills_to_make(&works) {
@@ -339,10 +333,13 @@ fn film(s: &Studio, command: FilmCmd) -> Result<()> {
             }
             let works = s.gallery.all()?;
             if approve {
-                for n in 0..f.shots.len() {
-                    f.shots[n].approved = f.still(n, &works).map(|w| w.id.clone());
-                }
-                films.save(&f)?;
+                // The pictures took a while, and the film may have been changed in the window.
+                films.change(&f.id, |f| {
+                    for n in 0..f.shots.len() {
+                        f.shots[n].approved = f.still(n, &works).map(|w| w.id.clone());
+                    }
+                })?;
+                f = films.load(&f.id)?;
             }
             for n in f.clips_to_make(&works, again) {
                 let works = s.gallery.all()?;

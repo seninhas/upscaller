@@ -32,7 +32,7 @@ use upscaler::preview::{self, Picture};
 use upscaler::studio::brush::Mask;
 use upscaler::studio::finish::Finish;
 use upscaler::studio::gallery::{Gallery, Work};
-use upscaler::studio::queue::Queue;
+use upscaler::studio::queue::{Queue, State};
 use upscaler::studio::settings::Settings;
 use upscaler::studio::storyboard::Shot;
 use upscaler::studio::{self, Request, Studio, Task};
@@ -494,6 +494,7 @@ impl App {
         match g.all() {
             Ok(all) => {
                 self.works = all.into_iter().map(Arc::new).collect();
+                self.room.look_again();
                 self.works_version = self.works_version.wrapping_add(1);
             }
             Err(e) => self.problem = Some(format!("{e:#}")),
@@ -921,6 +922,9 @@ impl App {
                 Msg::Checked(requests, Ok(())) => {
                     self.room.asking = false;
                     for r in requests {
+                        // Asked for again, so that it failed before is no longer news.
+                        let same = |o: &Request| o.film.is_some() && o.film == r.film && o.task.makes_clip() == r.task.makes_clip();
+                        self.queue.jobs.retain(|j| !(matches!(j.state, State::Failed(_)) && same(&j.request)));
                         self.queue.add(r);
                     }
                     self.save_queue();

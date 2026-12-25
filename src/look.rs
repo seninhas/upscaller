@@ -174,8 +174,9 @@ impl Stats {
             .with_context(|| format!("Couldn't read the colours of {}: {}", media.path.display(), String::from_utf8_lossy(&out.stderr).trim()))
     }
 
-    /// How far apart two clips look, for tests and for saying what matching did.
-    pub fn distance(&self, other: &Self) -> f32 {
+    /// How far apart two clips look.
+    #[cfg(test)]
+    pub(crate) fn distance(&self, other: &Self) -> f32 {
         let d = |a: Rgb, b: Rgb| a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>();
         (d(self.mean, other.mean) + d(self.spread, other.spread)).sqrt()
     }
@@ -245,6 +246,11 @@ impl Table {
                 "LUT_3D_SIZE" => cube = words.get(1).and_then(|w| w.parse::<usize>().ok()),
                 "LUT_1D_SIZE" => curve = words.get(1).and_then(|w| w.parse::<usize>().ok()),
                 "DOMAIN_MIN" => low = three(&words[1..]).context("Its DOMAIN_MIN isn't three numbers.")?,
+                // The same, as DaVinci Resolve writes it.
+                "LUT_3D_INPUT_RANGE" | "LUT_1D_INPUT_RANGE" => match words[1..].iter().map(|w| w.parse()).collect::<Result<Vec<f32>, _>>().as_deref() {
+                    Ok([a, b]) => (low, high) = ([*a; 3], [*b; 3]),
+                    _ => bail!("Its input range isn't two numbers."),
+                },
                 "DOMAIN_MAX" => high = three(&words[1..]).context("Its DOMAIN_MAX isn't three numbers.")?,
                 w if w.starts_with(|c: char| c.is_ascii_alphabetic()) => {}
                 _ => points.push(three(&words).with_context(|| format!("A line in it isn't three numbers: {}", line.chars().take(60).collect::<String>()))?),
@@ -253,7 +259,7 @@ impl Table {
                 bail!("It is too large.");
             }
         }
-        if (0..3).any(|i| high[i] - low[i] <= 0.0) {
+        if !(0..3).all(|i| high[i] - low[i] > 0.0) {
             bail!("Its range is empty.");
         }
         match (cube, curve) {
@@ -411,7 +417,10 @@ mod tests {
         let t = Table::parse("LUT_1D_SIZE 3\n1 0 0\n0.5 0.5 0.25\n0 1 1\n").unwrap();
         assert!(close(t.at([0.0, 0.5, 0.5]), [1.0, 0.5, 0.25], 1e-4));
         // Twice the range: white is only half way.
-        let t = Table::parse(&format!("LUT_3D_SIZE 2\nDOMAIN_MAX 2 2 2\n{}", (0..8).map(|n| format!("{} {} {}\n", n & 1, n >> 1 & 1, n >> 2 & 1)).collect::<String>())).unwrap();
+        let points = (0..8).map(|n| format!("{} {} {}\n", n & 1, n >> 1 & 1, n >> 2 & 1)).collect::<String>();
+        let t = Table::parse(&format!("LUT_3D_SIZE 2\nDOMAIN_MAX 2 2 2\n{points}")).unwrap();
+        assert_eq!(t, Table::parse(&format!("LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0.0 2.0\n{points}")).unwrap());
+        assert!(Table::parse(&format!("LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0.0\n{points}")).is_err());
         assert!(close(t.at([1.0; 3]), [0.5; 3], 1e-4));
 
         let why = |text: &str| format!("{:#}", Table::parse(text).unwrap_err());

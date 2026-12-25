@@ -394,6 +394,11 @@ fn a_film_is_planned_made_redone_and_exported() {
     let off = film(&mut s).shots[0].off_end;
     // It starts to count once it is clear that this is a drag and not a click.
     assert!((0.3..0.55).contains(&off), "trimmed by {off}");
+    // It failed once before. Asking again takes that off the list, and off the shot.
+    let failed = s.app.works.iter().rev().find(|w| w.film == Some(s.app.room.open.as_ref().unwrap().spot(1))).unwrap().clone();
+    let id = s.app.queue.add(Request { task: failed.task.clone(), source: failed.source.clone(), group: None, finish: Default::default(), film: failed.film.clone() });
+    s.app.queue.finished(id, Some("no memory".into()));
+    s.wait("FAILED");
     // Asked for at once, before the film was saved by itself.
     s.click("REMAKE 1 OUT OF DATE");
     s.until("the second again", 60, |s| s.app.works.len() == 6 && s.app.queue.jobs.is_empty());
@@ -453,6 +458,15 @@ fn a_film_is_planned_made_redone_and_exported() {
     // Closed and opened again, everything is as it was.
     let plan = film(&mut s).clone();
     s.click("◀ BACK TO THE SHOTS");
+    // While it can't be saved it stays open, with what was changed.
+    let in_the_way = PathBuf::from(var("APPDATA")).join("Cubiculum").join("films").join(format!("{}.partial.json", plan.id));
+    std::fs::create_dir(&in_the_way).unwrap();
+    film(&mut s).name = "Another name".into();
+    s.click("◀ FILMS");
+    s.frame(vec![]);
+    assert!(s.app.room.open.is_some() && s.app.problem.as_ref().is_some_and(|p| p.contains("couldn't be saved")), "{:?}", s.app.problem);
+    std::fs::remove_dir(&in_the_way).unwrap();
+    film(&mut s).name = plan.name.clone();
     s.click("◀ FILMS");
     drop(s);
     let mut s = Screen::new();

@@ -473,6 +473,12 @@ fn create_panel(ui: &mut egui::Ui, app: &mut App) {
         CreateKind::Picture => {
             let c = &mut app.s.picture;
             prompt(ui, "Describe it", "What is there, in what light, and in what style", &mut c.prompt);
+            // From the command line so far, and here when the settings of such a picture are used.
+            if !c.refs.is_empty() {
+                gap(ui);
+                theme::spec_header(ui, "Pictures of what is in it", "");
+                pictures(ui, &mut c.refs, 1);
+            }
             shape(ui, &mut c.shape, "");
             let now = crate::picture_size(c);
             picture_side(ui, &mut c.side, &now);
@@ -695,18 +701,7 @@ fn edit_panel(ui: &mut egui::Ui, app: &mut App) {
 
     gap(ui);
     theme::spec_header(ui, "More pictures", &if c.refs.is_empty() { String::new() } else { format!("{} OF {}", c.refs.len(), edit::MAX_REFS) });
-    let mut gone = None;
-    for (n, p) in c.refs.iter().enumerate() {
-        ui.horizontal(|ui| {
-            if theme::micro_btn(ui, "×").on_hover_text("Leave it out").clicked() {
-                gone = Some(n);
-            }
-            ui.add(egui::Label::new(theme::mono(format!("PICTURE {}  {}", n + 2, name_of(p)), 11.0, ACCENT_HI)).truncate()).on_hover_text(p.display().to_string());
-        });
-    }
-    if let Some(n) = gone {
-        c.refs.remove(n);
-    }
+    pictures(ui, &mut c.refs, 2);
     if c.refs.len() < edit::MAX_REFS && theme::micro_btn(ui, "ADD…").on_hover_text("To take something from: clothes, an object, a style. The open picture is picture 1. Each one makes the edit slower: about a minute with 4, over 2 minutes with 9.").clicked() {
         let more = rfd::FileDialog::new().set_title("Pictures to take something from").add_filter("Pictures", upscaler::media::IMAGE_EXTENSIONS).pick_files().unwrap_or_default();
         c.refs.extend(more);
@@ -716,6 +711,20 @@ fn edit_panel(ui: &mut egui::Ui, app: &mut App) {
     picture_quality(ui, "Quality", &mut c.quality, false, false);
     let none = Vec::new();
     lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.picture_loras), "Qwen-Image-2.1");
+}
+
+/// The pictures that go into another, the first of them called picture `from`.
+fn pictures(ui: &mut egui::Ui, all: &mut Vec<PathBuf>, from: usize) {
+    let mut n = from;
+    all.retain(|p| {
+        let gone = ui.horizontal(|ui| {
+            let gone = theme::micro_btn(ui, "×").on_hover_text("Leave it out").clicked();
+            ui.add(egui::Label::new(theme::mono(format!("PICTURE {n}  {}", name_of(p)), 11.0, ACCENT_HI)).truncate()).on_hover_text(p.display().to_string());
+            gone
+        });
+        n += 1;
+        !gone.inner
+    });
 }
 
 /// The prompt rewriter, for who has its model.

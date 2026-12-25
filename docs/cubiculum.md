@@ -189,6 +189,7 @@ cubiculum-cli edit photo.jpg "make the sky stormy"
 cubiculum-cli edit photo.jpg "a red hot air balloon" --mask mask.png    # only where the mask is white
 cubiculum-cli edit photo.jpg "" --area 812,632,276,86                   # fill in a place
 cubiculum-cli edit photo.jpg "wearing the coat from picture 2" --ref coat.jpg
+cubiculum-cli create "the lamp from picture 1 on a ship's table" --ref lamp.png --shape wide
 cubiculum-cli edit photo.jpg "only one boat" --write-out                # first in detail, by the rewriter
 cubiculum-cli animate photo.jpg "the clouds drift by"
 cubiculum-cli extend clip.mp4 "the camera pulls back over the harbour" --duration 3

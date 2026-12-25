@@ -14,6 +14,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use super::content;
 use super::cut::{Cut, Piece, left_of};
 use super::gallery::Work;
 use super::store::Store;
@@ -118,6 +119,9 @@ pub struct Film {
     /// The shot whose colours the others follow.
     pub match_to: Option<String>,
     pub shots: Vec<Shot>,
+    /// Its words are adult, and were written with that turned on. See [`Film::mark_private`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
 }
 
 impl Default for Film {
@@ -138,6 +142,7 @@ impl Default for Film {
             look: Look::default(),
             match_to: None,
             shots: Vec::new(),
+            private: false,
         }
     }
 }
@@ -204,6 +209,20 @@ impl Film {
     pub fn takes<'a, W: AsRef<Work>>(&self, shot: usize, clips: bool, works: &'a [W]) -> Vec<&'a Work> {
         let spot = self.spot(shot);
         works.iter().map(AsRef::as_ref).filter(|w| w.is_clip() == clips && w.film.as_ref() == Some(&spot)).collect()
+    }
+
+    /// What was picked by hand where a new take now goes.
+    fn picked_take(&mut self, w: &Work) -> Option<&mut Option<String>> {
+        let spot = w.film.as_ref().filter(|s| s.film == self.id)?;
+        let n = self.at(&spot.shot)?;
+        Some(if w.is_clip() { &mut self.shots[n].clip } else { &mut self.shots[n].still })
+    }
+
+    /// Shows a new take, whichever was picked before.
+    pub fn show_take(&mut self, w: &Work) {
+        if let Some(picked) = self.picked_take(w) {
+            *picked = None;
+        }
     }
 
     fn picked<'a, W: AsRef<Work>>(&self, shot: usize, clips: bool, works: &'a [W]) -> Option<&'a Work> {
@@ -307,11 +326,11 @@ impl Film {
     }
 
     pub fn still_fit<W: AsRef<Work>>(&self, shot: usize, works: &[W]) -> Fit {
-        match self.still(shot, works).map(|w| &w.task) {
-            None => Fit::Missing,
-            Some(Task::Picture(c)) if (PictureChoices { seed: c.seed, ..self.picture_choices(shot) }) != *c => Fit::Changed,
+        let Some(w) = self.still(shot, works) else { return Fit::Missing };
+        match &w.task {
+            Task::Picture(c) if w.film.as_ref() == Some(&self.spot(shot)) && (PictureChoices { seed: c.seed, ..self.picture_choices(shot) }) != *c => Fit::Changed,
             // Chosen from the gallery, or changed by hand since: the user knows why.
-            Some(_) => Fit::Good,
+            _ => Fit::Good,
         }
     }
 
@@ -399,7 +418,13 @@ impl Film {
         if pieces.is_empty() {
             bail!("There is nothing to show yet: make a picture first.");
         }
-        let words = self.shots.iter().flat_map(|s| [s.picture.trim(), s.motion.trim()]).chain([self.style.trim()]).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" · ");
+        // What a shot asked for before it was changed to start another way isn't part of the film.
+        let used = |(n, s): (usize, &'_ Shot)| match self.start(n) {
+            Start::Picture => [s.picture.clone(), s.motion.clone()],
+            Start::CarryOn => [String::new(), s.motion.clone()],
+            Start::Own => Default::default(),
+        };
+        let words = joined(self.shots.iter().enumerate().flat_map(used).chain([self.style.clone()]));
         Ok(Cut {
             name: self.name.clone(),
             words,
@@ -412,8 +437,20 @@ impl Film {
         })
     }
 
+    /// Remembers whether what is written in it is adult, for when that is turned off. Until it is
+    /// on nothing is hidden: a harmless word taken for another would make the film disappear.
+    pub fn mark_private(&mut self, adult_on: bool) {
+        if adult_on {
+            let words = joined([&self.name, &self.style].into_iter().chain(self.shots.iter().flat_map(|s| [&s.picture, &s.motion])).cloned());
+            self.private = content::check(&content::Asked { prompt: &words, ..Default::default() }, true) != Ok(false);
+        }
+    }
+
     /// Whether anything in it is private.
     pub fn is_adult<W: AsRef<Work>>(&self, works: &[W]) -> bool {
+        if self.private {
+            return true;
+        }
         let used: Vec<&Path> = self.shots.iter().filter_map(|s| s.own.as_deref()).collect();
         let picked: Vec<&String> = self.shots.iter().flat_map(|s| [&s.still, &s.clip]).flatten().collect();
         works.iter().map(AsRef::as_ref).any(|w| w.adult && (w.film.as_ref().is_some_and(|s| s.film == self.id) || picked.contains(&&w.id) || used.contains(&w.file.as_path())))
@@ -423,6 +460,10 @@ impl Film {
     pub fn ask_film<W: AsRef<Work>>(&self, works: &[W], finish: super::finish::Finish) -> Result<Request> {
         Ok(Request { task: Task::Film(self.cut(works, false)?), source: None, group: None, finish, film: Some(Spot { film: self.id.clone(), shot: String::new() }) })
     }
+}
+
+fn joined(words: impl Iterator<Item = String>) -> String {
+    words.map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 /// The user's films, one file each.
@@ -494,6 +535,23 @@ impl Films {
 
     pub fn save(&self, film: &Film) -> Result<()> {
         self.store(&film.id)?.change(|f: &mut Film| f.clone_from(film))
+    }
+
+    /// Changes a film as it is on the disk now. The window may have changed it since it was read.
+    pub fn change(&self, id: &str, f: impl FnOnce(&mut Film)) -> Result<()> {
+        // One that was deleted must not come back empty.
+        self.load(id)?;
+        self.store(id)?.change(f)
+    }
+
+    /// A new take is the one to show, also where an earlier one was picked. On the disk at once,
+    /// as the next job may be the shot that carries on from it.
+    pub fn show_take(&self, w: &Work) -> Result<()> {
+        let Some(spot) = w.film.as_ref().filter(|s| !s.shot.is_empty()) else { return Ok(()) };
+        match self.load(&spot.film)?.picked_take(w) {
+            Some(Some(_)) => self.change(&spot.film, |f| f.show_take(w)),
+            _ => Ok(()),
+        }
     }
 
     /// Where a film is kept, to put it in the Recycle Bin. Its pictures and clips stay in the gallery.
@@ -637,5 +695,40 @@ mod tests {
         assert!(f.shape == Shape::Tall && f.shots[0].picture == "dawn");
         let f = Film::from_storyboard("On", &StoryboardChoices { prepend_clip: Some("a.mp4".into()), ..c });
         assert_eq!(f.shots.iter().map(|s| s.start).collect::<Vec<_>>(), [Start::Own, Start::CarryOn, Start::CarryOn]);
+    }
+
+    #[test]
+    fn what_was_put_in_from_the_gallery_fits_as_it_is() {
+        let mut f = film();
+        let task = Task::Picture(PictureChoices { prompt: "a harbour".into(), shape: Shape::Square, ..Default::default() });
+        let works = [Work { task, ..work("g", false, false) }];
+        f.shots[0].still = Some("g".into());
+        assert_eq!(f.still_fit(0, &works), Fit::Good);
+    }
+
+    #[test]
+    fn words_a_shot_no_longer_uses_dont_count() {
+        let mut f = film();
+        f.shots[1].picture = "left over".into();
+        f.shots[2] = Shot { start: Start::Own, own: Some("a.mp4".into()), picture: "unused".into(), motion: "unused".into(), ..Shot::default() };
+        let r = f.ask_still(0, &[] as &[Work]).unwrap();
+        let works = [made("s1", &f, 0, r, None)];
+        let words = f.cut(&works, true).unwrap().words;
+        assert!(words.contains("a gull lands") && !words.contains("left over") && !words.contains("unused"), "{words}");
+    }
+
+    #[test]
+    fn a_film_with_private_words_is_private_before_anything_is_made() {
+        let mut f = film();
+        let private = |f: &mut Film, on| {
+            f.mark_private(on);
+            f.is_adult(&[] as &[Work])
+        };
+        assert!(!private(&mut f, true));
+        f.shots[0].picture = "a nude woman on a balcony".into();
+        // With it off nothing disappears, nor does it come back.
+        assert!(!private(&mut f, false) && private(&mut f, true) && private(&mut f, false));
+        f.shots[0].picture = "a balcony".into();
+        assert!(!private(&mut f, true));
     }
 }

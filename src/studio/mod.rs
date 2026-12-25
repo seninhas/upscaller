@@ -388,6 +388,9 @@ pub fn run(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMu
         file,
     };
     s.gallery.add(work.clone())?;
+    if let Err(e) = s.films().show_take(&work) {
+        tracing::warn!("{e:#}");
+    }
     Ok(work)
 }
 
@@ -821,17 +824,20 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn stand_in() -> (Tools, Comfy) {
+        let folder = |n: &str| PathBuf::from(std::env::var_os(n).unwrap_or_else(|| panic!("{n} isn't set")));
+        let (release, fake) = (folder("UPSCALER_RELEASE"), folder("UPSCALER_FAKE_COMFY"));
+        let config = crate::config::Config { ffmpeg: release.join("ffmpeg.exe"), ffprobe: release.join("ffprobe.exe"), ..Default::default() };
+        (Tools::find(&config).unwrap(), Comfy::find(&fake.join("ComfyUI"), &fake.join("models")).unwrap())
+    }
+
     /// Three shots and one more, from start to end with the stand-in for ComfyUI
     /// (`scripts/fake_comfyui.py`): `UPSCALER_RELEASE=<folder with ffmpeg.exe>
     /// UPSCALER_FAKE_COMFY=<folder> cargo test --lib chained_shots -- --ignored`
     #[test]
     #[ignore]
     fn chained_shots_go_on_exactly_where_the_last_one_ended() {
-        let folder = |n: &str| PathBuf::from(std::env::var_os(n).unwrap_or_else(|| panic!("{n} isn't set")));
-        let (release, fake) = (folder("UPSCALER_RELEASE"), folder("UPSCALER_FAKE_COMFY"));
-        let config = crate::config::Config { ffmpeg: release.join("ffmpeg.exe"), ffprobe: release.join("ffprobe.exe"), ..Default::default() };
-        let tools = Tools::find(&config).unwrap();
-        let comfy = Comfy::find(&fake.join("ComfyUI"), &fake.join("models")).unwrap();
+        let (tools, comfy) = stand_in();
         let dir = std::env::temp_dir().join(format!("cubiculum-chain-{}", std::process::id()));
         let gallery = Gallery::at(dir.join("gallery.json"));
         let s = Studio { tools: &tools, comfy: Ok(&comfy), scratch: &dir.join("scratch"), gallery: &gallery, folder: &dir, adult: false };
@@ -854,6 +860,37 @@ mod tests {
         let g = greys(&longer.file);
         assert!(g.len() == 97 + 32 && smooth(&g), "{g:?}");
         assert_eq!((longer.parents, longer.imported), (vec![board.id], false));
+        crate::comfy::stop_server();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With the stand-in, as above: `cargo test --lib a_new_take -- --ignored`
+    #[test]
+    #[ignore]
+    fn a_new_take_replaces_the_one_picked_before_the_next_shot_starts() {
+        let (tools, comfy) = stand_in();
+        let dir = std::env::temp_dir().join(format!("cubiculum-takes-{}", std::process::id()));
+        let gallery = Gallery::at(dir.join("gallery.json"));
+        let s = Studio { tools: &tools, comfy: Ok(&comfy), scratch: &dir.join("scratch"), gallery: &gallery, folder: &dir, adult: false };
+        let go = |r: Request| run(&s, &r, &Cancel::default(), &mut |_| {}).unwrap();
+
+        let shot = |start, words: &str| film::Shot { start, picture: words.into(), motion: words.into(), length: crate::animate::Length::S2, ..Default::default() };
+        let mut f = film::Film { shots: vec![shot(film::Start::Picture, "a lighthouse"), shot(film::Start::CarryOn, "the lamp turns on")], ..film::Film::new("Takes") };
+        s.films().save(&f).unwrap();
+        let still = go(f.ask_still(0, &gallery.all().unwrap()).unwrap());
+        let first = go(f.ask_clip(0, &gallery.all().unwrap()).unwrap());
+        f.shots[0].approved = Some(still.id);
+        f.shots[0].clip = Some(first.id.clone());
+        s.films().save(&f).unwrap();
+
+        // Both in the queue: another take of the first, and what goes on from it.
+        let works = gallery.all().unwrap();
+        let (again, next) = (f.ask_clip(0, &works).unwrap(), f.ask_clip(1, &works).unwrap());
+        let second = go(again);
+        let next = go(next);
+        assert_ne!(first.file, second.file);
+        assert_eq!(next.source.as_ref(), Some(&second.file));
+        assert_eq!(s.films().load(&f.id).unwrap().shots[0].clip, None);
         crate::comfy::stop_server();
         let _ = std::fs::remove_dir_all(&dir);
     }

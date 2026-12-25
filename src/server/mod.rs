@@ -1538,7 +1538,9 @@ mod tests {
                 model: "Qwen-Image-2.1".into(),
                 warning: None,
                 span: None,
-                place: None, finish: None, film: None,
+                place: None,
+                finish: None,
+                film: None,
             })
             .unwrap();
         gallery
@@ -1561,7 +1563,9 @@ mod tests {
                 model: "Wan 2.2".into(),
                 warning: None,
                 span: None,
-                place: None, finish: None, film: None,
+                place: None,
+                finish: None,
+                film: None,
             })
             .unwrap();
         gallery
@@ -1584,7 +1588,9 @@ mod tests {
                 model: "Qwen-Image-2.1".into(),
                 warning: None,
                 span: None,
-                place: None, finish: None, film: None,
+                place: None,
+                finish: None,
+                film: None,
             })
             .unwrap();
         gallery
@@ -1607,7 +1613,9 @@ mod tests {
                 model: String::new(),
                 warning: None,
                 span: None,
-                place: None, finish: None, film: None,
+                place: None,
+                finish: None,
+                film: None,
             })
             .unwrap();
 

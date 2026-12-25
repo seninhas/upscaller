@@ -352,10 +352,12 @@ pub fn grid(ui: &mut egui::Ui, app: &mut App) {
 /// How a work was made, as names and values.
 fn settings_of(w: &Work) -> Vec<(&'static str, String)> {
     let lora = |l: &Option<upscaler::comfy::Lora>| l.as_ref().map(|l| ("LoRA", format!("{} at {:.2}", l.name, l.strength)));
+    let refs = |all: &[std::path::PathBuf]| (!all.is_empty()).then(|| ("Also used", all.iter().map(|p| name_of(p)).collect::<Vec<_>>().join(", ")));
     let mut out = vec![("Kind", w.task.label().to_string()), ("Size", about(w))];
     match &w.task {
         Task::Picture(c) => {
             out.extend([("Shape", c.shape.label().into()), ("Quality", c.quality.label().into()), ("Seed", c.seed.to_string())]);
+            out.extend(refs(&c.refs));
             out.extend(lora(&c.lora));
         }
         Task::Clip(c) => {
@@ -367,9 +369,7 @@ fn settings_of(w: &Work) -> Vec<(&'static str, String)> {
             if c.mask.is_some() || c.area.is_some() {
                 out.push(("Where", "only a part".into()));
             }
-            if !c.refs.is_empty() {
-                out.push(("Also used", c.refs.iter().map(|p| name_of(p)).collect::<Vec<_>>().join(", ")));
-            }
+            out.extend(refs(&c.refs));
             out.extend(lora(&c.lora));
         }
         Task::Animate(c) => {

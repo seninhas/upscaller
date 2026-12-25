@@ -41,11 +41,18 @@ pub struct Drafting {
     pub stage: String,
 }
 
+/// A film in the list, with what looking through the whole gallery says about it.
+struct Listed {
+    film: Film,
+    about: String,
+    face: Option<Face>,
+}
+
 /// The films, and the one that is open.
 #[derive(Default)]
 pub struct Room {
     films: Option<Films>,
-    list: Option<Vec<Film>>,
+    list: Option<Vec<Listed>>,
     broken: Vec<String>,
     name: String,
     pub open: Option<Film>,
@@ -66,6 +73,8 @@ pub struct Room {
     pub asking: bool,
     /// The shot whose picture is open under EDIT, and what to call it.
     pub for_shot: Option<(Spot, String)>,
+    /// Adult content is turned on.
+    adult: bool,
 }
 
 impl Room {
@@ -73,8 +82,8 @@ impl Room {
         Self { films, ..Self::default() }
     }
 
+    /// Opens a film. The one that is open has been saved or closed before.
     pub fn start(&mut self, film: Film) {
-        self.save();
         self.on_disk = self.films.as_ref().and_then(|f| f.changed(&film.id));
         self.kept = self.on_disk.is_some().then(|| film.clone());
         self.open = Some(film);
@@ -84,17 +93,20 @@ impl Room {
         self.list = None;
     }
 
-    /// Writes the open film if it changed. What went wrong is for the user.
+    /// Writes the open film if it changed. What went wrong is for the user, and it is tried again.
     pub fn save(&mut self) -> Option<String> {
         self.unsaved = None;
-        let (Some(films), Some(film)) = (&self.films, &self.open) else { return None };
+        let (Some(films), Some(film)) = (&self.films, &mut self.open) else { return None };
         if self.kept.as_ref() == Some(film) {
             return None;
         }
-        let result = films.save(film);
+        film.mark_private(self.adult);
+        if let Err(e) = films.save(film) {
+            return Some(format!("The film couldn't be saved: {e:#}"));
+        }
         self.kept = Some(film.clone());
         self.on_disk = films.changed(&film.id);
-        result.err().map(|e| format!("The film couldn't be saved: {e:#}"))
+        None
     }
 
     /// Saves a moment after the last change, and takes in what the command line did.
@@ -130,29 +142,12 @@ impl Room {
         problem
     }
 
-    /// A new take is the one to show, also where an earlier one was picked.
+    /// Shows a new take in the open film. The saved one knows of it already.
     pub fn made(&mut self, work: &Work) {
-        let Some(spot) = work.film.as_ref().filter(|s| !s.shot.is_empty()) else { return };
-        let show = |f: &mut Film| {
-            let n = f.at(&spot.shot)?;
-            let picked = if work.is_clip() { &mut f.shots[n].clip } else { &mut f.shots[n].still };
-            Some((n, picked.take().is_some()))
-        };
-        match (&mut self.open, &self.films) {
-            (Some(f), _) if f.id == spot.film => {
-                if show(f).is_some_and(|(n, _)| n == self.shot) {
-                    self.show_clip = work.is_clip();
-                }
-            }
-            (_, Some(films)) => {
-                if let Ok(mut f) = films.load(&spot.film)
-                    && show(&mut f).is_some_and(|(_, was)| was)
-                    && let Err(e) = films.save(&f)
-                {
-                    tracing::warn!("{e:#}");
-                }
-            }
-            _ => {}
+        let (Some(f), Some(spot)) = (&mut self.open, &work.film) else { return };
+        f.show_take(work);
+        if *spot == f.spot(self.shot) {
+            self.show_clip = work.is_clip();
         }
     }
 
@@ -263,7 +258,8 @@ impl App {
             (Ok(seconds), Some(f)) => {
                 if let Some(n) = f.at(&spot.shot) {
                     let s = &mut f.shots[n];
-                    *s = Shot { id: s.id.clone(), start: Start::Own, motion: std::mem::take(&mut s.motion), own: Some(path), own_seconds: seconds, fill: s.fill, own_colours: s.own_colours, ..Shot::default() };
+                    // What was written for it stays, for when it is to be made after all.
+                    (s.start, s.own, s.own_seconds, s.off_start, s.off_end) = (Start::Own, Some(path), seconds, 0.0, 0.0);
                 }
             }
             (Err(why), _) => self.problem = Some(why),
@@ -291,6 +287,10 @@ impl App {
     /// Puts something from the gallery into the open film, as a new shot at its end.
     pub fn put_in_film(&mut self, w: &Work) {
         let Some(film) = &mut self.room.open else { return };
+        if film.shots.len() >= MAX_SHOTS {
+            self.problem = Some(format!("A film has at most {MAX_SHOTS} shots."));
+            return;
+        }
         film.shots.push(if w.is_clip() {
             Shot { start: Start::Own, own: Some(w.file.clone()), own_seconds: w.seconds, ..Shot::default() }
         } else {
@@ -305,8 +305,17 @@ impl App {
     /// Goes on from a storyboard's words, with every shot on its own.
     pub fn storyboard_to_film(&mut self) {
         let name = self.s.storyboard.shots.iter().map(|s| s.prompt.trim()).find(|p| !p.is_empty()).map_or("New film".to_string(), |p| p.chars().take(32).collect());
+        if let Some(why) = self.room.save() {
+            self.problem = Some(why);
+            return;
+        }
         let film = Film::from_storyboard(&name, &self.s.storyboard);
+        // How long the clip it goes on from is, is still to be found out.
+        let own = film.shots[0].own.clone().map(|p| (film.spot(0), p));
         self.room.start(film);
+        if let Some((spot, path)) = own {
+            self.use_own(spot, path);
+        }
         self.mode = Mode::Film;
         self.set_stage(Stage::Source);
     }
@@ -322,6 +331,7 @@ fn is_busy(app: &App, spot: &Spot, clip: bool) -> bool {
 }
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
+    app.room.adult = app.s.adult;
     if app.room.open.is_none() {
         chooser(ui, app);
         return;
@@ -344,8 +354,12 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     middle(ui, app, &mut film, &works);
     app.room.open = Some(film);
     if std::mem::take(&mut app.room.leaving) {
-        app.problem = app.room.close();
-        app.set_stage(Stage::Source);
+        // One that can't be saved stays open, or what changed in it would be lost.
+        app.problem = app.room.save();
+        if app.problem.is_none() {
+            app.room.close();
+            app.set_stage(Stage::Source);
+        }
     }
 }
 
@@ -354,10 +368,17 @@ fn chooser(ui: &mut egui::Ui, app: &mut App) {
         let (mut all, broken) = app.room.films.as_ref().map(Films::all).unwrap_or_default();
         // Turned off, there is no trace of private ones.
         all.retain(|f| app.s.adult || !f.is_adult(&app.works));
-        app.room.list = Some(all);
+        let listed = |film: Film| {
+            let seconds: f64 = (0..film.shots.len()).map(|n| film.seconds(n, &app.works)).sum();
+            let ready = (0..film.shots.len()).filter(|&n| film.file(n, &app.works).is_some()).count();
+            let about = format!("{} shots, {ready} with a clip · {} · {}", film.shots.len(), units::duration(seconds), upscaler::ui::ago(film.made_unix));
+            Listed { about, face: (0..film.shots.len()).find_map(|n| face_of(&film, n, &app.works)), film }
+        };
+        app.room.list = Some(all.into_iter().map(listed).collect());
         app.room.broken = broken;
     }
-    let list = app.room.list.clone().unwrap_or_default();
+    let list = app.room.list.take().unwrap_or_default();
+    let mut open = None;
     egui::CentralPanel::default_margins().frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::same(20))).show(ui, |ui| {
         ui.label(theme::strong("Films", 18.0));
         ui.label(theme::weak("Plan the shots, look at a picture of each, turn the ones you like into clips, then cut them together. Any shot can be redone without the others."));
@@ -378,22 +399,18 @@ fn chooser(ui: &mut egui::Ui, app: &mut App) {
         }
         ui.add_space(10.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for f in &list {
+            for Listed { film: f, about, face } in &list {
                 egui::Frame::new().fill(SIDEBAR).stroke(Stroke::new(1.0, DIVIDER)).corner_radius(RADIUS).inner_margin(Margin::same(10)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(Vec2::new(96.0, 56.0), Sense::hover());
-                        let first = (0..f.shots.len()).find_map(|n| face_of(f, n, &app.works));
-                        paint(ui, app, rect, first.as_ref());
+                        paint(ui, app, rect, face.as_ref());
                         ui.vertical(|ui| {
                             ui.label(theme::strong(&f.name, 14.0));
-                            let seconds: f64 = (0..f.shots.len()).map(|n| f.seconds(n, &app.works)).sum();
-                            let ready = (0..f.shots.len()).filter(|&n| f.file(n, &app.works).is_some()).count();
-                            ui.label(theme::weak(format!("{} shots, {ready} with a clip · {} · {}", f.shots.len(), units::duration(seconds), upscaler::ui::ago(f.made_unix))).size(11.5));
+                            ui.label(theme::weak(about).size(11.5));
                             ui.horizontal(|ui| {
                                 if theme::micro_btn(ui, "OPEN").clicked() {
-                                    app.room.start(f.clone());
-                                    app.problem = None;
+                                    open = Some(f.clone());
                                 }
                                 if theme::micro_btn(ui, "DELETE").clicked() {
                                     app.ask = Some(Ask::DeleteFilm(f.id.clone(), f.name.clone()));
@@ -405,6 +422,12 @@ fn chooser(ui: &mut egui::Ui, app: &mut App) {
             }
         });
     });
+    if let Some(film) = open {
+        app.room.start(film);
+        app.problem = None;
+    } else if app.room.open.is_none() {
+        app.room.list = Some(list);
+    }
 }
 
 /// What stands for a shot on the strip: its clip, or the picture until there is one.
@@ -891,10 +914,11 @@ fn film_panel(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
     ui.push_id("clip lora", |ui| panels::lora(ui, &mut f.clip_lora, app.models.as_ref().map_or(&none, |m| &m.wan_loras), "Wan 2.2"));
     panels::negative(ui, &mut f.negative);
     panels::finish_section(ui, app);
-    if works.iter().any(|w| w.film.as_ref().is_some_and(|s| s.film == f.id && s.shot.is_empty())) {
+    let mut exported = works.iter().rev().filter(|w| w.film.as_ref().is_some_and(|s| s.film == f.id && s.shot.is_empty())).take(5).peekable();
+    if exported.peek().is_some() {
         panels::gap(ui);
         theme::spec_header(ui, "Exported", "");
-        for w in works.iter().rev().filter(|w| w.film.as_ref().is_some_and(|s| s.film == f.id && s.shot.is_empty())).take(5) {
+        for w in exported {
             if theme::micro_btn(ui, &upscaler::ui::ago(w.made_unix)).on_hover_text(name_of(&w.file)).clicked() {
                 app.set_stage(Stage::Work(w.id.clone()));
             }
