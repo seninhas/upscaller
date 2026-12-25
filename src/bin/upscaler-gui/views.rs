@@ -1537,6 +1537,12 @@ pub fn close_link_box(ui: &egui::Ui) {
 }
 
 fn link_box(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    if !app.auto.looking.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(theme::weak("Looking at the link…"));
+        });
+    }
     let (open_id, text_id) = (egui::Id::unique("link-box-open"), egui::Id::unique("link-box-text"));
     if !ui.ctx().data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)) {
         return;

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use eframe::egui;
@@ -13,6 +14,7 @@ use eframe::egui;
 use upscaler::client::Client;
 use upscaler::config::Config;
 use upscaler::fetch::{self, SignIn};
+use upscaler::job::{Cancel, Progress};
 use upscaler::library::Origin;
 use upscaler::media::Media;
 use upscaler::options::Wish;
@@ -144,6 +146,26 @@ impl GuiBridge {
 }
 
 impl CompanionBackend for GuiBridge {
+    fn make_picture(&self, request: &upscaler::studio::Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+        // Asked for, or left over from last time, while the window is still looking for its tools.
+        let since = Instant::now();
+        let tools = loop {
+            if cancel.is_cancelled() {
+                return Err(upscaler::job::Cancelled.into());
+            }
+            match self.tools() {
+                Some(tools) => break tools,
+                None if since.elapsed() > Duration::from_secs(60) => bail!("Upscaler hasn't found FFmpeg yet. Open it on the PC to see what is missing."),
+                None => std::thread::sleep(Duration::from_millis(200)),
+            }
+        };
+        upscaler::make::produce(&self.config, &tools, request, cancel, report)
+    }
+
+    fn why_no_pictures(&self) -> Option<String> {
+        upscaler::make::why_not(&self.config)
+    }
+
     fn health(&self) -> HealthSnapshot {
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).health.clone()
     }
@@ -161,7 +183,7 @@ impl CompanionBackend for GuiBridge {
             bail!("{why}");
         }
         if fetch::is_direct(url) {
-            let m = Media::probe(&tools, Path::new(url))?;
+            let m = Media::probe(&tools, Path::new(fetch::plain_link(url)))?;
             return Ok(fetch::LinkInfo {
                 site: "Direct link".into(),
                 title: fetch::direct_name(url),
@@ -296,7 +318,11 @@ pub fn state_of(status: &Status) -> ItemState {
 
 fn snapshot_of(item: &Item) -> ItemSnapshot {
     let media = item.media();
-    let out_size = item.out_size();
+    let out_size = match &item.status {
+        // Kept as it is.
+        Status::Done(d) if d.output == item.path => media.map(|m| (m.video.width, m.video.height)),
+        _ => item.out_size(),
+    };
     let (state, stage, fraction, fps, speed, eta_secs, error, out_bytes, has_output, output_name) = match &item.status {
         Status::DownloadWaiting => (ItemState::DownloadWaiting, "Waiting to download".into(), None, None, None, None, None, None, false, None),
         Status::Downloading(w) => (ItemState::Downloading, w.progress.stage.clone(), w.progress.fraction, None, None, w.progress.eta.map(|d| d.as_secs()), None, None, false, None),

@@ -83,7 +83,9 @@ fun SendSheet(
         pcOnline = if (cfg.isPaired) app.api.ping(cfg) else false
     }
 
-    choosing?.let { PlaylistDialog(app, it, mode, onClose = { choosing = null }, onDone = onClose) }
+    var pictures by remember { mutableStateOf(false) }
+
+    choosing?.let { PlaylistDialog(app, it, mode, onClose = { choosing = null }, onDone = onClose, pictures = pictures) }
 
     Box(
         modifier = Modifier
@@ -249,7 +251,10 @@ fun SendSheet(
                 }
 
                 if (collection != null && LinkRules.namesOneVideo(collection)) {
-                    CompactActionButton(label = "CHOOSE FROM THE PLAYLIST", accent = false, enabled = !busy) { choosing = collection }
+                    CompactActionButton(label = "CHOOSE FROM THE PLAYLIST", accent = false, enabled = !busy) {
+                        pictures = false
+                        choosing = collection
+                    }
                 }
 
                 // Mode selector
@@ -309,6 +314,7 @@ fun SendSheet(
                                 return@onClick
                             }
                             if (collection != null && !LinkRules.namesOneVideo(collection)) {
+                                pictures = false
                                 choosing = collection
                                 return@onClick
                             }
@@ -316,6 +322,12 @@ fun SendSheet(
                             error = null
                             scope.launch {
                                 try {
+                                    if (pcOnline == true && uris.isEmpty() && app.isGallery(urls)) {
+                                        pictures = true
+                                        choosing = urls.first()
+                                        busy = false
+                                        return@launch
+                                    }
                                     app.vault.updateDefaultMode(mode)
                                     app.queueLinks(urls, mode)
                                     if (uris.isNotEmpty()) {

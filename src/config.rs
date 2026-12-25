@@ -40,6 +40,8 @@ pub struct Config {
     pub ytdlp: PathBuf,
     /// `deno.exe`, which yt-dlp needs for YouTube. Empty: next to yt-dlp, the app, then `PATH`.
     pub deno: PathBuf,
+    /// `gallery-dl.exe`, for pages with many pictures. Empty: next to the app, then `PATH`.
+    pub gallery_dl: PathBuf,
     /// Where videos from links are saved. Empty: a "Downloaded" folder in your Videos folder.
     pub download_dir: PathBuf,
     /// Use this browser's sign-ins for videos from web pages (`upscaler run <link>`):
@@ -129,6 +131,7 @@ impl Default for Config {
             work_dir: PathBuf::new(),
             models: PathBuf::new(),
             ytdlp: PathBuf::new(),
+            gallery_dl: PathBuf::new(),
             deno: PathBuf::new(),
             download_dir: PathBuf::new(),
             sign_in_browser: String::new(),

@@ -52,6 +52,11 @@ The app finds what Comfy Desktop installed. For another place, set `comfyui` and
 loading a model takes longer than most jobs. **↑** moves a job forward. What wasn't finished is
 still there after a restart, paused.
 
+**From the phone.** Upscaler's phone app has **CREATE A PICTURE**: a picture from a description, or
+one of the phone's photos with a request. Upscaler's window or its background server makes it, so
+Cubiculum can stay closed, and the result is in its gallery too. ComfyUI closes when nothing has
+used it for 10 minutes.
+
 **The gallery** has everything made here, with its description, settings, seed and what it was
 made from. Do it again, go on from any version, compare two, or search. The files are ordinary
 files in `Pictures\Cubiculum`. **Delete** uses the Recycle Bin.
@@ -127,6 +132,7 @@ confirming that you are 18 or older. Even then:
   made from those.
 - **Never with an imported photo or video**, as the source, as a reference or some steps back.
   The app can't tell whether the person in it agreed.
+- **Never for requests from the phone**, whatever the setting here.
 - **Never anything sexual involving minors.**
 
 What is made this way goes in a `Private` folder and a private part of the gallery, blurred
@@ -171,6 +177,7 @@ Results are in the gallery like the window's; `-o` also copies them somewhere.
 | `src/animate.rs`, `src/video_edit.rs` | clips from pictures, and editing video |
 | `src/track.rs` | a painted place that follows the subject of a video |
 | `src/rewrite.rs` | writing out short requests |
+| `src/make.rs` | pictures asked for from the phone |
 | `src/comfy.rs` | finding, starting and talking to ComfyUI (also used by Upscaler) |
 | `src/handover.rs` | one window per app, and passing files between them |
 

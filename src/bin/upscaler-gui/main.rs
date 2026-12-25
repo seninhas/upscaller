@@ -289,7 +289,7 @@ impl Item {
         if self.path.as_os_str().is_empty()
             && let Some(link) = &self.link
         {
-            return link.clone();
+            return fetch::link_label(link);
         }
         self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.path.display().to_string())
     }

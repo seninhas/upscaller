@@ -234,6 +234,48 @@ class ApiClient(
         taken!!
     }
 
+    /** Asks for a picture. The [photo] it is made from is sent first, going on where an earlier try stopped. */
+    suspend fun make(
+        cfg: ServerConfig,
+        key: String,
+        request: String,
+        photo: File? = null,
+        filename: String = "",
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): PcQueueItem = withContext(Dispatchers.IO) {
+        if (photo != null) sendPhoto(cfg, key, photo, filename, onProgress)
+        val req = authedRequest(cfg, "/api/v1/make").header(KEY_HEADER, key).post(request.toRequestBody(jsonType)).build()
+        client.answer(req) { parseItem(JSONObject(requireOkBody(it))) }
+    }
+
+    private suspend fun sendPhoto(cfg: ServerConfig, key: String, photo: File, filename: String, onProgress: (Long, Long) -> Unit) {
+        val total = photo.length()
+        val uploadClient = client.newBuilder().writeTimeout(10, TimeUnit.MINUTES).readTimeout(2, TimeUnit.MINUTES).build()
+        var at = arrivedOnPc(cfg, key) ?: 0
+        var corrected = 0
+        var there = false
+        while (!there) {
+            if (at > total) at = 0
+            val req = authedRequest(cfg, "/api/v1/make/photo")
+                .header("X-Filename", filename)
+                .header(KEY_HEADER, key)
+                .header("X-Offset", "$at")
+                .header("X-File-Size", "$total")
+                .header("Expect", "100-continue")
+                .post(FilePart(photo, at, minOf(pieceBytes, total - at)) { onProgress(it, total) })
+                .build()
+            uploadClient.answer(req) { resp ->
+                val text = resp.body?.string().orEmpty()
+                val next = runCatching { JSONObject(text).getLong("offset") }.getOrNull()
+                when {
+                    resp.code == 202 -> there = true
+                    next != null && (resp.code == 200 && next > at || resp.code == 409 && corrected++ < 3) -> at = next
+                    else -> throw refusal(resp.code, text)
+                }
+            }
+        }
+    }
+
     /** How much of an item the PC has from an earlier try; null if it can't go on from there. */
     private suspend fun arrivedOnPc(cfg: ServerConfig, key: String): Long? {
         val req = authedRequest(cfg, "/api/v1/ingest/piece").header(KEY_HEADER, key).get().build()
@@ -307,6 +349,14 @@ class ApiClient(
         client.newCall(authedRequest(cfg, "/api/v1/library").get().build()).execute().use { resp ->
             val arr = JSONObject(requireOkBody(resp)).optJSONArray("items") ?: JSONArray()
             (0 until arr.length()).map { parseLibraryItem(arr.getJSONObject(it)) }
+        }
+    }
+
+    /** Whether it is a page with pictures to choose from. The PC looks only at the address. */
+    suspend fun isGallery(cfg: ServerConfig, url: String): Boolean = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("url", url).toString().toRequestBody(jsonType)
+        patient(1).newCall(authedRequest(cfg, "/api/v1/gallery").post(body).build()).execute().use {
+            JSONObject(requireOkBody(it)).optBoolean("gallery")
         }
     }
 

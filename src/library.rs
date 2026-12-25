@@ -174,7 +174,7 @@ pub fn record(origin: &Origin, link: Option<String>, file: &Path, tools: &Tools)
             phone: origin.phone,
             key: origin.key,
             name: file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            link,
+            link: link.map(|l| crate::fetch::plain_link(&l).to_string()),
             kind: media.as_ref().map(|m| m.kind).or_else(|| Some(kind_of(&file))),
             width: media.as_ref().map(|m| m.video.width),
             height: media.as_ref().map(|m| m.video.height),

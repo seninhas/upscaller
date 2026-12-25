@@ -322,6 +322,8 @@ pub struct Server {
     /// Tracks which model family was last loaded (`"qwen-edit"` vs `"wan-i2v"`) so switching
     /// workloads unloads VRAM cleanly before submitting the next prompt.
     loaded_family: Option<&'static str>,
+    /// When the last job on it ended.
+    used: Instant,
 }
 
 impl Drop for Server {
@@ -380,7 +382,7 @@ impl Server {
         if let Some(err) = child.stderr.take() {
             follow(err, console.clone());
         }
-        let mut server = Server { child, port, dir, console, loaded_family: None };
+        let mut server = Server { child, port, dir, console, loaded_family: None, used: Instant::now() };
         let started = Instant::now();
         loop {
             if http(port, "GET", "/system_stats", None).is_ok_and(|(s, _)| s == 200) {
@@ -560,7 +562,18 @@ pub fn with_server<T>(
         *kept = Some(server);
     }
     let server = kept.as_mut().context("no ComfyUI server")?;
-    f(server, report)
+    let done = f(server, report);
+    server.used = Instant::now();
+    done
+}
+
+/// Stops the server if nothing used it for `idle`.
+pub fn stop_if_idle(idle: Duration) {
+    let unused = SERVER.try_lock().is_ok_and(|s| s.as_ref().is_some_and(|s| s.used.elapsed() >= idle));
+    if unused {
+        tracing::info!("closing ComfyUI, as nothing used it for a while");
+        stop_server();
+    }
 }
 
 /// Where a program writes down the port of the ComfyUI it keeps, for the others.

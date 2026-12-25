@@ -152,6 +152,8 @@ programs aren't signed, so Windows may ask the first time: **More info**, then *
    <https://github.com/yt-dlp/yt-dlp/releases/latest> next to the app. For YouTube, put
    `deno.exe` from <https://github.com/denoland/deno/releases/latest> there too. Direct links
    to video files and streams (`.mp4`, `.m3u8`, …) need neither.
+   For **pages with many pictures** (albums, galleries), also put `gallery-dl.exe` (22 MB) from
+   <https://codeberg.org/mikf/gallery-dl/releases> there.
 5. **To build it yourself instead** (Rust from <https://rustup.rs>; the toolchain is pinned in `rust-toolchain.toml`):
    ```
    cargo build --release --locked
@@ -236,6 +238,12 @@ them, as you choose for each. Videos already there when you start following are 
 adds at most 10 per check, and none when less than 20 GB is free. The list is under **Auto** in
 the top bar and in `%APPDATA%\Upscaler\follows.toml`.
 
+**Gallery pages.** Paste a link to an album or a page with many pictures and the app lists them
+(up to 200): tick the ones you want, and they download and join the queue. It needs
+`gallery-dl.exe` next to the app, and uses the sign-in you picked. It only takes pages that
+yt-dlp doesn't know; a link that yt-dlp does know is downloaded as before. As with videos, only
+download what you have the right to. It doesn't get around paywalls or copy protection.
+
 **Watched folder** (under **Auto**). Pick a folder, and new videos and pictures that land in it
 are upscaled with your usual settings into its `Upscaled` folder, or another one you pick.
 Files that were there already are left alone, and finished ones aren't done again after a
@@ -313,6 +321,7 @@ upscaler run   movie.mp4 --clean 440,400,160,40  # fill in a date stamp: x,y,wid
 upscaler run   movie.mkv --smooth   # twice the frame rate, made in your ComfyUI
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
 upscaler run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
+upscaler run   https://example.com/album/1 --playlist   # the first 50 pictures of a gallery page
 upscaler run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale or --long, --format
 upscaler run   photo.jpg --strength 60   # pictures: between Natural (0) and Sharp (100)
 upscaler run   https://example.com/photo.png   # a direct link to a picture works too
@@ -341,6 +350,8 @@ The `android/` folder contains a native Kotlin + Jetpack Compose companion app (
 - **Finished notifications:** While something you sent is unfinished, a quiet notification shows its progress, with **Cancel** to stop it, on the PC too, or to stop sending it. Then the phone says it's finished, with **Play** and **Save**, or why it failed. Android allows about 6 hours of this a day; after that the phone checks every 15 minutes. **Save finished files to this phone** in the PC sheet saves them by itself (off by default).
 - **Library:** Everything this phone sent that has finished, kept in `%APPDATA%\Upscaler\phone-library.toml`. Play it without saving it first (pictures zoom to their single pixels), save, share, or have the PC make a small copy, which also helps when the phone can't play the format. Search it by name, show only videos or pictures, sort it, or hold an item to select several to save or remove at once. **Remove** only takes it off the list; the file stays on the PC. A phone sees only what it sent.
 - **Playlists and followed channels:** Send a playlist or channel link and choose from its videos, or tap **FOLLOW** to have the PC look for new ones. The PC sheet lists what is followed. It needs the PC version that has this.
+- **Gallery pages:** Send a link to a page with many pictures and tick the ones you want. It needs `gallery-dl` on the PC (see Setup).
+- **Create a picture:** Describe a picture, or choose a photo and say what should change, and the PC makes it with Cubiculum's models. It needs ComfyUI and the picture model on the PC ([docs/cubiculum.md](docs/cubiculum.md)); Cubiculum itself doesn't have to be open. The result is in the phone's Library and in Cubiculum's gallery. Requests wait on the phone while the PC is away. Requests for adult content from a phone are always refused, whatever Cubiculum's setting.
 - **Wake the PC:** A switch in the PC sheet, with a **Test** button (off by default). When you send something, tap SYNC or open the Library and the PC is asleep, the phone wakes it and waits up to 45 seconds. Automatic retries never wake it. It works from sleep, not after a shutdown, and the PC needs a wired connection and a network card that Windows allows to wake it. The PC then stays awake until your items are done, plus 5 minutes.
 - **Install:** Get `upscaler-companion-v….apk` from the [latest release](https://github.com/seninhas/upscaller/releases/latest) that has it and open it on the phone, which asks once whether to allow it. It is a different app from a test build you may have (`com.upscaler.companion.debug`), so pair it anew and remove the old one.
 - **Build:** `cd android && .\gradlew.bat testDebugUnitTest lintDebug assembleDebug` (also built automatically by `.github/workflows/android.yml`).
@@ -382,12 +393,14 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `assets/comfy/` | the small ComfyUI node that makes the frames, streaming them through FFmpeg |
 | `src/preview.rs` | thumbnails and the before/after frames |
 | `src/estimate.rs` | output size and time, from the measurements above |
+| `src/make.rs` | pictures that a phone asks for, made in the companion server |
 | `src/upload.rs` | uploads from the phone that go on after a lost connection |
 | `vendor/tiny_http/` | the web server library, with two fixes against crashes from the network |
 | `src/tools.rs` | finding FFmpeg, yt-dlp, and what runs the AI method |
 | `src/comfy.rs` | finding ComfyUI, starting it, its progress |
 | `src/handover.rs` | one window per app, and passing files to Cubiculum and back |
 | `src/fetch.rs` | downloading from a link (FFmpeg for direct links to videos and pictures, yt-dlp for web pages) |
+| `src/gallery_page.rs` | listing the pictures of a web page with gallery-dl |
 | `src/library.rs` | what each phone sent and where the finished file is |
 | `src/share.rs` | small copies: sizes, bitrates and the FFmpeg arguments |
 | `src/notify.rs` | Windows notifications |

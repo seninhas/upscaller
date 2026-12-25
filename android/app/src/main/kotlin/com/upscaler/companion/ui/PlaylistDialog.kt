@@ -50,9 +50,12 @@ import kotlinx.coroutines.launch
 fun canChoose(urls: List<String>, features: Set<String>): Boolean =
     AppPrefs.PLAYLIST in features && urls.size == 1 && LinkRules.isCollection(urls.first())
 
-/** Choose videos from the playlist or channel at [url], or follow it. [onDone] when something was sent. */
+/**
+ * Choose videos from the playlist or channel at [url], or follow it; or [pictures] from the page
+ * there. [onDone] when something was sent.
+ */
 @Composable
-fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose: () -> Unit, onDone: () -> Unit) {
+fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose: () -> Unit, onDone: () -> Unit, pictures: Boolean = false) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val features by app.prefs.features.collectAsState()
@@ -76,7 +79,8 @@ fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose
         busy = true
         scope.launch {
             app.queueLinks(urls, mode)
-            Toast.makeText(context, if (urls.size == 1) "Sent 1 video" else "Sent ${urls.size} videos", Toast.LENGTH_SHORT).show()
+            val what = if (pictures) "picture" else "video"
+            Toast.makeText(context, if (urls.size == 1) "Sent 1 $what" else "Sent ${urls.size} ${what}s", Toast.LENGTH_SHORT).show()
             onDone()
         }
     }
@@ -101,7 +105,7 @@ fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose
     Dialog(onDismissRequest = { if (!busy) onClose() }) {
         Surface(shape = UpscalerRadii.Sharp, color = UpscalerColors.Panel, border = BorderStroke(1.dp, UpscalerColors.Border)) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SectionHeader(if (LinkRules.isChannel(url)) "CHANNEL" else "PLAYLIST")
+                SectionHeader(if (pictures) "PICTURES" else if (LinkRules.isChannel(url)) "CHANNEL" else "PLAYLIST")
                 Text(
                     text = list?.title?.takeIf { it.isNotBlank() } ?: url,
                     color = UpscalerColors.Text,
@@ -110,16 +114,16 @@ fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (LinkRules.namesOneVideo(url)) {
+                if (!pictures && LinkRules.namesOneVideo(url)) {
                     CompactActionButton(label = "JUST THIS VIDEO", accent = true, enabled = !busy) { send(listOf(url)) }
                 }
                 val entries = list?.entries
                 when {
                     entries == null && error == null -> Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(strokeWidth = 2.dp, color = UpscalerColors.Accent, modifier = Modifier.size(18.dp))
-                        Text("Your PC is reading the list…", color = UpscalerColors.Weak, fontSize = 13.sp)
+                        Text(if (pictures) "Your PC is looking for pictures…" else "Your PC is reading the list…", color = UpscalerColors.Weak, fontSize = 13.sp)
                     }
-                    entries != null && entries.isEmpty() -> Text("There are no videos in it.", color = UpscalerColors.Weak, fontSize = 13.sp)
+                    entries != null && entries.isEmpty() -> Text(if (pictures) "There are no pictures on this page." else "There are no videos in it.", color = UpscalerColors.Weak, fontSize = 13.sp)
                     entries != null -> {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             CompactActionButton(label = "ALL", accent = false, enabled = !busy) {
@@ -180,7 +184,7 @@ fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose
                         enabled = !busy && ticked.isNotEmpty(),
                     ) { send(ticked.sorted().mapNotNull { entries?.getOrNull(it)?.url }) }
                 }
-                if (AppPrefs.FOLLOW in features) {
+                if (AppPrefs.FOLLOW in features && !pictures) {
                     HorizontalDivider(color = UpscalerColors.Divider)
                     Text(
                         "Or follow it: your PC looks for new videos every 6 hours and handles them as chosen above.",

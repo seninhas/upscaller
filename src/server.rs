@@ -22,9 +22,10 @@ use tiny_http::{Header, Limits, Method, Request, Response, Server as HttpServer,
 use crate::config::Companion;
 use crate::job::partial_path;
 use crate::library::{self, Library, Origin, Record};
+use crate::make::{self, Makes, Wanted};
 use crate::media::Media;
 use crate::options::Wish;
-use crate::queue::{CompanionBackend, IngestMode, ItemSnapshot, ItemState};
+use crate::queue::{CompanionBackend, IngestMode, ItemSnapshot, ItemState, QueueEvent};
 use crate::report::{self, PhoneReport};
 use crate::share::{self, Copies};
 use crate::upload::{self, Begun, Uploads};
@@ -324,7 +325,10 @@ fn start_within(limits: Limits, backend: Arc<dyn CompanionBackend>, bind: &str, 
     let announced = mdns.is_some();
     let (mdns_name, mut mdns_ip) = (host_name.clone(), host_ip.clone());
     let stop = Arc::new(AtomicBool::new(false));
+    let makes = Makes::open(backend.makes_file());
+    makes.kick(&backend);
     let ctx = Arc::new(ServerCtx {
+        makes,
         backend,
         token: token.clone(),
         default_mode,
@@ -344,6 +348,7 @@ fn start_within(limits: Limits, backend: Arc<dyn CompanionBackend>, bind: &str, 
         let mut checked = Instant::now();
         let mut awake = KeepAwake::new();
         let mut swept: Option<Instant> = None;
+        let mut looked = Instant::now();
         while !stop_loop.load(Ordering::Acquire) {
             // The router may hand out a new address, or the network come up after this started.
             if advertise_mdns && checked.elapsed() >= ADDRESS_CHECK {
@@ -365,7 +370,11 @@ fn start_within(limits: Limits, backend: Arc<dyn CompanionBackend>, bind: &str, 
                 let _ = std::thread::Builder::new().name("upscaler-sweep".into()).spawn(move || upload::sweep(&dir));
             }
             let last = *ctx.last_request.lock().unwrap_or_else(|e| e.into_inner());
-            awake.update(last, || ctx.copies.busy() || ctx.backend.items().iter().any(|i| i.phone.is_some() && i.busy()));
+            awake.update(last, || ctx.copies.busy() || ctx.items().iter().any(|i| i.phone.is_some() && i.busy()));
+            if looked.elapsed() >= ADDRESS_CHECK {
+                looked = Instant::now();
+                crate::comfy::stop_if_idle(make::IDLE);
+            }
             match http_loop.recv_timeout(Duration::from_millis(500)) {
                 Ok(Some(req)) => {
                     let c = Arc::clone(&ctx);
@@ -380,6 +389,7 @@ fn start_within(limits: Limits, backend: Arc<dyn CompanionBackend>, bind: &str, 
         if let Some(mdns) = mdns {
             let _ = mdns.shutdown();
         }
+        ctx.makes.stop();
     })?;
     tracing::info!(bind, port = actual_port, lan_ip = %host_ip, mdns = announced, "companion server listening");
     Ok(RunningServer { http, stop, port: actual_port, host_ip, token, host_name, accept_thread: Some(accept_thread) })
@@ -402,6 +412,8 @@ fn start_mdns(host_name: &str, ip: &str, port: u16) -> Option<mdns_sd::ServiceDa
 }
 
 struct ServerCtx {
+    /// Pictures the phones asked for.
+    makes: Arc<Makes>,
     backend: Arc<dyn CompanionBackend>,
     token: String,
     default_mode: IngestMode,
@@ -415,6 +427,13 @@ struct ServerCtx {
 }
 
 impl ServerCtx {
+    /// The queue, and what is made for the phones.
+    fn items(&self) -> Vec<ItemSnapshot> {
+        let mut all = self.backend.items();
+        all.extend(self.makes.items());
+        all
+    }
+
     /// Finds out how to wake this PC at address `ip`, on a thread of its own as it is slow.
     fn look_up_wake(self: &Arc<Self>, ip: &str) {
         let (ctx, ip) = (Arc::clone(self), ip.to_string());
@@ -433,7 +452,7 @@ fn origin(req: &Request) -> Option<Origin> {
 /// The item, if this phone sent it before and only missed the answer.
 fn sent_before(ctx: &ServerCtx, from: Option<&Origin>) -> Option<ItemSnapshot> {
     let from = from?;
-    if let Some(i) = ctx.backend.items().into_iter().find(|i| i.key.as_deref() == Some(&from.key)) {
+    if let Some(i) = ctx.items().into_iter().find(|i| i.key.as_deref() == Some(&from.key)) {
         return Some(i);
     }
     let r = ctx.backend.library()?.get(&from.phone, &from.key).ok()??;
@@ -517,11 +536,15 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
             let mut health = serde_json::to_value(ctx.backend.health()).unwrap_or_default();
             health["wake"] = serde_json::to_value(ctx.wake.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
             // What an app can count on here, as it may be newer than this program.
-            health["features"] = serde_json::json!(["library", "copy", "playlist", "follow", "resume", "wishes"]);
+            let mut features = vec!["library", "copy", "playlist", "follow", "resume", "wishes", "make"];
+            if ctx.backend.tools().is_some_and(|t| t.gallery_dl.is_some()) {
+                features.push("gallery");
+            }
+            health["features"] = serde_json::json!(features);
             let _ = req.respond(json_response(200, &health));
         }
         (Method::Get, "/api/v1/items") => {
-            let _ = req.respond(json_response(200, &serde_json::json!({ "items": ctx.backend.items(), "receiving": receiving() })));
+            let _ = req.respond(json_response(200, &serde_json::json!({ "items": ctx.items(), "receiving": receiving() })));
         }
         (Method::Post, "/api/v1/info") => {
             let mut body = String::new();
@@ -590,6 +613,13 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 Err(e) => req.respond(error_response(422, format!("{e:#}"))),
             };
         }
+        // Whether a link is a page with pictures to choose from; then `playlist` lists them.
+        (Method::Post, "/api/v1/gallery") => {
+            let _ = match read_json::<InfoReq>(&mut req) {
+                Some(asked) => req.respond(json_response(200, &serde_json::json!({ "gallery": ctx.backend.is_gallery(&asked.url) }))),
+                None => req.respond(error_response(400, "Invalid JSON: expected { \"url\": \"...\" }")),
+            };
+        }
         (method, path) if path == "/api/v1/follows" || path.starts_with("/api/v1/follows/") => {
             let rest = path["/api/v1/follows".len()..].trim_start_matches('/').to_string();
             handle_follows(req, method, &rest, ctx);
@@ -606,12 +636,26 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
             let _ = match origin(&req) {
                 Some(from) => {
                     ctx.uploads.forget(&ctx.backend.download_dir(), &from);
+                    ctx.makes.forget_photo(&from);
                     req.respond(json_response(200, &serde_json::json!({ "ok": true })))
                 }
                 None => req.respond(error_response(400, "Expected X-Phone-Id and X-Item-Key")),
             };
         }
-        (Method::Post, "/api/v1/ingest/piece") => handle_piece(req, ctx),
+        (Method::Post, "/api/v1/ingest/piece") => handle_piece(req, ctx, false),
+        // A photo to change, in pieces too. It waits here for its request.
+        (Method::Post, "/api/v1/make/photo") => handle_piece(req, ctx, true),
+        (Method::Post, "/api/v1/make") => {
+            let (Some(from), Some(wanted)) = (origin(&req), read_json::<Wanted>(&mut req)) else {
+                let _ = req.respond(error_response(400, "Expected X-Phone-Id, X-Item-Key and { \"prompt\": \"...\" }"));
+                return;
+            };
+            let item = sent_before(ctx, Some(&from)).map_or_else(|| ctx.makes.ask(&ctx.backend, from, &wanted), Ok);
+            let _ = match item {
+                Ok(item) => req.respond(json_response(202, &item)),
+                Err(e) => req.respond(error_response(422, format!("{e:#}"))),
+            };
+        }
         (Method::Post, "/api/v1/ingest/upload") => handle_upload(req, ctx),
         (Method::Get, "/api/v1/events") => handle_sse(req, ctx),
         (Method::Post, "/api/v1/items/start-all") => {
@@ -722,7 +766,7 @@ impl Sent {
 /// Takes a piece of a file: from `X-Offset`, which must be where the last one ended, of
 /// `X-File-Size` bytes in all. Answers with the item once the file is whole, and until then
 /// with the offset to go on at.
-fn handle_piece(mut req: Request, ctx: &ServerCtx) {
+fn handle_piece(mut req: Request, ctx: &ServerCtx, photo: bool) {
     let number = |name| header_val(&req, name).and_then(|v| v.parse::<u64>().ok());
     let (Some(from), Some(offset), Some(size), Some(len)) = (origin(&req), number("X-Offset"), number("X-File-Size"), req.body_length()) else {
         let _ = req.respond(error_response(400, "Expected X-Phone-Id, X-Item-Key, X-Offset, X-File-Size and Content-Length"));
@@ -737,7 +781,7 @@ fn handle_piece(mut req: Request, ctx: &ServerCtx) {
         let _ = req.respond(error_response(400, if size == 0 { "upload failed: the file is empty" } else { "The piece doesn't fit in the file" }));
         return;
     }
-    if let Some(item) = sent_before(ctx, Some(&from)) {
+    if let Some(item) = sent_before(ctx, Some(&from)).or_else(|| ctx.makes.photo_here(&from).filter(|_| photo)) {
         let _ = req.respond(json_response(202, &item));
         return;
     }
@@ -794,7 +838,7 @@ fn handle_piece(mut req: Request, ctx: &ServerCtx) {
                 };
                 named = true;
                 *MORE_TO_COME.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                ctx.backend.ingest_file(target, sent.mode, sent.wish, Some(from))
+                if photo { Ok(ctx.makes.photo_arrived(from, target)) } else { ctx.backend.ingest_file(target, sent.mode, sent.wish, Some(from)) }
             });
             match item {
                 Some(Ok(item)) => req.respond(json_response(202, &item)),
@@ -893,6 +937,48 @@ fn handle_upload(mut req: Request, ctx: &ServerCtx) {
     }
 }
 
+/// The same as for an item of the queue, for one that is made for a phone.
+fn handle_make_route(req: Request, method: Method, id: u64, action: Option<&str>, ctx: &ServerCtx) {
+    let done = |r: Result<()>| match r {
+        Ok(()) => json_response(200, &serde_json::json!({ "ok": true })),
+        Err(e) => error_response(404, format!("{e:#}")),
+    };
+    let _ = match (method, action) {
+        (Method::Post, Some("start")) => match ctx.makes.retry(&ctx.backend, id) {
+            Ok(item) => req.respond(json_response(200, &item)),
+            Err(e) => req.respond(error_response(404, format!("{e:#}"))),
+        },
+        (Method::Post, Some("retry")) => req.respond(done(ctx.makes.retry(&ctx.backend, id).map(|_| ()))),
+        (Method::Post, Some("cancel")) => req.respond(done(ctx.makes.cancel(id))),
+        (Method::Delete, None) => req.respond(done(ctx.makes.remove(id))),
+        (Method::Get, Some("path")) => {
+            let here = req.remote_addr().is_some_and(|a| a.ip().is_loopback());
+            match ctx.makes.file(id).filter(|_| here) {
+                Some(p) => req.respond(json_response(200, &serde_json::json!({ "path": p }))),
+                None => req.respond(error_response(404, "No finished file")),
+            }
+        }
+        (Method::Get, Some("thumbnail")) => match ctx.makes.thumbnail(id) {
+            Some(png) => {
+                let mut resp = Response::from_data(png);
+                if let Ok(h) = Header::from_bytes("Content-Type", "image/png") {
+                    resp = resp.with_header(h);
+                }
+                req.respond(resp)
+            }
+            None => req.respond(error_response(404, "No thumbnail available")),
+        },
+        (Method::Get, Some("output")) => match ctx.makes.file(id) {
+            Some(path) => {
+                send_file(req, &path);
+                return;
+            }
+            None => req.respond(error_response(404, "No finished file available")),
+        },
+        _ => req.respond(error_response(404, "Not found")),
+    };
+}
+
 fn handle_item_route(req: Request, method: Method, rest: &str, ctx: &ServerCtx) {
     let (id_str, action) = match rest.split_once('/') {
         Some((a, b)) => (a, Some(b)),
@@ -902,6 +988,10 @@ fn handle_item_route(req: Request, method: Method, rest: &str, ctx: &ServerCtx) 
         let _ = req.respond(error_response(400, "Invalid item id"));
         return;
     };
+    if Makes::owns(id) {
+        handle_make_route(req, method, id, action, ctx);
+        return;
+    }
     match (method, action) {
         (Method::Post, Some("start")) => match ctx.backend.start_item(id) {
             Ok(item) => {
@@ -1208,29 +1298,37 @@ fn mime_for(path: &Path) -> &'static str {
 }
 
 fn handle_sse(req: Request, ctx: &ServerCtx) {
+    let made = ctx.makes.subscribe();
     let rx = ctx.backend.subscribe();
     let mut writer = req.into_writer();
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n";
     if writer.write_all(head.as_bytes()).is_err() || writer.flush().is_err() {
         return;
     }
+    let mut told = Instant::now();
     while !ctx.stop.load(Ordering::Acquire) {
-        match rx.recv_timeout(Duration::from_secs(15)) {
-            Ok(ev) => {
-                let json = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                if writer.write_all(format!("data: {json}\n\n").as_bytes()).is_err() || writer.flush().is_err() {
-                    return;
-                }
+        let mut events = Vec::new();
+        match rx.recv_timeout(Duration::from_millis(400)) {
+            // The phone takes this for everything there is.
+            Ok(QueueEvent::Snapshot { mut items }) => {
+                items.extend(ctx.makes.items());
+                events.push(QueueEvent::Snapshot { items });
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if ctx.stop.load(Ordering::Acquire) {
-                    return;
-                }
-                if writer.write_all(b": keepalive\n\n").is_err() || writer.flush().is_err() {
-                    return;
-                }
-            }
+            Ok(ev) => events.push(ev),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        events.extend(made.try_iter());
+        let mut text: String = events.iter().map(|ev| format!("data: {}\n\n", serde_json::to_string(ev).unwrap_or_else(|_| "{}".into()))).collect();
+        if text.is_empty() {
+            if told.elapsed() < Duration::from_secs(15) {
+                continue;
+            }
+            text = ": keepalive\n\n".into();
+        }
+        told = Instant::now();
+        if writer.write_all(text.as_bytes()).is_err() || writer.flush().is_err() {
+            return;
         }
     }
 }
@@ -1308,6 +1406,28 @@ mod tests {
     }
 
     impl CompanionBackend for DummyBackend {
+        /// Writes down what was asked. "slow" goes on until it is cancelled, once.
+        fn make_picture(&self, request: &crate::studio::Request, cancel: &crate::job::Cancel, report: &mut dyn FnMut(crate::job::Progress)) -> Result<PathBuf> {
+            let (prompt, once) = (request.task.prompt(), self.dir.join("was-slow"));
+            report(crate::job::Progress { stage: "Making the picture".into(), fraction: Some(0.5), ..Default::default() });
+            if prompt.contains("slow") && !once.exists() {
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::fs::write(once, "")?;
+                return Err(crate::job::Cancelled.into());
+            }
+            let file = self.dir.join(format!("{prompt}.png"));
+            let source = request.source.as_ref().map(|p| std::fs::read_to_string(p).unwrap()).unwrap_or_default();
+            std::fs::write(&file, format!("{prompt}|{source}"))?;
+            Ok(file)
+        }
+        fn why_no_pictures(&self) -> Option<String> {
+            self.dir.join("no-comfyui").exists().then(|| "ComfyUI isn't there".into())
+        }
+        fn makes_file(&self) -> Option<PathBuf> {
+            Some(self.dir.join("makes.json"))
+        }
         fn health(&self) -> HealthSnapshot {
             HealthSnapshot {
                 app: "Upscaler".into(),
@@ -1855,6 +1975,114 @@ mod tests {
         let (code, _) = raw_http(srv.port, "GET /api/v1/ingest/piece HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token-value\r\nConnection: close\r\n\r\n");
         assert_eq!(code, 400);
         assert_eq!(raw_http(srv.port, &head("POST /api/v1/ingest/piece", "../../evil", "X-Offset: 0\r\nX-File-Size: 3\r\nContent-Length: 0\r\n")).0, 400);
+        drop(srv);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_phone_gets_pictures_made() {
+        let dir = std::env::temp_dir().join(format!("upscaler-make-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = DummyBackend::new(&dir);
+        let serve = || start(backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1 << 20, false).unwrap();
+        let mut srv = serve();
+        let ask = |port: u16, key: &str, body: &str| {
+            let (code, text) = raw_http(port, &(head("POST /api/v1/make", key, &format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len())) + body));
+            (code, serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default())
+        };
+        let item = |port: u16, key: &str| {
+            let all: serde_json::Value = serde_json::from_str(&raw_http(port, &head("GET /api/v1/items", key, "")).1).unwrap();
+            all["items"].as_array().unwrap().iter().find(|i| i["key"] == key).cloned().unwrap_or_default()
+        };
+        let until = |port: u16, key: &str, state: &str| {
+            let since = Instant::now();
+            loop {
+                let i = item(port, key);
+                if i["state"] == state {
+                    return i;
+                }
+                assert!(since.elapsed() < Duration::from_secs(5), "{key} is {i}, not {state}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // From a description. Asked again after a lost answer, it is still one picture.
+        let first = "make-1111111111111111";
+        let (code, made) = ask(srv.port, first, r#"{"prompt": "a lighthouse", "shape": "tall"}"#);
+        assert_eq!((code, &made["key"]), (202, &serde_json::json!(first)), "{made}");
+        let id = made["id"].as_u64().unwrap();
+        let done = until(srv.port, first, "done");
+        assert_eq!((done["output_name"].as_str(), done["has_output"].as_bool(), done["path"].is_null()), (Some("a lighthouse.png"), Some(true), true));
+        assert_eq!(ask(srv.port, first, r#"{"prompt": "a lighthouse"}"#).1["id"], id);
+        assert_eq!(raw_http(srv.port, &head(&format!("GET /api/v1/items/{id}/output"), first, "")), (200, "a lighthouse|".into()));
+
+        // A photo comes first, in pieces, and isn't an item of the queue.
+        let photo = "make-2222222222222222";
+        assert_eq!(ask(srv.port, photo, r#"{"prompt": "add snow", "photo": true}"#).0, 422, "the photo isn't there yet");
+        let piece = |at: usize, bytes: &str| raw_http(srv.port, &(head("POST /api/v1/make/photo", photo, &format!("X-Filename: me.jpg\r\nX-Offset: {at}\r\nX-File-Size: 6\r\nContent-Length: {}\r\n", bytes.len())) + bytes));
+        assert_eq!(offset_of(&piece(0, "abc").1), 3);
+        assert_eq!(piece(3, "def").0, 202);
+        assert_eq!(piece(0, "abcdef").0, 202, "sent again, as the answer got lost");
+        assert!(backend.uploaded.lock().unwrap().is_empty() && item(srv.port, photo).is_null());
+        assert_eq!(ask(srv.port, photo, r#"{"prompt": "add snow", "photo": true}"#).0, 202);
+        until(srv.port, photo, "done");
+        assert_eq!(std::fs::read_to_string(dir.join("add snow.png")).unwrap(), "add snow|abcdef");
+        assert_eq!(std::fs::read_to_string(dir.join("me.jpg")).unwrap(), "abcdef", "the photo stays, and there is one");
+        // One nobody asks for any more goes.
+        let gone = "make-3333333333333333";
+        let whole = head("POST /api/v1/make/photo", gone, "X-Filename: gone.jpg\r\nX-Offset: 0\r\nX-File-Size: 3\r\nContent-Length: 3\r\n") + "abc";
+        assert_eq!((raw_http(srv.port, &whole).0, dir.join("gone.jpg").is_file()), (202, true));
+        assert_eq!((raw_http(srv.port, &head("DELETE /api/v1/ingest/piece", gone, "")).0, dir.join("gone.jpg").is_file()), (200, false));
+
+        // Refused at once, whatever this PC allows itself.
+        let (code, no) = ask(srv.port, "make-4444444444444444", r#"{"prompt": "a nude woman"}"#);
+        assert_eq!((code, no["error"].as_str()), (422, Some(crate::studio::content::TURNED_OFF)));
+        std::fs::write(dir.join("no-comfyui"), "").unwrap();
+        assert_eq!(ask(srv.port, "make-4444444444444444", r#"{"prompt": "a boat"}"#).1["error"], "ComfyUI isn't there");
+        std::fs::remove_file(dir.join("no-comfyui")).unwrap();
+
+        // Live updates tell of it, along with the queue.
+        let mut live = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        live.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        live.write_all(head("GET /api/v1/events", first, "").as_bytes()).unwrap();
+        let mut heard = String::new();
+        let mut hear = |what: &str| {
+            let since = Instant::now();
+            while !heard.contains(what) {
+                assert!(since.elapsed() < Duration::from_secs(5), "no {what} in {heard}");
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = live.read(&mut buf) {
+                    heard.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            }
+        };
+        hear(first);
+
+        // The one being made and the one behind it go on after a restart.
+        let (slow, next) = ("make-5555555555555555", "make-6666666666666666");
+        assert_eq!(ask(srv.port, slow, r#"{"prompt": "a slow boat"}"#).0, 202);
+        assert_eq!(ask(srv.port, next, r#"{"prompt": "a quick boat"}"#).0, 202);
+        until(srv.port, slow, "working");
+        assert_eq!(item(srv.port, next)["state"], "queued");
+        hear(slow);
+        srv.stop();
+        drop(srv);
+        let srv = serve();
+        until(srv.port, slow, "done");
+        until(srv.port, next, "done");
+
+        // Cancelled, then wanted after all; and taken off the list.
+        std::fs::remove_file(dir.join("was-slow")).unwrap();
+        let key = "make-7777777777777777";
+        let id = ask(srv.port, key, r#"{"prompt": "another slow boat"}"#).1["id"].as_u64().unwrap();
+        until(srv.port, key, "working");
+        assert_eq!(raw_http(srv.port, &head(&format!("POST /api/v1/items/{id}/cancel"), key, "Content-Length: 0\r\n")).0, 200);
+        assert_eq!(until(srv.port, key, "failed")["error"], "Cancelled");
+        assert_eq!(raw_http(srv.port, &head(&format!("POST /api/v1/items/{id}/retry"), key, "Content-Length: 0\r\n")).0, 200);
+        until(srv.port, key, "done");
+        assert_eq!(raw_http(srv.port, &head(&format!("DELETE /api/v1/items/{id}"), key, "")).0, 200);
+        assert!(item(srv.port, key).is_null() && dir.join("another slow boat.png").is_file());
         drop(srv);
         std::fs::remove_dir_all(&dir).unwrap();
     }

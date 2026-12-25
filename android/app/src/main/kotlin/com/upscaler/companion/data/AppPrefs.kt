@@ -91,6 +91,12 @@ class AppPrefs(context: Context) {
         const val RESUME = "resume"
         const val WISHES = "wishes"
 
+        /** Pictures from a description, or a photo with a request. */
+        const val MAKE = "make"
+
+        /** Pages with pictures to choose from. */
+        const val GALLERY = "gallery"
+
         fun offersWishes(mode: IngestMode, features: Set<String>) = mode == IngestMode.UPSCALE && WISHES in features
 
         /** The same as `phone_tag` in library.rs. */

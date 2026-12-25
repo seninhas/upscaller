@@ -254,7 +254,7 @@ class PhoneCheck(private val app: UpscalerApp) {
             if (items.isEmpty()) {
                 Check("Waiting items", CheckStatus.OK, "None. $jobs")
             } else {
-                val what = "${items.count { it.isLink }} link(s) and ${items.count { it.isMedia }} file(s) waiting, ${items.count { it.refused }} of them refused by the PC"
+                val what = "${items.count { it.isLink }} link(s) and ${items.count { it.isMedia }} file(s) and ${items.count { it.isMake }} picture(s) to make waiting, ${items.count { it.refused }} of them refused by the PC"
                 Check("Waiting items", CheckStatus.WARN, (listOf(what) + errors + jobs).joinToString(". "))
             }
         )

@@ -14,6 +14,8 @@ import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.DiagLog
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.LanDiscovery
+import com.upscaler.companion.data.LinkRules
+import com.upscaler.companion.data.MakeRequest
 import com.upscaler.companion.data.PendingIngestDb
 import com.upscaler.companion.data.PcFinder
 import com.upscaler.companion.data.PcHealth
@@ -30,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 class UpscalerApp : Application() {
     lateinit var vault: TokenVault
@@ -99,7 +102,7 @@ class UpscalerApp : Application() {
                     PendingIngestEntity(
                         kind = PendingIngestEntity.KIND_LINK,
                         url = url,
-                        displayName = url,
+                        displayName = LinkRules.label(url),
                         modeWire = mode.wire,
                         wishStyle = wish.style?.wire,
                         wishSize = wish.size?.wire,
@@ -108,6 +111,32 @@ class UpscalerApp : Application() {
             }
         }
         IngestWorker.enqueue(this, IngestWorker.Kind.LINKS, byUser = true)
+    }
+
+    /** Whether [urls] is one page with pictures to choose from. Takes the PC a second or two. */
+    suspend fun isGallery(urls: List<String>): Boolean {
+        val url = urls.singleOrNull()?.takeIf { AppPrefs.GALLERY in prefs.features.value && LinkRules.mayBeGallery(it) } ?: return false
+        return try {
+            api.isGallery(vault.current(), url)
+        } catch (e: IOException) {
+            // Then it is sent like any other link.
+            false
+        }
+    }
+
+    /** Queues a picture for the PC to make, if from a photo then from its [staged] copy. */
+    suspend fun queueMake(request: MakeRequest, staged: PendingIngestEntity?) {
+        val from = staged ?: PendingIngestEntity(kind = PendingIngestEntity.KIND_MAKE, displayName = "")
+        db.dao().insert(
+            from.copy(
+                kind = PendingIngestEntity.KIND_MAKE,
+                // The photo's own name says what the PC gets; this is what the user reads.
+                url = staged?.displayName,
+                displayName = request.prompt.replace(Regex("\\s+"), " ").take(80),
+                request = request.copy(photo = staged != null).toJson(),
+            )
+        )
+        IngestWorker.enqueue(this, IngestWorker.Kind.MAKE, byUser = true)
     }
 
     /** The PC's state, keeping what is worth knowing while it is away. */

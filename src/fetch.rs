@@ -97,16 +97,68 @@ pub fn is_link(text: &str) -> bool {
     (t.starts_with("https://") || t.starts_with("http://")) && t.len() > 10 && !t.contains(char::is_whitespace)
 }
 
-/// The link points straight at a video file or stream, by its file ending.
+/// Marks what [`named_link`] adds to a link.
+const NAMED: &str = "#upscaler-name=";
+
+/// `url` with the file name to save it under, and the page it is on, after a `#`, which stays
+/// on this PC. Links from [`crate::gallery_page`] often say neither.
+pub fn named_link(url: &str, name: &str, page: &str) -> String {
+    let quote = |text: &str| text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    format!("{}{NAMED}{}&on={}", url.split('#').next().unwrap_or(""), quote(name), quote(page))
+}
+
+/// The link itself, and the file name and page [`named_link`] added to it.
+fn unname(url: &str) -> (&str, Option<(String, String)>) {
+    let Some((link, rest)) = url.split_once(NAMED) else { return (url, None) };
+    let (name, page) = rest.split_once("&on=").unwrap_or((rest, ""));
+    (link, Some((unquote(name), unquote(page))))
+}
+
+fn unquote(text: &str) -> String {
+    let (b, mut out, mut k) = (text.as_bytes(), Vec::new(), 0);
+    while k < b.len() {
+        let hex = (b[k] == b'%').then(|| text.get(k + 1..k + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        out.push(hex.unwrap_or(b[k]));
+        k += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What to ask the site for: `url` without what [`named_link`] added.
+pub fn plain_link(url: &str) -> &str {
+    unname(url).0
+}
+
+/// What to call a link that isn't downloaded yet: its file's name if that is known.
+pub fn link_label(url: &str) -> String {
+    unname(url).1.map_or_else(|| url.to_string(), |(name, _)| name)
+}
+
+/// FFmpeg's input arguments for a direct link. Some sites give a picture only to those who come
+/// from the page it is on.
+fn input_args(url: &str) -> Vec<String> {
+    let (link, named) = unname(url);
+    let mut a = Vec::new();
+    if let Some((_, page)) = named.filter(|(_, page)| is_link(page)) {
+        a.extend(["-referer".into(), page]);
+    }
+    a.extend(["-i".into(), link.into()]);
+    a
+}
+
 /// The file extension at the end of a link's path, lower case ("" for none).
-fn link_ext(url: &str) -> String {
+pub(crate) fn link_ext(url: &str) -> String {
+    if let (_, Some((name, _))) = unname(url) {
+        return name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    }
     let path = url.split(['?', '#']).next().unwrap_or("");
     let after_host = path.splitn(4, '/').nth(3).unwrap_or("");
     let last = after_host.rsplit('/').next().unwrap_or("");
     last.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default()
 }
 
-/// A link straight to a video file or stream, or to a picture: FFmpeg fetches these.
+/// A link straight to a video file or stream, or to a picture, by its file ending: FFmpeg
+/// fetches these.
 pub fn is_direct(url: &str) -> bool {
     let ext = link_ext(url);
     DIRECT.contains(&ext.as_str()) || is_picture_link(url)
@@ -280,7 +332,7 @@ impl SignIn {
     }
 
     /// Fails if a cookies file isn't there (yt-dlp would quietly make an empty one).
-    fn check(sign_in: Option<&SignIn>) -> Result<()> {
+    pub(crate) fn check(sign_in: Option<&SignIn>) -> Result<()> {
         if let Some(SignIn::Cookies(file)) = sign_in
             && !file.is_file()
         {
@@ -490,10 +542,14 @@ pub fn expand_playlist(tools: &Tools, url: &str, sign_in: Option<&SignIn>, max: 
     Ok(playlist(tools, url, sign_in, max)?.entries.into_iter().map(|e| e.url).collect())
 }
 
-/// Lists up to `max` videos of a playlist or channel, without downloading anything.
+/// Lists up to `max` videos of a playlist or channel, or pictures of a gallery page, without
+/// downloading anything.
 pub fn playlist(tools: &Tools, url: &str, sign_in: Option<&SignIn>, max: usize) -> Result<Playlist> {
     if let Some(why) = why_not(tools, url) {
         bail!("{why}");
+    }
+    if crate::gallery_page::is_one(tools, url) {
+        return crate::gallery_page::list(tools, url, sign_in, max);
     }
     let ytdlp = tools.ytdlp.as_ref().context("yt-dlp is not installed")?;
     SignIn::check(sign_in)?;
@@ -761,9 +817,10 @@ fn update_after_failure(tools: &Tools, report: &mut dyn FnMut(Progress)) -> bool
     update_if_due(tools, UPDATE_AGAIN)
 }
 
-/// Stops yt-dlp and what it started. The official `yt-dlp.exe` is a small launcher that runs
+/// Stops yt-dlp (or gallery-dl, made the same way) and what it started. The official
+/// `yt-dlp.exe` is a small launcher that runs
 /// the real program as a second process, which killing the launcher alone leaves running.
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
         let _ = tools::command(Path::new("taskkill"))
@@ -782,6 +839,14 @@ fn kill_tree(child: &mut Child) {
 /// A file name for a direct link: its own name ("clip.mp4" → "clip"), or for streams with
 /// generic names ("index.m3u8") the site and the folder too, made safe for Windows.
 pub fn direct_name(url: &str) -> String {
+    let safe = |name: &str| {
+        let safe: String = name.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+        let safe = safe.trim().trim_end_matches('.').chars().take(150).collect::<String>();
+        if safe.is_empty() { "video".to_string() } else { safe }
+    };
+    if let (_, Some((name, _))) = unname(url) {
+        return safe(name.rsplit_once('.').map_or(&name, |(stem, _)| stem));
+    }
     let path = url.split(['?', '#']).next().unwrap_or("");
     let mut parts = path.split('/').filter(|p| !p.is_empty() && !p.ends_with(':'));
     let host = parts.next().unwrap_or("video").trim_start_matches("www.").to_string();
@@ -795,10 +860,7 @@ pub fn direct_name(url: &str) -> String {
     } else {
         stem.to_string()
     };
-    let decoded = name.replace("%20", " ");
-    let safe: String = decoded.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
-    let safe = safe.trim().trim_end_matches('.').chars().take(150).collect::<String>();
-    if safe.is_empty() { "video".into() } else { safe }
+    safe(&name.replace("%20", " "))
 }
 
 fn direct(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
@@ -814,7 +876,8 @@ fn direct(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dy
     let partial = out.with_extension("partial.mkv");
     let duration = tools
         .ffprobe()
-        .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", url])
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+        .args(input_args(url))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
@@ -827,7 +890,9 @@ fn direct(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dy
     // several quality levels is the top one. Copied as they are, not re-encoded.
     let mut child = tools
         .ffmpeg()
-        .args(["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-i", url, "-c", "copy", "-dn"])
+        .args(["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats"])
+        .args(input_args(url))
+        .args(["-c", "copy", "-dn"])
         .arg(&partial)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -869,12 +934,12 @@ fn direct(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report: &mut dy
     Ok(out)
 }
 
-/// The FFmpeg arguments that copy a linked picture to `out` unchanged: one packet of a
-/// picture is the whole file, which FFmpeg's image writer stores as it is (checked for PNG,
-/// JPEG, WebP, AVIF and GIF: byte for byte the same).
-pub fn picture_copy_args(url: &str, ext: &str, out: &Path) -> Vec<String> {
-    let muxer = if ext == "avif" { "avif" } else { "image2" };
-    let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-i", url, "-map", "0:v:0", "-c", "copy", "-frames:v", "1", "-f", muxer, "-update", "1"].iter().map(|s| s.to_string()).collect();
+/// The FFmpeg arguments that copy a linked picture to `out`, byte for byte. Read as plain data:
+/// FFmpeg's picture reader gets nothing from servers that don't say how long the file is.
+pub fn picture_copy_args(url: &str, out: &Path) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-f", "data"].map(String::from).into();
+    a.extend(input_args(url));
+    a.extend(["-map", "0", "-c", "copy", "-f", "data"].map(String::from));
     a.push(out.display().to_string());
     a
 }
@@ -892,7 +957,7 @@ fn direct_picture(tools: &Tools, url: &str, dir: &Path, cancel: &Cancel, report:
     }
     let partial = crate::job::partial_path(&out);
     report(stage(&format!("Downloading “{name}”"), None, None, None));
-    let result = tools.ffmpeg().args(picture_copy_args(url, &ext, &partial)).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+    let result = tools.ffmpeg().args(picture_copy_args(url, &partial)).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
     if cancel.is_cancelled() {
         let _ = std::fs::remove_file(&partial);
         return Err(Cancelled.into());
@@ -929,13 +994,27 @@ mod tests {
         assert!(is_direct("https://upload.example.org/photos/Cat.JPG?width=800") && is_picture_link("https://upload.example.org/photos/Cat.JPG?width=800"));
         assert!(!is_picture_link("https://example.com/films/clip.mp4"));
         assert_eq!(
-            picture_copy_args("https://e.org/a.avif", "avif", Path::new("a.partial.avif")).join(" "),
-            "-hide_banner -nostdin -y -loglevel error -i https://e.org/a.avif -map 0:v:0 -c copy -frames:v 1 -f avif -update 1 a.partial.avif"
+            picture_copy_args("https://e.org/a.avif", Path::new("a.partial.avif")).join(" "),
+            "-hide_banner -nostdin -y -loglevel error -f data -i https://e.org/a.avif -map 0 -c copy -f data a.partial.avif"
         );
         assert!(!is_direct("https://www.youtube.com/watch?v=YE7VzlLtp-4"));
         assert!(!is_direct("https://vimeo.com/1084537"));
         // A site whose name ends like a file type is still a page.
         assert!(!is_direct("https://example.ts/"));
+    }
+
+    #[test]
+    fn links_from_a_gallery_page_say_what_and_where_they_are() {
+        let url = named_link("https://e.org/f/12?token=1#x", "Baía: 50% off.JPG", "https://example.org/album/1");
+        assert_eq!(url, "https://e.org/f/12?token=1#upscaler-name=Ba%C3%ADa%3A%2050%25%20off.JPG&on=https%3A%2F%2Fexample.org%2Falbum%2F1");
+        assert!(is_link(&url) && is_picture_link(&url) && plain_link(&url) == "https://e.org/f/12?token=1");
+        assert_eq!((link_label(&url), link_label("https://e.org/v")), ("Baía: 50% off.JPG".into(), "https://e.org/v".into()));
+        assert_eq!(direct_name(&url), "Baía_ 50% off");
+        assert_eq!(input_args(&url), ["-referer", "https://example.org/album/1", "-i", "https://e.org/f/12?token=1"]);
+        // Such a link can come from anybody: neither a folder nor a header gets in.
+        let odd = "https://e.org/a#upscaler-name=..%2F..%2Fx.png&on=https%3A%2F%2Fe.org%2F%0D%0ACookie%3A1";
+        assert_eq!((direct_name(odd), input_args(odd)), (".._.._x".to_string(), vec!["-i".to_string(), "https://e.org/a".into()]));
+        assert_eq!(unquote("%zz%4"), "%zz%4");
     }
 
     #[test]
@@ -973,6 +1052,7 @@ mod tests {
             ai: None,
             ytdlp: Some(PathBuf::from(r"C:\app\yt-dlp.exe")),
             deno: Some(PathBuf::from(r"C:\app\deno.exe")),
+            gallery_dl: None,
         }
     }
 

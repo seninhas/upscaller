@@ -103,7 +103,8 @@ enum Cmd {
         /// Video: trim end time (SS, MM:SS, or HH:MM:SS, with optional fractional seconds).
         #[arg(long, value_name = "TIME")]
         end: Option<String>,
-        /// Expand a playlist link (up to 50 videos) instead of downloading just one video.
+        /// Everything in a playlist, or on a page with many pictures (the first 50), instead of
+        /// just one video.
         #[arg(long)]
         playlist: bool,
         #[command(flatten)]
@@ -113,7 +114,8 @@ enum Cmd {
     /// video files, streams and pictures with FFmpeg, web pages (YouTube, Vimeo, ...) with yt-dlp.
     Download {
         url: String,
-        /// Expand a playlist link (up to 50 videos) instead of downloading just one video.
+        /// Everything in a playlist, or on a page with many pictures (the first 50), instead of
+        /// just one video.
         #[arg(long)]
         playlist: bool,
     },
@@ -263,6 +265,7 @@ fn run(cli: Cli) -> Result<()> {
                 "yt-dlp:      {}",
                 fetch::ytdlp_version(&tools).map_or_else(|| "not installed (only direct links to video files can be downloaded)".to_string(), |v| format!("{v}, Deno {}", if tools.deno.is_some() { "found" } else { "not found (needed for YouTube)" }))
             );
+            println!("gallery-dl:  {}", tools.gallery_dl.as_ref().map_or("not installed (needed for pages with many pictures)".into(), |p| p.display().to_string()));
             println!("Smoother:    {}", smooth::find(&config.comfyui, &config.comfyui_models).map_or_else(|e| format!("unavailable ({e})"), |_| "ready".into()));
             let g = gpu::detect(&tools);
             println!("Card:        {}", g.summary());
@@ -306,12 +309,12 @@ fn run(cli: Cli) -> Result<()> {
                 let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
                 let urls = fetch::expand_playlist(&tools, &url, sign_in.as_ref(), fetch::MAX_PLAYLIST_ENTRIES)?;
                 if urls.is_empty() {
-                    bail!("no videos were found in that playlist");
+                    bail!("nothing was found on that page");
                 }
-                eprintln!("playlist: {} video(s)", urls.len());
+                eprintln!("list: {} item(s)", urls.len());
                 let mut failures = 0usize;
                 for (i, entry_url) in urls.iter().enumerate() {
-                    eprintln!("[{}/{}] {entry_url}", i + 1, urls.len());
+                    eprintln!("[{}/{}] {}", i + 1, urls.len(), fetch::link_label(entry_url));
                     match download(&config, &tools, entry_url) {
                         Ok(file) => println!("{}", file.display()),
                         Err(e) => {
@@ -367,13 +370,13 @@ fn run(cli: Cli) -> Result<()> {
                 let sign_in = fetch::SignIn::parse(&config.sign_in_browser)?;
                 let urls = fetch::expand_playlist(&tools, &raw, sign_in.as_ref(), fetch::MAX_PLAYLIST_ENTRIES)?;
                 if urls.is_empty() {
-                    bail!("no videos were found in that playlist");
+                    bail!("nothing was found on that page");
                 }
-                eprintln!("playlist: {} video(s)", urls.len());
+                eprintln!("list: {} item(s)", urls.len());
                 let g = gpu::detect(&tools);
                 let mut failures = 0usize;
                 for (i, entry_url) in urls.iter().enumerate() {
-                    eprintln!("[{}/{}] {entry_url}", i + 1, urls.len());
+                    eprintln!("[{}/{}] {}", i + 1, urls.len(), fetch::link_label(entry_url));
                     let step = download(&config, &tools, entry_url)
                         .and_then(|file| kept_if_largest(&file, run_one_file(&config, &tools, &g, file.clone(), None, trim_start, trim_end, &picks)));
                     if let Err(e) = step {

@@ -178,3 +178,20 @@ Tested with yt-dlp 2026.12.12 and Deno 2.9.9 on Creative Commons videos.
 
 Built as planned, with one change: links start downloading as soon as they are added, more
 than one at a time, instead of one at a time.
+
+## Pages with many pictures: gallery-dl
+
+yt-dlp is for videos. For albums and galleries, `src/gallery_page.rs` runs
+[gallery-dl](https://codeberg.org/mikf/gallery-dl) 1.32 (GPL-2.0, one `gallery-dl.exe`, added by
+the user like yt-dlp). `gallery-dl -j` prints what is on a page without downloading.
+
+- **Who takes a link.** Both programs can say whether they know an address without asking the site:
+  `gallery-dl -E`, and yt-dlp's first line of output with its general reader turned off. Only
+  what gallery-dl knows and yt-dlp doesn't is offered as a gallery. That takes 1 to 2.5 s, and is
+  skipped for sites that only have videos.
+- **The pictures are ordinary direct links** after that. What gallery-dl knows about each, its
+  name and page, goes after a `#` that stays on the PC. Some sites give a picture only to those who
+  come from its page, so FFmpeg sends that page as the referrer.
+- **FFmpeg copies pictures as plain data** (`-f data`). Its picture reader got nothing from
+  servers that don't say how long the file is: 20 of 23 pictures of one album failed. As data,
+  all 23 arrived, and files from four servers were the same as with curl, byte for byte.
