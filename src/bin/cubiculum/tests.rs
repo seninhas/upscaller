@@ -189,6 +189,17 @@ fn rewriter_writes_out_a_request_and_takes_it_back() {
     s.click("WRITE IT OUT");
     s.wait("can't tell whether the person in them agreed");
     assert!(s.app.writing.is_none());
+
+    // A clip from text has its own request, and nothing to look at.
+    s.app.mode = Mode::Create;
+    s.app.make_clip = true;
+    s.app.s.clip.prompt = "a red ball rolls off a table".into();
+    s.click("WRITE IT OUT");
+    s.until("the description", 200, |s| s.app.writing.is_none());
+    assert!(s.app.s.clip.prompt.len() > 150 && s.app.s.clip.prompt.contains("camera"), "{:?} {:?}", s.app.s.clip.prompt, s.app.problem);
+    assert_eq!(s.app.s.edit.prompt, "take off her clothes");
+    s.click("UNDO");
+    assert_eq!(s.app.s.clip.prompt, "a red ball rolls off a table");
     upscaler::comfy::stop_server();
 }
 

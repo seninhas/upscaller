@@ -34,9 +34,13 @@ impl Kind {
     }
 
     /// The request as the model gets it. It was made for edits, and takes a bare request for one.
-    fn ask(self, prompt: &str) -> String {
+    fn ask(self, prompt: &str, pictures: bool) -> String {
         match self {
             Kind::Edit => prompt.into(),
+            // Left to itself, it writes of an "original scene" to preserve, and only of the camera.
+            Kind::Clip if !pictures => format!(
+                "There is no picture and no original scene: the clip is made from your words alone. Describe this video clip as it plays, first what everything in it does, then the camera: {prompt}"
+            ),
             Kind::Clip => format!("Describe this video clip as it plays: {prompt}"),
         }
     }
@@ -57,7 +61,7 @@ fn workflow(kind: Kind, pictures: &[String], prompt: &str) -> Value {
     let mut w = json!({
         "1": {"class_type": "CLIPLoader", "inputs": {"clip_name": MODEL, "type": "qwen_image"}},
         "3": {"class_type": "TextGenerate", "inputs": {
-            "clip": ["1", 0], "prompt": kind.ask(prompt), "system_prompt": kind.instructions(), "max_length": MAX_LENGTH,
+            "clip": ["1", 0], "prompt": kind.ask(prompt, !pictures.is_empty()), "system_prompt": kind.instructions(), "max_length": MAX_LENGTH,
             "sampling_mode": "on", "sampling_mode.temperature": 1.0, "sampling_mode.top_k": 20, "sampling_mode.top_p": 0.95,
             "sampling_mode.min_p": 0.0, "sampling_mode.repetition_penalty": 1.0, "sampling_mode.presence_penalty": 0.0, "sampling_mode.seed": 42,
             "thinking": true, "use_default_template": true, "mtp": "auto"}},
@@ -145,6 +149,9 @@ mod tests {
         let w = workflow(Kind::Clip, &[], "waves");
         assert!(w.get("2").is_none() && w["3"]["inputs"].get("image").is_none(), "{w}");
         assert!(w["3"]["inputs"]["system_prompt"].as_str().unwrap().starts_with("# Clip Description Writer"));
+        assert!(w["3"]["inputs"]["prompt"].as_str().unwrap().starts_with("There is no picture"));
+        let w = workflow(Kind::Clip, &["a.png".into()], "waves");
+        assert_eq!(w["3"]["inputs"]["prompt"], "Describe this video clip as it plays: waves");
     }
 
     #[test]

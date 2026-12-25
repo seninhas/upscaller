@@ -412,4 +412,4 @@ place of Real-ESRGAN, pictures, Cubiculum for creating and editing, and download
 [MIT](LICENSE), for this project's own code. The AI models have their own licences, in
 [assets/onnx/README.md](assets/onnx/README.md). Each download has those of the software built into
 it, in `THIRD-PARTY-LICENCES.txt`. FFmpeg, ComfyUI and ComfyUI's models aren't part of this project
-and have their own licences; Qwen-Image-2.1's allows research and personal use only.
+and have their own licences; Qwen-Image-2.1's allows research and evaluation only, nothing commercial.

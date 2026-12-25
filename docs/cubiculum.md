@@ -19,11 +19,11 @@ in Upscaler pass files between them.
 
 | To | Models |
 |---|---|
-| create and edit pictures | Qwen-Image-2.1 (its licence is for research and personal use) |
+| create and edit pictures | Qwen-Image-2.1 (its licence allows research and evaluation only, nothing commercial) |
 | turn a picture into a clip | Wan 2.2 image to video |
 | create clips from text, and edit video | Wan 2.2 Fun VACE |
 | have short requests written out (optional) | `qwen3.5_9b_qwen_image_2.1_pe_i2i`, 9.5 GB, from the Qwen Image 2.1 edit template |
-| make pictures from text in 4 s instead of 10 (optional) | [`qwen_image_2.1_turbo_int8_convrot`](https://huggingface.co/Comfy-Org/Qwen-Image-2.1/tree/main/diffusion_models), 7.3 GB, in `diffusion_models` (research and personal use) |
+| make pictures from text in 4 s instead of 10 (optional) | [`qwen_image_2.1_turbo_int8_convrot`](https://huggingface.co/Comfy-Org/Qwen-Image-2.1/tree/main/diffusion_models), 7.3 GB, in `diffusion_models` (same licence) |
 | let a painted place follow the subject of a video (optional) | [`sam3.1_multiplex_fp16`](https://huggingface.co/Comfy-Org/sam3.1/tree/main/checkpoints), 1.7 GB, in `checkpoints` (Meta's SAM License) |
 
 The app finds what Comfy Desktop installed. For another place, set `comfyui` and
@@ -35,9 +35,10 @@ The app finds what Comfy Desktop installed. For another place, set `comfyui` and
 - **Edit** a picture: "make the sky stormy", "remove the tent". **Paint** where it may change,
   and everything outside the paint stays as it was, to the pixel. **Fill a box** removes what
   is in it. **More pictures** lets the edit take clothes, an object or a style from up to 9 others.
-- **Write it out** turns a few words into a detailed request for an edit. You read it and can change
-  it before you edit, or undo it. It helps with text in a picture, with "only one of these" and
-  with new colours. It may add things you didn't ask for, such as a shop sign in a street.
+- **Write it out** turns a few words into a detailed request, for an edit or for a clip. You read it
+  and can change it before you start, or undo it. For edits it helps with text in a picture, with
+  "only one of these" and with new colours; for clips, with getting everything you asked for to
+  happen. It may add things you didn't ask for, such as a shop sign in a street.
 - **Animate** a picture, with an end picture if you like.
 - **Edit video**: up to 5 seconds at a time, all of it or a painted place, and put back into
   the whole video if you want. With **follow it**, the painted place goes with the person, animal
@@ -90,6 +91,21 @@ had a readable title and "only one boat" left one boat; without it, neither work
 three seeds. A boat painted yellow kept its worn paint. Eight of the others came out about as good
 without it, and "more dramatic" came out tamer. The details are in
 [ai-editing.md](ai-editing.md#the-prompt-rewriter).
+
+For clips it was compared on 12 short requests, 7 from text and 5 from a picture, 3 s each with the
+same seed. Five came out clearly better: a balloon that takes off instead of hanging in the air, snow
+that falls, steam with a slow zoom, a cat that jumps down, a candle that somebody blows out. Six were
+about as good without it. In one the camera panned as asked, but the tram hardly drove. Writing took
+15 to 90 s. **Best** didn't help with this: at 5 to 6 minutes a clip instead of about 45 s, it left
+out the same take-off, snow, steam and zoom as Fast. So if a clip leaves something out, write the
+request out before trying Best.
+
+**Follow it** was tried on three clips of 3 s: a ball crossing a busy background, a tram coming
+closer until it fills the picture, and a cat that turns, jumps down and walks off, the last two
+from a rough box instead of careful painting. It stayed on all three to the end. Outside the place,
+the video put back together differs from the original no more than any saved again. Following takes
+about 15 s once ComfyUI runs. What the edit makes there is up to the video model: the cat became a
+tabby as asked, but "a dark blue tram" became a truck.
 
 The noise an edit starts from depends on the file as well as the seed. Editing a picture with the
 seed it was made with otherwise ruins it: the result is harsh and ignores the request.
