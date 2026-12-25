@@ -19,7 +19,7 @@ use upscaler::share;
 use upscaler::units;
 
 use crate::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, DIVIDER, GOOD, RAISED, RADIUS, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
-use crate::{Action, App, Item, Status, auto, compare};
+use crate::{Action, App, Item, Status, auto, compare, presets};
 
 // ---------------------------------------------------------------------------------------
 // Shared UI temp state helpers
@@ -224,13 +224,14 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
+            let chosen = app.chosen();
             for item in &app.items {
                 let is_done = matches!(item.status, Status::Done(_));
                 if (filter == QueueFilter::Active && is_done) || (filter == QueueFilter::Done && !is_done) {
                     continue;
                 }
                 let selected = app.selected == Some(item.id);
-                let fill = if selected { RAISED } else { theme::BG };
+                let fill = if chosen.contains(&item.id) { RAISED } else { theme::BG };
                 let stroke = Stroke::new(1.0, if selected { BORDER } else { DIVIDER });
                 let inner = egui::Frame::new().fill(fill).stroke(stroke).corner_radius(RADIUS).inner_margin(Margin::same(7)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -279,7 +280,8 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     }
                 }
                 if r.clicked() && !removed {
-                    actions.push(Action::Select(item.id));
+                    let held = ui.input(|i| i.modifiers);
+                    actions.push(if held.command || held.shift { Action::SelectMore(item.id, held.shift) } else { Action::Select(item.id) });
                 }
             }
             auto::server_section(ui, app, actions);
@@ -376,11 +378,12 @@ pub fn inspector_panel(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Actio
     let face_label = app.tools().and_then(|t| t.face.as_ref()).map(|f| f.kind.label());
     let item_count = app.items.iter().filter(|i| i.editable()).count();
     let config = app.config.clone();
-    let item = &mut app.items[index];
-    let get_face = &mut app.get_face;
 
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(0)).stroke(Stroke::new(1.0, BORDER));
     egui::Panel::right("inspector").frame(frame).resizable(false).exact_size(336.0).show(ui, |ui| {
+        presets::row(ui, app, actions);
+        let item = &mut app.items[index];
+        let get_face = &mut app.get_face;
         if item.is_picture() {
             picture_inspector(ui, item, &config, item_count, face_label, get_face, actions);
         } else {

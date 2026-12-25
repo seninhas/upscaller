@@ -21,7 +21,7 @@ use upscaler::queue::{IngestMode, ItemSnapshot, ItemState, QueueEvent};
 use upscaler::{comfy, gallery_page, make, server, units};
 
 use crate::theme::{self, ACCENT_HI, BAD, DIVIDER, GOOD, RADIUS, TEXT, WARN, WEAK};
-use crate::{Action, App, Msg, Status};
+use crate::{Action, App, Msg, Status, presets};
 
 /// How long the user has to stop the PC from going to sleep.
 const COUNTDOWN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
@@ -45,6 +45,9 @@ pub enum Auto {
     TogglePanel,
     Unfollow(String),
     SetFollowMode(String, IngestMode),
+    /// The preset for a channel's new videos, and for the watched folder.
+    SetFollowPreset(String, Option<String>),
+    SetWatchPreset(Option<String>),
     CheckFollows,
     SetWatch(bool),
     PickWatchFolder,
@@ -435,6 +438,17 @@ impl App {
                     Some(News::Follows(all.set_mode(&id, mode).and_then(|()| all.shown()).map_err(|e| format!("{e:#}"))))
                 });
             }
+            Auto::SetFollowPreset(id, preset) => {
+                self.auto_spawn("upscaler-follows", move || {
+                    let all = Follows::open()?;
+                    Some(News::Follows(all.set_preset(&id, preset).and_then(|()| all.shown()).map_err(|e| format!("{e:#}"))))
+                });
+            }
+            Auto::SetWatchPreset(preset) => {
+                self.prefs.watch.preset = preset;
+                self.prefs.save();
+                self._chores.wake();
+            }
             Auto::CheckFollows => {
                 (self.auto.busy, self.auto.note) = (true, None);
                 let backend = self.companion.bridge.clone();
@@ -748,7 +762,7 @@ fn mode_picker(ui: &mut egui::Ui, mode: &mut IngestMode) -> bool {
         &[
             seg(IngestMode::DownloadOnly, "Only download new videos"),
             seg(IngestMode::Queue, "Download them and add them to the queue, ready to start"),
-            seg(IngestMode::Upscale, "Download and upscale them with your usual settings"),
+            seg(IngestMode::Upscale, "Download and upscale them"),
         ],
     )
 }
@@ -894,6 +908,11 @@ fn panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                             act(Auto::Unfollow(f.id.clone()));
                         }
                     });
+                    if f.mode != IngestMode::DownloadOnly
+                        && let Some(preset) = presets::picker(ui, &f.id, &app.presets.all, &f.wish)
+                    {
+                        act(Auto::SetFollowPreset(f.id.clone(), preset));
+                    }
                     let added = if f.added > 0 { format!(" · {} new so far", f.added) } else { String::new() };
                     ui.label(theme::mono(format!("LOOKED {}{added}", upscaler::ui::ago(f.checked)), 10.5, WEAK));
                     if let Some(e) = &f.error {
@@ -916,8 +935,11 @@ fn panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
         ui.label(theme::mono("WATCHED FOLDER", 13.0, TEXT));
         let w = &app.prefs.watch;
         let mut on = w.on;
-        if ui.checkbox(&mut on, "Upscale new files that land in a folder, with your usual settings").changed() {
+        if ui.checkbox(&mut on, "Upscale new files that land in a folder").changed() {
             act(Auto::SetWatch(on));
+        }
+        if let Some(preset) = presets::picker(ui, "watch", &app.presets.all, &Wish { preset: w.preset.clone(), ..Wish::default() }) {
+            act(Auto::SetWatchPreset(preset));
         }
         for (label, dir, pick) in [("FROM", w.folder.clone(), 0), ("TO", w.output_dir(), 1)] {
             let Some(dir) = dir else { continue };
@@ -972,6 +994,20 @@ mod tests {
         SharedScreen::new(Vec2::new(1280.0, 860.0), |ctx| {
             App::new(ctx, upscaler::handover::Window::claim(&upscaler::prefs::data_dir().unwrap()).unwrap())
         })
+    }
+
+    /// The texts in the settings panel stay inside it, and off each other.
+    fn settings_fit(s: &mut SharedScreen<App>) {
+        for _ in 0..4 {
+            s.frame(Vec::new(), false);
+        }
+        let inside: Vec<_> = s.texts.iter().filter(|(t, r)| r.left() > 944.0 && r.top() > 60.0 && !t.trim().is_empty()).collect();
+        for (k, (t, r)) in inside.iter().enumerate() {
+            assert!(r.right() <= 1280.0 - 8.0, "{t:?} reaches past the edge: {r:?}");
+            for (u, q) in &inside[k + 1..] {
+                assert!(!r.shrink(1.0).intersects(q.shrink(1.0)), "{t:?} {r:?} lies on {u:?} {q:?}");
+            }
+        }
     }
 
     /// Drags over the middle of the preview, from 40% to 60% of it each way.
@@ -1140,6 +1176,118 @@ mod tests {
         assert_eq!((&s.app.items[0].output, s.app.items[0].custom_output, s.app.items[1].custom_output), (&named, true, false));
         s.app.items.clear();
         s.app.save_queue();
+    }
+
+    /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, and an SDR clip and a picture in
+    /// UPSCALER_TEST_CLIP and UPSCALER_TEST_PICTURE.
+    #[test]
+    #[ignore]
+    fn whole_window_saves_and_uses_presets() {
+        use upscaler::options::{Codec, Quality};
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
+        assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
+        let file = upscaler::preset::Presets::open().unwrap();
+        for p in file.list().unwrap() {
+            file.remove(&p.name).unwrap();
+        }
+        let mut s = screen();
+        while s.app.setup.is_none() {
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+        }
+        // Without AI the previews stay off the graphics card.
+        if let Some(Ok((tools, _))) = &mut s.app.setup {
+            tools.ai = None;
+        }
+        s.app.items.clear();
+        // Three clips and a picture.
+        let clip = std::path::PathBuf::from(var("UPSCALER_TEST_CLIP"));
+        let copy = |n: &str| {
+            let to = std::path::PathBuf::from(var("APPDATA")).join(n);
+            std::fs::copy(&clip, &to).unwrap();
+            to
+        };
+        s.app.add(vec![copy("one.mp4"), copy("two.mp4"), copy("three.mp4"), var("UPSCALER_TEST_PICTURE").into()]);
+        s.wait("4 READY");
+        let ids: Vec<u64> = s.app.items.iter().map(|i| i.id).collect();
+        s.app.handle(Action::Select(ids[0]));
+        s.wait("Save these settings to use again.");
+        let usual = s.app.items[1].choices;
+        s.app.items[0].choices.codec = Codec::Hevc;
+        s.app.items[0].choices.quality = Quality::Maximum;
+        s.app.items[0].choices.trim_start = Some(0.2);
+        let usual_prefs = s.app.prefs.clone();
+
+        // Saved under a name that is typed.
+        settings_fit(&mut s);
+        s.click("SAVE…");
+        s.frame(vec![egui::Event::Text("TV".into())], false);
+        settings_fit(&mut s);
+        s.click("SAVE");
+        s.wait("TV");
+        settings_fit(&mut s);
+        assert_eq!(file.list().unwrap()[0].video.unwrap().preferred.codec, Some(Codec::Hevc));
+        assert!(!s.shows("Choose…"), "it is set that way");
+
+        // For two of the others at once: the trim stays with the first, and the last is left alone.
+        s.app.handle(Action::Select(ids[1]));
+        s.app.handle(Action::SelectMore(ids[2], false));
+        s.wait("2 FILES SELECTED");
+        s.click("Choose…");
+        s.click("TV");
+        let codec = |s: &SharedScreen<App>, k: usize| s.app.items[k].choices.codec;
+        assert_eq!((codec(&s, 1), codec(&s, 2)), (Codec::Hevc, Codec::Hevc));
+        assert_eq!((s.app.items[1].choices.trim_start, s.app.items[0].choices.trim_start), (None, Some(0.2)));
+        assert_eq!(s.app.prefs, usual_prefs, "the usual settings stay as they were");
+
+        // For all, from the file that has it.
+        s.app.items[2].choices = usual;
+        let long = "W".repeat(upscaler::preset::MAX_NAME);
+        let all = s.app.presets.all.clone();
+        s.app.presets.all[0].name = long;
+        settings_fit(&mut s);
+        s.app.presets.all = all;
+        s.app.handle(Action::Select(ids[0]));
+        s.click("FOR ALL");
+        assert_eq!(codec(&s, 2), Codec::Hevc);
+
+        // SYNC does the same without a preset, for files of the same kind.
+        let picture = s.app.items[3].pic.as_ref().unwrap().choices;
+        s.app.items[1].choices.quality = Quality::Balanced;
+        s.app.handle(Action::ApplyToAll(ids[1]));
+        assert!(s.app.items[..3].iter().all(|i| (i.choices.quality, i.choices.codec) == (Quality::Balanced, Codec::Hevc)));
+        assert_eq!((s.app.items[0].choices.trim_start, s.app.items[3].pic.as_ref().unwrap().choices), (Some(0.2), picture));
+
+        // The same name for a picture adds to it. Then it goes with both.
+        s.app.handle(Action::Select(ids[3]));
+        s.click("SAVE…");
+        s.frame(vec![egui::Event::Text("tv".into())], false);
+        s.wait("REPLACE");
+        settings_fit(&mut s);
+        s.click("REPLACE");
+        s.wait("tv");
+        let both = &file.list().unwrap()[0];
+        assert!(both.video.is_some() && both.picture.is_some());
+
+        // One that comes by itself gets it once it has been read; the watched folder keeps its name.
+        let watched = copy("four.mp4");
+        s.app.items.clear();
+        s.app.handle_remote(crate::companion::RemoteCmd::IngestWatched(watched, std::path::PathBuf::from(var("APPDATA")).join("out"), Wish { preset: Some("TV".into()), ..Wish::default() }));
+        s.until("the file was read", 25, |s| s.app.items.first().is_some_and(|i| i.offer.is_some()), |_| String::new());
+        assert_eq!((codec(&s, 0), s.app.items[0].choices.quality), (Codec::Hevc, Quality::Maximum));
+        s.app.handle(Action::StopAll);
+        s.until("it stopped", 25, |s| s.app.working().is_none(), |_| String::new());
+        s.app.items.clear();
+        s.app.auto_do(Auto::TogglePanel);
+        s.click("Your usual settings");
+        s.click("tv");
+        assert_eq!(upscaler::prefs::Prefs::load().watch.preset.as_deref(), Some("tv"));
+
+        // Deleted while it is in use: the window says so.
+        file.remove("tv").unwrap();
+        s.app.preset_do(crate::presets::Do::Delete("tv".into()));
+        s.wait("Deleted: your usual settings are used.");
+        s.app.auto_do(Auto::SetWatchPreset(None));
     }
 
     /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, and a picture of up to a

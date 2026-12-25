@@ -560,7 +560,7 @@ mod tests {
             items.push(snap.clone());
             Ok(snap)
         }
-        fn ingest_watched(&self, _: PathBuf, _: PathBuf) -> Result<()> {
+        fn ingest_watched(&self, _: PathBuf, _: PathBuf, _: Wish) -> Result<()> {
             Ok(())
         }
         fn playlist(&self, url: &str, max: usize) -> Result<crate::fetch::Playlist> {

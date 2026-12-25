@@ -26,6 +26,7 @@
 
 mod auto;
 mod companion;
+mod presets;
 mod views;
 
 use std::path::{Path, PathBuf};
@@ -496,6 +497,10 @@ pub enum Action {
     CancelCopy(u64),
     /// The background server's items, playlists, followed channels, the watched folder.
     Auto(auto::Auto),
+    Preset(presets::Do),
+    /// One more file selected, or all up to it.
+    SelectMore(u64, bool),
+    SelectAll,
 }
 
 pub struct App {
@@ -526,6 +531,7 @@ pub struct App {
     pub companion: companion::CompanionState,
     pub news: upscaler::ui::news::Notice,
     pub auto: auto::AutoState,
+    pub presets: presets::PresetState,
     _chores: upscaler::chores::Chores,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -567,6 +573,7 @@ impl App {
             _chores: upscaler::chores::start(companion.bridge.clone(), prefs::Prefs::load),
             companion,
             auto: auto::AutoState::default(),
+            presets: presets::PresetState::load(),
             tx,
             rx,
             ctx: ctx.clone(),
@@ -637,7 +644,7 @@ impl App {
                 link: i.link.clone(),
                 custom_output: i.custom_output.then(|| i.output.clone()),
                 download_only: i.remote_mode == Some(IngestMode::DownloadOnly),
-                wish: i.wish,
+                wish: i.wish.clone(),
                 from: i.from.clone(),
                 video: if i.offer.is_some() { Some(i.choices) } else { i.kept.0 },
                 picture: i.pic.as_ref().map(|p| p.choices).or(i.kept.1),
@@ -786,12 +793,9 @@ impl App {
                 let result = Media::probe(&tools, &path)
                     .and_then(|m| {
                         if m.is_image() {
-                            picture::Offer::new(&m, tools.ai).map(|o| Analysis::Picture(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_face_models(tools.face.is_some()))))
+                            tools.picture_offer(&m).map(|o| Analysis::Picture(Box::new(o)))
                         } else {
-                            Offer::new(&m, &gpu, tools.ai).map(|o| {
-                                let smoother = upscaler::smooth::find(&comfyui, &models);
-                                Analysis::Video(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_span2x_model(tools.span2x.is_some()).with_face_models(tools.face.is_some()).with_smoother(smoother)))
-                            })
+                            tools.video_offer(&m, &gpu, upscaler::smooth::find(&comfyui, &models)).map(|o| Analysis::Video(Box::new(o)))
                         }
                     })
                     .map(|analysis| {
@@ -1021,7 +1025,7 @@ impl App {
                 Msg::YtdlpUpdated(result) => self.ytdlp_update = Some(Some(result)),
                 Msg::OriginalRecycled(id, result) => self.original_recycled(id, result),
                 Msg::Analysed(id, result) => {
-                    let (preferred, preferred_picture) = (self.prefs.choices, self.prefs.picture);
+                    let Some((saved, saved_picture)) = self.item(id).map(|i| upscaler::preset::settings(&self.prefs, &self.presets.all, &i.wish)) else { continue };
                     let config = self.config.clone();
                     let running = self.running;
                     let thumb = match &result {
@@ -1034,7 +1038,7 @@ impl App {
                             match analysis {
                                 Analysis::Video(offer) => {
                                     let kept = item.kept.0.take().and_then(|was| offer.choices_again(&was));
-                                    item.choices = kept.unwrap_or_else(|| queue::video_choices(&offer, &preferred, item.wish, &config));
+                                    item.choices = kept.unwrap_or_else(|| queue::video_choices(&offer, &saved, &item.wish, &config));
                                     item.offer = Some(offer);
                                 }
                                 Analysis::Picture(offer) => {
@@ -1042,7 +1046,7 @@ impl App {
                                     let v = &offer.media.video;
                                     item.preview.quick_crop = preview::is_large_picture(v.width, v.height);
                                     item.pic = Some(PictureItem {
-                                        choices: kept.unwrap_or_else(|| offer.choices_wished(&preferred_picture, item.wish)),
+                                        choices: kept.unwrap_or_else(|| offer.choices_wished(&saved_picture, &item.wish)),
                                         offer,
                                         made: None,
                                     });
@@ -1210,10 +1214,12 @@ impl App {
                     self.save_queue();
                 }
             }
-            RemoteCmd::IngestWatched(path, out_dir) => {
+            RemoteCmd::IngestWatched(path, out_dir, wish) => {
                 // In the queue already, from an earlier run or added by hand: that one goes there.
-                if !self.items.iter().any(|i| i.path == path && !matches!(i.status, Status::Done(_))) {
-                    self.add(vec![path.clone()]);
+                if !self.items.iter().any(|i| i.path == path && !matches!(i.status, Status::Done(_)))
+                    && let Some(added) = self.add(vec![path.clone()]).and_then(|id| self.item_mut(id))
+                {
+                    added.wish = wish;
                 }
                 let config = self.config.clone();
                 let Some(item) = self.items.iter_mut().rfind(|i| i.path == path && !matches!(i.status, Status::Done(_))) else { return };
@@ -1470,7 +1476,18 @@ impl App {
             Action::Add(paths) => {
                 self.add(paths);
             }
-            Action::Select(id) => self.selected = Some(id),
+            Action::Select(id) => {
+                self.presets.forget_note();
+                self.select_all(vec![id]);
+            }
+            Action::SelectMore(id, range) => self.select_more(id, range),
+            Action::SelectAll => {
+                let mut all: Vec<u64> = self.items.iter().map(|i| i.id).collect();
+                // The one that is shown stays.
+                all.sort_by_key(|id| Some(*id) != self.selected);
+                self.select_all(all);
+            }
+            Action::Preset(p) => self.preset_do(p),
             Action::AddLink(url) => self.link_given(url),
             Action::Auto(a) => self.auto_do(a),
             Action::Copy(id, preset) => self.start_copy(id, preset),
@@ -1564,6 +1581,7 @@ impl App {
             }
             Action::Changed(id) => {
                 let config = self.config.clone();
+                self.presets.forget_note();
                 if let Some(item) = self.item_mut(id) {
                     item.refresh(&config);
                     // What is set here by hand counts from now on.
@@ -1583,36 +1601,15 @@ impl App {
             }
             Action::ApplyToAll(id) => {
                 let config = self.config.clone();
-                if let Some(p) = self.item(id).and_then(|i| i.pic.as_ref()) {
+                let Some(from) = self.item(id) else { return };
+                // The style isn't carried over to other videos: it is right for soft, small ones only.
+                let video = from.offer.as_ref().map(|o| options::Saved { sharp: None, ..o.to_save(&from.choices) });
+                let picture = from.pic.as_ref().map(|p| {
                     let preferred = picture::Preferred { size: Some(p.choices.size), format: Some(p.choices.format), strength: Some(p.choices.strength) };
-                    let (method, sharp, faces) = (p.choices.method, p.choices.sharp, p.choices.faces);
-                    for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
-                        if let Some(q) = &mut i.pic {
-                            let mut c = q.offer.choices_for(&preferred);
-                            c.method = if q.offer.ai.is_ok() { method } else { Method::Fast };
-                            c.sharp = sharp && q.offer.styles;
-                            c.faces = faces.filter(|_| q.offer.can_faces().is_ok());
-                            q.choices = c;
-                            i.refresh(&config);
-                        }
-                    }
-                    self.save_queue();
-                    return;
-                }
-                let Some((preferred, method, smooth, faces)) = self.item(id).map(|i| (Preferred::from(&i.choices), i.choices.method, i.choices.smooth, i.choices.faces)) else { return };
+                    picture::Saved { preferred, sharp: Some(p.choices.sharp), ..p.offer.to_save(&p.choices) }
+                });
                 for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
-                    if let Some(offer) = &i.offer {
-                        let mut c = offer.choices_for(&preferred);
-                        c.method = if offer.ai.is_ok() { method } else { Method::Fast };
-                        c.deinterlace = i.choices.deinterlace;
-                        c.trim_start = i.choices.trim_start;
-                        c.trim_end = i.choices.trim_end;
-                        c.clean = i.choices.clean;
-                        c.smooth = smooth && offer.can_smooth().is_ok();
-                        c.faces = faces.filter(|_| c.method == Method::Ai && offer.can_faces().is_ok());
-                        i.choices = c;
-                        i.refresh(&config);
-                    }
+                    i.apply(video.as_ref(), picture.as_ref(), &config);
                 }
                 self.save_queue();
             }
@@ -1799,7 +1796,7 @@ impl eframe::App for App {
                     actions.push(Action::AddLink(link.to_string()));
                 }
             }
-            let (up, down, del, open_files, start_run, esc) = ui.ctx().input(|i| {
+            let (up, down, del, open_files, start_run, esc, every) = ui.ctx().input(|i| {
                 (
                     i.key_pressed(egui::Key::ArrowUp),
                     i.key_pressed(egui::Key::ArrowDown),
@@ -1807,6 +1804,7 @@ impl eframe::App for App {
                     i.modifiers.command && i.key_pressed(egui::Key::O),
                     i.modifiers.command && i.key_pressed(egui::Key::Enter),
                     i.key_pressed(egui::Key::Escape),
+                    i.modifiers.command && i.key_pressed(egui::Key::A),
                 )
             });
             if open_files {
@@ -1828,11 +1826,11 @@ impl eframe::App for App {
                 {
                     actions.push(Action::Select(next.id));
                 }
-            } else if del
-                && let Some(id) = self.selected
-                && self.item(id).is_some_and(|it| !matches!(it.status, Status::Working(_) | Status::Downloading(_)))
-            {
-                actions.push(Action::Remove(id));
+            } else if del {
+                let idle = |id: &u64| self.item(*id).is_some_and(|it| !matches!(it.status, Status::Working(_) | Status::Downloading(_)));
+                actions.extend(self.chosen().into_iter().filter(idle).map(Action::Remove));
+            } else if every {
+                actions.push(Action::SelectAll);
             } else if esc {
                 views::close_link_box(ui);
             }

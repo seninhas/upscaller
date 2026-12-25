@@ -412,10 +412,7 @@ mod tests {
         };
         let tools = Tools::find(&config).unwrap();
         let media = Media::probe(&tools, Path::new(&clip)).unwrap();
-        let offer = crate::options::Offer::new(&media, &crate::gpu::detect(&tools), tools.ai)
-            .unwrap()
-            .with_sharp_model(tools.x4plus.is_some())
-            .with_span2x_model(tools.span2x.is_some());
+        let offer = tools.video_offer(&media, &crate::gpu::detect(&tools), Err(String::new())).unwrap();
         let choices = crate::options::Choices { method: Method::Ai, sharp: true, ..offer.recommended };
         let plan = offer.plan(&choices, std::env::temp_dir().join("o.mkv")).unwrap();
         for k in 0..10 {

@@ -274,12 +274,8 @@ fn apply_clip(
         Err(String::new())
     };
 
-    let offer = match options::Offer::new(&media, gpu, s.tools.ai) {
-        Ok(o) => o
-            .with_sharp_model(s.tools.x4plus.is_some())
-            .with_span2x_model(s.tools.span2x.is_some())
-            .with_face_models(s.tools.face.is_some())
-            .with_smoother(smoother),
+    let offer = match s.tools.video_offer(&media, gpu, smoother) {
+        Ok(o) => o,
         Err(e) => {
             if options::is_largest_already(&format!("{e:#}")) {
                 tracing::info!("clip finish skipped: {e:#}");
@@ -451,10 +447,8 @@ fn apply_picture(
     let out_png = scratch_file(s.scratch, "png")?;
 
     let (plan, applied_scale, applied_faces) = if want_scale {
-        let offer = match picture::Offer::new(&media, s.tools.ai) {
-            Ok(o) => o
-                .with_sharp_model(s.tools.x4plus.is_some())
-                .with_face_models(s.tools.face.is_some()),
+        let offer = match s.tools.picture_offer(&media) {
+            Ok(o) => o,
             Err(e) => {
                 if options::is_largest_already(&format!("{e:#}")) {
                     tracing::info!("picture finish skipped: {e:#}");

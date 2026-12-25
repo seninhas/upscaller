@@ -40,6 +40,7 @@ pub mod options;
 pub mod picture;
 pub mod power;
 pub mod prefs;
+pub mod preset;
 pub mod preview;
 pub mod queue;
 pub mod report;

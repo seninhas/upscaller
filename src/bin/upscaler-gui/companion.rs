@@ -29,7 +29,7 @@ pub enum RemoteCmd {
     IngestLink(u64, String, IngestMode, Wish, Option<Origin>),
     IngestFile(u64, PathBuf, IngestMode, Wish, Option<Origin>),
     /// From the watched folder, and where the result goes.
-    IngestWatched(PathBuf, PathBuf),
+    IngestWatched(PathBuf, PathBuf, Wish),
     Start(u64),
     StartAll,
     Cancel(u64),
@@ -223,8 +223,8 @@ impl CompanionBackend for GuiBridge {
         Ok(snap)
     }
 
-    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()> {
-        self.send_cmd(RemoteCmd::IngestWatched(path, out_dir));
+    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf, wish: Wish) -> Result<()> {
+        self.send_cmd(RemoteCmd::IngestWatched(path, out_dir, wish));
         Ok(())
     }
 

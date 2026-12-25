@@ -10,9 +10,10 @@ use clap::{Parser, Subcommand};
 use upscaler::config::Config;
 use upscaler::job::{self, Cancel, Settings};
 use upscaler::media::Media;
-use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, UPSCALED_MARK};
+use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, Saved, UPSCALED_MARK};
 use upscaler::picture;
 use upscaler::prefs::Prefs;
+use upscaler::preset::{self, Preset, Presets};
 use upscaler::queue::{IngestMode, Queue};
 use upscaler::tools::Tools;
 use upscaler::{fetch, gpu, server, share, smooth, units, watch};
@@ -29,6 +30,10 @@ struct Cli {
 
 #[derive(clap::Args)]
 struct Picks {
+    /// Start from a preset saved in the window (`upscaler presets` lists them); the options here
+    /// go on top.
+    #[arg(long, value_name = "NAME")]
+    preset: Option<String>,
     /// Short side of the output: 1080, 1440 or 2160 (4K). Default: the recommendation.
     #[arg(long)]
     resolution: Option<u32>,
@@ -130,7 +135,12 @@ enum Cmd {
         input: Option<PathBuf>,
         #[arg(long)]
         output: Option<PathBuf>,
+        /// A preset saved in the window, instead of the settings from [watch].
+        #[arg(long, value_name = "NAME")]
+        preset: Option<String>,
     },
+    /// List the presets saved in the window, for `--preset`.
+    Presets,
     /// Write upscaler.toml with every setting at its default.
     InitConfig {
         #[arg(default_value = "upscaler.toml")]
@@ -281,15 +291,26 @@ fn run(cli: Cli) -> Result<()> {
             // FFmpeg reads direct links to files itself.
             let media = Media::probe(&tools, &input)?;
             if media.is_image() {
-                describe_picture(&picture::Offer::new(&media, tools.ai)?.with_sharp_model(tools.x4plus.is_some()).with_face_models(tools.face.is_some()));
+                describe_picture(&tools.picture_offer(&media)?);
                 return Ok(());
             }
-            let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?
-                .with_sharp_model(tools.x4plus.is_some())
-                .with_span2x_model(tools.span2x.is_some())
-                .with_face_models(tools.face.is_some())
-                .with_smoother(smooth::find(&config.comfyui, &config.comfyui_models));
-            describe(&offer);
+            describe(&tools.video_offer(&media, &gpu::detect(&tools), smooth::find(&config.comfyui, &config.comfyui_models))?);
+            Ok(())
+        }
+        Cmd::Presets => {
+            let all = Presets::open().context("there is no settings folder")?.list()?;
+            if all.is_empty() {
+                println!("There are none yet. Save one in the window: PRESET, at the top of a file's settings.");
+            }
+            for p in all {
+                println!("{}", p.name);
+                if let Some(v) = &p.video {
+                    println!("  videos:   {}", v.describe());
+                }
+                if let Some(v) = &p.picture {
+                    println!("  pictures: {}", v.describe());
+                }
+            }
             Ok(())
         }
         Cmd::Download { url, playlist } => {
@@ -358,6 +379,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Run { input, output, start, end, playlist, picks } => {
             let trim_start = start.as_deref().map(units::parse_timestamp).transpose().context("invalid --start time")?;
             let trim_end = end.as_deref().map(units::parse_timestamp).transpose().context("invalid --end time")?;
+            let preset = picks.preset.as_deref().map(find_preset).transpose()?;
             let tools = Tools::find(&config)?;
             let raw = input.to_string_lossy().into_owned();
             if picks.clean.is_some() && fetch::is_link(&raw) {
@@ -381,7 +403,7 @@ fn run(cli: Cli) -> Result<()> {
                 for (i, entry_url) in urls.iter().enumerate() {
                     eprintln!("[{}/{}] {}", i + 1, urls.len(), fetch::link_label(entry_url));
                     let step = download(&config, &tools, entry_url)
-                        .and_then(|file| kept_if_largest(&file, run_one_file(&config, &tools, &g, file.clone(), None, trim_start, trim_end, &picks)));
+                        .and_then(|file| kept_if_largest(&file, run_one_file(&config, &tools, &g, file.clone(), None, trim_start, trim_end, &picks, preset.as_ref())));
                     if let Err(e) = step {
                         eprintln!("error ({}/{}): {e:#}", i + 1, urls.len());
                         failures += 1;
@@ -394,10 +416,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             let input = if fetch::is_link(&raw) { download(&config, &tools, &raw)? } else { input };
             let g = gpu::detect(&tools);
-            let done = run_one_file(&config, &tools, &g, input.clone(), output, trim_start, trim_end, &picks);
+            let done = run_one_file(&config, &tools, &g, input.clone(), output, trim_start, trim_end, &picks, preset.as_ref());
             if fetch::is_link(&raw) { kept_if_largest(&input, done) } else { done }
         }
-        Cmd::Watch { input, output } => {
+        Cmd::Watch { input, output, preset } => {
+            let preset = preset.as_deref().map(find_preset).transpose()?;
             let input = input.unwrap_or_else(|| config.watch.input.clone());
             let output = output.unwrap_or_else(|| config.watch.output.clone());
             if input.as_os_str().is_empty() || output.as_os_str().is_empty() {
@@ -407,8 +430,20 @@ fn run(cli: Cli) -> Result<()> {
             if input.canonicalize().ok() == output.canonicalize().ok() {
                 bail!("the watched folder and the output folder must differ");
             }
-            watch_loop(&config, &input, &output)
+            watch_loop(&config, &input, &output, preset.as_ref())
         }
+    }
+}
+
+fn find_preset(name: &str) -> Result<Preset> {
+    let all = Presets::open().context("there is no settings folder")?.list()?;
+    preset::named(&all, name).cloned().with_context(|| format!("there is no preset called {name:?}; see `upscaler presets`"))
+}
+
+/// Says what of a preset a file can't have.
+fn tell_missed(missed: &[&str]) {
+    if !missed.is_empty() {
+        eprintln!("note: this file can't have everything in the preset; left out: {}", missed.join(", "));
     }
 }
 
@@ -422,6 +457,7 @@ fn run_one_file(
     trim_start: Option<f64>,
     trim_end: Option<f64>,
     picks: &Picks,
+    preset: Option<&Preset>,
 ) -> Result<()> {
     let media = Media::probe(tools, &input)?;
     if media.is_image() {
@@ -431,17 +467,19 @@ fn run_one_file(
         if picks.clean.is_some() {
             bail!("--clean is for videos; for a picture use `cubiculum-cli edit --area`");
         }
-        return run_picture(config, tools, &media, output, picks);
+        return run_picture(config, tools, &media, output, picks, preset);
     }
     if picks.scale.is_some() || picks.long.is_some() || picks.format.is_some() {
         bail!("--scale, --long and --format are for pictures; this is a video");
     }
-    let offer = Offer::new(&media, g, tools.ai)?
-        .with_sharp_model(tools.x4plus.is_some())
-        .with_span2x_model(tools.span2x.is_some())
-        .with_face_models(tools.face.is_some())
-        .with_smoother(if picks.smooth { smooth::find(&config.comfyui, &config.comfyui_models) } else { Err(String::new()) });
+    let saved = preset.and_then(|p| p.video);
+    let smoother = if picks.smooth || saved.is_some_and(|s| s.smooth) { smooth::find(&config.comfyui, &config.comfyui_models) } else { Err(String::new()) };
+    let offer = tools.video_offer(&media, g, smoother)?;
     let mut c = offer.recommended;
+    if let Some(saved) = &saved {
+        c = offer.choices_saved(saved);
+        tell_missed(&saved.missed(&c));
+    }
     c.resolution = picks.resolution.unwrap_or(c.resolution);
     c.method = picks.method.unwrap_or(c.method);
     c.codec = picks.codec.unwrap_or(c.codec);
@@ -450,10 +488,11 @@ fn run_one_file(
     if picks.smaller && (!offer.smaller_ok || c.codec != options::Codec::Av1) {
         bail!("--smaller needs AV1 on an RTX 50 series card (av1_nvenc with -tune uhq)");
     }
-    c.smaller = picks.smaller;
+    c.smaller |= picks.smaller;
     c.clean = picks.clean;
-    c.smooth = picks.smooth;
-    c.faces = picks.faces;
+    c.smooth |= picks.smooth;
+    // Faces need the AI method: the preset's go if that was turned off here.
+    c.faces = picks.faces.or(c.faces.filter(|_| c.method == Method::Ai));
     if c.faces.is_some() && picks.method.is_none() && c.method == Method::Fast && offer.ai.is_ok() {
         c.method = Method::Ai;
     }
@@ -517,12 +556,16 @@ fn describe_picture(o: &picture::Offer) {
     }
 }
 
-fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<PathBuf>, picks: &Picks) -> Result<()> {
+fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<PathBuf>, picks: &Picks, preset: Option<&Preset>) -> Result<()> {
     if picks.resolution.is_some() || picks.codec.is_some() || picks.quality.is_some() || picks.container.is_some() || picks.smaller || picks.smooth {
         bail!("--resolution, --codec, --quality, --container, --smaller and --smooth are for videos; pictures take --scale or --long, and --format");
     }
-    let offer = picture::Offer::new(media, tools.ai)?.with_sharp_model(tools.x4plus.is_some()).with_face_models(tools.face.is_some());
+    let offer = tools.picture_offer(media)?;
     let mut c = offer.recommended;
+    if let Some(saved) = preset.and_then(|p| p.picture) {
+        c = offer.choices_saved(&saved);
+        tell_missed(&offer.missed(&saved, &c));
+    }
     if let Some(k) = picks.scale {
         c.size = picture::Size::Times(k);
     }
@@ -531,7 +574,7 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
     }
     c.method = picks.method.unwrap_or(c.method);
     c.format = picks.format.unwrap_or(c.format);
-    c.faces = picks.faces;
+    c.faces = picks.faces.or(c.faces);
     if (picks.sharp || picks.strength.is_some()) && !offer.styles {
         bail!("--sharp and --strength need an AI runtime and a picture AI can take");
     }
@@ -669,7 +712,7 @@ fn already_done(input: &Path, dir: &Path) -> bool {
     })
 }
 
-fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
+fn watch_loop(config: &Config, input: &Path, output: &Path, preset: Option<&Preset>) -> Result<()> {
     let tools = Tools::find(config)?;
     let g = gpu::detect(&tools);
     let w = &config.watch;
@@ -684,23 +727,20 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
             let result = (|| -> Result<()> {
                 let media = Media::probe(&tools, &file)?;
                 if media.is_image() {
-                    let offer = picture::Offer::new(&media, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
-                    let mut c = offer.recommended;
-                    if offer.ai.is_ok() {
-                        c.method = w.method;
-                    }
+                    let offer = tools.picture_offer(&media)?;
+                    let usual = picture::Saved { method: Some(w.method), ..Default::default() };
+                    let c = offer.choices_saved(&preset.and_then(|p| p.picture).unwrap_or(usual));
                     let (pw, ph) = c.size.of(media.video.width, media.video.height);
                     let name = picture::default_output(&file, pw, ph, c.format);
                     let target = output.join(name.file_name().context("output name")?);
                     return upscale_picture(config, &tools, &offer.plan(&c, target)?);
                 }
-                let offer = Offer::new(&media, &g, tools.ai)?
-                    .with_sharp_model(tools.x4plus.is_some())
-                    .with_span2x_model(tools.span2x.is_some());
                 // The configured size and codec when this file allows them, else the recommendation.
                 let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None };
-                let mut c = offer.choices_for(&preferred);
-                c.method = w.method;
+                let saved = preset.and_then(|p| p.video).unwrap_or(Saved { method: Some(w.method), ..preferred.into() });
+                let smoother = if saved.smooth { smooth::find(&config.comfyui, &config.comfyui_models) } else { Err(String::new()) };
+                let offer = tools.video_offer(&media, &g, smoother)?;
+                let c = offer.choices_saved(&saved);
                 let res = offer.resolution(c.resolution).context("no size on offer")?.clone();
                 let name = options::default_output(&file, res.width, res.height, c.container);
                 let target = output.join(name.file_name().context("output name")?);

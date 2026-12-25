@@ -244,6 +244,41 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_gives_each_video_what_fits_it() {
+        use crate::options::{AiEngine, Codec, Container, Method, Preferred, Provider, Saved};
+        let span = Some(AiEngine::Span(Provider::TensorRtRtx));
+        let full = |w, h| Offer::new(&media(w, h), &rtx(), span).unwrap().with_smoother(Ok(smoother())).with_face_models(true);
+        let from = full(854, 480);
+        let set = Choices { resolution: 1080, method: Method::Ai, sharp: true, codec: Codec::Hevc, quality: Quality::Maximum, container: Container::Mp4, smooth: true, faces: Some(0.4), trim_end: Some(3.0), ..from.recommended };
+        let saved = from.to_save(&set);
+        // The same again on such a video, but for what is about one video alone.
+        assert_eq!(from.choices_saved(&saved), Choices { trim_end: None, ..set });
+        assert_eq!(from.choices_saved(&saved).keeping(&set), set);
+        assert!(saved.missed(&set).is_empty());
+        assert_eq!(saved.describe(), "1080p, AI detail (Sharp), HEVC (H.265), Maximum, MP4, smoother motion, faces 40%");
+        // On others whatever is possible, never something that can't be done.
+        let hdr = { let mut m = media(1280, 720); m.video.color.transfer = Some("smpte2084".into()); Offer::new(&m, &rtx(), span).unwrap() };
+        for (o, want) in [
+            (full(1280, 720), vec![]),
+            (full(1920, 1080), vec!["the size", "the Sharp style"]),
+            (Offer::new(&media(640, 360), &rtx(), None).unwrap(), vec!["AI detail", "smoother motion", "restored faces"]),
+            (hdr, vec!["AI detail", "smoother motion", "restored faces"]),
+        ] {
+            for method in [None, Some(Method::Fast), Some(Method::Ai)] {
+                for sharp in [None, Some(false), Some(true)] {
+                    let s = Saved { method, sharp, ..saved };
+                    let c = o.choices_saved(&s);
+                    assert!(o.plan(&c, PathBuf::from("o")).is_ok(), "{s:?} on {:?}", o.media.video);
+                }
+            }
+            assert_eq!(saved.missed(&o.choices_saved(&saved)), want);
+        }
+        // Only the usual settings: as ever.
+        let usual = Preferred { codec: Some(Codec::Hevc), ..Default::default() };
+        assert_eq!(from.choices_saved(&usual.into()), from.choices_for(&usual));
+    }
+
+    #[test]
     fn what_was_set_before_loses_only_what_is_gone() {
         use crate::options::{AiEngine, Method, Provider};
         let offer = || Offer::new(&media(1280, 720), &rtx(), Some(AiEngine::Span(Provider::TensorRtRtx))).unwrap();

@@ -140,6 +140,16 @@ impl Follows {
         })
     }
 
+    /// The preset for its new videos; none: the usual settings. The last one to choose counts:
+    /// this, or what a phone wished for before.
+    pub fn set_preset(&self, id: &str, preset: Option<String>) -> Result<()> {
+        self.with(|f| {
+            if let Some(x) = f.iter_mut().find(|x| x.id == id) {
+                x.wish = Wish { preset, ..Wish::default() };
+            }
+        })
+    }
+
     /// Follows the channel or playlist at `url`. Everything in it now counts as seen. One that
     /// is followed already only gets the new mode and wish.
     pub fn add(&self, backend: &dyn CompanionBackend, url: &str, mode: IngestMode, wish: Wish) -> Result<Shown> {
@@ -150,7 +160,7 @@ impl Follows {
         if let Some(there) = self.list()?.into_iter().find(|f| f.url == url) {
             self.with(|f| {
                 if let Some(x) = f.iter_mut().find(|x| x.id == there.id) {
-                    (x.mode, x.wish) = (mode, wish);
+                    (x.mode, x.wish) = (mode, wish.clone());
                 }
             })?;
             return Ok(Shown { mode, wish, ..there.into() });
@@ -219,7 +229,7 @@ fn look(url: &str) -> usize {
 fn hand_over(backend: &dyn CompanionBackend, f: &Follow, entries: &[PlaylistEntry]) -> (Vec<String>, Option<String>) {
     let (mut added, mut error) = (Vec::new(), None);
     for e in new_ones(&f.seen, entries, fetch::is_channel_link(&f.url)) {
-        match backend.ingest_link(e.url.clone(), f.mode, f.wish, None) {
+        match backend.ingest_link(e.url.clone(), f.mode, f.wish.clone(), None) {
             Ok(_) => added.push(e.id.clone()),
             Err(e) => error = Some(format!("{e:#}")),
         }
@@ -268,8 +278,8 @@ mod tests {
         let shown = f.add(&backend, "https://www.youtube.com/@name", IngestMode::DownloadOnly, Wish::default()).unwrap();
         assert_eq!((shown.title.as_str(), shown.url.as_str()), ("Name", "https://www.youtube.com/@name/videos"));
         let wish = Wish::parse(Some("natural"), Some("4k"));
-        assert_eq!(f.add(&backend, "https://www.youtube.com/@name/", IngestMode::Upscale, wish).unwrap().id, shown.id);
-        assert!(f.add(&backend, "https://www.youtube.com/watch?v=a", IngestMode::Queue, wish).is_err());
+        assert_eq!(f.add(&backend, "https://www.youtube.com/@name/", IngestMode::Upscale, wish.clone()).unwrap().id, shown.id);
+        assert!(f.add(&backend, "https://www.youtube.com/watch?v=a", IngestMode::Queue, wish.clone()).is_err());
         assert_eq!(f.check(&backend, true).unwrap(), 0);
         set(&["refused", "c", "b", "a"]);
         assert_eq!(f.check(&backend, false).unwrap(), 0, "not due yet");
@@ -279,6 +289,11 @@ mod tests {
         assert_eq!((now.added, now.error.as_deref()), (1, Some("no")));
         assert!(!now.seen.contains(&"refused".to_string()));
         assert_eq!(f.check(&backend, true).unwrap(), 0);
+        // A preset chosen here takes the place of what the phone wished for.
+        f.set_preset(&shown.id, Some("TV".into())).unwrap();
+        set(&["d", "c", "b", "a"]);
+        assert_eq!(f.check(&backend, true).unwrap(), 1);
+        assert_eq!(backend.links.lock().unwrap().last().unwrap().2, Wish { preset: Some("TV".into()), ..Wish::default() });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

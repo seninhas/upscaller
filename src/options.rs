@@ -223,6 +223,13 @@ pub struct Choices {
     pub faces: Option<f32>,
 }
 
+impl Choices {
+    /// These, with what is about one video alone taken from `was`.
+    pub fn keeping(self, was: &Choices) -> Self {
+        Self { deinterlace: was.deinterlace, trim_start: was.trim_start, trim_end: was.trim_end, clean: was.clean, ..self }
+    }
+}
+
 /// A box in the source's pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Area {
@@ -278,11 +285,72 @@ pub struct Preferred {
     // the rest, so each video gets the style recommended for it.
 }
 
-/// What someone asks for when they send a file from their phone. It holds where the file's own
-/// offer has it; otherwise the file gets what it would have got without.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// All the settings a preset holds: those that aren't about one video alone, as its trim is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    #[serde(flatten)]
+    pub preferred: Preferred,
+    /// None: what is recommended for each video. So with the style.
+    pub method: Option<Method>,
+    pub sharp: Option<bool>,
+    pub smooth: bool,
+    pub faces: Option<f32>,
+}
+
+impl From<Preferred> for Saved {
+    fn from(preferred: Preferred) -> Self {
+        Self { preferred, ..Self::default() }
+    }
+}
+
+impl Saved {
+    /// In a few words, e.g. "4K, AI detail (Sharp), HEVC (H.265), High, MKV".
+    pub fn describe(&self) -> String {
+        let p = &self.preferred;
+        let style = |s: bool| if s { " (Sharp)" } else { " (Natural)" };
+        let mut out = Vec::new();
+        out.extend(p.resolution.map(|r| if r == 2160 { "4K".into() } else { format!("{r}p") }));
+        out.extend(self.method.map(|m| match m {
+            Method::Fast => "Fast".into(),
+            Method::Ai => format!("AI detail{}", self.sharp.map_or("", style)),
+        }));
+        out.extend(p.codec.map(|c| c.label().into()));
+        out.extend(p.quality.map(|q| q.label().into()));
+        out.extend(p.container.map(|c| c.ext().to_uppercase()));
+        out.extend(p.smaller.filter(|&s| s).map(|_| "smaller files".into()));
+        out.extend(self.smooth.then(|| "smoother motion".into()));
+        out.extend(self.faces.map(|f| format!("faces {:.0}%", f * 100.0)));
+        out.join(", ")
+    }
+
+    /// What of this a video didn't get, in a few words each.
+    pub fn missed(&self, got: &Choices) -> Vec<&'static str> {
+        let p = &self.preferred;
+        let ai = self.method == Some(Method::Ai);
+        [
+            (p.resolution.is_some_and(|r| r != got.resolution), "the size"),
+            (p.codec.is_some_and(|c| c != got.codec), "the format"),
+            (ai && got.method != Method::Ai, "AI detail"),
+            (ai && got.method == Method::Ai && self.sharp == Some(true) && !got.sharp, "the Sharp style"),
+            (self.smooth && !got.smooth, "smoother motion"),
+            (self.faces.is_some() && got.faces.is_none(), "restored faces"),
+        ]
+        .into_iter()
+        .filter_map(|(missed, what)| missed.then_some(what))
+        .collect()
+    }
+}
+
+/// What someone asks for when they send a file from their phone, or have files come by
+/// themselves. It holds where the file's own offer has it; otherwise the file gets what it would
+/// have got without.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Wish {
+    /// The settings to start from, by name (see [`crate::preset`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     pub style: Option<Style>,
     pub size: Option<WishedSize>,
 }
@@ -307,6 +375,7 @@ impl Wish {
     /// From a phone's words. One this version doesn't know, from a newer app, is no wish.
     pub fn parse(style: Option<&str>, size: Option<&str>) -> Self {
         Self {
+            preset: None,
             style: match style {
                 Some("natural") => Some(Style::Natural),
                 Some("sharp") => Some(Style::Sharp),
@@ -572,6 +641,27 @@ impl Offer {
         c
     }
 
+    /// What a preset sets, where this file allows it.
+    pub fn choices_saved(&self, saved: &Saved) -> Choices {
+        let mut c = self.choices_for(&saved.preferred);
+        if let Some(method) = saved.method {
+            c.method = if self.ai.is_ok() { method } else { Method::Fast };
+        }
+        if let Some(sharp) = saved.sharp {
+            c.sharp = sharp && self.sharp_ok && self.sharp_model.is_ok();
+        }
+        c.smooth = saved.smooth && self.can_smooth().is_ok();
+        c.faces = saved.faces.filter(|_| c.method == Method::Ai && self.can_faces().is_ok());
+        c
+    }
+
+    /// What of `choices` goes into a preset.
+    pub fn to_save(&self, choices: &Choices) -> Saved {
+        // The style only where there was one to choose.
+        let sharp = (choices.method == Method::Ai && self.sharp_ok).then_some(choices.sharp);
+        Saved { preferred: Preferred::from(choices), method: Some(choices.method), sharp, smooth: choices.smooth, faces: choices.faces }
+    }
+
     /// What was set for this file before. What can't be done any more is left out (the smoother
     /// may be gone); None if it no longer fits the file at all.
     pub fn choices_again(&self, was: &Choices) -> Option<Choices> {
@@ -583,8 +673,8 @@ impl Offer {
         })
     }
 
-    /// [`Offer::choices_for`], with a wish on top where this file allows it.
-    pub fn choices_wished(&self, preferred: &Preferred, wish: Wish) -> Choices {
+    /// [`Offer::choices_saved`], with a wish on top where this file allows it.
+    pub fn choices_wished(&self, saved: &Saved, wish: &Wish) -> Choices {
         let short = self.media.short_side();
         let size = match wish.size {
             Some(WishedSize::FourK) => Some(2160),
@@ -593,8 +683,8 @@ impl Offer {
             None => None,
         };
         let mut c = match size.filter(|&s| self.resolution(s).is_some()) {
-            Some(s) => self.choices_for(&Preferred { resolution: Some(s), ..*preferred }),
-            None => self.choices_for(preferred),
+            Some(s) => self.choices_saved(&Saved { preferred: Preferred { resolution: Some(s), ..saved.preferred }, ..*saved }),
+            None => self.choices_saved(saved),
         };
         let styles = self.ai.is_ok() && matches!(self.ai_engine, Some(AiEngine::Span(_)));
         match wish.style {
@@ -1544,26 +1634,26 @@ pub(crate) mod tests {
         // Nothing wished: as before, with the window's choices.
         let o = offer(854, 480);
         let p = Preferred { resolution: Some(1440), codec: Some(Codec::Hevc), ..any };
-        assert_eq!(o.choices_wished(&p, Wish::default()), o.choices_for(&p));
+        assert_eq!(o.choices_wished(&p.into(), &Wish::default()), o.choices_for(&p));
         // The size changes, the rest of the window's choices stay.
-        let c = o.choices_wished(&p, wish(Some("natural"), Some("4k")));
+        let c = o.choices_wished(&p.into(), &wish(Some("natural"), Some("4k")));
         assert_eq!((c.resolution, c.codec, c.method, c.sharp), (2160, Codec::Hevc, Method::Ai, false));
         // Twice, in standard sizes.
         for ((w, h), twice) in [((640, 360), 720), ((854, 480), 1080), ((1280, 720), 1440), ((1920, 1080), 2160), ((1080, 1920), 2160)] {
-            assert_eq!(offer(w, h).choices_wished(&any, wish(None, Some("2x"))).resolution, twice, "{w}x{h}");
+            assert_eq!(offer(w, h).choices_wished(&any.into(), &wish(None, Some("2x"))).resolution, twice, "{w}x{h}");
         }
         // 240p has nothing near twice its size.
         let o = offer(426, 240);
-        assert_eq!(o.choices_wished(&any, wish(None, Some("2x"))), o.recommended);
+        assert_eq!(o.choices_wished(&any.into(), &wish(None, Some("2x"))), o.recommended);
         // AI on 1080p isn't suggested, but can be had; Sharp can't.
         let o = offer(1920, 1080);
         assert_eq!(o.recommended.method, Method::Fast);
-        assert_eq!(o.choices_wished(&any, wish(Some("natural"), None)).method, Method::Ai);
-        assert_eq!(o.choices_wished(&any, wish(Some("sharp"), None)), o.recommended);
-        assert!(!offer(854, 480).with_sharp_model(false).choices_wished(&any, wish(Some("sharp"), None)).sharp);
+        assert_eq!(o.choices_wished(&any.into(), &wish(Some("natural"), None)).method, Method::Ai);
+        assert_eq!(o.choices_wished(&any.into(), &wish(Some("sharp"), None)), o.recommended);
+        assert!(!offer(854, 480).with_sharp_model(false).choices_wished(&any.into(), &wish(Some("sharp"), None)).sharp);
         // No AI here, or not for HDR.
         let o = Offer::new(&media(1280, 720), &rtx(), None).unwrap();
-        assert_eq!(o.choices_wished(&any, wish(Some("natural"), None)), o.recommended);
+        assert_eq!(o.choices_wished(&any.into(), &wish(Some("natural"), None)), o.recommended);
         for w in [wish(None, None), wish(Some("Loud"), Some("9x"))] {
             assert!(w.is_none());
         }

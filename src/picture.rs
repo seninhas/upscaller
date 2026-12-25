@@ -175,6 +175,43 @@ pub struct Preferred {
     pub strength: Option<u8>,
 }
 
+/// All the settings a preset holds for pictures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    #[serde(flatten)]
+    pub preferred: Preferred,
+    /// None: what is recommended for each picture. So with the style.
+    pub method: Option<Method>,
+    pub sharp: Option<bool>,
+    pub faces: Option<f32>,
+}
+
+impl Saved {
+    /// In a few words, e.g. "4×, AI detail (Sharp 60%), WebP".
+    pub fn describe(&self) -> String {
+        let p = &self.preferred;
+        let mut out = Vec::new();
+        out.extend(p.size.map(Size::label));
+        out.extend(self.method.map(|m| match (m, self.sharp, p.strength) {
+            (Method::Fast, ..) => "Fast".into(),
+            (Method::Ai, None, _) => "AI detail".into(),
+            (Method::Ai, Some(false), _) => "AI detail (Natural)".into(),
+            (Method::Ai, Some(true), None) => "AI detail (Sharp)".into(),
+            (Method::Ai, Some(true), Some(s)) => format!("AI detail (Sharp {s}%)"),
+        }));
+        out.push(p.format.map_or("format as the original", Format::label).into());
+        out.extend(self.faces.map(|f| format!("faces {:.0}%", f * 100.0)));
+        out.join(", ")
+    }
+}
+
+impl From<Preferred> for Saved {
+    fn from(preferred: Preferred) -> Self {
+        Self { preferred, ..Self::default() }
+    }
+}
+
 /// What the app offers for one picture.
 #[derive(Debug, Clone)]
 pub struct Offer {
@@ -330,20 +367,56 @@ impl Offer {
         c
     }
 
+    /// What a preset sets, where this picture allows it.
+    pub fn choices_saved(&self, saved: &Saved) -> Choices {
+        let mut c = self.choices_for(&saved.preferred);
+        if let Some(method) = saved.method {
+            c.method = if self.ai.is_ok() { method } else { Method::Fast };
+        }
+        if let Some(sharp) = saved.sharp {
+            c.sharp = sharp && self.styles && self.sharp_model.is_ok();
+        }
+        c.faces = saved.faces.filter(|_| self.can_faces().is_ok());
+        c
+    }
+
+    /// What of `choices` goes into a preset.
+    pub fn to_save(&self, choices: &Choices) -> Saved {
+        // The format only when it isn't simply the original's.
+        let format = (choices.format != self.recommended.format).then_some(choices.format);
+        let sharp = (choices.method == Method::Ai && self.styles).then_some(choices.sharp);
+        Saved { preferred: Preferred { size: Some(choices.size), format, strength: (choices.strength != FULL).then_some(choices.strength) }, method: Some(choices.method), sharp, faces: choices.faces }
+    }
+
+    /// What of `saved` this picture didn't get, in a few words each.
+    pub fn missed(&self, saved: &Saved, got: &Choices) -> Vec<&'static str> {
+        let ai = saved.method == Some(Method::Ai);
+        [
+            (saved.preferred.size.is_some_and(|s| self.on_offer(s) != Some(got.size)), "the size"),
+            (saved.preferred.format.is_some_and(|f| f != got.format), "the format"),
+            (ai && got.method != Method::Ai, "AI detail"),
+            (ai && got.method == Method::Ai && saved.sharp == Some(true) && !got.sharp, "the Sharp style"),
+            (saved.faces.is_some() && got.faces.is_none(), "restored faces"),
+        ]
+        .into_iter()
+        .filter_map(|(missed, what)| missed.then_some(what))
+        .collect()
+    }
+
     /// What was set for this picture before, without the faces if they can't be restored any
     /// more; None if it no longer fits.
     pub fn choices_again(&self, was: &Choices) -> Option<Choices> {
         [*was, Choices { faces: None, ..*was }].into_iter().find(|c| self.plan(c, PathBuf::new()).is_ok())
     }
 
-    /// [`Offer::choices_for`], with a wish on top where this picture allows it.
-    pub fn choices_wished(&self, preferred: &Preferred, wish: Wish) -> Choices {
+    /// [`Offer::choices_saved`], with a wish on top where this picture allows it.
+    pub fn choices_wished(&self, saved: &Saved, wish: &Wish) -> Choices {
         let wanted = wish.size.map(|s| match s {
             WishedSize::Twice => Size::Times(2),
             WishedSize::FourK => Size::Long(3840),
         });
         let size = wanted.and_then(|s| self.on_offer(s));
-        let mut c = self.choices_for(&Preferred { size: size.or(preferred.size), ..*preferred });
+        let mut c = self.choices_saved(&Saved { preferred: Preferred { size: size.or(saved.preferred.size), ..saved.preferred }, ..*saved });
         if self.styles {
             match wish.style {
                 Some(Style::Natural) => (c.method, c.sharp) = (Method::Ai, false),
@@ -510,7 +583,7 @@ mod tests {
         assert_eq!((plan(Some(0)).mixed(), plan(Some(0)).sharp()), (None, false));
         assert_eq!(plan(Some(200)).choices.strength, FULL);
         // A phone that asks for Sharp gets it as strong as it is set here.
-        let c = o.choices_wished(&Preferred { strength: Some(60), ..Preferred::default() }, Wish::parse(Some("sharp"), None));
+        let c = o.choices_wished(&Preferred { strength: Some(60), ..Preferred::default() }.into(), &Wish::parse(Some("sharp"), None));
         assert_eq!((c.sharp, c.strength), (true, 60));
     }
 
@@ -547,6 +620,24 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_gives_each_picture_what_fits_it() {
+        let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap().with_face_models(true);
+        let set = Choices { size: Size::Times(3), method: Method::Ai, sharp: true, strength: 60, faces: Some(0.5), ..o.recommended };
+        let saved = o.to_save(&set);
+        assert_eq!(o.choices_saved(&saved), set);
+        assert_eq!(saved.describe(), "3×, AI detail (Sharp 60%), format as the original, faces 50%");
+        // JPEG was simply the original's format, so a PNG stays one.
+        let png = Offer::new(&picture("png", 800, 600, "rgba"), SPAN).unwrap();
+        let c = png.choices_saved(&saved);
+        assert_eq!((c.format, c.size, c.strength, c.faces), (Format::Png, Size::Times(3), 60, None));
+        assert_eq!(png.missed(&saved, &c), ["restored faces"]);
+        // A big one without AI: still something that can be done.
+        let big = Offer::new(&picture("mjpeg", 6000, 4000, "yuvj420p"), SPAN).unwrap();
+        let c = big.choices_saved(&Saved { preferred: Preferred { format: Some(Format::Webp), ..saved.preferred }, ..saved });
+        assert!(big.plan(&c, PathBuf::from("o")).is_ok() && c.method == Method::Fast);
+    }
+
+    #[test]
     fn deep_pictures_and_no_engine() {
         let o = Offer::new(&picture("png", 500, 500, "rgb48be"), SPAN).unwrap();
         assert!(o.ai.is_err());
@@ -559,19 +650,19 @@ mod tests {
         let wish = |style, size| Wish::parse(style, size);
         let any = Preferred::default();
         let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap();
-        assert_eq!(o.choices_wished(&any, Wish::default()), o.choices_for(&any));
-        let c = o.choices_wished(&any, wish(Some("natural"), Some("2x")));
+        assert_eq!(o.choices_wished(&any.into(), &Wish::default()), o.choices_for(&any));
+        let c = o.choices_wished(&any.into(), &wish(Some("natural"), Some("2x")));
         assert_eq!((c.size, c.method, c.sharp), (Size::Times(2), Method::Ai, false));
-        assert_eq!(o.choices_wished(&any, wish(Some("sharp"), Some("4k"))).size, Size::Long(3840));
+        assert_eq!(o.choices_wished(&any.into(), &wish(Some("sharp"), Some("4k"))).size, Size::Long(3840));
         // Without its model there is no Sharp.
-        assert!(!o.clone().with_sharp_model(false).choices_wished(&any, wish(Some("sharp"), None)).sharp);
+        assert!(!o.clone().with_sharp_model(false).choices_wished(&any.into(), &wish(Some("sharp"), None)).sharp);
         // 4K is 2x here, and offered as that.
         let o = Offer::new(&picture("png", 1920, 1080, "rgb24"), SPAN).unwrap();
-        assert_eq!(o.choices_wished(&Preferred { size: Some(Size::Times(4)), ..any }, wish(None, Some("4k"))).size, Size::Times(2));
+        assert_eq!(o.choices_wished(&Preferred { size: Some(Size::Times(4)), ..any }.into(), &wish(None, Some("4k"))).size, Size::Times(2));
         assert_eq!(o.choices_for(&Preferred { size: Some(Size::Long(3840)), ..any }).size, Size::Times(2));
         // Too big for AI, and 4K already: as recommended.
         let o = Offer::new(&picture("mjpeg", 6000, 4000, "yuvj420p"), SPAN).unwrap();
-        assert_eq!(o.choices_wished(&any, wish(Some("natural"), Some("4k"))), o.recommended);
+        assert_eq!(o.choices_wished(&any.into(), &wish(Some("natural"), Some("4k"))), o.recommended);
     }
 
     #[test]

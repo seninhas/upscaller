@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::fetch;
 use crate::follow::Follows;
 use crate::media::{IMAGE_EXTENSIONS, VIDEO_EXTENSIONS};
+use crate::options::Wish;
 use crate::prefs::{self, Prefs};
 use crate::queue::{CompanionBackend, ItemState};
 use crate::watch::{Seen, Watcher};
@@ -98,7 +99,7 @@ pub fn start(backend: Arc<dyn CompanionBackend>, prefs: fn() -> Prefs) -> Chores
                         folder = Folder::open(&set, &d.join("watched.toml"));
                     }
                     if let Some(f) = &mut folder {
-                        f.look(&*backend, &set.output_dir().unwrap_or_default());
+                        f.look(&*backend, &set.output_dir().unwrap_or_default(), &set.preset);
                     }
                     next_watch = Instant::now() + if folder.is_some() { LOOK } else { DUE };
                 }
@@ -135,6 +136,8 @@ pub struct WatchPrefs {
     pub folder: Option<PathBuf>,
     /// Where the upscaled files go; none: "Upscaled" inside the folder.
     pub output: Option<PathBuf>,
+    /// The preset for them; none: the usual settings.
+    pub preset: Option<String>,
 }
 
 impl WatchPrefs {
@@ -227,7 +230,7 @@ impl Folder {
     }
 
     /// Hands files that have finished arriving to the queue, and remembers those it is done with.
-    fn look(&mut self, backend: &dyn CompanionBackend, output: &Path) {
+    fn look(&mut self, backend: &dyn CompanionBackend, output: &Path, preset: &Option<String>) {
         let items = backend.items();
         let mut done = Vec::new();
         for (path, (since, shown)) in &mut self.going {
@@ -266,7 +269,7 @@ impl Folder {
             if self.going.contains_key(&path) || path.to_string_lossy().contains(".partial.") || Settled::of(&path).is_none_or(|s| self.kept.settled.contains(&s)) {
                 continue;
             }
-            match backend.ingest_watched(path.clone(), output.to_path_buf()) {
+            match backend.ingest_watched(path.clone(), output.to_path_buf(), Wish { preset: preset.clone(), ..Wish::default() }) {
                 Ok(()) => {
                     self.going.insert(path, (Instant::now(), false));
                 }
@@ -302,26 +305,26 @@ mod tests {
         let mut f = Folder::begin(folder.clone(), &file, alone());
         std::fs::write(folder.join("new.mp4"), b"new").unwrap();
         std::fs::write(folder.join("notes.txt"), b"x").unwrap();
-        f.look(&backend, &out);
+        f.look(&backend, &out, &Some("TV".into()));
         assert!(backend.watched.lock().unwrap().is_empty(), "still arriving, for all it knows");
-        f.look(&backend, &out);
-        f.look(&backend, &out);
-        assert_eq!(*backend.watched.lock().unwrap(), [(folder.join("new.mp4"), out.clone())]);
+        f.look(&backend, &out, &Some("TV".into()));
+        f.look(&backend, &out, &Some("TV".into()));
+        assert_eq!(*backend.watched.lock().unwrap(), [(folder.join("new.mp4"), out.clone(), Wish { preset: Some("TV".into()), ..Wish::default() })]);
         // Restarted before it was finished: again. After: not again.
         for (state, times) in [(ItemState::Working, 2), (ItemState::Done, 2)] {
             let mut item = ItemSnapshot::placeholder(1, "new.mp4".into(), IngestMode::Upscale);
             (item.state, item.path) = (state, Some(folder.join("new.mp4")));
             *backend.items.lock().unwrap() = vec![item];
-            f.look(&backend, &out);
+            f.look(&backend, &out, &Some("TV".into()));
             f = Folder::begin(folder.clone(), &file, alone());
-            f.look(&backend, &out);
-            f.look(&backend, &out);
+            f.look(&backend, &out, &Some("TV".into()));
+            f.look(&backend, &out, &Some("TV".into()));
             assert_eq!(backend.watched.lock().unwrap().len(), times, "{state:?}");
         }
         // Replaced by another file of the same name: that one is new.
         std::fs::write(folder.join("new.mp4"), b"different").unwrap();
-        f.look(&backend, &out);
-        f.look(&backend, &out);
+        f.look(&backend, &out, &Some("TV".into()));
+        f.look(&backend, &out, &Some("TV".into()));
         assert_eq!(backend.watched.lock().unwrap().len(), 3);
         drop(f);
         std::fs::remove_dir_all(&dir).unwrap();

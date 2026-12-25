@@ -23,9 +23,10 @@ use crate::gpu::{self, Gpu};
 use crate::job::{self, Cancel, Cancelled, Progress, Settings};
 use crate::media::{Kind, Media};
 use crate::library::{self, Origin};
-use crate::options::{self, Choices, Method, Offer, Preferred, Wish};
+use crate::options::{self, Choices, Method, Offer, Saved, Wish};
 use crate::picture;
 use crate::prefs::Prefs;
+use crate::preset;
 use crate::preview;
 use crate::tools::Tools;
 
@@ -184,7 +185,7 @@ pub trait CompanionBackend: Send + Sync {
     fn ingest_link(&self, url: String, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot>;
     fn ingest_file(&self, path: PathBuf, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot>;
     /// Upscales a file from the watched folder into `out_dir`.
-    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()>;
+    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf, wish: Wish) -> Result<()>;
     /// The videos of a playlist or channel, at most `max`.
     fn playlist(&self, url: &str, max: usize) -> Result<fetch::Playlist>;
     /// Whether this link is a page with pictures, which [`Self::playlist`] can list.
@@ -418,7 +419,7 @@ impl Entry {
             start: self.start,
             download_error: if self.state == ItemState::DownloadFailed { self.error.clone() } else { None },
             created_unix_ms: self.created_unix_ms,
-            wish: self.wish,
+            wish: self.wish.clone(),
             from: self.from.clone(),
         })
     }
@@ -539,10 +540,12 @@ pub fn placed(beside: PathBuf, dir: Option<&Path>) -> PathBuf {
     }
 }
 
-/// The choices for a video that was sent with a `wish`. AI on a video that wouldn't get it by
-/// itself needs a lot of space for its work; without that, the wish is dropped, not the video.
-pub fn video_choices(offer: &Offer, preferred: &Preferred, wish: Wish, config: &Config) -> Choices {
-    let (usual, wished) = (offer.choices_for(preferred), offer.choices_wished(preferred, wish));
+/// The choices for a video that starts from `saved` and was sent with a `wish`. AI on a video
+/// that wouldn't get it by itself needs a lot of space for its work; without that, it is made
+/// the way recommended for it.
+pub fn video_choices(offer: &Offer, saved: &Saved, wish: &Wish, config: &Config) -> Choices {
+    let wished = offer.choices_wished(saved, wish);
+    let usual = Choices { smooth: wished.smooth, ..offer.choices_for(&saved.preferred) };
     if wished == usual || wished.method != Method::Ai {
         return wished;
     }
@@ -790,9 +793,10 @@ impl Queue {
         let _ = std::thread::Builder::new().name(format!("upscaler-probe-{id}")).spawn(move || {
             let (mode, wish) = {
                 let st = q.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.items.iter().find(|i| i.id == id).map(|i| (i.mode, i.wish)).unwrap_or_default()
+                st.items.iter().find(|i| i.id == id).map(|i| (i.mode, i.wish.clone())).unwrap_or_default()
             };
-            let prefs = (q.prefs)();
+            let (saved, saved_picture) = preset::settings(&(q.prefs)(), &preset::all(), &wish);
+            let smoother = || if saved.smooth { crate::smooth::find(&q.config.comfyui, &q.config.comfyui_models) } else { Err(String::new()) };
             let probed = Media::probe(&q.tools, &path);
             let thumb_png = probed.as_ref().ok().and_then(|m| make_thumbnail_png(&q.tools, m).ok());
             let mut kick_gpu = false;
@@ -813,22 +817,22 @@ impl Queue {
                         if mode == IngestMode::DownloadOnly {
                             // Still store basic Offer/media if possible so dimensions show in UI.
                             if media.is_image() {
-                                if let Ok(o) = picture::Offer::new(&media, q.tools.ai) {
-                                    item.pic_choices = Some(o.choices_for(&prefs.picture));
-                                    item.pic_offer = Some(o.with_sharp_model(q.tools.x4plus.is_some()));
+                                if let Ok(o) = q.tools.picture_offer(&media) {
+                                    item.pic_choices = Some(o.choices_saved(&saved_picture));
+                                    item.pic_offer = Some(o);
                                 }
                             } else {
                                 let g = q.gpu();
-                                if let Ok(o) = Offer::new(&media, &g, q.tools.ai) {
-                                    item.video_choices = Some(o.choices_for(&prefs.choices));
-                                    item.offer = Some(o.with_sharp_model(q.tools.x4plus.is_some()));
+                                if let Ok(o) = q.tools.video_offer(&media, &g, smoother()) {
+                                    item.video_choices = Some(o.choices_saved(&saved));
+                                    item.offer = Some(o);
                                 }
                             }
                             item.keep_original();
                         } else if media.is_image() {
-                            match picture::Offer::new(&media, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some())) {
+                            match q.tools.picture_offer(&media) {
                                 Ok(offer) => {
-                                    let c = offer.choices_wished(&prefs.picture, wish);
+                                    let c = offer.choices_wished(&saved_picture, &wish);
                                     let (w, h) = c.size.of(media.video.width, media.video.height);
                                     let out = item.place(picture::default_output(&media.path, w, h, c.format));
                                     item.estimate = offer.plan(&c, out.clone()).ok().map(|p| estimate::picture(&p));
@@ -847,9 +851,9 @@ impl Queue {
                             }
                         } else {
                             let g = q.gpu();
-                            match Offer::new(&media, &g, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some()).with_span2x_model(q.tools.span2x.is_some())) {
+                            match q.tools.video_offer(&media, &g, smoother()) {
                                 Ok(offer) => {
-                                    let c = video_choices(&offer, &prefs.choices, wish, &q.config);
+                                    let c = video_choices(&offer, &saved, &wish, &q.config);
                                     let res = offer.resolution(c.resolution).cloned();
                                     let out = res.map(|r| item.place(options::default_output(&media.path, r.width, r.height, c.container))).unwrap_or_default();
                                     item.estimate = offer.plan(&c, out.clone()).ok().and_then(|p| estimate::estimate(&p));
@@ -1129,11 +1133,11 @@ impl CompanionBackend for Arc<Queue> {
         Ok(snap)
     }
 
-    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()> {
+    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf, wish: Wish) -> Result<()> {
         let id = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            st.items.push(Entry { out_dir: Some(out_dir), ..Entry::new(id, None, path.clone(), IngestMode::Upscale, Wish::default(), None) });
+            st.items.push(Entry { out_dir: Some(out_dir), ..Entry::new(id, None, path.clone(), IngestMode::Upscale, wish, None) });
             self.broadcast_item(&mut st, id);
             id
         };
@@ -1344,7 +1348,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Fake {
         pub items: Mutex<Vec<ItemSnapshot>>,
-        pub watched: Mutex<Vec<(PathBuf, PathBuf)>>,
+        pub watched: Mutex<Vec<(PathBuf, PathBuf, Wish)>>,
         pub links: Mutex<Vec<(String, IngestMode, Wish)>>,
         pub playlist: Mutex<fetch::Playlist>,
     }
@@ -1378,8 +1382,8 @@ pub(crate) mod tests {
         fn ingest_file(&self, _: PathBuf, _: IngestMode, _: Wish, _: Option<Origin>) -> Result<ItemSnapshot> {
             unimplemented!()
         }
-        fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()> {
-            self.watched.lock().unwrap().push((path, out_dir));
+        fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf, wish: Wish) -> Result<()> {
+            self.watched.lock().unwrap().push((path, out_dir, wish));
             Ok(())
         }
         fn playlist(&self, _: &str, max: usize) -> Result<fetch::Playlist> {
@@ -1465,7 +1469,7 @@ pub(crate) mod tests {
         );
         assert_eq!(back[0].from.as_ref().map(|f| f.key.as_str()), Some("k"));
         assert_eq!(back[1].error.as_deref(), Some("gone"));
-        assert_eq!((back[2].wish, back[3].wish), (Wish::default(), Wish::parse(Some("sharp"), Some("4k"))));
+        assert_eq!((&back[2].wish, &back[3].wish), (&Wish::default(), &Wish::parse(Some("sharp"), Some("4k"))));
 
         std::fs::write(&path, "not toml [").unwrap();
         assert!(Store::open(&path).unwrap().saved.items.is_empty());

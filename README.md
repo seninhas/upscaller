@@ -213,6 +213,14 @@ programs aren't signed, so Windows may ask the first time: **More info**, then *
    hibernation, so your phone can still wake the PC. Closing the window while something is
    running asks first.
 
+**Presets.** Under **Preset**, at the top of a file's settings, **Save…** keeps them all under a
+name: size, engine, format, quality, motion and faces, but not the trim or a marked area. Choose
+one from the list for the selected file, or for several: Ctrl+click adds a file to the selection,
+Shift+click takes all up to it, and Ctrl+A every one. **For all** uses it for the whole queue.
+Each file takes what fits it, and the window says what was left out. Saving a picture's settings
+under the name of a preset for videos makes it good for both. The watched folder and each followed
+channel can have a preset of their own, under **Auto**. Presets don't change your usual settings.
+
 **Clean up an area.** Under **Trim**, **Draw a box** marks a place in your own video, such as a
 date stamp or a scratch, and fills it in from what is around it, before upscaling. The preview
 shows it before and after, and the original is never changed. It suits small marks on a plain
@@ -241,7 +249,7 @@ or `upscaler install-face-models`, then toggle **Restore faces** in the app or p
 **Playlists and channels.** Paste a playlist or channel link and the app lists its videos (up
 to 200) with a tick box each. If the link also names one video, **Just this video** downloads
 only that. **Follow** looks for new videos every 6 hours, and downloads, queues or upscales
-them, as you choose for each. Videos already there when you start following are left alone. It
+them, as you choose for each, with your usual settings or a preset. Videos already there when you start following are left alone. It
 adds at most 10 per check, and none when less than 20 GB is free. The list is under **Auto** in
 the top bar and in `%APPDATA%\Upscaler\follows.toml`.
 
@@ -252,7 +260,8 @@ yt-dlp doesn't know; a link that yt-dlp does know is downloaded as before. As wi
 download what you have the right to. It doesn't get around paywalls or copy protection.
 
 **Watched folder** (under **Auto**). Pick a folder, and new videos and pictures that land in it
-are upscaled with your usual settings into its `Upscaled` folder, or another one you pick.
+are upscaled with your usual settings or a preset into its `Upscaled` folder, or another one you
+pick.
 Files that were there already are left alone, and finished ones aren't done again after a
 restart. Following and watching work while the window or the background server is open.
 
@@ -267,7 +276,8 @@ affected.
 an unclear reason, which is then tried once more. The switch is under **Auto**.
 
 Your last choices and folder are saved in `%APPDATA%\Upscaler\settings.toml` (read from
-the old `%APPDATA%\Video Upscaler` folder until the first save).
+the old `%APPDATA%\Video Upscaler` folder until the first save), and presets in `presets.json`
+next to it.
 
 ### New versions
 
@@ -327,6 +337,8 @@ upscaler run   movie.mkv --start 0:15 --end 1:30  # upscale only a trimmed clip
 upscaler run   movie.mp4 --clean 440,400,160,40  # fill in a date stamp: x,y,width,height in pixels
 upscaler run   movie.mkv --smooth   # twice the frame rate, made in your ComfyUI
 upscaler run   portrait.jpg --faces 0.7     # restore faces with ONNX (default strength 0.65)
+upscaler presets                    # the presets saved in the window
+upscaler run   movie.mkv --preset "TV"   # with one of them; other options go on top (watch has it too)
 upscaler install-face-models        # download and verify YuNet + GFPGAN v1.4 face models
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
 upscaler run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
@@ -374,6 +386,7 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 |---|---|
 | `src/bin/upscaler-gui/main.rs` | the window app (egui): the queue, background work, messages |
 | `src/bin/upscaler-gui/companion.rs` | Phone Companion bridge and QR pairing state for the window app |
+| `src/bin/upscaler-gui/presets.rs` | choosing and saving presets, and selecting several files |
 | `src/bin/upscaler-gui/auto.rs` | the background server's items, playlists, followed channels, the watched folder's settings and "when done" |
 | `src/bin/upscaler-daemon.rs` | low-energy, windowless Windows background companion daemon |
 | `src/bin/upscaler-gui/views.rs` | the window's screens and panels |
@@ -389,6 +402,7 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/report.rs` | self-check reports sent by the phone |
 | `src/server/` | Wi-Fi LAN HTTP/1.1 + SSE + Range companion server (`mod`, `auth`, `qr`, `routes`, `startup`), QR pairing, mDNS |
 | `src/client.rs` | how the window talks to the background server |
+| `src/preset.rs` | settings saved under a name, shared by the window, the background server and the command line |
 | `src/chores.rs` | what goes on by itself: checking followed channels, the watched folder, yt-dlp updates |
 | `src/follow.rs` | followed channels and which of their videos are new |
 | `src/power.rs` | sleep or shut down |
