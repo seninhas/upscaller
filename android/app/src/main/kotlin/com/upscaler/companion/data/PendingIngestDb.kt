@@ -27,6 +27,7 @@ import java.util.UUID
  * - [KIND_LINK]: web URLs (YouTube, X, Vimeo, direct video/picture links) queued away from Wi-Fi
  * - [KIND_MEDIA]: local images & videos staged into app-private storage so Android's temporary
  *   ACTION_SEND URI read permissions never expire before the phone reconnects to home Wi-Fi.
+ * - [KIND_MAKE]: pictures to be made on the PC, some from a photo staged in the same way
  */
 @Entity(tableName = "pending_ingest")
 data class PendingIngestEntity(
@@ -47,15 +48,19 @@ data class PendingIngestEntity(
     @ColumnInfo(defaultValue = "") val itemKey: String = UUID.randomUUID().toString(),
     val wishStyle: String? = null,
     val wishSize: String? = null,
+    /** For [KIND_MAKE]: a [MakeRequest] as the PC takes it. */
+    val request: String? = null,
 ) {
     val wish: Wish get() = Wish.fromWire(wishStyle, wishSize)
     val mode: IngestMode get() = IngestMode.fromWire(modeWire)
     val isLink: Boolean get() = kind == KIND_LINK
     val isMedia: Boolean get() = kind == KIND_MEDIA
+    val isMake: Boolean get() = kind == KIND_MAKE
 
     companion object {
         const val KIND_LINK = "link"
         const val KIND_MEDIA = "media"
+        const val KIND_MAKE = "make"
     }
 }
 
@@ -116,7 +121,7 @@ interface PendingIngestDao {
     suspend fun deleteById(id: Long)
 }
 
-@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 4, exportSchema = false)
+@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 5, exportSchema = false)
 abstract class PendingIngestDb : RoomDatabase() {
     abstract fun dao(): PendingIngestDao
 
@@ -142,6 +147,12 @@ abstract class PendingIngestDb : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN request TEXT")
+            }
+        }
+
         @Volatile
         private var instance: PendingIngestDb? = null
 
@@ -151,7 +162,7 @@ abstract class PendingIngestDb : RoomDatabase() {
                     context.applicationContext,
                     PendingIngestDb::class.java,
                     "pending_ingest.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build().also { instance = it }
             }
     }
 }

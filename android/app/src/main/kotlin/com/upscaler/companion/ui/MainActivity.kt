@@ -216,6 +216,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
     val withGallery = rememberGalleryAccess()
     val features by app.prefs.features.collectAsState()
     var choosing by remember { mutableStateOf<String?>(null) }
+    var pictures by remember { mutableStateOf(false) }
 
     // Once, and only when there is a PC whose news they would be about.
     val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -389,10 +390,21 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
             return
         }
         if (isOnline && canChoose(urls, features)) {
+            pictures = false
             choosing = urls.first()
             return
         }
-        sendLinks(urls)
+        if (!isOnline) return sendLinks(urls)
+        scope.launch {
+            ingestBusy = true
+            if (app.isGallery(urls)) {
+                pictures = true
+                choosing = urls.first()
+                ingestBusy = false
+            } else {
+                sendLinks(urls)
+            }
+        }
     }
 
     fun probeUrl() {
@@ -415,7 +427,7 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
             choosing = null
             urlInput = ""
             inspected = null
-        })
+        }, pictures = pictures)
     }
 
     Scaffold(
@@ -490,6 +502,11 @@ private fun CompanionCommandDeck(app: UpscalerApp) {
                 },
                 onInspect = ::probeUrl,
                 onSend = ::submitUrl,
+                onCreate = if (config.isPaired && AppPrefs.MAKE in features) {
+                    { context.startActivity(Intent(context, CreateActivity::class.java)) }
+                } else {
+                    null
+                },
             )
 
             // Main Scrollable Live Queue
@@ -829,6 +846,7 @@ private fun QuickIngestCommandStrip(
     onPickMedia: () -> Unit,
     onInspect: () -> Unit,
     onSend: () -> Unit,
+    onCreate: (() -> Unit)?,
 ) {
     var inputFocused by remember { mutableStateOf(false) }
 
@@ -1067,6 +1085,28 @@ private fun QuickIngestCommandStrip(
                     }
                 }
                 WishBar(app, mode)
+                if (onCreate != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(36.dp)
+                            .clip(UpscalerRadii.Sharp)
+                            .background(UpscalerColors.SurfaceAlt)
+                            .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
+                            .clickable(onClick = onCreate),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "CREATE A PICTURE",
+                            color = UpscalerColors.Text,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.5.sp,
+                        )
+                    }
+                }
             }
             HorizontalDivider(thickness = 1.dp, color = UpscalerColors.Border)
         }
@@ -1182,7 +1222,7 @@ private fun OfflineStagedRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 val meta = buildList {
-                    add(modeShortLabel(item.mode))
+                    add(if (item.isMake) "PICTURE TO MAKE" else modeShortLabel(item.mode))
                     if (!item.isLink && item.sizeBytes > 0L) add(Formatters.bytes(item.sizeBytes))
                 }.joinToString(" · ")
                 Text(
@@ -1199,7 +1239,7 @@ private fun OfflineStagedRow(
                         color = UpscalerColors.Bad,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
-                        maxLines = 1,
+                        maxLines = if (item.refused) 4 else 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }

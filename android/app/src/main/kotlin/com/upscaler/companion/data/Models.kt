@@ -1,5 +1,6 @@
 package com.upscaler.companion.data
 
+import org.json.JSONObject
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 
@@ -137,7 +138,31 @@ enum class CopyPreset(val wire: String, val label: String) {
     MB10("10mb", "Under 10 MB"),
 }
 
-/** The videos of a playlist or channel. */
+/** The shapes a picture from a description can have. */
+enum class PictureShape(val wire: String, val label: String) {
+    SQUARE("square", "Square"),
+    PORTRAIT("portrait", "Portrait"),
+    TALL("tall", "Tall"),
+    LANDSCAPE("landscape", "Landscape"),
+    WIDE("wide", "Wide"),
+}
+
+/** A picture the PC is to make: from a description, or from a photo that is sent before. */
+data class MakeRequest(
+    val prompt: String,
+    val shape: PictureShape = PictureShape.SQUARE,
+    val best: Boolean = false,
+    val photo: Boolean = false,
+) {
+    fun toJson(): String = JSONObject()
+        .put("prompt", prompt)
+        .put("shape", shape.wire)
+        .put("quality", if (best) "best" else "fast")
+        .put("photo", photo)
+        .toString()
+}
+
+/** The videos of a playlist or channel, or the pictures of a page. */
 data class Playlist(val title: String, val entries: List<PlaylistEntry>)
 
 data class PlaylistEntry(val url: String, val title: String, val seconds: Double?, val live: Boolean)
@@ -252,6 +277,18 @@ object LinkRules {
 
     /** A channel or a playlist: something with several videos. */
     fun isCollection(url: String): Boolean = isChannel(url) || isPlaylist(parts(url))
+
+    /** Worth asking the PC whether it is a page with pictures: it knows which sites have them. */
+    fun mayBeGallery(url: String): Boolean =
+        !isCollection(url) && parts(url).path.lastOrNull().orEmpty().substringAfterLast('.', "").lowercase() !in fileEndings
+
+    private val fileEndings = setOf("mp4", "mkv", "webm", "mov", "m3u8", "mpd", "jpg", "jpeg", "png", "webp", "avif", "gif")
+
+    /** What to call a link: links the PC found on a page say the file's name after a `#`. */
+    fun label(url: String): String {
+        val name = url.substringAfter("#upscaler-name=", "").substringBefore("&on=")
+        return runCatching { URLDecoder.decode(name, StandardCharsets.UTF_8.name()) }.getOrDefault("").ifBlank { url }
+    }
 
     /** Whether it also names one video, as YouTube's links do while a playlist plays. */
     fun namesOneVideo(url: String): Boolean {

@@ -46,8 +46,8 @@ import java.util.concurrent.TimeUnit
  * Drains the dual offline queue (queued URL links + staged local images/videos) over Wi-Fi LAN
  * once the paired Windows Upscaler PC (or its low-energy background daemon) is reachable.
  *
- * Links and files are separate jobs, so sending a link never waits for, or restarts, a long
- * video upload.
+ * Links, files and pictures to make are separate jobs, so sending a link never waits for, or
+ * restarts, a long video upload.
  *
  * Uses WorkManager with [NetworkType.UNMETERED] (Wi-Fi) and growing pauses between tries so items
  * queued while away from home automatically flush when the phone reconnects to home Wi-Fi.
@@ -60,6 +60,7 @@ class IngestWorker(
     enum class Kind(val entityKind: String, val workName: String, val notifId: Int) {
         LINKS(PendingIngestEntity.KIND_LINK, "upscaler_wifi_link_sync", 4102),
         FILES(PendingIngestEntity.KIND_MEDIA, "upscaler_wifi_ingest_sync", 4101),
+        MAKE(PendingIngestEntity.KIND_MAKE, "upscaler_wifi_make_sync", 4104),
     }
 
     /** Files, for a job queued by a version of the app that had one job for everything. */
@@ -106,27 +107,33 @@ class IngestWorker(
                     }
                     app.linkSent.tryEmit(Unit)
                     app.diag.add("Link accepted by the PC")
-                } else if (item.isMedia) {
+                } else {
                     val path = item.stagedPath
                     val file = if (path != null) File(path) else null
-                    if (file == null || !file.isFile) {
+                    val request = item.request?.takeIf { item.isMake }
+                    if (if (request == null) file == null || !file.isFile else file?.isFile == false) {
                         dao.deleteById(item.id)
                         continue
                     }
                     var lastPct = -1
-                    val taken = unlessRemoved(dao, item.id) {
-                        app.api.ingestFile(cfg, file, item.displayName, item.mode, item.itemKey, item.wish, resume) { sent, total ->
-                            val pct = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else -1
-                            if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
-                                lastPct = pct
-                                setForegroundSafelyBlocking(
-                                    buildNotification(
-                                        "Uploading $place (${Formatters.bytes(sent)} / ${Formatters.bytes(total)})",
-                                        pct,
-                                        item,
-                                    )
+                    val progress = { sent: Long, total: Long ->
+                        val pct = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else -1
+                        if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
+                            lastPct = pct
+                            setForegroundSafelyBlocking(
+                                buildNotification(
+                                    "Uploading $place (${Formatters.bytes(sent)} / ${Formatters.bytes(total)})",
+                                    pct,
+                                    item,
                                 )
-                            }
+                            )
+                        }
+                    }
+                    val taken = unlessRemoved(dao, item.id) {
+                        if (request != null) {
+                            app.api.make(cfg, item.itemKey, request, file, item.url.orEmpty(), progress)
+                        } else {
+                            app.api.ingestFile(cfg, file!!, item.displayName, item.mode, item.itemKey, item.wish, resume, progress)
                         }
                     }
                     if (taken == null) {
@@ -158,6 +165,8 @@ class IngestWorker(
                 }
                 if (e.isFinal) {
                     dao.recordRefusal(item.id, e.message ?: "Refused by the PC")
+                } else if (item.isMake && e.code == 404) {
+                    dao.recordRefusal(item.id, "This needs a newer Upscaler on your PC.")
                 } else {
                     dao.recordFailure(item.id, e.message ?: "The PC could not take it")
                     hadTransientFailure = true

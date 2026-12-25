@@ -157,9 +157,6 @@ fun modeShortLabel(mode: IngestMode): String = when (mode) {
     IngestMode.UPSCALE -> "UPSCALE"
 }
 
-/**
- * Sharp 4dp industrial segmented track (`DL ONLY` | `QUEUE` | `UPSCALE`) matching desktop `theme::segmented`.
- */
 /** Style and size for Auto-upscale. Where there is nothing to choose, it isn't there. */
 @Composable
 fun WishBar(app: UpscalerApp, mode: IngestMode, modifier: Modifier = Modifier) {
@@ -230,12 +227,19 @@ internal fun <T> ChoiceButton(text: String, all: List<T>, chosen: T, label: (T) 
     }
 }
 
+/**
+ * Sharp 4dp industrial segmented track (`DL ONLY` | `QUEUE` | `UPSCALE`) matching desktop `theme::segmented`.
+ */
 @Composable
 fun SegmentedModeBar(
     selected: IngestMode,
     onSelect: (IngestMode) -> Unit,
     modifier: Modifier = Modifier,
-) {
+) = Segments(OrderedModes, selected, modifier, onSelect)
+
+/** A few choices side by side, one of them taken. */
+@Composable
+internal fun <T> Segments(all: List<Pair<T, String>>, selected: T, modifier: Modifier = Modifier, onSelect: (T) -> Unit) {
     Row(
         modifier = modifier
             .height(36.dp)
@@ -246,15 +250,15 @@ fun SegmentedModeBar(
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        OrderedModes.forEach { (mode, label) ->
-            val active = mode == selected
+        all.forEach { (value, label) ->
+            val active = value == selected
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .height(30.dp)
                     .clip(UpscalerRadii.InnerSegment)
                     .background(if (active) UpscalerColors.Accent else Color.Transparent)
-                    .clickable { onSelect(mode) },
+                    .clickable { onSelect(value) },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
