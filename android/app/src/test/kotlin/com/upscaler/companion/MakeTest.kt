@@ -1,5 +1,6 @@
 package com.upscaler.companion
 
+import androidx.compose.ui.geometry.Offset
 import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.FinishScale
 import com.upscaler.companion.data.LinkRules
@@ -7,6 +8,9 @@ import com.upscaler.companion.data.MakeKind
 import com.upscaler.companion.data.MakeRequest
 import com.upscaler.companion.data.PictureShape
 import com.upscaler.companion.data.ServerConfig
+import com.upscaler.companion.ui.MaskStroke
+import com.upscaler.companion.ui.packStrokes
+import com.upscaler.companion.ui.unpackStrokes
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -28,6 +32,17 @@ import kotlin.random.Random
 class MakeTest {
     @get:Rule
     val folder = TemporaryFolder()
+
+    @Test
+    fun aPaintedMaskIsKeptWhenAndroidClosesTheScreen() {
+        val strokes = listOf(
+            MaskStroke(listOf(Offset(0.1f, 0.2f), Offset(0.3f, 0.4f)), radius = 0.045f, erase = false),
+            MaskStroke(listOf(Offset(0.5f, 1f)), radius = 0.1f, erase = true),
+        )
+        assertEquals(strokes, unpackStrokes(packStrokes(strokes)))
+        assertEquals(emptyList<MaskStroke>(), unpackStrokes(packStrokes(emptyList())))
+        assertTrue(packStrokes(listOf(MaskStroke(List(30_000) { Offset.Zero }, 0.1f, false))).isEmpty())
+    }
     private val server = MockWebServer()
     private lateinit var cfg: ServerConfig
     private val api = ApiClient(phoneId = "phone-aaaaaaaaaaaa", pieceBytes = 4)

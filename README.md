@@ -192,6 +192,7 @@ programs aren't signed, so Windows may ask the first time: **More info**, then *
      source as `name (upscaled 3840x2160).mkv`.
    - **Use these settings for every video** applies the choices to the rest of the queue
      where each file allows them, and remembers them for next time.
+     Files still waiting when you close the app keep their own settings.
 3. The **preview** shows one frame before and after, with a divider you can drag. Scroll to
    zoom, drag to move around, and double-click to see it at 1:1. The slider picks the frame.
    The AI preview takes about two seconds.
@@ -401,6 +402,7 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/job.rs` | running a job: progress, cancel, partial-then-rename, the chunked AI pipeline, pictures |
 | `src/onnx.rs` | the AI model in ONNX Runtime (TensorRT-RTX or DirectML) |
 | `src/face.rs` | native ONNX face detection (YuNet) and restoration (GFPGAN v1.4 / CodeFormer) + verified model installer |
+| `scripts/fake_comfyui.py` | a stand-in for ComfyUI, to test Cubiculum without a graphics card |
 | `assets/onnx/` | the AI model, with its licence (`scripts/build_onnx_models.py` makes it) |
 | `src/smooth.rs` | smoother motion: the pieces, resuming, and joining them for upscaling |
 | `assets/comfy/` | the small ComfyUI node that makes the frames, streaming them through FFmpeg |

@@ -11,6 +11,7 @@ import android.graphics.Path as AndroidPath
 import android.media.ExifInterface
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -73,8 +74,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -97,6 +96,25 @@ data class MaskStroke(
     val radius: Float,
     val erase: Boolean,
 )
+
+/** Strokes as plain numbers, so that Android can keep them when it closes the screen: radius, erase, then x and y of each point. */
+fun packStrokes(strokes: List<MaskStroke>): ArrayList<FloatArray> {
+    // Android refuses to keep much more than this. The mask itself is a file, and stays.
+    if (strokes.sumOf { it.points.size } > 20_000) return arrayListOf()
+    return strokes.mapTo(ArrayList()) { s ->
+        FloatArray(2 + s.points.size * 2) { i ->
+            when (i) {
+                0 -> s.radius
+                1 -> if (s.erase) 1f else 0f
+                else -> s.points[i / 2 - 1].let { if (i % 2 == 0) it.x else it.y }
+            }
+        }
+    }
+}
+
+fun unpackStrokes(packed: List<FloatArray>): List<MaskStroke> = packed.map { n ->
+    MaskStroke(points = List(n.size / 2 - 1) { Offset(n[it * 2 + 2], n[it * 2 + 3]) }, radius = n[0], erase = n[1] != 0f)
+}
 
 /**
  * Rasterizes [strokes] onto a black-and-white `ARGB_8888` PNG (white = edit/inpaint,
@@ -182,11 +200,12 @@ private suspend fun decodePhotoBounds(context: Context, uri: Uri): IntSize = wit
 }
 
 /**
- * Fullscreen Cold Steel + Signal Red inpainting mask brush modal.
+ * Paints the part of a photo to change. A whole screen, shown in place of the one that asks for it:
+ * a dialog this tall loses its lower buttons under the edge of newer phones.
  * 1-finger drag paints/erases connected strokes; 2-finger pinch/drag zooms and pans.
  */
 @Composable
-fun MaskBrushDialog(
+fun MaskBrushScreen(
     photoUri: Uri,
     initialStrokes: List<MaskStroke> = emptyList(),
     onDismiss: () -> Unit,
@@ -214,365 +233,358 @@ fun MaskBrushDialog(
         photoSize = decodePhotoBounds(context, photoUri)
     }
 
-    Dialog(
-        onDismissRequest = { if (!saving) onDismiss() },
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            dismissOnBackPress = !saving,
-            dismissOnClickOutside = false,
-        ),
+    BackHandler { if (!saving) onDismiss() }
+
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = UpscalerColors.Bg,
     ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = UpscalerColors.Bg,
-        ) {
-            Column(Modifier.fillMaxSize()) {
-                // Top industrial header bar
-                Surface(color = UpscalerColors.Panel) {
-                    Column(Modifier.fillMaxWidth().statusBarsPadding()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(52.dp)
-                                .padding(horizontal = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    text = "PAINT EDIT MASK",
-                                    color = UpscalerColors.Text,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                    letterSpacing = 0.6.sp,
-                                )
-                                Text(
-                                    text = "1 FINGER PAINT · 2 FINGERS ZOOM/PAN",
-                                    color = UpscalerColors.Weak,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 9.sp,
-                                    letterSpacing = 0.4.sp,
-                                )
-                            }
-                            if (zoom > 1.05f) {
-                                CompactActionButton(
-                                    label = "1×",
-                                    accent = false,
-                                    enabled = !saving,
-                                    onClick = {
-                                        zoom = 1f
-                                        pan = Offset.Zero
-                                    },
-                                )
-                            }
-                            CompactActionButton(
-                                label = "UNDO",
-                                accent = false,
-                                enabled = !saving && strokes.isNotEmpty(),
-                                onClick = { strokes = strokes.dropLast(1) },
+        Column(Modifier.fillMaxSize()) {
+            // Top industrial header bar
+            Surface(color = UpscalerColors.Panel) {
+                Column(Modifier.fillMaxWidth().statusBarsPadding()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .padding(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = "PAINT EDIT MASK",
+                                color = UpscalerColors.Text,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                letterSpacing = 0.6.sp,
                             )
-                            CompactActionButton(
-                                label = "CLEAR",
-                                accent = false,
-                                enabled = !saving && strokes.isNotEmpty(),
-                                onClick = { strokes = emptyList() },
+                            Text(
+                                text = "1 FINGER PAINT · 2 FINGERS ZOOM/PAN",
+                                color = UpscalerColors.Weak,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.sp,
+                                letterSpacing = 0.4.sp,
                             )
                         }
-                        HorizontalDivider(thickness = 1.dp, color = UpscalerColors.Border)
+                        if (zoom > 1.05f) {
+                            CompactActionButton(
+                                label = "1×",
+                                accent = false,
+                                enabled = !saving,
+                                onClick = {
+                                    zoom = 1f
+                                    pan = Offset.Zero
+                                },
+                            )
+                        }
+                        CompactActionButton(
+                            label = "UNDO",
+                            accent = false,
+                            enabled = !saving && strokes.isNotEmpty(),
+                            onClick = { strokes = strokes.dropLast(1) },
+                        )
+                        CompactActionButton(
+                            label = "CLEAR",
+                            accent = false,
+                            enabled = !saving && strokes.isNotEmpty(),
+                            onClick = { strokes = emptyList() },
+                        )
                     }
+                    HorizontalDivider(thickness = 1.dp, color = UpscalerColors.Border)
+                }
+            }
+
+            // Centered interactive photo + translucent Signal Red mask canvas
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .background(UpscalerColors.Bg)
+                    .clipToBounds(),
+                contentAlignment = Alignment.Center,
+            ) {
+                val boxW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                val boxH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                val photoW = photoSize.width.toFloat().coerceAtLeast(1f)
+                val photoH = photoSize.height.toFloat().coerceAtLeast(1f)
+                val fitScale = min(boxW / photoW, boxH / photoH)
+                val fittedW = photoW * fitScale
+                val fittedH = photoH * fitScale
+                val fittedLeft = (boxW - fittedW) / 2f
+                val fittedTop = (boxH - fittedH) / 2f
+                val boxCenter = Offset(boxW / 2f, boxH / 2f)
+
+                fun toNormalizedPhoto(screenPos: Offset): Offset {
+                    val z = latestZoom.coerceAtLeast(1f)
+                    val p = latestPan
+                    val unzoomed = (screenPos - boxCenter - p) / z + boxCenter
+                    return Offset(
+                        x = (unzoomed.x - fittedLeft) / fittedW,
+                        y = (unzoomed.y - fittedTop) / fittedH,
+                    )
                 }
 
-                // Centered interactive photo + translucent Signal Red mask canvas
-                BoxWithConstraints(
+                fun clampPan(rawPan: Offset, targetZoom: Float): Offset {
+                    if (targetZoom <= 1.01f) return Offset.Zero
+                    val maxX = max(0f, (fittedW * targetZoom - boxW) / 2f + boxW * 0.25f)
+                    val maxY = max(0f, (fittedH * targetZoom - boxH) / 2f + boxH * 0.25f)
+                    return Offset(
+                        x = rawPan.x.coerceIn(-maxX, maxX),
+                        y = rawPan.y.coerceIn(-maxY, maxY),
+                    )
+                }
+
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .background(UpscalerColors.Bg)
-                        .clipToBounds(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val boxW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
-                    val boxH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-                    val photoW = photoSize.width.toFloat().coerceAtLeast(1f)
-                    val photoH = photoSize.height.toFloat().coerceAtLeast(1f)
-                    val fitScale = min(boxW / photoW, boxH / photoH)
-                    val fittedW = photoW * fitScale
-                    val fittedH = photoH * fitScale
-                    val fittedLeft = (boxW - fittedW) / 2f
-                    val fittedTop = (boxH - fittedH) / 2f
-                    val boxCenter = Offset(boxW / 2f, boxH / 2f)
+                        .fillMaxSize()
+                        .pointerInput(photoSize, boxW, boxH) {
+                            awaitEachGesture {
+                                val firstDown = awaitFirstDown(requireUnconsumed = false)
+                                val startScreen = firstDown.position
+                                val startNorm = toNormalizedPhoto(startScreen)
+                                var isTransforming = false
+                                var points: MutableList<Offset>? = null
 
-                    fun toNormalizedPhoto(screenPos: Offset): Offset {
-                        val z = latestZoom.coerceAtLeast(1f)
-                        val p = latestPan
-                        val unzoomed = (screenPos - boxCenter - p) / z + boxCenter
-                        return Offset(
-                            x = (unzoomed.x - fittedLeft) / fittedW,
-                            y = (unzoomed.y - fittedTop) / fittedH,
-                        )
-                    }
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pressed = event.changes.filter { it.pressed }
 
-                    fun clampPan(rawPan: Offset, targetZoom: Float): Offset {
-                        if (targetZoom <= 1.01f) return Offset.Zero
-                        val maxX = max(0f, (fittedW * targetZoom - boxW) / 2f + boxW * 0.25f)
-                        val maxY = max(0f, (fittedH * targetZoom - boxH) / 2f + boxH * 0.25f)
-                        return Offset(
-                            x = rawPan.x.coerceIn(-maxX, maxX),
-                            y = rawPan.y.coerceIn(-maxY, maxY),
-                        )
-                    }
+                                    if (pressed.size >= 2) {
+                                        val currentPoints = points
+                                        if (currentPoints != null && currentPoints.size >= 6) {
+                                            strokes = strokes + MaskStroke(
+                                                points = currentPoints.toList(),
+                                                radius = latestBrushRadius,
+                                                erase = latestErase,
+                                            )
+                                        }
+                                        points = null
+                                        activeStroke = null
+                                        isTransforming = true
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(photoSize, boxW, boxH) {
-                                awaitEachGesture {
-                                    val firstDown = awaitFirstDown(requireUnconsumed = false)
-                                    val startScreen = firstDown.position
-                                    val startNorm = toNormalizedPhoto(startScreen)
-                                    var isTransforming = false
-                                    var points: MutableList<Offset>? = null
-
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val pressed = event.changes.filter { it.pressed }
-
-                                        if (pressed.size >= 2) {
-                                            val currentPoints = points
-                                            if (currentPoints != null && currentPoints.size >= 6) {
+                                        val zoomChange = event.calculateZoom()
+                                        val panChange = event.calculatePan()
+                                        val centroid = event.calculateCentroid(useCurrent = true)
+                                        val oldZoom = latestZoom
+                                        val newZoom = (oldZoom * zoomChange).coerceIn(1f, 5f)
+                                        val centroidFromCenter = centroid - boxCenter
+                                        val newPan = if (newZoom <= 1.01f) {
+                                            Offset.Zero
+                                        } else {
+                                            val scaleRatio = newZoom / oldZoom
+                                            val anchored = centroidFromCenter - (centroidFromCenter - latestPan) * scaleRatio + panChange
+                                            clampPan(anchored, newZoom)
+                                        }
+                                        zoom = newZoom
+                                        pan = newPan
+                                        event.changes.forEach { it.consume() }
+                                    } else if (pressed.size == 1 && !isTransforming) {
+                                        val change = pressed[0]
+                                        val curNorm = toNormalizedPhoto(change.position)
+                                        val list = points
+                                        if (list == null) {
+                                            if (hypot(change.position.x - startScreen.x, change.position.y - startScreen.y) > 4f) {
+                                                val created = mutableListOf(startNorm, curNorm)
+                                                points = created
+                                                activeStroke = MaskStroke(created.toList(), latestBrushRadius, latestErase)
+                                            }
+                                        } else {
+                                            val prev = list.last()
+                                            if (hypot(curNorm.x - prev.x, curNorm.y - prev.y) > 0.002f) {
+                                                list.add(curNorm)
+                                                activeStroke = MaskStroke(list.toList(), latestBrushRadius, latestErase)
+                                            }
+                                        }
+                                        change.consume()
+                                    } else if (pressed.isEmpty()) {
+                                        if (!isTransforming) {
+                                            val finished = points
+                                            if (finished != null && finished.isNotEmpty()) {
                                                 strokes = strokes + MaskStroke(
-                                                    points = currentPoints.toList(),
+                                                    points = finished.toList(),
+                                                    radius = latestBrushRadius,
+                                                    erase = latestErase,
+                                                )
+                                            } else if (startNorm.x in 0f..1f && startNorm.y in 0f..1f) {
+                                                strokes = strokes + MaskStroke(
+                                                    points = listOf(startNorm),
                                                     radius = latestBrushRadius,
                                                     erase = latestErase,
                                                 )
                                             }
-                                            points = null
-                                            activeStroke = null
-                                            isTransforming = true
-
-                                            val zoomChange = event.calculateZoom()
-                                            val panChange = event.calculatePan()
-                                            val centroid = event.calculateCentroid(useCurrent = true)
-                                            val oldZoom = latestZoom
-                                            val newZoom = (oldZoom * zoomChange).coerceIn(1f, 5f)
-                                            val centroidFromCenter = centroid - boxCenter
-                                            val newPan = if (newZoom <= 1.01f) {
-                                                Offset.Zero
-                                            } else {
-                                                val scaleRatio = newZoom / oldZoom
-                                                val anchored = centroidFromCenter - (centroidFromCenter - latestPan) * scaleRatio + panChange
-                                                clampPan(anchored, newZoom)
-                                            }
-                                            zoom = newZoom
-                                            pan = newPan
-                                            event.changes.forEach { it.consume() }
-                                        } else if (pressed.size == 1 && !isTransforming) {
-                                            val change = pressed[0]
-                                            val curNorm = toNormalizedPhoto(change.position)
-                                            val list = points
-                                            if (list == null) {
-                                                if (hypot(change.position.x - startScreen.x, change.position.y - startScreen.y) > 4f) {
-                                                    val created = mutableListOf(startNorm, curNorm)
-                                                    points = created
-                                                    activeStroke = MaskStroke(created.toList(), latestBrushRadius, latestErase)
-                                                }
-                                            } else {
-                                                val prev = list.last()
-                                                if (hypot(curNorm.x - prev.x, curNorm.y - prev.y) > 0.002f) {
-                                                    list.add(curNorm)
-                                                    activeStroke = MaskStroke(list.toList(), latestBrushRadius, latestErase)
-                                                }
-                                            }
-                                            change.consume()
-                                        } else if (pressed.isEmpty()) {
-                                            if (!isTransforming) {
-                                                val finished = points
-                                                if (finished != null && finished.isNotEmpty()) {
-                                                    strokes = strokes + MaskStroke(
-                                                        points = finished.toList(),
-                                                        radius = latestBrushRadius,
-                                                        erase = latestErase,
-                                                    )
-                                                } else if (startNorm.x in 0f..1f && startNorm.y in 0f..1f) {
-                                                    strokes = strokes + MaskStroke(
-                                                        points = listOf(startNorm),
-                                                        radius = latestBrushRadius,
-                                                        erase = latestErase,
-                                                    )
-                                                }
-                                            }
-                                            activeStroke = null
-                                            break
                                         }
+                                        activeStroke = null
+                                        break
                                     }
                                 }
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        val fittedWidthDp = with(density) { fittedW.toDp() }
-                        val fittedHeightDp = with(density) { fittedH.toDp() }
-
-                        Box(
-                            modifier = Modifier
-                                .size(width = fittedWidthDp, height = fittedHeightDp)
-                                .graphicsLayer(
-                                    scaleX = zoom,
-                                    scaleY = zoom,
-                                    translationX = pan.x,
-                                    translationY = pan.y,
-                                )
-                                .border(1.dp, UpscalerColors.Border),
-                        ) {
-                            AsyncImage(
-                                model = photoUri,
-                                contentDescription = "Photo to mask",
-                                contentScale = ContentScale.FillBounds,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            // Offscreen layer with 0x88 alpha (~0.533f) renders translucent Signal Red
-                            // without double-blending overlaps, while ERASE cleanly cuts with BlendMode.Clear.
-                            Canvas(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer(
-                                        alpha = 0x88 / 255f,
-                                        compositingStrategy = CompositingStrategy.Offscreen,
-                                    ),
-                            ) {
-                                for (stroke in strokes) {
-                                    drawMaskStroke(stroke)
-                                }
-                                activeStroke?.let { drawMaskStroke(it) }
                             }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val fittedWidthDp = with(density) { fittedW.toDp() }
+                    val fittedHeightDp = with(density) { fittedH.toDp() }
+
+                    Box(
+                        modifier = Modifier
+                            .size(width = fittedWidthDp, height = fittedHeightDp)
+                            .graphicsLayer(
+                                scaleX = zoom,
+                                scaleY = zoom,
+                                translationX = pan.x,
+                                translationY = pan.y,
+                            )
+                            .border(1.dp, UpscalerColors.Border),
+                    ) {
+                        AsyncImage(
+                            model = photoUri,
+                            contentDescription = "Photo to mask",
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        // Offscreen layer with 0x88 alpha (~0.533f) renders translucent Signal Red
+                        // without double-blending overlaps, while ERASE cleanly cuts with BlendMode.Clear.
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(
+                                    alpha = 0x88 / 255f,
+                                    compositingStrategy = CompositingStrategy.Offscreen,
+                                ),
+                        ) {
+                            for (stroke in strokes) {
+                                drawMaskStroke(stroke)
+                            }
+                            activeStroke?.let { drawMaskStroke(it) }
                         }
                     }
                 }
+            }
 
-                // Bottom compact industrial toolbar
-                Surface(color = UpscalerColors.Panel) {
+            // Bottom compact industrial toolbar
+            Surface(color = UpscalerColors.Panel) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding(),
+                ) {
+                    HorizontalDivider(thickness = 1.dp, color = UpscalerColors.Border)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .navigationBarsPadding(),
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        HorizontalDivider(thickness = 1.dp, color = UpscalerColors.Border)
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        // Mode toggle + brush size slider
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            // Mode toggle + brush size slider
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            Segments(
+                                all = listOf(false to "PAINT", true to "ERASE"),
+                                selected = eraseMode,
+                                modifier = Modifier.width(148.dp),
+                                onSelect = { eraseMode = it },
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(UpscalerRadii.Sharp)
+                                    .background(UpscalerColors.Bg)
+                                    .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Segments(
-                                    all = listOf(false to "PAINT", true to "ERASE"),
-                                    selected = eraseMode,
-                                    modifier = Modifier.width(148.dp),
-                                    onSelect = { eraseMode = it },
-                                )
+                                val dotDp = (6f + ((brushRadius - 0.01f) / 0.11f) * 14f).dp
                                 Box(
                                     modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(UpscalerRadii.Sharp)
-                                        .background(UpscalerColors.Bg)
-                                        .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    val dotDp = (6f + ((brushRadius - 0.01f) / 0.11f) * 14f).dp
-                                    Box(
-                                        modifier = Modifier
-                                            .size(dotDp)
-                                            .clip(CircleShape)
-                                            .background(if (eraseMode) UpscalerColors.Weak else UpscalerColors.Accent),
-                                    )
-                                }
-                                Slider(
-                                    value = brushRadius,
-                                    onValueChange = { brushRadius = it },
-                                    valueRange = 0.01f..0.12f,
-                                    enabled = !saving,
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = UpscalerColors.Accent,
-                                        activeTrackColor = UpscalerColors.Accent,
-                                        inactiveTrackColor = UpscalerColors.Divider,
-                                    ),
-                                    modifier = Modifier.weight(1f),
+                                        .size(dotDp)
+                                        .clip(CircleShape)
+                                        .background(if (eraseMode) UpscalerColors.Weak else UpscalerColors.Accent),
                                 )
                             }
+                            Slider(
+                                value = brushRadius,
+                                onValueChange = { brushRadius = it },
+                                valueRange = 0.01f..0.12f,
+                                enabled = !saving,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = UpscalerColors.Accent,
+                                    activeTrackColor = UpscalerColors.Accent,
+                                    inactiveTrackColor = UpscalerColors.Divider,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
 
-                            // Cancel + Signal Red Apply Mask buttons
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        // Cancel + Signal Red Apply Mask buttons
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = onDismiss,
+                                enabled = !saving,
+                                shape = UpscalerRadii.Sharp,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = UpscalerColors.SurfaceAlt,
+                                    contentColor = UpscalerColors.Text,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp),
                             ) {
-                                Button(
-                                    onClick = onDismiss,
-                                    enabled = !saving,
-                                    shape = UpscalerRadii.Sharp,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = UpscalerColors.SurfaceAlt,
-                                        contentColor = UpscalerColors.Text,
-                                    ),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(42.dp)
-                                        .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp),
-                                ) {
-                                    Text(
-                                        text = "CANCEL",
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp,
-                                    )
-                                }
-                                Button(
-                                    onClick = {
-                                        if (strokes.isEmpty() || saving) return@Button
-                                        saving = true
-                                        val snapshot = strokes.toList()
-                                        val dims = photoSize
-                                        scope.launch {
-                                            try {
-                                                val file = withContext(Dispatchers.IO) {
-                                                    renderMaskPng(context, dims.width, dims.height, snapshot)
-                                                }
-                                                onApply(file, snapshot)
-                                            } catch (e: CancellationException) {
-                                                throw e
-                                            } catch (e: Exception) {
-                                                saving = false
-                                                Toast.makeText(
-                                                    context,
-                                                    e.message ?: "Could not render mask",
-                                                    Toast.LENGTH_LONG,
-                                                ).show()
+                                Text(
+                                    text = "CANCEL",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    if (strokes.isEmpty() || saving) return@Button
+                                    saving = true
+                                    val snapshot = strokes.toList()
+                                    val dims = photoSize
+                                    scope.launch {
+                                        try {
+                                            val file = withContext(Dispatchers.IO) {
+                                                renderMaskPng(context, dims.width, dims.height, snapshot)
                                             }
+                                            onApply(file, snapshot)
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            saving = false
+                                            Toast.makeText(
+                                                context,
+                                                e.message ?: "Could not render mask",
+                                                Toast.LENGTH_LONG,
+                                            ).show()
                                         }
-                                    },
-                                    enabled = !saving && strokes.isNotEmpty(),
-                                    shape = UpscalerRadii.Sharp,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = UpscalerColors.Accent,
-                                        contentColor = UpscalerColors.OnAccent,
-                                        disabledContainerColor = UpscalerColors.AccentSoft,
-                                        disabledContentColor = UpscalerColors.Weak,
-                                    ),
-                                    modifier = Modifier
-                                        .weight(1.4f)
-                                        .height(42.dp),
-                                ) {
-                                    Text(
-                                        text = if (saving) "SAVING…" else "APPLY MASK",
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp,
-                                    )
-                                }
+                                    }
+                                },
+                                enabled = !saving && strokes.isNotEmpty(),
+                                shape = UpscalerRadii.Sharp,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = UpscalerColors.Accent,
+                                    contentColor = UpscalerColors.OnAccent,
+                                    disabledContainerColor = UpscalerColors.AccentSoft,
+                                    disabledContentColor = UpscalerColors.Weak,
+                                ),
+                                modifier = Modifier
+                                    .weight(1.4f)
+                                    .height(42.dp),
+                            ) {
+                                Text(
+                                    text = if (saving) "SAVING…" else "APPLY MASK",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                )
                             }
                         }
                     }

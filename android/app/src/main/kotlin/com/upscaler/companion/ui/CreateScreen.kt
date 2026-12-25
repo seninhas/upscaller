@@ -40,6 +40,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,6 +55,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.AppPrefs
@@ -90,8 +93,12 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
     var duration by rememberSaveable { mutableIntStateOf(3) }
     var photo by rememberSaveable { mutableStateOf<Uri?>(null) }
     var maskPath by rememberSaveable { mutableStateOf<String?>(null) }
-    var maskStrokes by remember { mutableStateOf<List<MaskStroke>>(emptyList()) }
-    var showMaskDialog by remember { mutableStateOf(false) }
+    var maskStrokes by rememberSaveable(stateSaver = Saver<List<MaskStroke>, ArrayList<FloatArray>>({ packStrokes(it) }, ::unpackStrokes)) {
+        mutableStateOf(emptyList())
+    }
+    var painting by remember { mutableStateOf(false) }
+    val scroll = rememberScrollState()
+    val screen = LocalLifecycleOwner.current.lifecycle
     var finishScale by rememberSaveable { mutableStateOf(FinishScale.OFF) }
     var finishSmooth by rememberSaveable { mutableStateOf(false) }
     var finishFaces by rememberSaveable { mutableStateOf(false) }
@@ -115,6 +122,8 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
 
     DisposableEffect(Unit) {
         onDispose {
+            // Android may close the screen in the background and bring it back later, with its mask.
+            if (!screen.currentState.isAtLeast(Lifecycle.State.STARTED)) return@onDispose
             maskPath?.let { path ->
                 if (path != submittedMaskPath) runCatching { File(path).delete() }
             }
@@ -131,6 +140,12 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
     fun choosePhoto() = pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
 
     fun send() {
+        // Without its mask, the whole photo would be changed.
+        if (kind == MakeKind.EDIT && maskPath?.let { File(it).isFile } == false) {
+            clearMask()
+            error = "The painted mask is gone. Paint it again, or create without one to change the whole photo."
+            return
+        }
         busy = true
         error = null
         scope.launch {
@@ -167,18 +182,19 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
     }
 
     val chosenPhoto = photo
-    if (showMaskDialog && chosenPhoto != null) {
-        MaskBrushDialog(
+    if (painting && chosenPhoto != null) {
+        MaskBrushScreen(
             photoUri = chosenPhoto,
             initialStrokes = maskStrokes,
-            onDismiss = { showMaskDialog = false },
+            onDismiss = { painting = false },
             onApply = { file, strokes ->
                 maskPath?.let { old -> if (old != file.absolutePath) runCatching { File(old).delete() } }
                 maskPath = file.absolutePath
                 maskStrokes = strokes
-                showMaskDialog = false
+                painting = false
             },
         )
+        return
     }
 
     Scaffold(
@@ -190,7 +206,7 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                 .fillMaxSize()
                 .padding(pad)
                 .imePadding()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scroll)
                 .padding(14.dp)
                 .navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -250,7 +266,7 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                                 label = if (maskPath != null) "EDIT MASK" else "PAINT MASK",
                                 accent = maskPath == null,
                                 enabled = !busy,
-                                onClick = { showMaskDialog = true },
+                                onClick = { painting = true },
                             )
                             if (maskPath != null) {
                                 StatusTag(text = "MASK ACTIVE", color = UpscalerColors.Accent, dot = true)
