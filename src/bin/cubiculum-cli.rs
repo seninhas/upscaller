@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use upscaler::comfy::{Comfy, Lora, LoraFile};
 use upscaler::config::Config;
@@ -275,9 +275,13 @@ enum FilmCmd {
         /// Double its frame rate.
         #[arg(long)]
         smooth: bool,
+        /// mp4, or for editing programs prores or dnxhr, which make a .mov. Otherwise what is set
+        /// for the film.
+        #[arg(long, value_name = "FORMAT", value_parser = ["mp4", "prores", "dnxhr"])]
+        format: Option<String>,
         /// Only a small, quick version at --output, to look at the cut. Pictures stand in for clips
         /// that aren't made yet.
-        #[arg(long, requires = "output", conflicts_with_all = ["finish", "smooth"])]
+        #[arg(long, requires = "output", conflicts_with_all = ["finish", "smooth", "format"])]
         draft: bool,
     },
 }
@@ -351,8 +355,8 @@ fn film(s: &Studio, command: FilmCmd) -> Result<()> {
                 eprintln!("{waiting} pictures wait for your yes: look at them in Cubiculum, or run this again with --approve");
             }
         }
-        FilmCmd::Export { film, output, finish, smooth, draft } => {
-            let f = films.find(&film)?;
+        FilmCmd::Export { film, output, finish, smooth, format, draft } => {
+            let mut f = films.find(&film)?;
             let works = s.gallery.all()?;
             if let Some(to) = output.as_ref().filter(|_| draft) {
                 let made = studio::draft(s, &f.cut(&works, true)?, &Cancel::default(), &mut |_| {})?;
@@ -361,6 +365,14 @@ fn film(s: &Studio, command: FilmCmd) -> Result<()> {
                 copied?;
                 println!("{}", to.display());
                 return Ok(());
+            }
+            if let Some(format) = format {
+                f.format = options::Codec::from_str(&format, true).ok().filter(|c| c.for_editing());
+            }
+            if let (Some(c), Some(to)) = (f.format, &output)
+                && !to.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+            {
+                bail!("{} goes in a .mov file; give the output that ending", c.label());
             }
             let scale = FinishScale::parse(&finish).with_context(|| format!("invalid --finish {finish:?} (expected off, hd, or 4k)"))?;
             let made = one(s, &f.ask_film(&works, Finish { scale, smooth, faces: None })?)?;

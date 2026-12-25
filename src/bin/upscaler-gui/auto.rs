@@ -1149,6 +1149,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(30));
                 s.frame(Vec::new(), false);
             }
+            // Without AI the previews stay off the graphics card.
+            if let Some(Ok((tools, _))) = &mut s.app.setup {
+                tools.ai = None;
+            }
             s
         };
         let mut s = ready();
@@ -1174,6 +1178,61 @@ mod tests {
         s.wait("2 READY");
         assert_eq!((s.app.items[0].choices, s.app.items[1].pic.as_ref().unwrap().choices), (video, picture));
         assert_eq!((&s.app.items[0].output, s.app.items[0].custom_output, s.app.items[1].custom_output), (&named, true, false));
+        s.app.items.clear();
+        s.app.save_queue();
+    }
+
+    /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, and an SDR clip in UPSCALER_TEST_CLIP.
+    #[test]
+    #[ignore]
+    fn whole_window_offers_formats_for_editing() {
+        use upscaler::options::{Codec, Container};
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
+        assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
+        let ready = || {
+            let mut s = screen();
+            while s.app.setup.is_none() {
+                std::thread::sleep(Duration::from_millis(30));
+                s.frame(Vec::new(), false);
+            }
+            // Without AI the previews stay off the graphics card.
+            if let Some(Ok((tools, _))) = &mut s.app.setup {
+                tools.ai = None;
+            }
+            s
+        };
+        let mut s = ready();
+        s.app.items.clear();
+        let clip = std::path::PathBuf::from(var("UPSCALER_TEST_CLIP"));
+        s.app.add(vec![clip.clone()]);
+        s.wait("1 READY");
+        let usual = s.app.items[0].choices.codec;
+        for (label, codec) in [("PRORES", Codec::ProRes), ("DNXHR", Codec::DnxHr)] {
+            s.click(label);
+            settings_fit(&mut s);
+            s.wait("ALWAYS FULL");
+            let i = &s.app.items[0];
+            assert_eq!((i.choices.codec, i.choices.container(), i.output.extension().unwrap().to_str()), (codec, Container::Mov, Some("mov")));
+            assert!(!s.shows("BAL"), "it has one quality");
+        }
+        // The next file starts as usual.
+        let other = std::path::PathBuf::from(var("APPDATA")).join("other.mp4");
+        std::fs::copy(&clip, &other).unwrap();
+        s.app.add(vec![other]);
+        s.wait("2 READY");
+        assert_eq!(s.app.items[1].choices.codec, usual);
+        s.app.save_queue();
+        let output = s.app.items[0].output.clone();
+        drop(s);
+        let mut s = ready();
+        s.wait("2 READY");
+        assert_eq!((s.app.items[0].choices.codec, &s.app.items[0].output), (Codec::DnxHr, &output));
+        // Back to one to watch.
+        let first = s.app.items[0].id;
+        s.app.handle(Action::Select(first));
+        s.click("H.264");
+        s.wait("BAL");
+        assert_eq!(s.app.items[0].output.extension().unwrap().to_str(), Some("mkv"));
         s.app.items.clear();
         s.app.save_queue();
     }

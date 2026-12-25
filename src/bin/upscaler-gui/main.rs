@@ -385,9 +385,9 @@ impl Item {
             self.choices.faces = None;
         }
         if self.custom_output {
-            self.output.set_extension(self.choices.container.ext());
+            self.output.set_extension(self.choices.container().ext());
         } else {
-            self.output = placed(options::default_output(&offer.media.path, res.width, res.height, self.choices.container), self.out_dir.as_deref());
+            self.output = placed(options::default_output(&offer.media.path, res.width, res.height, self.choices.container()), self.out_dir.as_deref());
         }
         let plan = self.plan();
         self.estimate = plan.as_ref().and_then(estimate::estimate);
@@ -1598,6 +1598,9 @@ impl App {
                             let format = (p.choices.format != p.offer.recommended.format).then_some(p.choices.format);
                             self.prefs.picture = picture::Preferred { size: Some(p.choices.size), format, strength: (p.choices.strength != picture::FULL).then_some(p.choices.strength) };
                         }
+                        // A format for editing is for the file at hand: the next ones, and those from
+                        // a phone, would be many times larger without anyone asking for it.
+                        None if item.choices.codec.for_editing() => self.prefs.choices.resolution = Some(item.choices.resolution),
                         None => self.prefs.choices = Preferred::from(&item.choices),
                     }
                     self.prefs.save();

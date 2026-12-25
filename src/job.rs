@@ -429,9 +429,9 @@ pub(crate) fn ffmpeg(cmd: &mut Command, stage: &str, total: Option<u64>, cancel:
 
 /// The last AI step: the finished segments joined, with the source's audio and subtitles.
 pub(crate) fn join_segments(settings: &Settings, plan: &Plan, work: &Path, chunks: u64, output: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
-    let segment = |k: u64| work.join(format!("seg-{k:05}.mkv"));
+    let segment = |k: u64| format!("seg-{k:05}.{}", plan.segment_ext());
     let list = work.join("segments.txt");
-    let names: String = (0..chunks).filter(|&k| segment(k).exists()).map(|k| format!("file 'seg-{k:05}.mkv'\n")).collect();
+    let names: String = (0..chunks).map(segment).filter(|s| work.join(s).exists()).map(|s| format!("file '{s}'\n")).collect();
     if names.is_empty() {
         bail!("no frames came out of the video");
     }
@@ -471,7 +471,8 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
     let chunk = plan.ai_chunk();
     let total = plan.ai_frame_slots();
     let chunks = total.div_ceil(chunk);
-    let segment = |k: u64| work.join(format!("seg-{k:05}.mkv"));
+    let ext = plan.segment_ext();
+    let segment = |k: u64| work.join(format!("seg-{k:05}.{ext}"));
     let empty = |k: u64| work.join(format!("seg-{k:05}.empty"));
     let todo: Vec<u64> = (0..chunks).filter(|&k| !segment(k).exists() && !empty(k).exists()).collect();
     let resumed = (chunks - todo.len() as u64) * chunk;
@@ -495,7 +496,7 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
         if cancel.is_cancelled() {
             return Err(Cancelled.into());
         }
-        let part = work.join(format!("seg-{k:05}.partial.mkv"));
+        let part = work.join(format!("seg-{k:05}.partial.{ext}"));
         let made = span_chunk(settings.tools, plan, &mut model, &mut faces, k * chunk, chunk, &part, cancel, &mut |n| {
             let done = upscaled + n;
             let fps = (done > 0).then(|| done as f32 / started.elapsed().as_secs_f32());
@@ -903,5 +904,57 @@ mod tests {
         assert_eq!(job_key(&plan(5), "m"), job_key(&plan(5), "m"));
         assert_ne!(job_key(&plan(5), "m"), job_key(&plan(6), "m"));
         assert_ne!(job_key(&plan(5), "m"), job_key(&plan(0), "m"));
+    }
+
+    /// The AI's frames as it hands them over, without a graphics card: encoded in two segments and
+    /// joined with the sound of UPSCALER_TEST_CLIP.
+    #[test]
+    #[ignore = "needs FFmpeg and test files; run with --ignored"]
+    fn segments_for_editing_join_without_a_seam() {
+        use crate::media::Media;
+        use crate::options::{Choices, Codec};
+        use std::io::Write;
+        let var = |n: &str| PathBuf::from(std::env::var_os(n).unwrap_or_else(|| panic!("{n} isn't set")));
+        let release = var("UPSCALER_RELEASE");
+        let tools = Tools::find(&crate::config::Config { ffmpeg: release.join("ffmpeg.exe"), ffprobe: release.join("ffprobe.exe"), ..Default::default() }).unwrap();
+        let media = Media::probe(&tools, &var("UPSCALER_TEST_CLIP")).unwrap();
+        let offer = tools.video_offer(&media, &crate::gpu::detect(&tools), Err(String::new())).unwrap();
+        for codec in Codec::EDITING {
+            assert!(offer.codecs.contains(&codec), "{codec:?}");
+            let dir = std::env::temp_dir().join(format!("upscaler-segments-{}-{codec:?}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = dir.join("o.mov");
+            let plan = offer.plan(&Choices { codec, ..offer.recommended }, out.clone()).unwrap();
+            let (w, h) = plan.ai_out_size();
+            let px = (w * h) as usize;
+            // Limited-range BT.709, the first segment greyer than the second.
+            let shades = [[81u8, 90, 200], [145, 60, 50]];
+            for (k, shade) in shades.iter().enumerate() {
+                let mut enc = tools.ffmpeg().args(plan.pipe_segment_args(&dir.join(format!("seg-{k:05}.{}", plan.segment_ext())))).stdin(Stdio::piped()).spawn().unwrap();
+                let frame: Vec<u8> = shade.iter().flat_map(|v| std::iter::repeat_n(*v, px)).collect();
+                let mut pipe = enc.stdin.take().unwrap();
+                for _ in 0..12 {
+                    pipe.write_all(&frame).unwrap();
+                }
+                drop(pipe);
+                assert!(enc.wait().unwrap().success());
+            }
+            let settings = Settings { tools: &tools, work_dir: &dir };
+            join_segments(&settings, &plan, &dir, 2, &out, &Cancel::default(), &mut |_| {}).unwrap();
+            let made = Media::probe(&tools, &out).unwrap();
+            assert_eq!((made.video.frame_rate.as_str(), made.video.frames), (plan.out_frame_rate().as_str(), Some(24)), "{codec:?}");
+            assert_eq!((made.video.pix_fmt.as_str(), made.video.color.space.as_deref()), ("yuv422p10le", Some("bt709")));
+            assert!(made.audio.iter().all(|a| a.codec == "pcm_s24le") && !made.audio.is_empty());
+            // One pixel of the middle of each frame, as it was put in (times four for 10 bits).
+            let raw = tools.ffmpeg().args(["-v", "error", "-i"]).arg(&out).args(["-vf", "crop=2:2", "-f", "rawvideo", "-pix_fmt", "yuv444p10le", "-"]).output().unwrap().stdout;
+            for (n, frame) in raw.chunks(24).enumerate() {
+                let at = |p: usize| i32::from(u16::from_le_bytes([frame[p * 8], frame[p * 8 + 1]]));
+                for (p, want) in shades[n / 12].iter().enumerate() {
+                    assert!((at(p) - i32::from(*want) * 4).abs() <= 6, "{codec:?} frame {n} plane {p}: {} for {want}", at(p));
+                }
+            }
+            assert_eq!(raw.len(), 24 * 24);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

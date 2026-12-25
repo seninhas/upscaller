@@ -26,6 +26,8 @@ fn nvenc_4k(codec: Codec, quality: Quality) -> (f64, f64) {
         (Codec::H264, Quality::Balanced) => (76.0, 37.0),
         (Codec::H264, Quality::High) => (85.0, 53.0),
         (Codec::H264, Quality::Maximum) => (63.0, 67.0),
+        // Not made by NVENC; see `editing_4k_fps`.
+        (Codec::ProRes | Codec::DnxHr, _) => (editing_4k_fps(codec), 0.0),
     }
 }
 
@@ -37,6 +39,16 @@ fn cpu_4k_fps(quality: Quality) -> f64 {
         Quality::High => 8.0,
         Quality::Maximum => 3.0,
     }
+}
+
+/// Bits for each pixel of a frame in the formats for editing: DNxHR's fixed size, and what Apple
+/// says of ProRes 422 HQ. Ours is 0.5 to 2.5 for clean upscaled footage, 5.6 for grain and up to 8 for more.
+const EDITING_BITS_PER_PX: f64 = 3.54;
+
+/// Speed of the formats for editing at 4K, decoding and scaling included: measured on the CPU
+/// with grainy 1080p.
+fn editing_4k_fps(codec: Codec) -> f64 {
+    if codec == Codec::ProRes { 80.0 } else { 40.0 }
 }
 
 /// SPAN's rate in source pixels per second, end to end with the encoder: 720p60 to 4K ran at
@@ -86,12 +98,14 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
     // Bitrate grows more slowly than the pixel count and the frame rate: bigger pictures and
     // more of them each compress better.
     let mbps = mbps_4k * (out_px / PX_4K).powf(0.75) * (fps / 60.0).powf(0.75);
-    let video = mbps * 1e6 / 8.0 * seconds;
+    let editing = plan.choices.codec.for_editing();
+    let video = if editing { EDITING_BITS_PER_PX * out_px * fps } else { mbps * 1e6 } / 8.0 * seconds;
     let audio: f64 = (0..plan.media.audio.len()).map(|i| audio_bps(plan, i)).sum::<f64>() / 8.0 * seconds;
     let bytes = (video + audio) as u64;
 
     let encode_fps = match plan.engine {
         Engine::Nvidia => fps_4k * PX_4K / out_px,
+        Engine::Cpu if editing => editing_4k_fps(plan.choices.codec) * PX_4K / out_px,
         Engine::Cpu => cpu_4k_fps(plan.choices.quality) * PX_4K / out_px,
     };
     let src_px = f64::from(v.width) * f64::from(v.height);
@@ -124,6 +138,10 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
 /// file says it), the AAC rate when MP4 needs it re-encoded, else 256 kb/s.
 fn audio_bps(plan: &Plan, i: usize) -> f64 {
     let a = &plan.media.audio[i];
+    if plan.choices.codec.for_editing() {
+        // Uncompressed: 24 bits, 48,000 times a second as nearly all videos have it.
+        return f64::from(a.channels.max(1)) * 24.0 * 48e3;
+    }
     match plan.audio_reencoded(i) {
         Some(rate) => rate as f64,
         None => a.bit_rate.map_or(256e3, |b| b as f64),
@@ -241,5 +259,18 @@ mod tests {
         let time_ratio = half.time.as_secs_f64() / full.time.as_secs_f64();
         assert!((size_ratio - 0.5).abs() < 0.02, "size_ratio={size_ratio:.3}");
         assert!((time_ratio - 0.5).abs() < 0.02, "time_ratio={time_ratio:.3}");
+    }
+
+    #[test]
+    fn formats_for_editing_are_said_to_be_as_large_as_they_are() {
+        use crate::options::tests::{media, rtx};
+        use crate::options::{Choices, Offer};
+        let gpu = crate::gpu::Gpu { editing: Codec::EDITING.to_vec(), ..rtx() };
+        let o = Offer::new(&media(1920, 1080), &gpu, None).unwrap();
+        let e = |codec| estimate(&o.plan(&Choices { codec, ..o.recommended }, "o".into()).unwrap()).unwrap();
+        let (av1, pro, dnx) = (e(Codec::Av1), e(Codec::ProRes), e(Codec::DnxHr));
+        // 10 s of 4K at 23.976 fps: Avid says 699 Mbit/s for DNxHR HQX.
+        assert!((850e6..900e6).contains(&(dnx.bytes as f64)), "{dnx:?}");
+        assert!(pro.bytes == dnx.bytes && pro.bytes > 10 * av1.bytes && pro.time < dnx.time, "{av1:?} {pro:?}");
     }
 }

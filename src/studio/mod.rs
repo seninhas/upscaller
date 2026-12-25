@@ -70,6 +70,11 @@ impl Task {
         !matches!(self, Task::Picture(_) | Task::Edit(_) | Task::Frame { .. })
     }
 
+    /// The format for an editing program that was asked for.
+    pub fn format(&self) -> Option<crate::options::Codec> {
+        if let Task::Film(c) = self { c.format } else { None }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Task::Picture(_) => "picture",
@@ -351,7 +356,7 @@ pub fn run(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMu
     let mut made = make(s, &request, cancel, report)?;
     let is_clip = request.task.makes_clip();
     if request.finish.is_active()
-        && let Err(e) = finish::apply(s, &mut made, is_clip, request.finish, cancel, report)
+        && let Err(e) = finish::apply(s, &mut made, is_clip.then(|| request.task.format()), request.finish, cancel, report)
     {
         if e.is::<crate::job::Cancelled>() || cancel.is_cancelled() {
             let _ = std::fs::remove_file(&made.path);

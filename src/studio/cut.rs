@@ -16,6 +16,7 @@ use crate::create::Shape;
 use crate::job::{Cancel, Cancelled, Progress};
 use crate::look::{self, Look, Stats, Table};
 use crate::media::{Dynamic, Media};
+use crate::options::{Codec, standard_rate};
 use crate::preview::matrix;
 use crate::tools::Tools;
 
@@ -58,6 +59,41 @@ pub struct Cut {
     pub look: Look,
     /// The piece whose colours the others follow.
     pub match_to: Option<usize>,
+    /// The format for editing programs it is made in. None makes an MP4 to watch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<Codec>,
+}
+
+/// What a film is written as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Output {
+    /// Small and quick, to look at the cut.
+    Draft,
+    Watch,
+    Editing(Codec),
+}
+
+impl Output {
+    fn ext(self) -> &'static str {
+        if matches!(self, Output::Editing(_)) { "mov" } else { "mp4" }
+    }
+
+    fn pixels(self) -> &'static str {
+        if matches!(self, Output::Editing(_)) { "yuv422p10le" } else { "yuv420p" }
+    }
+
+    fn video(self) -> Vec<String> {
+        let quality = match self {
+            Output::Editing(codec) => return codec.editing_args(),
+            Output::Draft => ["-preset", "ultrafast", "-crf", "26"],
+            Output::Watch => ["-preset", "medium", "-crf", "16"],
+        };
+        ["-c:v", "libx264", "-pix_fmt", "yuv420p"].into_iter().chain(quality).map(String::from).collect()
+    }
+
+    fn sound(self) -> &'static [&'static str] {
+        if matches!(self, Output::Editing(_)) { &["-c:a", "pcm_s16le"] } else { &["-c:a", "aac", "-b:a", "192k"] }
+    }
 }
 
 /// Which frames of a piece are shown, counted at the film's rate.
@@ -85,7 +121,11 @@ fn frames(seconds: f64, (n, d): Rate) -> u64 {
 }
 
 fn rate_of(media: &Media) -> Option<Rate> {
-    let (n, d) = media.video.frame_rate.split_once('/').unwrap_or((&media.video.frame_rate, "1"));
+    parse_rate(&media.video.frame_rate)
+}
+
+fn parse_rate(rate: &str) -> Option<Rate> {
+    let (n, d) = rate.split_once('/').unwrap_or((rate, "1"));
     let (n, d): (u64, u64) = (n.parse().ok()?, d.parse().ok()?);
     (n > 0 && d > 0 && (1.0..=120.0).contains(&(n as f64 / d as f64))).then_some((n, d))
 }
@@ -138,7 +178,7 @@ fn jump(span: Span, rate: Rate) -> u64 {
 /// Makes one piece ready to be joined: `lut` is a file in the folder FFmpeg runs in, as a path
 /// inside a filter would need every `:` and `\` of it escaped.
 #[allow(clippy::too_many_arguments)]
-fn piece_args(piece: &Piece, media: &Media, span: Span, rate: Rate, (w, h): (u32, u32), space: &str, lut: Option<&str>, draft: bool, out: &Path) -> Vec<String> {
+fn piece_args(piece: &Piece, media: &Media, span: Span, rate: Rate, (w, h): (u32, u32), space: &str, lut: Option<&str>, output: Output, out: &Path) -> Vec<String> {
     let v = &media.video;
     let jump = if media.is_image() { 0 } else { jump(span, rate) };
     let skipped = frames(jump as f64, rate);
@@ -172,10 +212,11 @@ fn piece_args(piece: &Piece, media: &Media, span: Span, rate: Rate, (w, h): (u32
         format!("{w}:{h}:flags=lanczos:force_original_aspect_ratio=decrease:force_divisible_by=2:")
     };
     let from = matrix(media);
+    let pixels = output.pixels();
     match lut {
-        Some(file) => f.push(format!("scale={fits}in_color_matrix={from}:out_range=full,format=gbrp10le,lut3d=file={file}:interp=tetrahedral,scale=out_color_matrix={space}:out_range=limited,format=yuv420p")),
-        None if fits.is_empty() && from == space && v.pix_fmt == "yuv420p" && !media.is_image() => {}
-        None => f.push(format!("scale={fits}in_color_matrix={from}:out_color_matrix={space}:out_range=limited,format=yuv420p")),
+        Some(file) => f.push(format!("scale={fits}in_color_matrix={from}:out_range=full,format=gbrp10le,lut3d=file={file}:interp=tetrahedral,scale=out_color_matrix={space}:out_range=limited,format={pixels}")),
+        None if fits.is_empty() && from == space && v.pix_fmt == pixels && !media.is_image() => {}
+        None => f.push(format!("scale={fits}in_color_matrix={from}:out_color_matrix={space}:out_range=limited,format={pixels}")),
     }
     if !fits.is_empty() {
         f.push(if fill { format!("crop={w}:{h}") } else { format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2") });
@@ -184,8 +225,7 @@ fn piece_args(piece: &Piece, media: &Media, span: Span, rate: Rate, (w, h): (u32
     f.push(format!("setsar=1,setparams=color_primaries={tag}:color_trc={tag}:colorspace={tag}:range=tv"));
 
     a.extend(["-map".into(), "0:v:0".into(), "-vf".into(), f.join(","), "-frames:v".into(), span.len().to_string()]);
-    a.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p"].map(String::from));
-    a.extend(if draft { ["-preset", "ultrafast", "-crf", "26"] } else { ["-preset", "medium", "-crf", "16"] }.map(String::from));
+    a.extend(output.video());
     a.extend(["-an".into(), "-map_metadata".into(), "-1".into(), out.display().to_string()]);
     a
 }
@@ -249,8 +289,9 @@ pub fn run(tools: &Tools, scratch: &Path, cut: &Cut, draft: bool, cancel: &Cance
     let key = crate::library::new_key();
     let work = scratch.join(format!("film-{key}"));
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
-    let out = scratch.join(format!("cubiculum-film-{key}.mp4"));
-    let result = join(tools, &work, cut, draft, &out, cancel, report);
+    let output = if draft { Output::Draft } else { cut.format.filter(|c| c.for_editing()).map_or(Output::Watch, Output::Editing) };
+    let out = scratch.join(format!("cubiculum-film-{key}.{}", output.ext()));
+    let result = join(tools, &work, cut, output, &out, cancel, report);
     let _ = std::fs::remove_dir_all(&work);
     match result {
         Ok(warning) => Ok(Made { path: out, warning }),
@@ -261,7 +302,7 @@ pub fn run(tools: &Tools, scratch: &Path, cut: &Cut, draft: bool, cancel: &Cance
     }
 }
 
-fn join(tools: &Tools, work: &Path, cut: &Cut, draft: bool, out: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Option<String>> {
+fn join(tools: &Tools, work: &Path, cut: &Cut, output: Output, out: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Option<String>> {
     let stop = || if cancel.is_cancelled() { Err(anyhow::Error::from(Cancelled)) } else { Ok(()) };
     let media = cut.pieces.iter().enumerate().map(|(n, p)| Media::probe(tools, &p.file).with_context(|| format!("Shot {}", n + 1))).collect::<Result<Vec<_>>>()?;
     let pieces: Vec<(&Piece, &Media)> = cut.pieces.iter().zip(&media).collect();
@@ -269,14 +310,16 @@ fn join(tools: &Tools, work: &Path, cut: &Cut, draft: bool, out: &Path, cancel: 
         bail!("Shot {} is an HDR video, and films are made in SDR. Turn it into SDR in Upscaler first.", n + 1);
     }
     let rate = cut.rate.map_or_else(|| common_rate(&pieces), |r| (u64::from(r.clamp(1, 120)), 1));
+    let editing = matches!(output, Output::Editing(_));
+    let rate = if editing { parse_rate(&standard_rate(&format!("{}/{}", rate.0, rate.1))).unwrap_or(rate) } else { rate };
     let size = film_size(cut, &pieces);
-    let size = if draft { shrunk(size) } else { size };
+    let size = if output == Output::Draft { shrunk(size) } else { size };
     let spans = pieces.iter().enumerate().map(|(n, (p, m))| span(p, m, rate).with_context(|| format!("Nothing is left of shot {} after trimming it.", n + 1))).collect::<Result<Vec<_>>>()?;
     let total: u64 = spans.iter().map(|s| s.len()).sum();
 
     // Going from one to the other rounds every value, so it is left out where all clips agree, as
-    // those of one model do.
-    let space = if pieces.iter().all(|(_, m)| m.is_image() || matrix(m) == "bt601") && media.iter().any(|m| !m.is_image()) { "bt601" } else { "bt709" };
+    // those of one model do. Editing programs expect BT.709.
+    let space = if !editing && pieces.iter().all(|(_, m)| m.is_image() || matrix(m) == "bt601") && media.iter().any(|m| !m.is_image()) { "bt601" } else { "bt709" };
     let tables = tables(tools, cut, &pieces, &spans, rate, cancel, report)?;
     let mut done = 0u64;
     let mut list = String::new();
@@ -287,8 +330,8 @@ fn join(tools: &Tools, work: &Path, cut: &Cut, draft: bool, out: &Path, cancel: 
             t.write(&work.join(&name)).map(|()| name)
         });
         let lut = lut.transpose()?;
-        let segment = format!("piece-{n:03}.mp4");
-        let args = piece_args(piece, media, *span, rate, size, space, lut.as_deref(), draft, Path::new(&segment));
+        let segment = format!("piece-{n:03}.{}", output.ext());
+        let args = piece_args(piece, media, *span, rate, size, space, lut.as_deref(), output, Path::new(&segment));
         let stage = format!("Shot {} of {}", n + 1, pieces.len());
         let len = span.len();
         crate::job::ffmpeg(tools.ffmpeg().current_dir(work).args(args), &stage, Some(len), cancel, &mut |p| {
@@ -317,7 +360,7 @@ fn join(tools: &Tools, work: &Path, cut: &Cut, draft: bool, out: &Path, cancel: 
     std::fs::write(work.join("pieces.txt"), list).context("writing the list of pieces")?;
     let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-progress", "pipe:1", "-f", "concat", "-safe", "0", "-i", "pieces.txt"].map(String::from).into();
     if sound {
-        args.extend(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "sound.pcm", "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"].map(String::from));
+        args.extend(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "sound.pcm", "-map", "0:v:0", "-map", "1:a:0"].iter().chain(output.sound()).map(|a| a.to_string()));
     }
     args.extend(["-c:v", "copy", "-map_metadata", "-1", "-movflags", "+faststart"].map(String::from));
     args.push(std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf()).display().to_string());
@@ -409,22 +452,22 @@ mod tests {
         let own = clip(1080, 1920, "30/1", 3000);
         let p = Piece { file: "phone.mp4".into(), own: true, off_start: 60.0, ..Default::default() };
         let s = span(&p, &own, (16, 1)).unwrap();
-        let a = piece_args(&p, &own, s, (16, 1), (848, 480), "bt709", Some("look-000.cube"), false, Path::new("out.mp4")).join(" ");
+        let a = piece_args(&p, &own, s, (16, 1), (848, 480), "bt709", Some("look-000.cube"), Output::Watch, Path::new("out.mp4")).join(" ");
         assert!(a.contains("-ss 59 -i phone.mp4") && a.contains("trim=start_frame=16:end_frame=656"), "{a}");
         // Bars stay black: they are added after the look.
         assert!(a.find("lut3d=file=look-000.cube").unwrap() < a.find("pad=848:480").unwrap(), "{a}");
         assert!(a.contains("force_original_aspect_ratio=decrease") && a.contains("in_color_matrix=bt709"), "{a}");
-        let filled = piece_args(&Piece { fill: true, ..p }, &own, s, (16, 1), (848, 480), "bt709", None, true, Path::new("out.mp4")).join(" ");
+        let filled = piece_args(&Piece { fill: true, ..p }, &own, s, (16, 1), (848, 480), "bt709", None, Output::Draft, Path::new("out.mp4")).join(" ");
         assert!(filled.contains("crop=848:480") && !filled.contains("lut3d") && filled.contains("ultrafast"), "{filled}");
         // As large as the film: not scaled at all. Nearly its shape: no slivers of black.
         let same = clip(848, 480, "16/1", 49);
         let p = Piece::default();
         let s = span(&p, &same, (16, 1)).unwrap();
-        let a = piece_args(&p, &same, s, (16, 1), (848, 480), "bt709", None, false, Path::new("o")).join(" ");
+        let a = piece_args(&p, &same, s, (16, 1), (848, 480), "bt709", None, Output::Watch, Path::new("o")).join(" ");
         assert!(a.contains("scale=in_color_matrix=bt601:out_color_matrix=bt709") && !a.contains(",pad=") && !a.contains("crop="), "{a}");
-        let a = piece_args(&p, &same, s, (16, 1), (848, 480), "bt601", None, false, Path::new("o")).join(" ");
+        let a = piece_args(&p, &same, s, (16, 1), (848, 480), "bt601", None, Output::Watch, Path::new("o")).join(" ");
         assert!(!a.contains("scale=") && a.contains("colorspace=smpte170m"), "{a}");
-        let a = piece_args(&p, &clip(1920, 1080, "16/1", 49), s, (16, 1), (848, 480), "bt709", None, false, Path::new("o")).join(" ");
+        let a = piece_args(&p, &clip(1920, 1080, "16/1", 49), s, (16, 1), (848, 480), "bt709", None, Output::Watch, Path::new("o")).join(" ");
         assert!(a.contains("crop=848:480") && !a.contains(",pad="), "{a}");
     }
 
@@ -453,7 +496,7 @@ mod tests {
         }
         ffmpeg(&["-f", "lavfi", "-i", "color=0xa05030:s=640x480:r=30:d=3", "-f", "lavfi", "-i", "sine=f=1000:d=3:r=44100,volume='between(t,1,1.1)':eval=frame", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac"], &file("own.mp4"));
         let grey = |f: &Path| -> Vec<i32> {
-            let out = tools.ffmpeg().args(["-v", "error", "-i"]).arg(f).args(["-vf", "crop=2:2:160:96,extractplanes=y", "-f", "rawvideo", "-"]).output().unwrap();
+            let out = tools.ffmpeg().args(["-v", "error", "-i"]).arg(f).args(["-vf", "crop=2:2:160:96,format=yuv420p,extractplanes=y", "-f", "rawvideo", "-"]).output().unwrap();
             out.stdout.chunks(4).map(|c| ((f32::from(c[0]) - 16.0) * 255.0 / 219.0).round() as i32).collect()
         };
         let sound = |f: &Path| -> Vec<i16> {
@@ -483,6 +526,22 @@ mod tests {
         let first = s.iter().position(|v| v.unsigned_abs() > 1500).unwrap() as f64 / 48000.0;
         assert!((first - (25.0 / 16.0 + 0.5)).abs() < 0.03, "{first}");
         assert!((s.len() as f64 / 48000.0 - 89.0 / 16.0).abs() < 0.05, "{}", s.len());
+
+        // The same for an editing program: its frames equally long, its sound uncompressed.
+        for codec in Codec::EDITING {
+            let made = make(&Cut { format: Some(codec), rate: Some(24), ..cut.clone() }, false);
+            assert_eq!((made.warning, made.path.extension().unwrap().to_str()), (None, Some("mov")));
+            let m = Media::probe(&tools, &made.path).unwrap();
+            assert_eq!((m.video.pix_fmt.as_str(), m.video.color.space.as_deref(), m.audio[0].codec.as_str()), ("yuv422p10le", Some("bt709"), "pcm_s16le"));
+            let g = grey(&made.path);
+            assert_eq!((rate_of(&m), m.video.frames), (Some((24, 1)), Some(g.len() as u64)));
+            assert!((g[0] - 40).abs() <= 2 && (g[g.len() - 1] - 152).abs() <= 2 && g[86..].is_sorted(), "{g:?}");
+            let s = sound(&made.path);
+            assert_eq!(s.len(), g.len() * 2000);
+            let first = s.iter().position(|v| v.unsigned_abs() > 1500).unwrap() as f64 / 48000.0;
+            let own = g.iter().position(|v| *v > 80).unwrap() as f64 / 24.0;
+            assert!((first - (own + 0.5)).abs() < 0.03, "{first} {own}");
+        }
 
         // A draft shows the same frames, and a picture may stand in for a clip.
         ffmpeg(&["-f", "lavfi", "-i", "color=0x808080:s=400x240", "-frames:v", "1"], &file("still.png"));

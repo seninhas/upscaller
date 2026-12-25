@@ -70,7 +70,10 @@ Under **FILM** you go from left to right: plan, pictures, clips, cut, export.
 - **Colours.** Let the other shots follow the light and colours of one, and add a look or a `.cube`
   file of your own over all of them. The clips themselves aren't changed.
 - **EXPORT** cuts the clips in full quality and puts the film in the gallery, upscaled or smoothed
-  if you choose that under FINISH. Clips of yours keep their sound; the others are silent.
+  if you choose that under FINISH. Clips of yours keep their sound; the others are silent. Next to
+  it you choose **MP4**, or **PRORES** or **DNXHR** for an editing program: a much larger `.mov` with
+  uncompressed sound, which a video player may not show. Set FRAMES A SECOND to 24, 25 or 30 for
+  those, as editing programs don't expect the 16 that most clips have.
 
 **OPEN AS A FILM** on a storyboard turns its shots into a film. Each film is one small file in
 `%APPDATA%\Cubiculum\films` that points to works in the gallery, so deleting a film keeps what was
@@ -198,6 +201,7 @@ cubiculum-cli film list                                  # your films, and how f
 cubiculum-cli film make "The lighthouse"                 # missing pictures, then clips of approved ones
 cubiculum-cli film make "The lighthouse" --shot 3        # another take of one clip
 cubiculum-cli film export "The lighthouse" --finish hd -o lighthouse.mp4
+cubiculum-cli film export "The lighthouse" --format prores -o lighthouse.mov   # for an editing program
 cubiculum-cli edit-video clip.mp4 "make it snow" --start 0:03 --splice
 cubiculum-cli edit-video clip.mp4 "a red coat" --mask first-frame.png --follow
 cubiculum-cli loras                                      # the LoRAs, and which fit

@@ -378,7 +378,7 @@ fn a_film_is_planned_made_redone_and_exported() {
     let clip = |s: &Screen, n: usize| s.app.room.open.as_ref().unwrap().clip(n, &s.app.works).unwrap().clone();
     let greys = |s: &Screen, file: &Path| -> Vec<u8> {
         let tools = s.app.tools.clone().unwrap().unwrap();
-        let out = tools.ffmpeg().args(["-v", "error", "-i"]).arg(file).args(["-vf", "crop=2:2:100:100,extractplanes=y", "-f", "rawvideo", "-"]).output().unwrap();
+        let out = tools.ffmpeg().args(["-v", "error", "-i"]).arg(file).args(["-vf", "crop=2:2:100:100,format=yuv420p,extractplanes=y", "-f", "rawvideo", "-"]).output().unwrap();
         out.stdout.chunks(4).map(|c| c[0]).collect()
     };
     let (first, second) = (greys(&s, &clip(&s, 0).file), greys(&s, &clip(&s, 1).file));
@@ -453,6 +453,19 @@ fn a_film_is_planned_made_redone_and_exported() {
     let joined = &frames[..trimmed + 32];
     assert!(joined.windows(2).all(|w| (-1..=2).contains(&(i32::from(w[1]) - i32::from(w[0])))) && !joined.windows(4).any(|w| w[0] == w[3]), "{joined:?}");
     assert!(made.imported && made.parents.len() == 3, "{:?}", made.parents);
+    s.wait("BACK TO THE SHOTS");
+
+    // The same for an editing program.
+    s.click("◀ BACK TO THE SHOTS");
+    s.click("WHOLE FILM");
+    s.click("MP4");
+    s.click("PRORES");
+    assert_eq!(film(&mut s).format, Some(upscaler::options::Codec::ProRes));
+    s.click("EXPORT");
+    s.until("the film for editing", 90, |s| s.app.works.len() == 9 && s.app.queue.jobs.is_empty() || s.app.problem.is_some());
+    assert_eq!(s.app.problem, None);
+    let edit = s.app.works.last().unwrap().clone();
+    assert_eq!((edit.file.extension().unwrap().to_str(), greys(&s, &edit.file).len()), (Some("mov"), frames.len()));
     s.wait("BACK TO THE SHOTS");
 
     // Closed and opened again, everything is as it was.

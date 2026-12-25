@@ -163,6 +163,8 @@ fn codec_short(c: Codec) -> &'static str {
         Codec::Av1 => "AV1",
         Codec::Hevc => "HEVC",
         Codec::H264 => "H.264",
+        Codec::ProRes => "PRORES",
+        Codec::DnxHr => "DNXHR",
     }
 }
 
@@ -580,9 +582,8 @@ fn video_inspector(
                     let codec_readout = format!("{}{}", codec_short(choices.codec), if choices.codec.ten_bit() { " 10-BIT" } else { " 8-BIT" });
                     theme::spec_header(ui, "Codec", &codec_readout);
                     let res = offer.resolution(choices.resolution).cloned();
-                    let codec_segs: Vec<theme::Segment<Codec>> = [Codec::Av1, Codec::Hevc, Codec::H264]
-                        .into_iter()
-                        .map(|c| {
+                    let codec_segs = |of: &[Codec]| -> Vec<theme::Segment<Codec>> {
+                        of.iter().map(|&c| {
                             let why = match &res {
                                 Some(r) => offer.why_not(c, r),
                                 None => Some("Pick a target resolution first."),
@@ -594,13 +595,16 @@ fn video_inspector(
                                 hover: c.blurb().into(),
                                 recommended: c == rec.codec,
                             }
-                        })
-                        .collect();
-                    changed |= theme::segmented(ui, &mut choices.codec, &codec_segs);
+                        }).collect()
+                    };
+                    changed |= theme::segmented(ui, &mut choices.codec, &codec_segs(&[Codec::Av1, Codec::Hevc, Codec::H264]));
+                    ui.label(theme::mono("FOR EDITING", 10.5, WEAK));
+                    changed |= theme::segmented(ui, &mut choices.codec, &codec_segs(&Codec::EDITING));
+                    let editing = choices.codec.for_editing();
 
                     // QUALITY
                     ui.add_space(6.0);
-                    theme::spec_header(ui, "Quality", &choices.quality.label().to_uppercase());
+                    theme::spec_header(ui, "Quality", &if editing { "ALWAYS FULL".into() } else { choices.quality.label().to_uppercase() });
                     let q_segs: Vec<theme::Segment<Quality>> = [
                         (Quality::Balanced, "BAL"),
                         (Quality::High, "HIGH"),
@@ -609,7 +613,9 @@ fn video_inspector(
                     .into_iter()
                     .map(|(q, lbl)| theme::Segment { value: q, label: lbl.into(), enabled: Ok(()), hover: q.blurb().into(), recommended: q == rec.quality })
                     .collect();
-                    changed |= theme::segmented(ui, &mut choices.quality, &q_segs);
+                    if !editing {
+                        changed |= theme::segmented(ui, &mut choices.quality, &q_segs);
+                    }
 
                     // TRIM (inline right in inspector)
                     ui.add_space(6.0);
@@ -717,7 +723,11 @@ fn video_inspector(
                     // MORE (Container, Deinterlace, Smaller, Output Path)
                     ui.add_space(6.0);
                     let mut more_tags: Vec<&str> = Vec::new();
-                    more_tags.push(if choices.container == Container::Mp4 { "MP4" } else { "MKV" });
+                    more_tags.push(match choices.container() {
+                        Container::Mkv => "MKV",
+                        Container::Mp4 => "MP4",
+                        Container::Mov => "MOV",
+                    });
                     if choices.deinterlace {
                         more_tags.push("DEINT");
                     }
@@ -730,14 +740,17 @@ fn video_inspector(
                     egui::CollapsingHeader::new(theme::mono(format!("MORE · {}", more_tags.join(" · ")), 11.0, WEAK))
                         .id_salt(("more", item_id))
                         .show(ui, |ui| {
-                            let losses = offer.mp4_losses();
+                            let losses = offer.losses(Container::Mp4);
                             let mp4_hover = if losses.is_empty() { "Widest device compatibility.".to_string() } else { losses.join(" ") };
                             let cont_segs = [
                                 theme::Segment { value: Container::Mkv, label: "MKV".into(), enabled: Ok(()), hover: "Keeps every audio and subtitle track.".into(), recommended: true },
                                 theme::Segment { value: Container::Mp4, label: "MP4".into(), enabled: Ok(()), hover: mp4_hover, recommended: false },
                             ];
-                            changed |= theme::segmented(ui, &mut choices.container, &cont_segs);
-                            if choices.container == Container::Mp4 && !losses.is_empty() {
+                            if !editing {
+                                changed |= theme::segmented(ui, &mut choices.container, &cont_segs);
+                            }
+                            let losses = offer.losses(choices.container());
+                            if !losses.is_empty() {
                                 ui.label(RichText::new(losses.join(" ")).color(WARN).size(11.5));
                             }
                             if offer.media.video.interlaced || choices.deinterlace {
@@ -750,7 +763,7 @@ fn video_inspector(
                             ui.add(egui::Label::new(theme::mono(output.display().to_string(), 10.5, WEAK)).truncate());
                             ui.horizontal(|ui| {
                                 if theme::micro_btn(ui, "SAVE AS…").clicked() {
-                                    let ext = choices.container.ext();
+                                    let ext = choices.container().ext();
                                     let mut dialog = rfd::FileDialog::new().set_title("Save upscaled video as").add_filter(ext.to_uppercase(), &[ext]);
                                     if let Some(dir) = output.parent() {
                                         dialog = dialog.set_directory(dir);

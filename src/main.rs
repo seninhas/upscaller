@@ -528,6 +528,14 @@ fn run_one_file(
     c.codec = picks.codec.unwrap_or(c.codec);
     c.quality = picks.quality.unwrap_or(c.quality);
     c.container = picks.container.unwrap_or(c.container);
+    if c.codec.for_editing() {
+        if picks.quality.is_some() || picks.container.is_some() {
+            bail!("{} has one quality and always goes in a .mov file; leave out --quality and --container", c.codec.label());
+        }
+        if output.as_ref().is_some_and(|o| !o.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"))) {
+            bail!("{} goes in a .mov file; give the output that ending", c.codec.label());
+        }
+    }
     if picks.smaller && (!offer.smaller_ok || c.codec != options::Codec::Av1) {
         bail!("--smaller needs AV1 on an RTX 50 series card (av1_nvenc with -tune uhq)");
     }
@@ -557,7 +565,7 @@ fn run_one_file(
     c.trim_start = trim_start;
     c.trim_end = trim_end;
     let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
-    let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container));
+    let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container()));
     let plan = offer.plan(&c, output)?;
     upscale(config, tools, &plan)
 }
@@ -787,7 +795,7 @@ fn watch_loop(config: &Config, input: &Path, output: &Path, preset: Option<&Pres
                 let offer = tools.video_offer(&media, &g, smoother)?;
                 let c = offer.choices_saved(&saved);
                 let res = offer.resolution(c.resolution).context("no size on offer")?.clone();
-                let name = options::default_output(&file, res.width, res.height, c.container);
+                let name = options::default_output(&file, res.width, res.height, c.container());
                 let target = output.join(name.file_name().context("output name")?);
                 upscale(config, &tools, &offer.plan(&c, target)?)
             })();

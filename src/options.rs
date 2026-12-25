@@ -18,6 +18,7 @@
 //! - **Quality**: three NVENC presets, Balanced to Maximum.
 //! - **Container**: MKV keeps every audio and subtitle track as is; MP4 plays on more
 //!   devices but cannot carry picture subtitles, and some audio formats are converted.
+//! - **For editing**: ProRes and DNxHR, made on the CPU, in a `.mov` with uncompressed sound.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,14 +37,41 @@ pub enum Codec {
     Av1,
     Hevc,
     H264,
+    /// ProRes 422 HQ, for editing programs.
+    #[value(name = "prores")]
+    ProRes,
+    /// DNxHR HQX, the same from Avid.
+    #[value(name = "dnxhr")]
+    DnxHr,
 }
 
 impl Codec {
+    /// The formats for editing programs: every frame whole, 10 bits, 4:2:2, in a `.mov`.
+    pub const EDITING: [Codec; 2] = [Codec::ProRes, Codec::DnxHr];
+
+    pub fn for_editing(self) -> bool {
+        Self::EDITING.contains(&self)
+    }
+
+    /// Encoder, quality and pixel format of a format for editing.
+    ///
+    /// `prores_aw` over `prores_ks`: measured on a Ryzen 7 9800X3D it was four times as fast to
+    /// 4K (82 against 21 fps) and closer to the source, most of all in grain, where it takes
+    /// more room instead.
+    pub fn editing_args(self) -> Vec<String> {
+        s(match self {
+            Codec::DnxHr => &["-c:v", "dnxhd", "-profile:v", "dnxhr_hqx", "-pix_fmt", "yuv422p10le"],
+            _ => &["-c:v", "prores_aw", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le"],
+        })
+    }
+
     pub fn nvenc(self) -> &'static str {
         match self {
             Codec::Av1 => "av1_nvenc",
             Codec::Hevc => "hevc_nvenc",
             Codec::H264 => "h264_nvenc",
+            // No card writes these.
+            Codec::ProRes | Codec::DnxHr => self.software(),
         }
     }
 
@@ -52,6 +80,8 @@ impl Codec {
             Codec::Av1 => "libsvtav1",
             Codec::Hevc => "libx265",
             Codec::H264 => "libx264",
+            Codec::ProRes => "prores_aw",
+            Codec::DnxHr => "dnxhd",
         }
     }
 
@@ -60,6 +90,8 @@ impl Codec {
             Codec::Av1 => "AV1",
             Codec::Hevc => "HEVC (H.265)",
             Codec::H264 => "H.264",
+            Codec::ProRes => "ProRes 422 HQ",
+            Codec::DnxHr => "DNxHR HQX",
         }
     }
 
@@ -68,6 +100,8 @@ impl Codec {
             Codec::Av1 => "Smallest files at the same quality. Plays on recent PCs, phones, TVs and YouTube.",
             Codec::Hevc => "Plays on almost every TV and phone from the last ten years.",
             Codec::H264 => "Plays on anything, but files are about twice the size. Up to 4096 wide.",
+            Codec::ProRes => "For editing programs, with uncompressed sound, in a .mov. Many times larger: about 6 GB a minute at 4K30, less for calm pictures and more for grainy ones.",
+            Codec::DnxHr => "For editing programs such as Avid and DaVinci Resolve, with uncompressed sound, in a .mov. Always the same size: about 6.6 GB a minute at 4K30.",
         }
     }
 
@@ -75,7 +109,7 @@ impl Codec {
     pub fn max_side(self) -> u32 {
         match self {
             Codec::H264 => 4096,
-            Codec::Av1 | Codec::Hevc => 8192,
+            _ => 8192,
         }
     }
 
@@ -138,6 +172,11 @@ impl Quality {
 pub enum Container {
     Mkv,
     Mp4,
+    /// What the formats for editing go in. It comes with them and can't be chosen (see
+    /// [`Choices::container`]).
+    #[serde(skip)]
+    #[value(skip)]
+    Mov,
 }
 
 impl Container {
@@ -145,6 +184,7 @@ impl Container {
         match self {
             Container::Mkv => "mkv",
             Container::Mp4 => "mp4",
+            Container::Mov => "mov",
         }
     }
 }
@@ -204,7 +244,9 @@ pub struct Choices {
     pub resolution: u32,
     pub method: Method,
     pub codec: Codec,
+    /// Not for the formats for editing, which have one quality.
     pub quality: Quality,
+    /// What was chosen; [`Choices::container`] is what the file will be.
     pub container: Container,
     pub deinterlace: bool,
     /// AV1 only: NVENC's slowest tuning, for smaller files at the same quality.
@@ -229,6 +271,11 @@ pub struct Choices {
 }
 
 impl Choices {
+    /// The kind of file it becomes.
+    pub fn container(&self) -> Container {
+        if self.codec.for_editing() { Container::Mov } else { self.container }
+    }
+
     /// These, with what is about one video alone taken from `was`.
     pub fn keeping(self, was: &Choices) -> Self {
         Self { deinterlace: was.deinterlace, trim_start: was.trim_start, trim_end: was.trim_end, clean: was.clean, ..self }
@@ -322,8 +369,11 @@ impl Saved {
             Method::Ai => format!("AI detail{}", self.sharp.map_or("", style)),
         }));
         out.extend(p.codec.map(|c| c.label().into()));
-        out.extend(p.quality.map(|q| q.label().into()));
-        out.extend(p.container.map(|c| c.ext().to_uppercase()));
+        // The quality and the kind of file come with a format for editing.
+        if !p.codec.is_some_and(Codec::for_editing) {
+            out.extend(p.quality.map(|q| q.label().into()));
+            out.extend(p.container.map(|c| c.ext().to_uppercase()));
+        }
         out.extend(p.smaller.filter(|&s| s).map(|_| "smaller files".into()));
         out.extend(self.smooth.then(|| "smoother motion".into()));
         out.extend(self.faces.map(|f| format!("faces {:.0}%", f * 100.0)));
@@ -541,6 +591,9 @@ impl Offer {
             bail!("this is HDR video, and the only working encoder here is 8-bit, which would lose the HDR");
         };
 
+        let mut codecs = codecs;
+        codecs.extend(&gpu.editing);
+
         let mut notes = Vec::new();
         match engine {
             Engine::Nvidia if gpu_decode => notes.push("Decoding, scaling and encoding all run on the graphics card.".to_string()),
@@ -727,14 +780,17 @@ impl Offer {
         }
     }
 
-    /// Warnings about what MP4 would drop or convert in this file.
-    pub fn mp4_losses(&self) -> Vec<String> {
+    /// Warnings about what such a file would drop or convert of this one.
+    pub fn losses(&self, container: Container) -> Vec<String> {
         let mut out = Vec::new();
+        if container == Container::Mkv {
+            return out;
+        }
         if !self.media.subtitles.is_empty() {
             out.push(format!("{} subtitle track(s) will be left out.", self.media.subtitles.len()));
         }
         let converted: Vec<&str> = self.media.audio.iter().filter(|a| !MP4_AUDIO.contains(&a.codec.as_str())).map(|a| a.codec.as_str()).collect();
-        if !converted.is_empty() {
+        if container == Container::Mp4 && !converted.is_empty() {
             out.push(format!("Audio in {} will be converted to AAC.", converted.join(", ")));
         }
         out
@@ -849,9 +905,11 @@ impl Offer {
             choices: *choices,
             width: res.width,
             height: res.height,
-            engine: self.engine,
+            // Editing formats are made on the CPU, and it scales to 4K several times faster than
+            // it writes them, so the frames never need to go to the card.
+            engine: if choices.codec.for_editing() { Engine::Cpu } else { self.engine },
             // The filling and the colours run on the CPU, so the frames start there.
-            gpu_decode: self.gpu_decode && choices.clean.is_none() && choices.colours.is_neutral(),
+            gpu_decode: self.gpu_decode && choices.clean.is_none() && choices.colours.is_neutral() && !choices.codec.for_editing(),
             ai_engine: self.ai_engine,
             split_encode: self.engine == Engine::Nvidia && self.split_encode.contains(&choices.codec),
             span2x_model: self.span2x_model,
@@ -914,7 +972,21 @@ pub fn nvenc_cq(codec: Codec, quality: Quality) -> u8 {
         (Codec::H264, Quality::Balanced) => 25,
         (Codec::H264, Quality::High) => 22,
         (Codec::H264, Quality::Maximum) => 20,
+        // Not made by NVENC, and of one quality.
+        (Codec::ProRes | Codec::DnxHr, _) => 0,
     }
+}
+
+/// The filter that says frames are BT.709.
+pub(crate) const BT709_TAGS: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+
+/// The rate an editing program knows that is closest to `rate`, where that is within half a
+/// percent: a phone's video has some 29.97 frames a second, never quite.
+pub(crate) fn standard_rate(rate: &str) -> String {
+    const KNOWN: [&str; 13] = ["24000/1001", "24/1", "25/1", "30000/1001", "30/1", "48000/1001", "48/1", "50/1", "60000/1001", "60/1", "100/1", "120000/1001", "120/1"];
+    let fps = crate::units::rate(rate);
+    let off = |r: &str| (crate::units::rate(r) / fps - 1.0).abs();
+    KNOWN.into_iter().min_by(|a, b| off(a).total_cmp(&off(b))).filter(|r| off(r) < 0.005).map_or_else(|| rate.to_string(), str::to_string)
 }
 
 /// One job, fully decided.
@@ -1017,6 +1089,9 @@ impl Plan {
 
     /// `-c:v <encoder>` and its quality settings.
     pub fn encoder_args(&self) -> Vec<String> {
+        if self.choices.codec.for_editing() {
+            return self.choices.codec.editing_args();
+        }
         let mut a = s(&["-c:v", self.encoder_name()]);
         let q = self.choices.quality;
         match self.engine {
@@ -1062,13 +1137,16 @@ impl Plan {
                 a.extend(s(&["-preset", preset, "-crf", crf]));
             }
         }
-        if self.choices.container == Container::Mp4 && self.choices.codec == Codec::Hevc {
+        if self.choices.container() == Container::Mp4 && self.choices.codec == Codec::Hevc {
             a.extend(s(&["-tag:v", "hvc1"])); // what Apple devices and many TVs look for
         }
         a
     }
 
     fn pixel_format(&self) -> &'static str {
+        if self.choices.codec.for_editing() {
+            return "yuv422p10le";
+        }
         match (self.engine, self.choices.codec.ten_bit()) {
             (Engine::Nvidia, true) => "p010le",
             (Engine::Nvidia, false) => "nv12",
@@ -1114,12 +1192,21 @@ impl Plan {
                 if deint {
                     f.push("bwdif=mode=send_field".into());
                 }
+                if self.choices.codec.for_editing() {
+                    // One frame after another from the very start, whatever the source's timing:
+                    // editing programs count frames.
+                    f.push(format!("fps={}:start_time=0", self.out_frame_rate()));
+                }
                 if colours {
                     f.extend(self.recolour("yuv444p10le"));
                 }
-                f.push(format!("scale={w}:{h}:flags=lanczos"));
+                f.push(format!("scale={w}:{h}:flags=lanczos{}", if self.to_bt709() { format!(":in_color_matrix={}:out_color_matrix=bt709:out_range=limited", self.source_matrix()) } else { String::new() }));
                 f.push(format!("format={fmt}"));
             }
+        }
+        if self.to_bt709() {
+            f.push(BT709_TAGS.into());
+            return clean + &f.join(",");
         }
         // FFmpeg takes colour tags from the frames, and untagged frames say "unknown": the
         // tags made up for SD video go on the frames too, or only the matrix sticks. setparams
@@ -1130,14 +1217,20 @@ impl Plan {
         clean + &f.join(",")
     }
 
+    /// Whether the fast method changes the colours to BT.709 too: SDR for editing programs, which
+    /// take it for that at these sizes whatever the tags say. A DNxHR file can't say BT.601 at all.
+    fn to_bt709(&self) -> bool {
+        self.choices.codec.for_editing() && self.media.dynamic() == Dynamic::Sdr
+    }
+
     /// The filter that fills in the marked area, with a comma after it; empty without one.
     pub fn clean_filter(&self) -> String {
         self.choices.clean.map_or_else(String::new, |a| format!("delogo=x={}:y={}:w={}:h={},", a.x, a.y, a.w, a.h))
     }
 
     /// Colour tags for the output: the source's for the fast method, BT.709 for the AI one.
-    fn color_args(&self, from_png: bool) -> Vec<String> {
-        if from_png {
+    fn color_args(&self, bt709: bool) -> Vec<String> {
+        if bt709 {
             return s(&["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]);
         }
         let c = &self.media.video.color;
@@ -1180,7 +1273,11 @@ impl Plan {
         let mut a = Vec::new();
         a.extend(["-map".to_string(), format!("{}:v:0", if self.choices.method == Method::Ai { 0 } else { n })]);
         a.extend(["-map".into(), format!("{n}:a?")]);
-        match self.choices.container {
+        match self.choices.container() {
+            Container::Mov => {
+                // Uncompressed, with more depth than any source needs, from the very start on.
+                a.extend(s(&["-c:a", "pcm_s24le", "-af", "aresample=async=1:first_pts=0"]));
+            }
             Container::Mkv => {
                 a.extend(["-map".into(), format!("{n}:s?"), "-map".into(), format!("{n}:t?")]);
                 a.extend(s(&["-c:a", "copy", "-c:s", "copy", "-c:t", "copy"]));
@@ -1212,7 +1309,7 @@ impl Plan {
     /// The AAC bitrate audio track `i` is re-encoded at, when MP4 can't take it as it is.
     pub fn audio_reencoded(&self, i: usize) -> Option<u64> {
         let audio = self.media.audio.get(i)?;
-        (self.choices.container == Container::Mp4 && !MP4_AUDIO.contains(&audio.codec.as_str())).then_some(if audio.channels > 2 { 640_000 } else { 256_000 })
+        (self.choices.container() == Container::Mp4 && !MP4_AUDIO.contains(&audio.codec.as_str())).then_some(if audio.channels > 2 { 640_000 } else { 256_000 })
     }
 
     fn common() -> Vec<String> {
@@ -1254,7 +1351,7 @@ impl Plan {
         a.push("-vf".into());
         a.push(self.filter());
         a.extend(self.encoder_args());
-        a.extend(self.color_args(false));
+        a.extend(self.color_args(self.to_bt709()));
         a.push(output.display().to_string());
         a
     }
@@ -1281,7 +1378,8 @@ impl Plan {
     /// stays as smooth as on a TV.
     pub fn out_frame_rate(&self) -> String {
         let r = &self.media.video.frame_rate;
-        if self.choices.deinterlace { doubled(r) } else { r.clone() }
+        let r = if self.choices.deinterlace { doubled(r) } else { r.clone() };
+        if self.choices.codec.for_editing() { standard_rate(&r) } else { r }
     }
 
     /// Frames in the output, when the source says how many it has (or from the trimmed length).
@@ -1406,6 +1504,13 @@ impl Plan {
         Plan { table: None, input: media.path.clone(), media, choices, gpu_decode: self.engine == Engine::Nvidia, smoother: None, ..self.clone() }
     }
 
+    /// The kind of file the AI's segments are. Matroska rounds times to milliseconds, and joined
+    /// from it the frames of a `.mov` would no longer all be equally long, as an editing program
+    /// wants them.
+    pub fn segment_ext(&self) -> &'static str {
+        if self.choices.codec.for_editing() { "mov" } else { "mkv" }
+    }
+
     /// The SPAN engine's output: frames at the final size as raw yuv444p (BT.709, limited
     /// range) on standard input, encoded to a video-only segment.
     pub fn pipe_segment_args(&self, segment: &Path) -> Vec<String> {
@@ -1421,6 +1526,11 @@ impl Plan {
                 } else {
                     format!("hwupload,scale_cuda=format={fmt}")
                 }
+            }
+            // It has to be said what these are, or a DNxHR encoder has them converted.
+            Engine::Cpu if self.choices.codec.for_editing() => {
+                let resize = if resize { format!("scale={}:{}:flags=lanczos,", self.width, self.height) } else { String::new() };
+                format!("{BT709_TAGS},{resize}format={fmt}")
             }
             Engine::Cpu if resize => format!("scale={}:{}:flags=lanczos,format={fmt}", self.width, self.height),
             Engine::Cpu => format!("format={fmt}"),
@@ -1454,7 +1564,7 @@ impl Plan {
         a.push(self.input.display().to_string());
         a.extend(self.stream_args(1));
         a.extend(s(&["-c:v", "copy"]));
-        if self.choices.container == Container::Mp4 && self.choices.codec == Codec::Hevc {
+        if self.choices.container() == Container::Mp4 && self.choices.codec == Codec::Hevc {
             a.extend(s(&["-tag:v", "hvc1"]));
         }
         a.push("-shortest".into());
@@ -1779,7 +1889,7 @@ pub(crate) mod tests {
     #[test]
     fn mp4_converts_what_it_cannot_carry() {
         let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
-        assert_eq!(o.mp4_losses().len(), 2);
+        assert_eq!(o.losses(Container::Mp4).len(), 2);
         let mut c = o.recommended;
         c.container = Container::Mp4;
         c.codec = Codec::Hevc;
@@ -1995,5 +2105,43 @@ pub(crate) mod tests {
         hdr.video.color.transfer = Some("smpte2084".into());
         let o = Offer::new(&hdr, &rtx(), None).unwrap();
         assert!(o.plan(&Choices { colours, ..o.recommended }, "o.mkv".into()).is_err());
+    }
+
+    #[test]
+    fn formats_for_editing_are_made_on_the_cpu_in_a_mov() {
+        let gpu = Gpu { editing: Codec::EDITING.to_vec(), ..rtx() };
+        assert!(!Offer::new(&media(1920, 1080), &rtx(), None).unwrap().codecs.iter().any(|c| c.for_editing()), "this FFmpeg can't");
+        let o = Offer::new(&media(1920, 1080), &gpu, None).unwrap();
+        assert!(o.codecs.ends_with(&Codec::EDITING) && !o.recommended.codec.for_editing());
+        for (codec, encoder) in [(Codec::ProRes, "-c:v prores_aw -profile:v 3"), (Codec::DnxHr, "-c:v dnxhd -profile:v dnxhr_hqx")] {
+            let c = Choices { codec, container: Container::Mp4, ..o.recommended };
+            assert_eq!((c.container(), Choices { codec: Codec::Hevc, ..c }.container()), (Container::Mov, Container::Mp4));
+            let plan = o.plan(&c, "o.mov".into()).unwrap();
+            assert!(!plan.gpu_decode && plan.engine == Engine::Cpu && !plan.smaller());
+            let a = plan.fast_args(Path::new("o.mov")).join(" ");
+            for part in [encoder, "-pix_fmt yuv422p10le", "-c:a pcm_s24le -af aresample=async=1:first_pts=0", "-vf fps=24000/1001:start_time=0,scale=3840:2160:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=limited,format=yuv422p10le,setparams=", "-colorspace bt709"] {
+                assert!(a.contains(part), "{part} in {a}");
+            }
+            assert!(!a.contains("cuda") && !a.contains("0:s?") && !a.contains("faststart") && !a.contains("hvc1"), "{a}");
+            // The AI's frames are BT.709 already.
+            let part = plan.pipe_segment_args(Path::new("s.mkv")).join(" ");
+            assert!(part.contains("-vf setparams=color_primaries=bt709") && part.contains(encoder), "{part}");
+        }
+        // HDR keeps its colours and says so.
+        let mut hdr = media(1920, 1080);
+        (hdr.video.color.transfer, hdr.video.color.space) = (Some("smpte2084".into()), Some("bt2020nc".into()));
+        let o = Offer::new(&hdr, &gpu, None).unwrap();
+        let a = o.plan(&Choices { codec: Codec::ProRes, ..o.recommended }, "o.mov".into()).unwrap().fast_args(Path::new("o.mov")).join(" ");
+        assert!(a.contains("-color_trc smpte2084 -colorspace bt2020nc") && !a.contains("out_color_matrix"), "{a}");
+        // A preset for editing says no more than it has to.
+        let saved = o.to_save(&Choices { codec: Codec::DnxHr, ..o.recommended });
+        assert_eq!(saved.describe(), "4K, Fast, DNxHR HQX");
+    }
+
+    #[test]
+    fn editing_programs_get_a_rate_they_know() {
+        for (rate, known) in [("24000/1001", "24000/1001"), ("30/1", "30/1"), ("30", "30/1"), ("2997/100", "30000/1001"), ("1198800/40001", "30000/1001"), ("16/1", "16/1"), ("15/1", "15/1"), ("59940/1000", "60000/1001")] {
+            assert_eq!(standard_rate(rate), known, "{rate}");
+        }
     }
 }

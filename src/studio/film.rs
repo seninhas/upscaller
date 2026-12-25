@@ -25,6 +25,7 @@ use crate::comfy::Lora;
 use crate::create::{PictureChoices, Shape};
 use crate::edit;
 use crate::look::Look;
+use crate::options::Codec;
 
 /// Enough for a few minutes; each takes a while to make.
 pub const MAX_SHOTS: usize = 100;
@@ -118,6 +119,9 @@ pub struct Film {
     pub look: Look,
     /// The shot whose colours the others follow.
     pub match_to: Option<String>,
+    /// The format for editing programs it is exported in. None is an MP4.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<Codec>,
     pub shots: Vec<Shot>,
     /// Its words are adult, and were written with that turned on. See [`Film::mark_private`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -141,6 +145,7 @@ impl Default for Film {
             clip_lora: None,
             look: Look::default(),
             match_to: None,
+            format: None,
             shots: Vec::new(),
             private: false,
         }
@@ -434,6 +439,7 @@ impl Film {
             rate: self.rate,
             look: self.look.clone(),
             match_to: self.match_to.as_deref().and_then(|id| self.at(id)).and_then(|n| places.iter().position(|p| *p == n)),
+            format: self.format,
         })
     }
 

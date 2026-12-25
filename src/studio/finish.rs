@@ -13,7 +13,7 @@ use crate::comfy;
 use crate::gpu::Gpu;
 use crate::job::{self, Cancel, Cancelled, Progress};
 use crate::media::Media;
-use crate::options::{self, Choices as VideoChoices, Container, Method};
+use crate::options::{self, Choices as VideoChoices, Codec, Container, Method};
 use crate::picture;
 use crate::smooth;
 use crate::studio::{Raw, Studio, scratch_file};
@@ -223,15 +223,17 @@ fn model_suffix(is_clip: bool, used_smooth: bool, applied_scale: Option<(FinishS
 }
 
 /// Applies optional post-generation finishing (RIFE 2× motion smoothing, SPAN AI upscaling,
-/// and ONNX face restoration) to `raw` in place before it is saved into the gallery.
+/// and ONNX face restoration) to `raw` in place before it is saved into the gallery. A `clip` says
+/// which format for an editing program it stays in, if any.
 pub(crate) fn apply(
     s: &Studio<'_>,
     raw: &mut Raw,
-    is_clip: bool,
+    clip: Option<Option<Codec>>,
     finish: Finish,
     cancel: &Cancel,
     report: &mut dyn FnMut(Progress),
 ) -> Result<()> {
+    let is_clip = clip.is_some();
     let finish = finish.for_kind(is_clip);
     if !finish.is_active() {
         return Ok(());
@@ -239,8 +241,8 @@ pub(crate) fn apply(
     if cancel.is_cancelled() {
         return Err(Cancelled.into());
     }
-    if is_clip {
-        apply_clip(s, raw, finish, cancel, report)
+    if let Some(format) = clip {
+        apply_clip(s, raw, format, finish, cancel, report)
     } else {
         apply_picture(s, raw, finish, cancel, report)
     }
@@ -249,6 +251,7 @@ pub(crate) fn apply(
 fn apply_clip(
     s: &Studio<'_>,
     raw: &mut Raw,
+    format: Option<Codec>,
     finish: Finish,
     cancel: &Cancel,
     report: &mut dyn FnMut(Progress),
@@ -301,14 +304,15 @@ fn apply_clip(
     };
 
     let settings = job::Settings { tools: s.tools, work_dir: s.scratch };
+    let ext = if format.is_some() { Container::Mov } else { Container::Mp4 }.ext();
 
-    // Smooth-only path: run RIFE 2× at native resolution without upscaling, then package as MP4.
+    // Smooth-only path: run RIFE 2× at native resolution without upscaling, then package it.
     if !want_scale && want_faces.is_none() {
         if !can_smooth {
             return Ok(());
         }
         let Some(smoother_ref) = offer.smoother.as_ref().ok() else { return Ok(()) };
-        let out_mp4 = scratch_file(s.scratch, "mp4")?;
+        let made_to = scratch_file(s.scratch, ext)?;
         let choices = VideoChoices {
             method: Method::Fast,
             container: Container::Mp4,
@@ -316,7 +320,7 @@ fn apply_clip(
             faces: None,
             ..offer.recommended
         };
-        let plan = offer.plan(&choices, out_mp4.clone())?;
+        let plan = offer.plan(&choices, made_to.clone())?;
         let smoothed = smooth::run(&settings, &plan, smoother_ref, cancel, &mut |mut p| {
             p.stage = format!("Finish: {}", p.stage);
             report(p);
@@ -325,38 +329,9 @@ fn apply_clip(
             return Err(Cancelled.into());
         }
         report(Progress { stage: "Finish: Packaging clip".into(), fraction: Some(1.0), ..Progress::default() });
-        let partial = job::partial_path(&out_mp4);
-        let copy_audio = smoothed
-            .media
-            .audio
-            .iter()
-            .all(|a| matches!(a.codec.as_str(), "aac" | "ac3" | "eac3" | "mp3" | "opus" | "flac" | "alac"));
-        let mut cmd = s.tools.ffmpeg();
-        cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
-            .arg(&smoothed.media.path)
-            .args(["-map", "0:v:0", "-map", "0:a?", "-c:v", "copy", "-tag:v", "hvc1"]);
-        if copy_audio {
-            cmd.args(["-c:a", "copy"]);
-        } else {
-            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
-        }
-        let out = cmd
-            .args(["-movflags", "+faststart"])
-            .arg(&partial)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .context("starting FFmpeg to package smoothed clip")?;
-        if !out.status.success() {
-            let _ = std::fs::remove_file(&partial);
-            bail!("FFmpeg could not package smoothed clip: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        if let Err(e) = std::fs::rename(&partial, &out_mp4) {
-            let _ = std::fs::remove_file(&partial);
-            return Err(e).with_context(|| format!("renaming {} into place", partial.display()));
-        }
+        package(s.tools, &smoothed.media, format, &made_to)?;
         smoothed.finish();
-        replace_raw_file(raw, out_mp4);
+        replace_raw_file(raw, made_to);
         append_model_note(&mut raw.model, &model_suffix(true, true, None, false));
         return Ok(());
     }
@@ -376,7 +351,7 @@ fn apply_clip(
     let Some(target_short) = pick_clip_resolution(finish.scale, media.short_side(), &offer.resolutions, applied_faces.is_some()) else {
         if can_smooth {
             // Target scale already met, but smooth was still asked for.
-            return apply_clip(s, raw, Finish { scale: FinishScale::Off, smooth: true, faces: None }, cancel, report);
+            return apply_clip(s, raw, format, Finish { scale: FinishScale::Off, smooth: true, faces: None }, cancel, report);
         }
         return Ok(());
     };
@@ -401,16 +376,17 @@ fn apply_clip(
     {
         choices.codec = fallback_codec;
     }
+    choices.codec = format.unwrap_or(choices.codec);
 
-    let out_mp4 = scratch_file(s.scratch, "mp4")?;
-    let plan = offer.plan(&choices, out_mp4.clone())?;
+    let made_to = scratch_file(s.scratch, ext)?;
+    let plan = offer.plan(&choices, made_to.clone())?;
     let made = match job::run(&settings, &plan, cancel, &mut |mut p| {
         p.stage = format!("Finish: {}", p.stage);
         report(p);
     }) {
         Ok(p) => p,
         Err(e) => {
-            let _ = std::fs::remove_file(&out_mp4);
+            let _ = std::fs::remove_file(&made_to);
             return Err(e);
         }
     };
@@ -418,6 +394,35 @@ fn apply_clip(
     replace_raw_file(raw, made);
     let applied_scale = want_scale.then_some((finish.scale, method));
     append_model_note(&mut raw.model, &model_suffix(true, can_smooth, applied_scale, applied_faces.is_some()));
+    Ok(())
+}
+
+/// Puts a smoothed clip into the kind of file it is kept in.
+fn package(tools: &Tools, media: &Media, format: Option<Codec>, to: &std::path::Path) -> Result<()> {
+    let partial = job::partial_path(to);
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"]).arg(&media.path).args(["-map", "0:v:0", "-map", "0:a?"]);
+    if let Some(codec) = format {
+        cmd.args(["-vf", &format!("fps={}:start_time=0,{}", media.video.frame_rate, options::BT709_TAGS)]);
+        cmd.args(codec.editing_args()).args(["-c:a", "pcm_s16le"]);
+    } else {
+        cmd.args(["-c:v", "copy", "-tag:v", "hvc1"]);
+        if media.audio.iter().all(|a| matches!(a.codec.as_str(), "aac" | "ac3" | "eac3" | "mp3" | "opus" | "flac" | "alac")) {
+            cmd.args(["-c:a", "copy"]);
+        } else {
+            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+        }
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    let out = cmd.arg(&partial).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg to package smoothed clip")?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&partial);
+        bail!("FFmpeg could not package smoothed clip: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    if let Err(e) = std::fs::rename(&partial, to) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e).with_context(|| format!("renaming {} into place", partial.display()));
+    }
     Ok(())
 }
 
@@ -662,11 +667,49 @@ mod tests {
             assert!(cmd.args(["-vf", "scale=832:480:force_original_aspect_ratio=increase,crop=832:480,setsar=1,format=yuv420p"]).arg(&source).status().unwrap().success());
             let mut raw = Raw { path: source.clone(), model: "Test".into(), warning: None, span: None, place: None };
             let finish = Finish { scale: FinishScale::Hd, smooth: false, faces: Some(0.8) };
-            apply(&s, &mut raw, is_clip, finish, &Cancel::default(), &mut |_| {}).unwrap();
+            apply(&s, &mut raw, is_clip.then_some(None), finish, &Cancel::default(), &mut |_| {}).unwrap();
             let made = Media::probe(&tools, &raw.path).unwrap();
             assert_eq!(made.short_side(), if is_clip { 1080 } else { 960 }, "{}", raw.model);
             assert_eq!((raw.warning.as_deref(), raw.model.as_str()), (None, if is_clip { "Test + SPAN 1080p + Faces" } else { "Test + SPAN 2× + Faces" }));
             assert!(!source.exists(), "the unfinished one is gone");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On the processor only: the AI is switched off.
+    #[test]
+    #[ignore = "needs FFmpeg; run with --ignored"]
+    fn a_film_for_editing_stays_one_when_finished() {
+        let release = PathBuf::from(std::env::var_os("UPSCALER_RELEASE").expect("UPSCALER_RELEASE isn't set"));
+        let mut tools = Tools::find(&crate::config::Config { ffmpeg: release.join("ffmpeg.exe"), ffprobe: release.join("ffprobe.exe"), ..Default::default() }).unwrap();
+        (tools.ai, tools.face) = (None, None);
+        let dir = std::env::temp_dir().join(format!("cubiculum-finish-editing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gallery = crate::studio::gallery::Gallery::at(dir.join("gallery.json"));
+        let s = Studio { tools: &tools, comfy: Err("not needed"), scratch: &dir, gallery: &gallery, folder: &dir, adult: false };
+        let lavfi = |args: &[&str], to: &std::path::Path| assert!(tools.ffmpeg().args(["-v", "error", "-y"]).args(args).arg(to).status().unwrap().success());
+        for codec in Codec::EDITING {
+            let film = dir.join("film.mov");
+            let args: Vec<String> = ["-f", "lavfi", "-i", "testsrc2=s=832x480:r=24:d=1", "-f", "lavfi", "-i", "sine=d=1:r=48000", "-vf", options::BT709_TAGS, "-c:a", "pcm_s16le"].map(String::from).into_iter().chain(codec.editing_args()).collect();
+            lavfi(&args.iter().map(String::as_str).collect::<Vec<_>>(), &film);
+            let mut raw = Raw { path: film.clone(), model: "Test".into(), warning: None, span: None, place: None };
+            apply(&s, &mut raw, Some(Some(codec)), Finish { scale: FinishScale::Hd, ..Default::default() }, &Cancel::default(), &mut |_| {}).unwrap();
+            assert!(!film.exists() && raw.warning.is_none(), "{:?}", raw.warning);
+            // What the smoother makes: HEVC in Matroska, whose times are rounded.
+            let (smooth, packed) = (dir.join("smooth.mkv"), dir.join("packed.mov"));
+            lavfi(&["-f", "lavfi", "-i", "testsrc2=s=832x480:r=48000/1001:d=1", "-f", "lavfi", "-i", "sine=d=1:r=48000", "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-x265-params", "log-level=error", "-c:a", "aac"], &smooth);
+            let mut media = Media::probe(&tools, &smooth).unwrap();
+            media.video.frame_rate = "48000/1001".into();
+            package(&tools, &media, Some(codec), &packed).unwrap();
+            for (file, size, rate, frames) in [(&raw.path, 1080, "24/1", 24), (&packed, 480, "48000/1001", 48)] {
+                let m = Media::probe(&tools, file).unwrap();
+                assert_eq!((m.short_side(), m.video.frame_rate.as_str(), m.video.frames), (size, rate, Some(frames)), "{codec:?}");
+                assert_eq!((m.video.pix_fmt.as_str(), m.video.color.space.as_deref(), file.extension().unwrap().to_str()), ("yuv422p10le", Some("bt709"), Some("mov")));
+                assert!(m.audio.len() == 1 && m.audio[0].codec.starts_with("pcm_"), "{:?}", m.audio);
+            }
+            // Without a format it is as before.
+            package(&tools, &media, None, &dir.join("packed.mp4")).unwrap();
+            assert_eq!(Media::probe(&tools, &dir.join("packed.mp4")).unwrap().video.codec, "hevc");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

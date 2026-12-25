@@ -183,7 +183,7 @@ programs aren't signed, so Windows may ask the first time: **More info**, then *
      recommended for 720p and below. It is not offered for HDR video. For video up to 720p,
      **AI style** picks **Natural** (SPAN: faithful, fast) or **Sharp** (Real-ESRGAN x4plus:
      crisp edges for soft video, much slower).
-   - **Format**: AV1, HEVC or H.264.
+   - **Format**: AV1, HEVC or H.264, or ProRes and DNxHR [for editing programs](#for-editing-programs).
    - **Quality**: Balanced, High or Maximum (see
      [How the quality presets were set](#how-the-quality-presets-were-set)).
    - **More options**: MKV or MP4 (the app shows what MP4 would drop or convert in this
@@ -226,6 +226,17 @@ temperature, each from -100 to 100, and for a colour table of your own (a `.cube
 before the sliders). The preview shows the result. It works for videos and pictures, but not for HDR.
 They are changed on the processor, at about 180 frames a second for
 1080p; AI detail is slower than that anyway, and the time shown for a file includes it.
+
+<a id="for-editing-programs"></a>
+**For editing programs.** Under **Format**, **ProRes** (422 HQ) and **DNxHR** (HQX) make a file for
+an editing program such as DaVinci Resolve, Premiere Pro, Final Cut Pro or Avid: a `.mov` in 10-bit
+4:2:2 with uncompressed sound, at a steady frame rate, without subtitles. These files are many
+times larger. At 4K and 30 frames a second, DNxHR always takes about 6.6 GB a minute; ProRes takes
+about the same, less for calm pictures and more for grainy ones. They have one quality, so
+**Quality** and MKV or MP4 don't apply. No graphics card writes them, so the processor does; on a
+Ryzen 7 9800X3D, that ran at 40 (DNxHR) to 80 (ProRes) frames a second in 4K. SDR video becomes BT.709, HDR stays
+HDR. Many video players and phones can't play them. The next file starts with your usual format
+again; save a preset to use one of these often.
 
 **Clean up an area.** Under **Trim**, **Draw a box** marks a place in your own video, such as a
 date stamp or a scratch, and fills it in from what is around it, before upscaling. The preview
@@ -337,6 +348,7 @@ upscaler info  movie.mkv            # what the app would show and recommend
 upscaler info  https://www.youtube.com/watch?v=...   # what a download would get, without downloading
 upscaler run   movie.mkv            # upscale with the recommended settings
 upscaler run   movie.mkv --resolution 2160 --codec hevc --quality maximum --container mp4
+upscaler run   movie.mkv --codec prores     # for an editing program, a .mov; or dnxhr
 upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
 upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft video (--natural for SPAN)
 upscaler run   movie.mkv --start 0:15 --end 1:30  # upscale only a trimmed clip

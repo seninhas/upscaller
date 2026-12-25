@@ -550,7 +550,7 @@ pub fn video_choices(offer: &Offer, saved: &Saved, wish: &Wish, config: &Config)
         return wished;
     }
     let Some(res) = offer.resolution(wished.resolution) else { return usual };
-    let output = options::default_output(&offer.media.path, res.width, res.height, wished.container);
+    let output = options::default_output(&offer.media.path, res.width, res.height, wished.container());
     let Ok(plan) = offer.plan(&wished, output) else { return usual };
     let base = job::ai_work_base(&config.work_dir, &plan);
     let fits = job::free_space(&base).is_none_or(|free| job::scratch_fits(job::ai_space_needed(&base, &plan), free));
@@ -855,7 +855,7 @@ impl Queue {
                                 Ok(offer) => {
                                     let c = video_choices(&offer, &saved, &wish, &q.config);
                                     let res = offer.resolution(c.resolution).cloned();
-                                    let out = res.map(|r| item.place(options::default_output(&media.path, r.width, r.height, c.container))).unwrap_or_default();
+                                    let out = res.map(|r| item.place(options::default_output(&media.path, r.width, r.height, c.container()))).unwrap_or_default();
                                     item.estimate = offer.plan(&c, out.clone()).ok().and_then(|p| estimate::estimate(&p));
                                     item.output = out;
                                     item.video_choices = Some(c);

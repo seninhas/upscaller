@@ -11,6 +11,7 @@ use eframe::egui::{self, Color32, Margin, Rect, RichText, Sense, Stroke, Vec2};
 use upscaler::job::{self, Cancel, Cancelled};
 use upscaler::look::Preset;
 use upscaler::media::{Dynamic, Media};
+use upscaler::options::Codec;
 use upscaler::studio::film::{Film, Films, Fit, MAX_SHOTS, Shot, Spot, Start};
 use upscaler::studio::gallery::Work;
 use upscaler::studio::queue::State;
@@ -970,11 +971,21 @@ fn make_row(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
         if ui.add_enabled(tools && any && app.room.draft.is_none(), theme::micro_button("PLAY")).on_hover_text("A small, quick version in your video player. Pictures stand in for clips that aren't made yet.").on_disabled_hover_text("Make a picture first").clicked() {
             app.play_film(f, works);
         }
+        let name = |c: Option<Codec>| match c {
+            Some(Codec::ProRes) => "PRORES",
+            Some(Codec::DnxHr) => "DNXHR",
+            _ => "MP4",
+        };
+        egui::ComboBox::from_id_salt("format").width(70.0).selected_text(theme::mono(name(f.format), 10.5, TEXT)).show_ui(ui, |ui| {
+            for c in [None, Some(Codec::ProRes), Some(Codec::DnxHr)] {
+                ui.selectable_value(&mut f.format, c, theme::mono(name(c), 10.5, TEXT)).on_hover_text(c.map_or("To watch and to share", Codec::blurb));
+            }
+        });
         let waiting = is_busy(app, &Spot { film: f.id.clone(), shot: String::new() }, true) || app.room.asking;
         let on = tools && missing == 0 && !waiting;
         let b = egui::Button::new(theme::mono("EXPORT", 12.0, if on { Color32::WHITE } else { WEAK })).fill(if on { ACCENT } else { RAISED }).stroke(Stroke::new(1.0, if on { ACCENT_HI } else { BORDER })).corner_radius(RADIUS).min_size(Vec2::new(ui.available_width(), 30.0));
         let why = if waiting { "It is in the queue".to_string() } else { format!("{missing} shot{} without a clip", if missing == 1 { "" } else { "s" }) };
-        if ui.add_enabled(on, b).on_hover_text("The whole film in full quality, into the gallery").on_disabled_hover_text(why).clicked() {
+        if ui.add_enabled(on, b).on_hover_text(if f.format.is_some() { "The whole film for an editing program, into the gallery. A video player may not show it." } else { "The whole film in full quality, into the gallery" }).on_disabled_hover_text(why).clicked() {
             app.ask_for(f, vec![f.ask_film(works, app.finish.for_kind(true))]);
         }
     });
