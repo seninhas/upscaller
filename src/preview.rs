@@ -262,6 +262,7 @@ pub fn picture_crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Ca
 
     match plan.ai_engine {
         Some(AiEngine::Span(provider)) => {
+            let _turn = crate::vram::turn(cancel, &mut |_| {})?;
             crate::vram::claim_picture_ai();
             let mut cmd = tools.ffmpeg();
             cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);

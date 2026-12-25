@@ -245,7 +245,7 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 let _ = req.respond(error_response(400, "Invalid JSON: expected { \"url\": \"...\" }"));
                 return;
             };
-            let url = match sanitize_companion_url(&parsed.url) {
+            let url = match fetch::companion_link(&parsed.url) {
                 Ok(u) => u,
                 Err(e) => {
                     let _ = req.respond(error_response(422, format!("{e:#}")));
@@ -1078,7 +1078,8 @@ fn handle_cubiculum_works(req: Request, method: Method, rest: &str, ctx: &Server
                     if let Ok(h) = Header::from_bytes("Content-Type", "image/png") {
                         resp = resp.with_header(h);
                     }
-                    if let Ok(h) = Header::from_bytes("Cache-Control", "private, max-age=300") {
+                    // A phone keeps no copy of a private one.
+                    if let Ok(h) = Header::from_bytes("Cache-Control", if work.adult { "no-store" } else { "private, max-age=300" }) {
                         resp = resp.with_header(h);
                     }
                     req.respond(resp)

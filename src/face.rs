@@ -684,13 +684,13 @@ pub(crate) fn write_yuv_roi(yuv: &mut [u8], (w, h): (u32, u32), (x0, y0, rw, rh)
     }
 }
 
-/// Builds the NCHW BGR `[1, 3, pad_h, pad_w]` `f32` input tensor (`[0.0, 255.0]`) for YuNet.
+/// Builds the NCHW BGR `[1, 3, 640, 640]` `f32` input tensor (`[0.0, 255.0]`) for YuNet: the
+/// picture in the top left corner, black beside it. The model takes no other size.
 fn prepare_yunet_input(rgb: &[u8], w: u32, h: u32) -> (Vec<f32>, (usize, usize), (usize, usize)) {
     let scale = (DETECT_MAX_SIDE / w.max(h).max(1) as f32).min(1.0);
     let rw = ((w as f32 * scale).round() as usize).max(1);
     let rh = ((h as f32 * scale).round() as usize).max(1);
-    let pad_w = rw.div_ceil(32).max(1) * 32;
-    let pad_h = rh.div_ceil(32).max(1) * 32;
+    let (pad_w, pad_h) = (DETECT_MAX_SIDE as usize, DETECT_MAX_SIDE as usize);
     let plane = pad_w * pad_h;
     let mut tensor = vec![0.0f32; 3 * plane];
     let (wu, hu) = (w as usize, h as usize);
@@ -726,7 +726,7 @@ pub struct Restorer {
 }
 
 impl Restorer {
-    /// Opens YuNet (on CPU EP for fast, zero-overhead dynamic shapes) and the fixed `512×512`
+    /// Opens YuNet (on the CPU, where it takes a few milliseconds) and the fixed `512×512`
     /// face restorer (on DirectML on Windows when a GPU provider is available, with automatic
     /// CPU fallback).
     pub fn open(models: &FaceModels, provider: Option<Provider>, tensorrt_rtx: Option<&Path>) -> Result<Self> {
@@ -998,6 +998,18 @@ mod tests {
         assert!((top.x2 - 440.0).abs() < 1e-2 && (top.y2 - 360.0).abs() < 1e-2, "{top:?}");
         // Landmark 0: (4 + 0.2)*8*10 = 336.0, (3 + 0.3)*8*10 = 264.0
         assert!((top.landmarks[0].0 - 336.0).abs() < 1e-2 && (top.landmarks[0].1 - 264.0).abs() < 1e-2, "{:?}", top.landmarks[0]);
+    }
+
+    /// The model file refuses every other size.
+    #[test]
+    fn the_detector_always_gets_640_by_640() {
+        for (w, h, fits) in [(1280, 720, (640, 360)), (480, 640, (480, 640)), (100, 40, (100, 40)), (3000, 1, (640, 1))] {
+            let rgb = vec![200u8; w as usize * h as usize * 3];
+            let (tensor, pad, size) = prepare_yunet_input(&rgb, w, h);
+            assert_eq!((tensor.len(), pad, size), (3 * 640 * 640, (640, 640), fits), "{w}x{h}");
+            let inside = tensor[..640 * 640].iter().filter(|v| **v > 0.0).count();
+            assert_eq!(inside, fits.0 * fits.1, "{w}x{h}: the rest stays black");
+        }
     }
 
     #[test]

@@ -1031,6 +1031,7 @@ impl App {
         let files: Vec<(String, PathBuf)> = ids.iter().filter_map(|id| self.work(id)).map(|w| (w.id.clone(), w.file.clone())).collect();
         self.spawn(move |tx| {
             let paths: Vec<PathBuf> = files.iter().map(|(_, p)| p.clone()).collect();
+            let there: Vec<bool> = paths.iter().map(|p| p.exists()).collect();
             let mut gone = Vec::new();
             let result = match shell::recycle_many(&paths) {
                 Ok(()) => {
@@ -1043,7 +1044,15 @@ impl App {
                     }
                     res
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    // Some may be in the Recycle Bin all the same.
+                    for (id, _) in files.into_iter().zip(there).filter(|((_, p), there)| *there && !p.exists()).map(|(f, _)| f) {
+                        if gallery.forget(&id).is_ok() {
+                            gone.push(id);
+                        }
+                    }
+                    Err(e)
+                }
             };
             let _ = tx.send(Msg::Deleted(gone, result));
         });

@@ -102,15 +102,15 @@ jobs:
               "$ALIGNED_APK"
             "$BUILD_TOOLS/apksigner" verify "$OUT_APK"
           else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 is not configured; staging unsigned release APK"
-            cp "$UNSIGNED_APK" "$OUT_APK"
+            # Android refuses to install an unsigned app, so it stays out of the release.
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not configured; the release gets no phone app"
           fi
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
           name: android-apk
           path: upscaler-companion-${{ github.ref_name }}.apk
-          if-no-files-found: error
+          if-no-files-found: ignore
 
   publish:
     runs-on: ubuntu-latest
@@ -123,13 +123,15 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # The phone app may be missing, but nothing else.
+      - name: Check the packages
+        run: test -s "dist/upscaler-$TAG-win64.zip" && test -s "dist/cubiculum-$TAG-win64.zip"
+        env:
+          TAG: ${{ github.ref_name }}
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/upscaler-${{ github.ref_name }}-win64.zip
-            dist/cubiculum-${{ github.ref_name }}-win64.zip
-            dist/upscaler-companion-${{ github.ref_name }}.apk
+          files: dist/*
           generate_release_notes: true
           # v0.2.0-test.1 is for trying out; v0.2.0 is a release.
           prerelease: ${{ contains(github.ref_name, '-') }}

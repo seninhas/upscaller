@@ -128,7 +128,7 @@ fn append_model_note(model: &mut String, note: &str) {
     }
 }
 
-fn append_warning(warning: &mut Option<String>, note: String) {
+pub(super) fn append_warning(warning: &mut Option<String>, note: String) {
     if note.is_empty() {
         return;
     }
@@ -627,5 +627,42 @@ mod tests {
         );
         assert_eq!(Finish::from_model_label("Qwen-Image-2.1 + SPAN 2×"), Finish { scale: FinishScale::Hd, smooth: false, faces: None });
         assert_eq!(Finish::from_model_label("Qwen-Image-2.1"), Finish::default());
+    }
+
+    /// Finishes a picture and a clip for real, both with a face or without:
+    /// `UPSCALER_RELEASE=<folder with ffmpeg.exe and models> UPSCALER_TEST_IMAGE=<picture>
+    /// cargo test --lib finishes_a_picture_and_a_clip -- --ignored`
+    #[test]
+    #[ignore]
+    fn finishes_a_picture_and_a_clip() {
+        let release = std::env::var_os("UPSCALER_RELEASE").map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release"), PathBuf::from);
+        let image = PathBuf::from(std::env::var("UPSCALER_TEST_IMAGE").expect("UPSCALER_TEST_IMAGE"));
+        let config = crate::config::Config { ffmpeg: release.join("ffmpeg.exe"), ffprobe: release.join("ffprobe.exe"), models: release.join("models"), ..Default::default() };
+        let tools = Tools::find(&config).unwrap();
+        let dir = std::env::temp_dir().join(format!("cubiculum-finish-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gallery = crate::studio::gallery::Gallery::at(dir.join("gallery.json"));
+        let s = Studio { tools: &tools, comfy: Err("not needed"), scratch: &dir, gallery: &gallery, folder: &dir, adult: false };
+        for is_clip in [false, true] {
+            let source = dir.join(if is_clip { "raw.mp4" } else { "raw.png" });
+            let mut cmd = tools.ffmpeg();
+            cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+            if is_clip {
+                cmd.args(["-loop", "1", "-r", "16"]);
+            }
+            cmd.arg("-i").arg(&image);
+            if is_clip {
+                cmd.args(["-frames:v", "8", "-c:v", "libx264"]);
+            }
+            assert!(cmd.args(["-vf", "scale=832:480:force_original_aspect_ratio=increase,crop=832:480,setsar=1,format=yuv420p"]).arg(&source).status().unwrap().success());
+            let mut raw = Raw { path: source.clone(), model: "Test".into(), warning: None, span: None, place: None };
+            let finish = Finish { scale: FinishScale::Hd, smooth: false, faces: Some(0.8) };
+            apply(&s, &mut raw, is_clip, finish, &Cancel::default(), &mut |_| {}).unwrap();
+            let made = Media::probe(&tools, &raw.path).unwrap();
+            assert_eq!(made.short_side(), if is_clip { 1080 } else { 960 }, "{}", raw.model);
+            assert_eq!((raw.warning.as_deref(), raw.model.as_str()), (None, if is_clip { "Test + SPAN 1080p + Faces" } else { "Test + SPAN 2× + Faces" }));
+            assert!(!source.exists(), "the unfinished one is gone");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

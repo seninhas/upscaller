@@ -112,7 +112,8 @@ impl WorkerPool {
             return;
         }
         q.push_back(req);
-        let need_spawn = self.idle_workers.load(Ordering::Acquire) == 0 && self.active_workers.load(Ordering::Acquire) < MAX_HTTP_WORKERS;
+        // A worker that was just woken still counts as idle, so compare with all that wait.
+        let need_spawn = self.idle_workers.load(Ordering::Acquire) < q.len() && self.active_workers.load(Ordering::Acquire) < MAX_HTTP_WORKERS;
         if need_spawn {
             self.active_workers.fetch_add(1, Ordering::AcqRel);
             let pool = Arc::clone(self);
@@ -738,10 +739,10 @@ mod tests {
             assert_eq!(post("ingest/link", bad).0, 422, "ingest/link should reject {bad}");
             assert_eq!(post("info", bad).0, 422, "info should reject {bad}");
         }
-        // External #upscaler-name= fragments are stripped before reaching the backend.
+        // A gallery page's link keeps the picture's name, but not a page on this PC.
         let (code, body) = post("ingest/link", "https://example.com/pic.jpg#upscaler-name=evil.png&on=http%3A%2F%2F127.0.0.1");
         assert_eq!(code, 202, "{body}");
-        assert_eq!(backend.items.lock().unwrap()[0].link.as_deref(), Some("https://example.com/pic.jpg"));
+        assert_eq!(backend.items.lock().unwrap()[0].link.as_deref(), Some("https://example.com/pic.jpg#upscaler-name=evil.png&on="));
 
         drop(srv);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1668,7 +1669,7 @@ mod tests {
         let (code, head, thumb) = call("GET", "works/workprivimg00003/thumbnail", priv_hdr);
         assert_eq!(code, 200);
         assert!(head.to_ascii_lowercase().contains("content-type: image/png"), "{head}");
-        assert!(head.to_ascii_lowercase().contains("cache-control: private, max-age=300"), "{head}");
+        assert!(head.to_ascii_lowercase().contains("cache-control: no-store"), "a phone keeps no copy: {head}");
         assert_eq!(thumb, png_bytes);
         assert!(cub_dir.join("thumbs").join("workprivimg00003.png").is_file(), "thumbnail cached on disk");
 

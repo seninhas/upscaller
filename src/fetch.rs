@@ -141,6 +141,17 @@ pub fn check_companion_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// A link from a phone, checked by [`check_companion_url`]. The name and page that
+/// [`named_link`] put on it when the phone listed a gallery page stay, if the page passes too.
+pub fn companion_link(url: &str) -> Result<String> {
+    let (link, named) = unname(url.trim());
+    check_companion_url(link)?;
+    let Some((name, page)) = named else { return Ok(link.to_string()) };
+    let name: String = name.chars().filter(|c| !c.is_control()).take(200).collect();
+    let page = if check_companion_url(&page).is_ok() { page } else { String::new() };
+    Ok(if name.trim().is_empty() && page.is_empty() { link.to_string() } else { named_link(link, &name, &page) })
+}
+
 /// Parses shorthand or numeric IPv4 hostnames (`127.1`, `0`, `2130706433`, `0x7f000001`).
 fn parse_nonstandard_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
     let parse_part = |s: &str| -> Option<u32> {
@@ -1116,6 +1127,12 @@ mod tests {
         assert_eq!((link_label(&url), link_label("https://e.org/v")), ("Baía: 50% off.JPG".into(), "https://e.org/v".into()));
         assert_eq!(direct_name(&url), "Baía_ 50% off");
         assert_eq!(input_args(&url), ["-referer", "https://example.org/album/1", "-i", "https://e.org/f/12?token=1"]);
+        // Through a phone and back it is the same, unless its page is on this PC.
+        assert_eq!(companion_link(&url).unwrap(), url);
+        let inside = companion_link("https://e.org/a.jpg#upscaler-name=b.jpg&on=http%3A%2F%2F127.0.0.1%2F").unwrap();
+        assert_eq!((direct_name(&inside), input_args(&inside)), ("b".to_string(), vec!["-i".to_string(), "https://e.org/a.jpg".into()]));
+        assert!(companion_link("http://127.0.0.1/a.jpg#upscaler-name=b.jpg&on=https%3A%2F%2Fe.org%2F").is_err());
+        assert_eq!(companion_link("https://e.org/a#upscaler-name=&on=").unwrap(), "https://e.org/a");
         // Such a link can come from anybody: neither a folder nor a header gets in.
         let odd = "https://e.org/a#upscaler-name=..%2F..%2Fx.png&on=https%3A%2F%2Fe.org%2F%0D%0ACookie%3A1";
         assert_eq!((direct_name(odd), input_args(odd)), (".._.._x".to_string(), vec!["-i".to_string(), "https://e.org/a".into()]));

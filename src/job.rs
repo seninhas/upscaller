@@ -237,6 +237,7 @@ fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel
         match (plan.ai(), plan.ai_engine) {
             (false, _) => {
                 if let (Some(face_strength), Some(fm)) = (plan.choices.faces, settings.tools.face.as_ref()) {
+                    let _turn = crate::vram::turn(cancel, report)?;
                     report(stage("Upscaling", None));
                     let mut cmd = settings.tools.ffmpeg();
                     cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
@@ -481,15 +482,19 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
     let scale = if plan.use_span2x() { onnx::SpanScale::X2 } else { onnx::SpanScale::X4 };
     let mut model = Upscaler::open(provider, plan.sharp(), scale, onnx::Output::Yuv, onnx::Files::of(settings.tools), size, plan.ai_out_size())?;
     tracing::info!(provider = provider.label(), scale = ?scale, "AI model loaded");
+    let mut faces = match (plan.choices.faces, settings.tools.face.as_ref()) {
+        (Some(strength), Some(fm)) if !todo.is_empty() => Some((crate::face::Restorer::open(fm, Some(model.provider), settings.tools.tensorrt_rtx.as_deref())?, strength)),
+        _ => None,
+    };
 
     let started = Instant::now();
     let mut upscaled = 0u64; // in this run
-    for (idx, &k) in todo.iter().enumerate() {
+    for &k in &todo {
         if cancel.is_cancelled() {
             return Err(Cancelled.into());
         }
         let part = work.join(format!("seg-{k:05}.partial.mkv"));
-        let made = span_chunk(settings.tools, plan, &mut model, k * chunk, chunk, &part, cancel, &mut |n| {
+        let made = span_chunk(settings.tools, plan, &mut model, &mut faces, k * chunk, chunk, &part, cancel, &mut |n| {
             let done = upscaled + n;
             let fps = (done > 0).then(|| done as f32 / started.elapsed().as_secs_f32());
             report(estimate("AI upscaling", (resumed + done).min(total), Some(total), fps, None));
@@ -501,15 +506,8 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
         } else {
             std::fs::rename(&part, segment(k)).with_context(|| format!("renaming {}", part.display()))?;
         }
+        // A short chunk is no sign of the end: the video may go on after a gap.
         upscaled += made;
-        if made < chunk {
-            // Source reached EOF early: mark remaining chunks empty instead of spawning
-            // wasted FFmpeg decode/encode pairs past EOF.
-            for &rest in &todo[idx + 1..] {
-                std::fs::write(empty(rest), b"").with_context(|| format!("writing {}", empty(rest).display()))?;
-            }
-            break;
-        }
     }
     join_segments(settings, plan, &work, chunks, output, cancel, report)?;
     cleanup.finish();
@@ -519,11 +517,17 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
 /// One chunk through the pipes: frames `first..first + count` decoded, upscaled and encoded to
 /// `part`. Returns how many frames there were (fewer than `count` at the end of the video).
 #[allow(clippy::too_many_arguments)]
-fn span_chunk(tools: &Tools, plan: &Plan, model: &mut Upscaler, first: u64, count: u64, part: &Path, cancel: &Cancel, tick: &mut dyn FnMut(u64)) -> Result<u64> {
-    let mut face_restorer = match (plan.choices.faces, tools.face.as_ref()) {
-        (Some(strength), Some(fm)) => Some((crate::face::Restorer::open(fm, Some(model.provider), tools.tensorrt_rtx.as_deref())?, strength)),
-        _ => None,
-    };
+fn span_chunk(
+    tools: &Tools,
+    plan: &Plan,
+    model: &mut Upscaler,
+    faces: &mut Option<(crate::face::Restorer, f32)>,
+    first: u64,
+    count: u64,
+    part: &Path,
+    cancel: &Cancel,
+    tick: &mut dyn FnMut(u64),
+) -> Result<u64> {
     let (mw, mh) = plan.ai_out_size();
     let mut dec = tools.ffmpeg().args(plan.pipe_read_args(first, count)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
     let mut enc = match tools.ffmpeg().args(plan.pipe_segment_args(part)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
@@ -602,8 +606,8 @@ fn span_chunk(tools: &Tools, plan: &Plan, model: &mut Upscaler, first: u64, coun
                     break;
                 }
             }
-            if let Some((ref mut restorer, strength)) = face_restorer
-                && let Err(e) = restorer.restore_yuv444(&mut out, mw, mh, strength)
+            if let Some((restorer, strength)) = faces.as_mut()
+                && let Err(e) = restorer.restore_yuv444(&mut out, mw, mh, *strength)
             {
                 failed = Some(e);
                 break;

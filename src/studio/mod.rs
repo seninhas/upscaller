@@ -321,8 +321,13 @@ pub fn run(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMu
     if request.finish.is_active()
         && let Err(e) = finish::apply(s, &mut made, is_clip, request.finish, cancel, report)
     {
-        let _ = std::fs::remove_file(&made.path);
-        return Err(e);
+        if e.is::<crate::job::Cancelled>() || cancel.is_cancelled() {
+            let _ = std::fs::remove_file(&made.path);
+            return Err(e);
+        }
+        // What was made took minutes and is still there: better without the finish than not at all.
+        tracing::warn!("finishing failed, kept as it was made: {e:#}");
+        finish::append_warning(&mut made.warning, format!("Finishing didn't work, so this is as it was made: {e:#}"));
     }
     let saved = save(s, &made, &request, adult);
     let _ = std::fs::remove_file(&made.path);

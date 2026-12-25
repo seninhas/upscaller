@@ -1169,7 +1169,9 @@ impl Plan {
         let mut a = s(&["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats"]);
         if first > 0 || trim_start > 0.0 {
             // Seek to a second before the chunk; the decoder starts at the keyframe before that.
-            a.extend(["-ss".to_string(), format!("{:.6}", ((origin + first as f64) / rate - 1.0).max(0.0))]);
+            // What it reads from there must reach `fps` too: when the picture stands still for
+            // longer than that second, the frame that fills the chunk's start comes before it.
+            a.extend(["-noaccurate_seek".to_string(), "-ss".to_string(), format!("{:.6}", ((origin + first as f64) / rate - 1.0).max(0.0))]);
         }
         a.extend(s(&["-copyts", "-i"]));
         a.push(self.input.display().to_string());
@@ -1689,7 +1691,7 @@ pub(crate) mod tests {
         assert!(x.contains("fps=24000/1001:start_time=0.000000,select='gte(t,-0.020854)*lt(t,4.149979)',scale=in_color_matrix=bt709:out_range=full,format=rgb24"), "{x}");
         assert!(x.contains("-frames:v 100 -f rawvideo pipe:1"), "{x}");
         let x = plan.pipe_read_args(240, 100).join(" ");
-        assert!(x.contains("-ss 9.010000 -copyts"), "{x}");
+        assert!(x.contains("-noaccurate_seek -ss 9.010000 -copyts"), "{x}");
         assert!(x.contains("select='gte(t,9.989146)*lt(t,14.159979)'"), "{x}");
         let e = plan.pipe_segment_args(Path::new("s.mkv")).join(" ");
         assert!(e.contains("-f rawvideo -pix_fmt yuv444p -s 1920x1440 -framerate 24000/1001 -i pipe:0"), "{e}");

@@ -209,18 +209,12 @@ fn make_pieces(settings: &Settings, plan: &Plan, smoother: &Smoother, work: &Pat
             if frames == 0 {
                 // Past the end of the video (its length is rounded up).
                 let _ = std::fs::remove_file(&part);
-                for &rest in &todo[i..] {
-                    std::fs::write(file(rest, "empty"), b"")?;
-                }
-                break;
+                std::fs::write(file(k, "empty"), b"")?;
             } else {
                 std::fs::rename(&part, file(k, "mkv")).with_context(|| format!("renaming {}", part.display()))?;
                 if frames < piece && i + 1 < todo.len() {
+                    // Not a reason to stop: there may be more after a gap.
                     tracing::info!(piece = k, frames, "the video is shorter than it says");
-                    for &rest in &todo[i + 1..] {
-                        std::fs::write(file(rest, "empty"), b"")?;
-                    }
-                    break;
                 }
             }
             done += piece;
