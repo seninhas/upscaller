@@ -143,7 +143,7 @@ fn rewriter_writes_out_a_request_and_takes_it_back() {
 
     // A clip from text has its own request, and nothing to look at.
     s.app.mode = Mode::Create;
-    s.app.make_clip = true;
+    s.app.create_kind = CreateKind::Clip;
     s.app.s.clip.prompt = "a red ball rolls off a table".into();
     s.click("WRITE IT OUT");
     s.until("the description", 200, |s| s.app.writing.is_none());
@@ -179,6 +179,85 @@ fn takes_get_their_own_seeds_and_missing_things_are_said() {
     assert!(app.requests().is_err());
     app.s.edit.area = Some(upscaler::options::Area { x: 1, y: 1, w: 8, h: 8 });
     assert_eq!(app.requests().unwrap().len(), 3);
+}
+
+#[test]
+fn storyboard_extend_and_finish_requests_work() {
+    use upscaler::studio::finish::{Finish, FinishScale};
+    use upscaler::studio::storyboard::{Shot, StoryboardChoices};
+
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, None);
+    app.s = Settings::default();
+    app.mode = Mode::Create;
+    app.create_kind = CreateKind::Picture;
+    app.s.picture.prompt = "a lighthouse".into();
+    app.finish = Finish { scale: FinishScale::Hd, smooth: true, faces: Some(0.65) };
+
+    // Picture requests strip `smooth` while keeping scale and faces.
+    let pic_reqs = app.requests().unwrap();
+    assert_eq!(pic_reqs[0].finish, Finish { scale: FinishScale::Hd, smooth: false, faces: Some(0.65) });
+
+    // Storyboard validates shot prompts and preserves `smooth` for clips.
+    app.create_kind = CreateKind::Storyboard;
+    app.s.storyboard.shots = vec![Shot { prompt: "clouds part".into(), ..Default::default() }, Shot { prompt: "".into(), ..Default::default() }];
+    assert!(app.requests().unwrap_err().contains("Shot 2"));
+    app.s.storyboard.shots[1].prompt = "sunlight hits the ocean".into();
+    let sb_reqs = app.requests().unwrap();
+    assert_eq!(sb_reqs.len(), 1);
+    assert_eq!(sb_reqs[0].finish, Finish { scale: FinishScale::Hd, smooth: true, faces: Some(0.65) });
+    assert!(matches!(sb_reqs[0].task, Task::Storyboard(_)));
+
+    // One-click EXTEND sets prepend_clip, seeds 1 shot, bumps seed, and requests focus.
+    let dir = std::env::temp_dir().join(format!("cubiculum-extend-ui-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let clip_path = dir.join("clip.mp4");
+    std::fs::write(&clip_path, b"clip").unwrap();
+    let work = Work {
+        id: "w1".into(),
+        file: clip_path.clone(),
+        sha256: "abc".into(),
+        made_unix: 0,
+        task: Task::Clip(create::ClipChoices { seed: 99, ..Default::default() }),
+        source: None,
+        group: None,
+        parents: vec![],
+        imported: false,
+        adult: false,
+        favourite: false,
+        width: 848,
+        height: 480,
+        seconds: Some(3.0),
+        bytes: 4,
+        model: "Wan 2.2 + RIFE 2× + SPAN 1080p".into(),
+        warning: None,
+        span: None,
+        place: None,
+    };
+    app.extend_work(&work);
+    assert_eq!(app.mode, Mode::Create);
+    assert_eq!(app.create_kind, CreateKind::Storyboard);
+    assert_eq!(app.s.storyboard.prepend_clip.as_deref(), Some(clip_path.as_path()));
+    assert_eq!(app.s.storyboard.shots.len(), 1);
+    assert_eq!(app.s.storyboard.seed, 100);
+    assert_eq!(app.focus_shot_prompt, Some(0));
+
+    // use_settings restores Storyboard task and Finish from model label.
+    let sb_work = Work {
+        task: Task::Storyboard(StoryboardChoices {
+            shots: vec![Shot { prompt: "camera pans left".into(), ..Default::default() }],
+            seed: 55,
+            ..Default::default()
+        }),
+        model: "Wan 2.2 + SPAN 4K + Faces".into(),
+        ..work
+    };
+    app.use_settings(&sb_work);
+    assert_eq!(app.mode, Mode::Create);
+    assert_eq!(app.create_kind, CreateKind::Storyboard);
+    assert_eq!(app.s.storyboard.seed, 55);
+    assert_eq!(app.finish, Finish { scale: FinishScale::Uhd4k, smooth: false, faces: Some(upscaler::face::DEFAULT_STRENGTH) });
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Needs the same, SAM 3.1 in ComfyUI, and two clips of 848×480 in UPSCALER_TEST_BALL and

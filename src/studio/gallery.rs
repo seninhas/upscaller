@@ -66,7 +66,7 @@ impl Work {
     }
 
     pub fn matches(&self, search: &str) -> bool {
-        let text = format!("{} {} {}", self.task.prompt(), self.task.label(), self.file.file_name().unwrap_or_default().to_string_lossy()).to_lowercase();
+        let text = format!("{} {} {}", self.task.all_prompts(), self.task.label(), self.file.file_name().unwrap_or_default().to_string_lossy()).to_lowercase();
         search.to_lowercase().split_whitespace().all(|w| text.contains(w))
     }
 }

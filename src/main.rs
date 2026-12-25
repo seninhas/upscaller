@@ -71,6 +71,9 @@ struct Picks {
     /// Pictures: the output format. Default: the original's (PNG for BMP, TIFF and GIF).
     #[arg(long, value_enum)]
     format: Option<picture::Format>,
+    /// Restore faces using ONNX face restoration (optional strength 0.1..=1.0, default 0.65).
+    #[arg(long, num_args = 0..=1, default_missing_value = "0.65", value_name = "STRENGTH")]
+    faces: Option<f32>,
 }
 
 #[derive(Subcommand)]
@@ -110,6 +113,8 @@ enum Cmd {
     },
     /// Update yt-dlp to its latest release; sites change often, and an old yt-dlp stops working.
     UpdateYtdlp,
+    /// Download and verify the ONNX face restoration models (YuNet + GFPGAN 1.4).
+    InstallFaceModels,
     /// Make a small copy of a video or picture for a phone, or under a size limit, e.g.
     /// `upscaler copy movie.mkv --for 25mb`. Saves "name (under 25 MB).mp4".
     Copy {
@@ -238,6 +243,13 @@ fn run(cli: Cli) -> Result<()> {
             println!("TensorRT:    {}", tools.tensorrt_rtx.as_ref().map_or("not found (the AI method uses DirectML)".into(), |p| p.display().to_string()));
             println!("AI method:   {}", tools.ai.map_or("unavailable".into(), |a| a.label()));
             println!(
+                "Face models: {}",
+                tools.face.as_ref().map_or_else(
+                    || "not installed (run upscaler install-face-models)".to_string(),
+                    |fm| format!("ready ({})", fm.kind.label()),
+                )
+            );
+            println!(
                 "yt-dlp:      {}",
                 fetch::ytdlp_version(&tools).map_or_else(|| "not installed (only direct links to video files can be downloaded)".to_string(), |v| format!("{v}, Deno {}", if tools.deno.is_some() { "found" } else { "not found (needed for YouTube)" }))
             );
@@ -269,12 +281,13 @@ fn run(cli: Cli) -> Result<()> {
             // FFmpeg reads direct links to files itself.
             let media = Media::probe(&tools, &input)?;
             if media.is_image() {
-                describe_picture(&picture::Offer::new(&media, tools.ai)?.with_sharp_model(tools.x4plus.is_some()));
+                describe_picture(&picture::Offer::new(&media, tools.ai)?.with_sharp_model(tools.x4plus.is_some()).with_face_models(tools.face.is_some()));
                 return Ok(());
             }
             let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?
                 .with_sharp_model(tools.x4plus.is_some())
                 .with_span2x_model(tools.span2x.is_some())
+                .with_face_models(tools.face.is_some())
                 .with_smoother(smooth::find(&config.comfyui, &config.comfyui_models));
             describe(&offer);
             Ok(())
@@ -322,6 +335,24 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::UpdateYtdlp => {
             let tools = Tools::find(&config)?;
             println!("{}", fetch::update_ytdlp(&tools)?);
+            Ok(())
+        }
+        Cmd::InstallFaceModels => {
+            let dir = upscaler::face::models_dir_for(&config.models)?;
+            eprintln!("Installing face models into {}...", dir.display());
+            let mut last = (String::new(), -1i32);
+            upscaler::face::install(&dir, &Cancel::default(), &mut |p| {
+                let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
+                if p.stage != last.0 || pct / 5 != last.1 / 5 {
+                    if pct >= 0 {
+                        eprintln!("{}: {pct}%", p.stage);
+                    } else {
+                        eprintln!("{}", p.stage);
+                    }
+                    last = (p.stage.clone(), pct);
+                }
+            })?;
+            println!("Face models ready in {}", dir.display());
             Ok(())
         }
         Cmd::Run { input, output, start, end, playlist, picks } => {
@@ -408,6 +439,7 @@ fn run_one_file(
     let offer = Offer::new(&media, g, tools.ai)?
         .with_sharp_model(tools.x4plus.is_some())
         .with_span2x_model(tools.span2x.is_some())
+        .with_face_models(tools.face.is_some())
         .with_smoother(if picks.smooth { smooth::find(&config.comfyui, &config.comfyui_models) } else { Err(String::new()) });
     let mut c = offer.recommended;
     c.resolution = picks.resolution.unwrap_or(c.resolution);
@@ -421,6 +453,10 @@ fn run_one_file(
     c.smaller = picks.smaller;
     c.clean = picks.clean;
     c.smooth = picks.smooth;
+    c.faces = picks.faces;
+    if c.faces.is_some() && picks.method.is_none() && c.method == Method::Fast && offer.ai.is_ok() {
+        c.method = Method::Ai;
+    }
     if picks.strength.is_some() {
         bail!("--strength is for pictures; a video is all --sharp or all --natural");
     }
@@ -485,7 +521,7 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
     if picks.resolution.is_some() || picks.codec.is_some() || picks.quality.is_some() || picks.container.is_some() || picks.smaller || picks.smooth {
         bail!("--resolution, --codec, --quality, --container, --smaller and --smooth are for videos; pictures take --scale or --long, and --format");
     }
-    let offer = picture::Offer::new(media, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
+    let offer = picture::Offer::new(media, tools.ai)?.with_sharp_model(tools.x4plus.is_some()).with_face_models(tools.face.is_some());
     let mut c = offer.recommended;
     if let Some(k) = picks.scale {
         c.size = picture::Size::Times(k);
@@ -495,6 +531,7 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
     }
     c.method = picks.method.unwrap_or(c.method);
     c.format = picks.format.unwrap_or(c.format);
+    c.faces = picks.faces;
     if (picks.sharp || picks.strength.is_some()) && !offer.styles {
         bail!("--sharp and --strength need an AI runtime and a picture AI can take");
     }

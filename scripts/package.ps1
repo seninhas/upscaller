@@ -46,6 +46,10 @@ try {
     New-Package "cubiculum" @("cubiculum.exe", "cubiculum-cli.exe") @{
         "README-cubiculum.md"           = "docs/cubiculum.md"
         "assets/onnx/README.md"         = "assets/onnx/README.md"
+        # For its finishing steps.
+        "models/span4x-tensorrt.onnx"   = "assets/onnx/span4x-tensorrt.onnx"
+        "models/span4x-directml.onnx"   = "assets/onnx/span4x-directml.onnx"
+        "models/span4x-rgb.onnx"        = "assets/onnx/span4x-rgb.onnx"
     }
 }
 finally {

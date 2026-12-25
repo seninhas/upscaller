@@ -85,17 +85,19 @@ suspend fun fetchFinished(
     key: String,
     name: String,
     bytes: Long? = null,
+    includePrivate: Boolean = app.privateGalleryUnlocked.get(),
     onProgress: (done: Long, total: Long) -> Unit,
 ): File = withContext(Dispatchers.IO) {
     // Sharing it and looking at it may want the same file at once.
     fetching.getOrPut(key) { Mutex() }.withLock {
+        val safeKey = key.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val root = File(app.cacheDir, "shared").apply { mkdirs() }
-        sweepSharedCache(root, keepKey = key)
-        val target = File(File(root, key).apply { mkdirs() }, name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "file" })
+        sweepSharedCache(root, keepKey = safeKey)
+        val target = File(File(root, safeKey).apply { mkdirs() }, name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "file" })
         if (bytes != null && target.isFile && target.length() == bytes) return@withLock target
         for (left in 2 downTo 0) {
             try {
-                app.api.downloadFromLibrary(app.vault.current(), key, PartFile(target), onProgress)
+                app.api.downloadFromLibrary(app.vault.current(), key, PartFile(target), onProgress, includePrivate = includePrivate)
                 break
             } catch (e: Exception) {
                 if (left == 0 || !ApiClient.isLost(e)) throw e

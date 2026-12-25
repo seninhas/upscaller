@@ -125,7 +125,10 @@ fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider) -> Result
     let scale = if plan.use_span2x() { onnx::SpanScale::X2 } else { onnx::SpanScale::X4 };
     // The model stays open between previews: moving along the video asks for one frame after
     // another with the same settings.
-    let yuv = onnx::with_preview_model(provider, plan.sharp(), scale, onnx::Files::of(tools), (sw, sh), (mw, mh), |model| model.run_ref(&rgb))?;
+    let mut yuv = onnx::with_preview_model(provider, plan.sharp(), scale, onnx::Files::of(tools), (sw, sh), (mw, mh), |model| model.run_ref(&rgb))?;
+    if let (Some(strength), Some(fm)) = (plan.choices.faces, tools.face.as_ref()) {
+        crate::face::with_preview_restorer(fm, Some(provider), tools.tensorrt_rtx.as_deref(), |r| r.restore_yuv444(&mut yuv, mw, mh, strength))?;
+    }
     if (mw, mh) == (plan.width, plan.height) {
         return Ok(Picture { width: plan.width, height: plan.height, rgba: onnx::yuv444_to_rgba(&yuv, plan.width, plan.height) });
     }
@@ -240,12 +243,26 @@ pub fn picture_crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Ca
         if cancel.is_cancelled() {
             return Err(Cancelled.into());
         }
-        let after = show("lanczos+accurate_rnd+full_chroma_int")?;
+        let mut after = show("lanczos+accurate_rnd+full_chroma_int")?;
+        if let (Some(strength), Some(fm)) = (plan.choices.faces, tools.face.as_ref()) {
+            let mut rgb = Vec::with_capacity(ow as usize * oh as usize * 3);
+            for &[r, g, b, _] in after.rgba.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+            let provider = tools.ai.map(|AiEngine::Span(p)| p);
+            crate::face::with_preview_restorer(fm, provider, tools.tensorrt_rtx.as_deref(), |r| r.restore_rgb(&mut rgb, ow, oh, strength))?;
+            for (dst, &[r, g, b]) in after.rgba.as_chunks_mut::<4>().0.iter_mut().zip(rgb.as_chunks::<3>().0) {
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+            }
+        }
         return Ok((before, after));
     }
 
     match plan.ai_engine {
         Some(AiEngine::Span(provider)) => {
+            let _turn = crate::vram::turn(cancel, &mut |_| {})?;
             crate::vram::claim_picture_ai();
             let mut cmd = tools.ffmpeg();
             cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);

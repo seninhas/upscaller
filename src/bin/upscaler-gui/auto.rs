@@ -177,12 +177,26 @@ fn stream_server_events(c: &Client, own_server: &AtomicBool, tx: &Sender<Msg>, c
         }
     }
     let mut items: Vec<ItemSnapshot> = Vec::new();
+    // Files on their way from a phone are no items yet, and no event tells of them. The server's
+    // comment every 15 quiet seconds is when to ask, well within the countdown to sleep.
+    let mut receiving = 0;
     let mut line = String::new();
     while !own_server.load(Ordering::Acquire) {
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => return StreamOutcome::Disconnected,
             Ok(_) => {
+                if line.starts_with(':') {
+                    let now = c.items().map_or(0, |s| s.receiving);
+                    if now != receiving {
+                        receiving = now;
+                        if tx.send(Msg::Auto(News::Server(Some(Seen { items: items.clone(), receiving })))).is_err() {
+                            return StreamOutcome::GuiClosed;
+                        }
+                        ctx.request_repaint();
+                    }
+                    continue;
+                }
                 let Some(payload) = line.trim_end().strip_prefix("data:") else { continue };
                 let Ok(ev) = serde_json::from_str::<QueueEvent>(payload.trim()) else { continue };
                 match ev {
@@ -197,7 +211,7 @@ fn stream_server_events(c: &Client, own_server: &AtomicBool, tx: &Sender<Msg>, c
                     QueueEvent::Removed { id } => items.retain(|i| i.id != id),
                 }
                 *was_connected = true;
-                if tx.send(Msg::Auto(News::Server(Some(Seen { items: items.clone(), receiving: 0 })))).is_err() {
+                if tx.send(Msg::Auto(News::Server(Some(Seen { items: items.clone(), receiving })))).is_err() {
                     return StreamOutcome::GuiClosed;
                 }
                 ctx.request_repaint();

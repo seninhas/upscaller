@@ -95,21 +95,22 @@ class WishTest {
                 PendingIngestDb.MIGRATION_3_4,
                 PendingIngestDb.MIGRATION_4_5,
                 PendingIngestDb.MIGRATION_5_6,
+                PendingIngestDb.MIGRATION_6_7,
             )
-            assertEquals(listOf(1 to 2, 2 to 3, 3 to 4, 4 to 5, 5 to 6), steps.map { it.startVersion to it.endVersion })
+            assertEquals(listOf(1 to 2, 2 to 3, 3 to 4, 4 to 5, 5 to 6, 6 to 7), steps.map { it.startVersion to it.endVersion })
             steps.take(2).forEach { it.migrate(room) }
             val before = db.rows("SELECT * FROM pending_ingest ORDER BY id")
             steps.drop(2).forEach { it.migrate(room) }
             val after = db.rows("SELECT * FROM pending_ingest ORDER BY id")
-            assertEquals(before, after.map { it - "wishStyle" - "wishSize" - "request" })
+            assertEquals(before, after.map { it - "wishStyle" - "wishSize" - "request" - "maskPath" })
             assertEquals(2, after.size)
             for (row in after) {
-                assertTrue("wishStyle" in row && "wishSize" in row)
-                assertNull(row["wishStyle"] ?: row["wishSize"])
+                assertTrue("wishStyle" in row && "wishSize" in row && "maskPath" in row)
+                assertNull(row["wishStyle"] ?: row["wishSize"] ?: row["maskPath"])
             }
             // What Room checks when it opens the file: any type, may be null, no default.
             val columns = db.rows("PRAGMA table_info(pending_ingest)").associateBy { it["name"] }
-            for (c in listOf("wishStyle", "wishSize", "request")) {
+            for (c in listOf("wishStyle", "wishSize", "request", "maskPath")) {
                 assertEquals(listOf("TEXT", 0, null), listOf("type", "notnull", "dflt_value").map { columns.getValue(c)[it] })
             }
             val indexes = db.rows("PRAGMA index_list(pending_ingest)").map { it["name"] }

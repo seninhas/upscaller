@@ -13,7 +13,7 @@ use upscaler::ui::compare::{self, Pair};
 use upscaler::ui::theme::{self, ACCENT, BAD, BORDER, RADIUS, SURFACE, TEXT, WARN, WEAK};
 use upscaler::units;
 
-use crate::{App, Ask, Mode, PLAYS_HERE, Painting, Stage, Want, name_of, panels, works};
+use crate::{App, Ask, CreateKind, Mode, PLAYS_HERE, Painting, Stage, Want, name_of, panels, works};
 
 const CANVAS: Color32 = Color32::from_rgb(10, 11, 13);
 
@@ -129,7 +129,7 @@ fn scrubber(ui: &mut egui::Ui, app: &mut App, total: f64) {
         }
         let at = s.at;
         if theme::micro_btn(ui, "SAVE FRAME").on_hover_text("Keep this frame as a picture, to edit and use under LOOK LIKE").clicked() {
-            app.add(vec![upscaler::studio::Request { task: Task::Frame { at }, source: Some(path.clone()), group: None }], None);
+            app.add(vec![upscaler::studio::Request { task: Task::Frame { at }, source: Some(path.clone()), group: None, finish: Default::default() }], None);
         }
         if theme::micro_btn(ui, "PLAY").on_hover_text("Open in your video player").clicked() {
             upscaler::shell::play(&path);
@@ -333,11 +333,12 @@ fn cell(area: Vec2, columns: usize, n: usize, aspect: f32) -> f32 {
 }
 
 fn welcome(ui: &mut egui::Ui, app: &mut App) {
-    let (title, text) = match app.mode {
-        Mode::Edit => ("Open a picture to change", "Drop it here, or pick one of your works below. The original is never changed."),
-        Mode::Animate => ("Open a picture to bring to life", "Drop it here, or pick one of your works below."),
-        Mode::EditVideo => ("Open a video to change", "Drop it here. You change 1 to 5 seconds at a time and can put them back into the video."),
-        Mode::Create | Mode::Gallery => ("Describe it on the right", "A picture takes seconds, a clip a minute or two. Everything runs on this PC, and what you make shows up here and below."),
+    let (title, text) = match (app.mode, app.create_kind) {
+        (Mode::Edit, _) => ("Open a picture to change", "Drop it here, or pick one of your works below. The original is never changed."),
+        (Mode::Animate, _) => ("Open a picture to bring to life", "Drop it here, or pick one of your works below."),
+        (Mode::EditVideo, _) => ("Open a video to change", "Drop it here. You change 1 to 5 seconds at a time and can put them back into the video."),
+        (Mode::Create, CreateKind::Storyboard) => ("Build a storyboard on the right", "Chain up to 8 shots seamlessly on Wan 2.2, or click EXTEND on any clip below to continue where it left off."),
+        (Mode::Create | Mode::Gallery, _) => ("Describe it on the right", "A picture takes seconds, a clip a minute or two. Everything runs on this PC, and what you make shows up here and below."),
     };
     ui.add_space((ui.available_height() * 0.3).max(20.0));
     ui.vertical_centered(|ui| {

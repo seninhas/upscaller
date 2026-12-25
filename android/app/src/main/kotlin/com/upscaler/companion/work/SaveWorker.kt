@@ -43,6 +43,7 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
         val name = inputData.getString(NAME).orEmpty().ifBlank { "upscaled" }
         val kind = inputData.getString(KIND)
         val byUser = inputData.getBoolean(BY_USER, false)
+        val includePrivate = inputData.getBoolean(PRIVATE, false)
 
         if (!GallerySaver.mayWrite(applicationContext)) {
             // Only a screen can ask for it, and there this file waits.
@@ -86,7 +87,13 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
                         }
                     }
                     if (key != null) {
-                        app.api.downloadFromLibrary(app.vault.current(), key, to, onProgress)
+                        app.api.downloadFromLibrary(
+                            cfg = app.vault.current(),
+                            key = key,
+                            to = to,
+                            onProgress = onProgress,
+                            includePrivate = includePrivate || app.privateGalleryUnlocked.get(),
+                        )
                     } else {
                         app.api.downloadOutput(app.vault.current(), itemId, to, onProgress)
                     }
@@ -147,6 +154,7 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
         private const val NAME = "name"
         private const val KIND = "kind"
         private const val BY_USER = "by_user"
+        private const val PRIVATE = "private"
 
         /** Many can be saved with one tap. All at once, each would crawl. */
         private val turns = Semaphore(2)
@@ -165,12 +173,19 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
          * Enqueues a library file save. Explicit user taps ([byUser] = true) allow any connected
          * network (including Tailscale); automatic background saves require unmetered Wi-Fi.
          */
-        fun enqueue(context: Context, key: String, name: String, kind: String?, byUser: Boolean = false) {
+        fun enqueue(
+            context: Context,
+            key: String,
+            name: String,
+            kind: String?,
+            byUser: Boolean = false,
+            includePrivate: Boolean = false,
+        ) {
             val network = if (byUser) NetworkType.CONNECTED else NetworkType.UNMETERED
             val request = OneTimeWorkRequestBuilder<SaveWorker>()
                 .addTag(TAG)
                 .addTag(keyTag(key))
-                .setInputData(workDataOf(KEY to key, NAME to name, KIND to kind, BY_USER to byUser))
+                .setInputData(workDataOf(KEY to key, NAME to name, KIND to kind, BY_USER to byUser, PRIVATE to includePrivate))
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(network).build())
                 .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.SECONDS)
                 .build()

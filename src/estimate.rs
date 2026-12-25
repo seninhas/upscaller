@@ -107,6 +107,11 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
             (px_per_s / src_px).min(encode_fps)
         }
     };
+    let rate = if plan.choices.faces.is_some() && plan.choices.method == Method::Ai {
+        1.0 / (1.0 / rate.max(0.1) + 0.020)
+    } else {
+        rate
+    };
     Some(Estimate { bytes, time: Duration::from_secs_f64(frames / rate.max(0.1)) })
 }
 
@@ -159,7 +164,8 @@ pub fn picture(plan: &crate::picture::Plan) -> Estimate {
             (_, true) => 1.0 + 1.0 * src_mp,
         }
     };
-    let seconds = 0.3 + ai + write_s * out_mp;
+    let faces = if plan.choices.faces.is_some() { 0.6 } else { 0.0 };
+    let seconds = 0.3 + ai + faces + write_s * out_mp;
     Estimate { bytes: (bytes_per_px * out_mp * 1e6) as u64, time: Duration::from_secs_f64(seconds) }
 }
 

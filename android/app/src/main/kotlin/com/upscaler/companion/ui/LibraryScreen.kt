@@ -1,13 +1,18 @@
 package com.upscaler.companion.ui
 
+import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +23,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -41,6 +47,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -68,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.work.WorkInfo
@@ -76,6 +84,7 @@ import coil.compose.AsyncImage
 import com.upscaler.companion.R
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.ApiClient
+import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.CopyPreset
 import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.LibraryItem
@@ -90,14 +99,27 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** What this phone sent and the PC has finished: play, save, share or make it smaller. */
+private enum class LibraryTab { PHONE, CUBICULUM }
+
+/** What this phone sent and the PC has finished, plus the PC's Cubiculum gallery when available. */
 @Composable
 fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val config by app.vault.config.collectAsState()
+    val features by app.prefs.features.collectAsState()
+    val hasCubiculum = AppPrefs.CUBICULUM_GALLERY in features
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var items by remember { mutableStateOf<List<LibraryItem>?>(null) }
+
+    var tab by rememberSaveable { mutableStateOf(LibraryTab.PHONE) }
+    val activeTab = if (hasCubiculum) tab else LibraryTab.PHONE
+
+    var phoneItems by remember { mutableStateOf<List<LibraryItem>?>(null) }
+    var cubiculumItems by remember { mutableStateOf<List<LibraryItem>?>(null) }
+    var privateLockedCount by remember { mutableIntStateOf(0) }
+    var privateUnlocked by remember { mutableStateOf(app.privateGalleryUnlocked.get()) }
+    var favsOnly by rememberSaveable { mutableStateOf(false) }
+
     var status by remember { mutableStateOf<String?>("Connecting to your PC…") }
     var problem by remember { mutableStateOf<String?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
@@ -107,9 +129,75 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
     var picking by rememberSaveable { mutableStateOf(false) }
     var picked by rememberSaveable { mutableStateOf(emptyList<String>()) }
     val withGallery = rememberGalleryAccess()
-    val shown = remember(items, query, kind, sort) { LibraryView(query, kind, sort).of(items.orEmpty()) }
+
+    val currentItems = if (activeTab == LibraryTab.CUBICULUM) cubiculumItems else phoneItems
+    val shown = remember(currentItems, query, kind, sort, activeTab, favsOnly) {
+        LibraryView(
+            query = query,
+            kind = kind,
+            sort = sort,
+            favouritesOnly = activeTab == LibraryTab.CUBICULUM && favsOnly,
+        ).of(currentItems.orEmpty())
+    }
     // Only what is in sight: nothing hidden by the search is saved or removed.
     val chosen = shown.filter { it.key in picked }
+
+    // Always re-lock Private Cubiculum works when leaving the screen or backgrounding the app.
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                app.privateGalleryUnlocked.set(false)
+                privateUnlocked = false
+                cubiculumItems = cubiculumItems?.filterNot { it.adult }
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            app.privateGalleryUnlocked.set(false)
+        }
+    }
+
+    val confirmDeviceLock = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            app.privateGalleryUnlocked.set(true)
+            privateUnlocked = true
+            attempt++
+        }
+    }
+
+    fun requestUnlockPrivate() {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km == null || !km.isDeviceSecure) {
+            Toast.makeText(
+                context,
+                "Set a device screen lock (PIN, pattern, or biometric) in Settings to unlock Private works.",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        @Suppress("DEPRECATION")
+        val intent = km.createConfirmDeviceCredentialIntent(
+            "Unlock Private Gallery",
+            "Confirm device lock to view private Cubiculum works",
+        )
+        if (intent == null) {
+            Toast.makeText(
+                context,
+                "Device lock confirmation is unavailable on this phone.",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        confirmDeviceLock.launch(intent)
+    }
+
+    fun lockPrivateNow() {
+        app.privateGalleryUnlocked.set(false)
+        privateUnlocked = false
+        cubiculumItems = cubiculumItems?.filterNot { it.adult }
+        attempt++
+    }
 
     // Collect WorkManager save states ONCE for the entire library instead of per row.
     val allSaves by remember(context) {
@@ -134,10 +222,12 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
     }
     BackHandler(enabled = picking, onBack = ::stopPicking)
 
-    LaunchedEffect(attempt, config) {
+    LaunchedEffect(attempt, config, activeTab, privateUnlocked) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             problem = null
-            status = "Connecting to your PC…"
+            if (currentItems == null) {
+                status = "Connecting to your PC…"
+            }
             if (!app.reachPc(wake = true) { status = "Waking your PC…" }) {
                 status = null
                 problem = "Your PC doesn't answer. Is it on, with Upscaler running?"
@@ -145,17 +235,33 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
             }
             while (true) {
                 try {
-                    items = app.api.library(app.vault.current())
+                    val cfg = app.vault.current()
+                    if (activeTab == LibraryTab.CUBICULUM) {
+                        val resp = app.api.cubiculumWorks(cfg, includePrivate = privateUnlocked)
+                        cubiculumItems = resp.items
+                        privateLockedCount = resp.privateLockedCount
+                    } else {
+                        phoneItems = app.api.library(cfg)
+                    }
                     problem = null
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: ApiClient.PcException) {
-                    problem = if (e.code == 404) "The library needs a newer Upscaler on your PC." else e.message
+                    problem = if (e.code == 404) {
+                        if (activeTab == LibraryTab.CUBICULUM) {
+                            "The Cubiculum gallery needs a newer Upscaler on your PC."
+                        } else {
+                            "The library needs a newer Upscaler on your PC."
+                        }
+                    } else {
+                        e.message
+                    }
                 } catch (e: Exception) {
                     problem = "The connection to your PC was lost."
                 }
                 status = null
-                delay(if (items.orEmpty().any { it.state == "making" }) 1_500 else 10_000)
+                val anyMaking = (if (activeTab == LibraryTab.CUBICULUM) cubiculumItems else phoneItems).orEmpty().any { it.state == "making" }
+                delay(if (anyMaking) 1_500 else 10_000)
             }
         }
     }
@@ -164,11 +270,38 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
         scope.launch {
             try {
                 what(app.vault.current())
-                items = app.api.library(app.vault.current())
+                phoneItems = app.api.library(app.vault.current())
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Toast.makeText(context, e.message ?: "That didn't work", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun toggleFavourite(item: LibraryItem) {
+        val workId = item.cubiculumWorkId ?: return
+        val wasFav = item.favourite
+        cubiculumItems = cubiculumItems?.map {
+            if (it.key == item.key) it.copy(favourite = !wasFav) else it
+        }
+        scope.launch {
+            try {
+                val nowFav = app.api.toggleCubiculumFavourite(
+                    cfg = app.vault.current(),
+                    workId = workId,
+                    includePrivate = privateUnlocked,
+                )
+                cubiculumItems = cubiculumItems?.map {
+                    if (it.key == item.key) it.copy(favourite = nowFav) else it
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                cubiculumItems = cubiculumItems?.map {
+                    if (it.key == item.key) it.copy(favourite = wasFav) else it
+                }
+                Toast.makeText(context, e.message ?: "Could not update favourite", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -184,33 +317,78 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
             ) {
                 if (picking) {
                     val all = shown.isNotEmpty() && chosen.size == shown.size
-                    CompactActionButton(label = if (all) "NONE" else "ALL", accent = false, onClick = { picked = if (all) emptyList() else shown.map { it.key } })
-                    CompactActionButton(label = "SAVE", accent = true, enabled = chosen.any { it.isReady }, onClick = {
-                        val ready = chosen.filter { it.isReady }
-                        withGallery({
-                            ready.forEach { SaveWorker.enqueue(context, it.key, it.name, it.kind, byUser = true) }
-                            stopPicking()
-                        }, {})
-                    })
-                    CompactActionButton(label = "REMOVE", accent = false, enabled = chosen.isNotEmpty(), onClick = {
-                        val gone = chosen
-                        stopPicking()
-                        act { cfg ->
-                            gone.forEach { app.api.removeFromLibrary(cfg, it.key) }
-                            Toast.makeText(context, "Off the list. The files stay on your PC.", Toast.LENGTH_SHORT).show()
-                        }
-                    })
-                } else if (!items.isNullOrEmpty()) {
+                    CompactActionButton(
+                        label = if (all) "NONE" else "ALL",
+                        accent = false,
+                        onClick = { picked = if (all) emptyList() else shown.map { it.key } },
+                    )
+                    CompactActionButton(
+                        label = "SAVE",
+                        accent = true,
+                        enabled = chosen.any { it.isReady },
+                        onClick = {
+                            val ready = chosen.filter { it.isReady }
+                            withGallery({
+                                ready.forEach {
+                                    SaveWorker.enqueue(
+                                        context = context,
+                                        key = it.key,
+                                        name = it.name,
+                                        kind = it.kind,
+                                        byUser = true,
+                                        includePrivate = it.adult && privateUnlocked,
+                                    )
+                                }
+                                stopPicking()
+                            }, {})
+                        },
+                    )
+                    if (activeTab == LibraryTab.PHONE) {
+                        CompactActionButton(
+                            label = "REMOVE",
+                            accent = false,
+                            enabled = chosen.isNotEmpty(),
+                            onClick = {
+                                val gone = chosen
+                                stopPicking()
+                                act { cfg ->
+                                    gone.forEach { app.api.removeFromLibrary(cfg, it.key) }
+                                    Toast.makeText(context, "Off the list. The files stay on your PC.", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        )
+                    }
+                } else if (!currentItems.isNullOrEmpty()) {
                     CompactActionButton(label = "SELECT", accent = false, onClick = { picking = true })
                 }
             }
         },
     ) { pad ->
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(pad),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(pad),
             contentPadding = PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (hasCubiculum) {
+                item(key = "tabs") {
+                    Segments(
+                        all = listOf(
+                            LibraryTab.PHONE to "SENT BY PHONE",
+                            LibraryTab.CUBICULUM to "CUBICULUM",
+                        ),
+                        selected = activeTab,
+                        modifier = Modifier.fillMaxWidth(),
+                        onSelect = { selected ->
+                            if (selected != tab) {
+                                stopPicking()
+                                tab = selected
+                            }
+                        },
+                    )
+                }
+            }
             status?.let { text ->
                 item(key = "status") {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -227,36 +405,132 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
                     }
                 }
             }
-            if (!items.isNullOrEmpty()) {
+            if (activeTab == LibraryTab.CUBICULUM && (privateLockedCount > 0 || privateUnlocked)) {
+                item(key = "private-bar") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (!privateUnlocked && privateLockedCount > 0) {
+                            CompactActionButton(
+                                label = "🔒 PRIVATE [$privateLockedCount]",
+                                accent = false,
+                                onClick = ::requestUnlockPrivate,
+                            )
+                        } else if (privateUnlocked) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                StatusTag(text = "PRIVATE UNLOCKED", color = UpscalerColors.Warn, dot = true)
+                                CompactActionButton(
+                                    label = "LOCK",
+                                    accent = false,
+                                    onClick = ::lockPrivateNow,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (!currentItems.isNullOrEmpty()) {
                 item(key = "find") {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SearchField(query, onChange = { query = it })
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            ChoiceButton("SHOW · ${kind.label.uppercase()}", LibraryKind.entries, kind, LibraryKind::label, kind == LibraryKind.ALL, Modifier.weight(1f)) { kind = it }
-                            ChoiceButton("SORT · ${sort.label.uppercase()}", LibrarySort.entries, sort, LibrarySort::label, sort == LibrarySort.NEWEST, Modifier.weight(1f)) { sort = it }
+                        SearchField(
+                            value = query,
+                            placeholder = if (activeTab == LibraryTab.CUBICULUM) "Search by name, prompt, or model" else "Search by name",
+                            onChange = { query = it },
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            ChoiceButton(
+                                text = "SHOW · ${kind.label.uppercase()}",
+                                all = LibraryKind.entries,
+                                chosen = kind,
+                                label = LibraryKind::label,
+                                usual = kind == LibraryKind.ALL,
+                                modifier = Modifier.weight(1f),
+                            ) { kind = it }
+                            ChoiceButton(
+                                text = "SORT · ${sort.label.uppercase()}",
+                                all = LibrarySort.entries,
+                                chosen = sort,
+                                label = LibrarySort::label,
+                                usual = sort == LibrarySort.NEWEST,
+                                modifier = Modifier.weight(1f),
+                            ) { sort = it }
+                            if (activeTab == LibraryTab.CUBICULUM) {
+                                Box(
+                                    modifier = Modifier
+                                        .height(32.dp)
+                                        .clip(UpscalerRadii.Sharp)
+                                        .background(if (favsOnly) UpscalerColors.Accent else UpscalerColors.Bg)
+                                        .border(
+                                            1.dp,
+                                            if (favsOnly) UpscalerColors.Accent else UpscalerColors.Border,
+                                            UpscalerRadii.Sharp,
+                                        )
+                                        .clickable(role = Role.Checkbox) { favsOnly = !favsOnly }
+                                        .padding(horizontal = 9.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "★ FAVS",
+                                        color = if (favsOnly) UpscalerColors.OnAccent else UpscalerColors.Weak,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = if (favsOnly) FontWeight.Bold else FontWeight.Medium,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
                 if (shown.isEmpty()) {
                     item(key = "none") {
                         Text(
-                            "Nothing here matches.",
-                            color = UpscalerColors.Weak, fontSize = 13.sp, textAlign = TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth().padding(28.dp),
+                            text = if (activeTab == LibraryTab.CUBICULUM && favsOnly) {
+                                "No favourited works match."
+                            } else {
+                                "Nothing here matches."
+                            },
+                            color = UpscalerColors.Weak,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(28.dp),
                         )
                     }
                 }
             }
-            if (items?.isEmpty() == true && problem == null) {
+            if (currentItems?.isEmpty() == true && problem == null) {
                 item(key = "empty") {
                     Text(
-                        "Nothing here yet. What you send from this phone appears here once your PC has finished it.",
-                        color = UpscalerColors.Weak, fontSize = 13.sp, textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth().padding(28.dp),
+                        text = if (activeTab == LibraryTab.CUBICULUM) {
+                            if (!privateUnlocked && privateLockedCount > 0) {
+                                "Only private Cubiculum works are on your PC. Tap PRIVATE above to unlock them."
+                            } else {
+                                "No Cubiculum works on your PC yet."
+                            }
+                        } else {
+                            "Nothing here yet. What you send from this phone appears here once your PC has finished it."
+                        },
+                        color = UpscalerColors.Weak,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(28.dp),
                     )
                 }
             }
             items(shown, key = { it.key }) { item ->
+                val isCubiculum = item.isCubiculum
+                val allowPrivate = item.adult && privateUnlocked
                 LibraryRow(
                     item = item,
                     picked = if (picking) item.key in picked else null,
@@ -267,24 +541,46 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
                     },
                     thumbnail = { modifier ->
                         AsyncImage(
-                            model = app.api.libraryUrl(config, item.key, "thumbnail"),
+                            model = app.api.libraryThumbUrl(config, item.key),
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = modifier,
                         )
                     },
-                    onPlay = { context.startActivity(PlayerActivity.intent(context, item.key, item.name, item.kind)) },
-                    onSave = {
-                        withGallery({ SaveWorker.enqueue(context, item.key, item.name, item.kind, byUser = true) }, {})
+                    onPlay = {
+                        context.startActivity(
+                            PlayerActivity.intent(
+                                context = context,
+                                key = item.key,
+                                name = item.name,
+                                kind = item.kind,
+                                includePrivate = allowPrivate,
+                            )
+                        )
                     },
-                    onShare = { progress -> share(app, context, item, progress) },
-                    onCopy = { preset -> act { app.api.makeCopy(it, item.key, preset) } },
-                    onRemove = {
-                        act {
-                            app.api.removeFromLibrary(it, item.key)
-                            if (item.isReady) Toast.makeText(context, "Off the list. The file stays on your PC.", Toast.LENGTH_SHORT).show()
+                    onSave = {
+                        withGallery({
+                            SaveWorker.enqueue(
+                                context = context,
+                                key = item.key,
+                                name = item.name,
+                                kind = item.kind,
+                                byUser = true,
+                                includePrivate = allowPrivate,
+                            )
+                        }, {})
+                    },
+                    onShare = { progress -> share(app, context, item, allowPrivate, progress) },
+                    onCopy = if (isCubiculum) null else { preset -> act { app.api.makeCopy(it, item.key, preset) } },
+                    onRemove = if (isCubiculum) null else {
+                        {
+                            act {
+                                app.api.removeFromLibrary(it, item.key)
+                                if (item.isReady) Toast.makeText(context, "Off the list. The file stays on your PC.", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     },
+                    onToggleFavourite = if (isCubiculum) { { toggleFavourite(item) } } else null,
                 )
             }
             item(key = "end") { Box(Modifier.navigationBarsPadding()) }
@@ -293,8 +589,20 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
 }
 
 /** Fetches the file into the app's cache and hands it to another app. */
-private suspend fun share(app: UpscalerApp, context: Context, item: LibraryItem, onProgress: (Float) -> Unit) {
-    val file = fetchFinished(app, item.key, item.name, item.bytes) { done, total -> if (total > 0) onProgress(done.toFloat() / total) }
+private suspend fun share(
+    app: UpscalerApp,
+    context: Context,
+    item: LibraryItem,
+    includePrivate: Boolean,
+    onProgress: (Float) -> Unit,
+) {
+    val file = fetchFinished(
+        app = app,
+        key = item.key,
+        name = item.name,
+        bytes = item.bytes,
+        includePrivate = includePrivate,
+    ) { done, total -> if (total > 0) onProgress(done.toFloat() / total) }
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
     val send = Intent(Intent.ACTION_SEND)
         .setType(GallerySaver.guessMime(item.name, item.isImage))
@@ -315,8 +623,9 @@ private fun LibraryRow(
     onPlay: () -> Unit,
     onSave: () -> Unit,
     onShare: suspend (onProgress: (Float) -> Unit) -> Unit,
-    onCopy: (CopyPreset) -> Unit,
-    onRemove: () -> Unit,
+    onCopy: ((CopyPreset) -> Unit)?,
+    onRemove: (() -> Unit)?,
+    onToggleFavourite: (() -> Unit)?,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -333,10 +642,18 @@ private fun LibraryRow(
             Modifier.toggleable(value = picked, role = Role.Checkbox, onValueChange = { onPick() })
         },
     ) {
-        Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(
-                    Modifier.size(width = 80.dp, height = 48.dp).clip(UpscalerRadii.Sharp).background(UpscalerColors.SurfaceAlt)
+                    Modifier
+                        .size(width = 80.dp, height = 48.dp)
+                        .clip(UpscalerRadii.Sharp)
+                        .background(UpscalerColors.SurfaceAlt)
                         .border(1.dp, UpscalerColors.Divider, UpscalerRadii.Sharp)
                         .then(
                             if (picked != null) {
@@ -356,15 +673,74 @@ private fun LibraryRow(
                     )
                     if (item.isReady) thumbnail(Modifier.fillMaxSize())
                     if (picked == true) {
-                        Box(Modifier.fillMaxSize().background(UpscalerColors.Accent.copy(alpha = 0.6f)), contentAlignment = Alignment.Center) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .background(UpscalerColors.Accent.copy(alpha = 0.6f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Icon(Icons.Default.Check, contentDescription = null, tint = UpscalerColors.OnAccent, modifier = Modifier.size(24.dp))
                         }
                     }
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(item.name, color = UpscalerColors.Text, fontWeight = FontWeight.Medium, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = item.name,
+                            color = UpscalerColors.Text,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (item.adult) {
+                            StatusTag(text = "PRIVATE", color = UpscalerColors.Warn)
+                        }
+                        if (onToggleFavourite != null && picked == null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(UpscalerRadii.Sharp)
+                                    .background(if (item.favourite) UpscalerColors.AccentSoft else UpscalerColors.SurfaceAlt)
+                                    .border(
+                                        1.dp,
+                                        if (item.favourite) UpscalerColors.Accent else UpscalerColors.Border,
+                                        UpscalerRadii.Sharp,
+                                    )
+                                    .clickable(
+                                        role = Role.Button,
+                                        onClickLabel = if (item.favourite) "Unfavourite" else "Favourite",
+                                        onClick = onToggleFavourite,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (item.favourite) "★" else "☆",
+                                    color = if (item.favourite) UpscalerColors.Accent else UpscalerColors.Weak,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                    }
+                    if (item.prompt.isNotBlank()) {
+                        Text(
+                            text = item.prompt,
+                            color = UpscalerColors.Weak,
+                            fontSize = 11.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     val facts = buildList {
                         CopyPreset.entries.firstOrNull { it.wire == item.preset }?.let { add("Small copy") }
+                        if (item.model.isNotBlank()) add(item.model)
+                        if (item.task.isNotBlank()) add(item.task.uppercase())
                         if (item.width != null && item.height != null) add("${item.width}×${item.height}")
                         item.seconds?.let { add(Formatters.duration(it.toLong())) }
                         item.bytes?.let { add(Formatters.bytes(it)) }
@@ -410,7 +786,7 @@ private fun LibraryRow(
                             }
                         },
                     )
-                    if (item.copyOf == null) {
+                    if (onCopy != null && item.copyOf == null) {
                         Box {
                             CompactActionButton(label = "SMALL COPY", accent = false, onClick = { copyMenu = true })
                             DropdownMenu(expanded = copyMenu, onDismissRequest = { copyMenu = false }, containerColor = UpscalerColors.SurfaceAlt) {
@@ -427,20 +803,22 @@ private fun LibraryRow(
                         }
                     }
                 }
-                CompactActionButton(label = if (item.state == "making") "CANCEL" else "REMOVE", accent = false, onClick = onRemove)
+                if (onRemove != null) {
+                    CompactActionButton(label = if (item.state == "making") "CANCEL" else "REMOVE", accent = false, onClick = onRemove)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun SearchField(value: String, onChange: (String) -> Unit) {
+private fun SearchField(value: String, placeholder: String, onChange: (String) -> Unit) {
     val focus = LocalFocusManager.current
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
         modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text("Search by name", color = UpscalerColors.Weak, fontSize = 13.sp) },
+        placeholder = { Text(placeholder, color = UpscalerColors.Weak, fontSize = 13.sp) },
         leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = UpscalerColors.Weak, modifier = Modifier.size(18.dp)) },
         trailingIcon = if (value.isEmpty()) {
             null

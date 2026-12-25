@@ -147,7 +147,7 @@ impl Format {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Choices {
     pub size: Size,
     pub method: Method,
@@ -156,6 +156,9 @@ pub struct Choices {
     /// How much of the Sharp style, in percent; the rest is Natural.
     pub strength: u8,
     pub format: Format,
+    /// Optional ONNX face restoration strength (`0.1..=1.0`, `None` = off).
+    #[serde(default)]
+    pub faces: Option<f32>,
 }
 
 /// All of the Sharp style, as it always was.
@@ -186,6 +189,8 @@ pub struct Offer {
     /// `Err(reason)` when the Sharp style's model file isn't on this PC (see
     /// [`Offer::with_sharp_model`]).
     pub sharp_model: Result<(), String>,
+    /// Whether ONNX face restoration models were found (see [`Offer::with_face_models`]).
+    pub face_models: bool,
     pub recommended: Choices,
     pub notes: Vec<String>,
 }
@@ -249,11 +254,12 @@ impl Offer {
         Ok(Self {
             media: media.clone(),
             sizes,
-            recommended: Choices { size, method: if ai.is_ok() { Method::Ai } else { Method::Fast }, sharp: styles, strength: FULL, format },
+            recommended: Choices { size, method: if ai.is_ok() { Method::Ai } else { Method::Fast }, sharp: styles, strength: FULL, format, faces: None },
             ai,
             ai_engine,
             styles,
             sharp_model: Ok(()),
+            face_models: false,
             notes,
         })
     }
@@ -285,6 +291,23 @@ impl Offer {
             self.recommended.sharp = false;
         }
         self
+    }
+
+    /// Says whether the ONNX face restoration models were found ([`crate::tools::Tools::face`]).
+    pub fn with_face_models(mut self, found: bool) -> Self {
+        self.face_models = found;
+        self
+    }
+
+    /// Whether ONNX face restoration can run on this picture.
+    pub fn can_faces(&self) -> Result<(), String> {
+        if self.media.dynamic() != Dynamic::Sdr || self.media.video.bit_depth > 8 {
+            return Err("Not for HDR or 16-bit pictures: face restoration works on 8-bit SDR pictures.".into());
+        }
+        if !self.face_models {
+            return Err("Face restoration models are not installed.".into());
+        }
+        Ok(())
     }
 
     /// `size`, or the one on offer that comes to the same: of two such only one is offered.
@@ -343,6 +366,14 @@ impl Offer {
             && let Err(why) = &self.sharp_model
         {
             bail!("{why}");
+        }
+        if let Some(strength) = choices.faces {
+            if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+                bail!("face restoration strength must be between 0.0 and 1.0");
+            }
+            if let Err(why) = self.can_faces() {
+                bail!("{why}");
+            }
         }
         let (width, height) = choices.size.of(self.media.video.width, self.media.video.height);
         Ok(Plan { input: self.media.path.clone(), output, media: self.media.clone(), choices: *choices, width, height, ai_engine: self.ai_engine })
@@ -480,7 +511,7 @@ mod tests {
     #[test]
     fn a_small_photo_gets_4x_sharp_ai_in_its_own_format() {
         let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap();
-        assert_eq!(o.recommended, Choices { size: Size::Times(4), method: Method::Ai, sharp: true, strength: FULL, format: Format::Jpeg });
+        assert_eq!(o.recommended, Choices { size: Size::Times(4), method: Method::Ai, sharp: true, strength: FULL, format: Format::Jpeg, faces: None });
         assert_eq!(o.sizes, vec![Size::Times(2), Size::Times(3), Size::Times(4), Size::Long(3840), Size::Long(7680)]);
         assert!(o.styles);
     }

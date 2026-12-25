@@ -28,20 +28,27 @@ const STARTUP_WAIT: Duration = Duration::from_secs(1);
 
 /// The thread doing the chores, until this is dropped.
 pub struct Chores {
-    signal: Arc<(Mutex<bool>, Condvar)>,
+    signal: Arc<(Mutex<Signal>, Condvar)>,
+}
+
+#[derive(Default)]
+struct Signal {
+    stop: bool,
+    /// The watched folder was changed: look at it now.
+    look: bool,
 }
 
 impl Chores {
     /// Wakes the chores thread immediately (e.g. after watch folder settings change).
     pub fn wake(&self) {
+        self.signal.0.lock().unwrap_or_else(|e| e.into_inner()).look = true;
         self.signal.1.notify_all();
     }
 }
 
 impl Drop for Chores {
     fn drop(&mut self) {
-        let mut stop = self.signal.0.lock().unwrap_or_else(|e| e.into_inner());
-        *stop = true;
+        self.signal.0.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
         self.signal.1.notify_all();
     }
 }
@@ -60,7 +67,7 @@ fn lock(name: &str) -> Option<File> {
 
 /// Starts doing the chores for `backend`'s queue on a single condvar-timed thread.
 pub fn start(backend: Arc<dyn CompanionBackend>, prefs: fn() -> Prefs) -> Chores {
-    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let signal = Arc::new((Mutex::new(Signal::default()), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
     let _ = std::thread::Builder::new().name("upscaler-chores".into()).spawn(move || {
         let mut next_follow = Instant::now();
@@ -70,11 +77,11 @@ pub fn start(backend: Arc<dyn CompanionBackend>, prefs: fn() -> Prefs) -> Chores
             let wait = {
                 let Some(tools) = backend.tools() else {
                     let guard = worker_signal.0.lock().unwrap_or_else(|e| e.into_inner());
-                    if *guard {
+                    if guard.stop {
                         return;
                     }
                     let (guard, _) = worker_signal.1.wait_timeout(guard, STARTUP_WAIT).unwrap_or_else(|e| e.into_inner());
-                    if *guard {
+                    if guard.stop {
                         return;
                     }
                     continue;
@@ -108,14 +115,12 @@ pub fn start(backend: Arc<dyn CompanionBackend>, prefs: fn() -> Prefs) -> Chores
                 next_watch.min(next_follow).saturating_duration_since(Instant::now())
             };
             let guard = worker_signal.0.lock().unwrap_or_else(|e| e.into_inner());
-            if *guard {
+            let (mut guard, _) = worker_signal.1.wait_timeout_while(guard, wait, |s| !s.stop && !s.look).unwrap_or_else(|e| e.into_inner());
+            if guard.stop {
                 return;
             }
-            if !wait.is_zero() {
-                let (guard, _) = worker_signal.1.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner());
-                if *guard {
-                    return;
-                }
+            if std::mem::take(&mut guard.look) {
+                next_watch = Instant::now();
             }
         }
     });

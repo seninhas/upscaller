@@ -37,6 +37,7 @@ import androidx.work.WorkInfo
 import coil.compose.AsyncImage
 import com.upscaler.companion.R
 import com.upscaler.companion.data.Formatters
+import com.upscaler.companion.data.MakeRequest
 import com.upscaler.companion.data.PcQueueItem
 import com.upscaler.companion.data.PendingIngestEntity
 import com.upscaler.companion.data.ServerConfig
@@ -77,7 +78,13 @@ internal fun OfflineStagedRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 val meta = buildList {
-                    add(if (item.isMake) "PICTURE TO MAKE" else modeShortLabel(item.mode))
+                    if (item.isMake) {
+                        val kindLabel = item.request?.let { runCatching { MakeRequest.fromJson(it).kind.label.uppercase() }.getOrNull() }
+                        add(if (kindLabel != null) "CREATE · $kindLabel" else "PICTURE TO MAKE")
+                        if (item.maskPath != null) add("MASK")
+                    } else {
+                        add(modeShortLabel(item.mode))
+                    }
                     if (!item.isLink && item.sizeBytes > 0L) add(Formatters.bytes(item.sizeBytes))
                 }.joinToString(" · ")
                 Text(

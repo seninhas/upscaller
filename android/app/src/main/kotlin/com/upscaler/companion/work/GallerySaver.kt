@@ -58,11 +58,12 @@ object GallerySaver {
         val isImage = kind == "image" || filename.lowercase().let {
             it.endsWith(".png") || it.endsWith(".jpg") || it.endsWith(".jpeg") || it.endsWith(".webp") || it.endsWith(".avif")
         }
+        val safeId = id.replace(Regex("[^A-Za-z0-9._-]"), "_")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val notes = File(context.filesDir, "saving").apply { mkdirs() }
             val old = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(3)
-            notes.listFiles()?.filter { it.name != id && it.lastModified() < old }?.forEach { PendingEntry(context.contentResolver, it).discard() }
-            val entry = PendingEntry(context.contentResolver, File(notes, id), filename, isImage)
+            notes.listFiles()?.filter { it.name != safeId && it.lastModified() < old }?.forEach { PendingEntry(context.contentResolver, it).discard() }
+            val entry = PendingEntry(context.contentResolver, File(notes, safeId), filename, isImage)
             keepIfLost(entry::discard) {
                 download(entry)
                 entry.publish()
@@ -70,7 +71,7 @@ object GallerySaver {
             "Saved to ${PendingEntry.folder(isImage)}/$filename"
         } else {
             // On the same storage as the gallery, but where it doesn't look.
-            val part = File(File(context.externalCacheDir ?: context.cacheDir, "saving").apply { mkdirs() }, id)
+            val part = File(File(context.externalCacheDir ?: context.cacheDir, "saving").apply { mkdirs() }, safeId)
             val arriving = PartFile(part)
             val gallery = Environment.getExternalStoragePublicDirectory(if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES)
             val folder = File(gallery, "Upscaler")

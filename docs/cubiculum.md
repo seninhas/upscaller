@@ -40,6 +40,8 @@ The app finds what Comfy Desktop installed. For another place, set `comfyui` and
   "only one of these" and with new colours; for clips, with getting everything you asked for to
   happen. It may add things you didn't ask for, such as a shop sign in a street.
 - **Animate** a picture, with an end picture if you like.
+- **Extend & Storyboard:** Chain Wan 2.2 shots seamlessly while keeping the model warm in VRAM. Click **EXTEND** on any finished clip (or run `cubiculum-cli extend`) to continue smoothly from its final frame, or build multi-shot **STORYBOARD** sequences (`cubiculum-cli storyboard`) with per-shot prompts, durations, and optional end frames joined cleanly with FFmpeg.
+- **Chained AI Finishing:** Attach optional post-generation finishing directly to any picture, edit, animation, clip, extension, or storyboard: AI upscale (`--finish hd` / `--finish 4k`), 2× RIFE motion smoothing for clips (`--smooth`), and ONNX face restoration (`--faces`). ComfyUI automatically releases VRAM before Upscaler's ONNX/NVENC finishing pass runs, and the finished result lands straight in the gallery.
 - **Edit video**: up to 5 seconds at a time, all of it or a painted place, and put back into
   the whole video if you want. With **follow it**, the painted place goes with the person, animal
   or thing under it. Paint all of it on the first frame of the piece; **TRY IT** shows where the
@@ -52,10 +54,14 @@ The app finds what Comfy Desktop installed. For another place, set `comfyui` and
 loading a model takes longer than most jobs. **↑** moves a job forward. What wasn't finished is
 still there after a restart, paused.
 
-**From the phone.** Upscaler's phone app has **CREATE A PICTURE**: a picture from a description, or
-one of the phone's photos with a request. Upscaler's window or its background server makes it, so
-Cubiculum can stay closed, and the result is in its gallery too. ComfyUI closes when nothing has
-used it for 10 minutes.
+**From the phone.** Upscaler's phone app has **CREATE**: generate pictures from text, edit photos
+with a **touch mask brush**, **animate** photos, or create **clips from text**, with optional
+chained AI finishing (HD/4K upscale, 2× motion smoothing, and ONNX face restoration). Upscaler's
+window or its background server runs the job so Cubiculum can stay closed, and the result lands in
+Cubiculum's gallery too. Phones can also browse, favourite, stream, and save the PC's **Cubiculum
+Gallery** over Wi-Fi; works in the `Private` vault stay omitted and blocked (HTTP 403) unless the
+PC's Adult setting is on **and** the phone unlocks them behind device lock. ComfyUI closes when
+nothing has used it for 10 minutes.
 
 **The gallery** has everything made here, with its description, settings, seed and what it was
 made from. Do it again, go on from any version, compare two, or search. The files are ordinary
@@ -147,14 +153,16 @@ every job starts.
 
 ```
 cubiculum-cli check                                      # which models were found
-cubiculum-cli create "a lighthouse at dusk" --shape wide --takes 3
-cubiculum-cli create-clip "waves on a rocky beach" --duration 3 --write-out
+cubiculum-cli create "a lighthouse at dusk" --shape wide --takes 3 --finish 4k --faces
+cubiculum-cli create-clip "waves on a rocky beach" --duration 3 --write-out --finish hd --smooth
 cubiculum-cli edit photo.jpg "make the sky stormy"
 cubiculum-cli edit photo.jpg "a red hot air balloon" --mask mask.png    # only where the mask is white
 cubiculum-cli edit photo.jpg "" --area 812,632,276,86                   # fill in a place
 cubiculum-cli edit photo.jpg "wearing the coat from picture 2" --ref coat.jpg
 cubiculum-cli edit photo.jpg "only one boat" --write-out                # first in detail, by the rewriter
 cubiculum-cli animate photo.jpg "the clouds drift by"
+cubiculum-cli extend clip.mp4 "the camera pulls back over the harbour" --duration 3
+cubiculum-cli storyboard "sunrise over misty hills" "a train crosses a stone bridge" --finish hd --smooth
 cubiculum-cli edit-video clip.mp4 "make it snow" --start 0:03 --splice
 cubiculum-cli edit-video clip.mp4 "a red coat" --mask first-frame.png --follow
 cubiculum-cli loras                                      # the LoRAs, and which fit
@@ -169,6 +177,8 @@ Results are in the gallery like the window's; `-o` also copies them somewhere.
 | `src/bin/cubiculum/` | the window: `panels.rs` (settings), `canvas.rs` (the middle), `works.rs` (strip and gallery) |
 | `src/bin/cubiculum-cli.rs` | the command line |
 | `src/studio/mod.rs` | what a job is, and the one place where jobs run |
+| `src/studio/finish.rs` | chained post-generation AI finishing (upscale, 2× motion smoothing, face restoration) |
+| `src/studio/storyboard.rs` | seamless clip extension and multi-shot Wan 2.2 storyboards |
 | `src/studio/content.rs` | the rules for adult content |
 | `src/studio/queue.rs`, `gallery.rs`, `store.rs` | the queue, the gallery, and saving both safely |
 | `src/studio/brush.rs` | painting masks, with undo |

@@ -3,10 +3,12 @@
 
 pub mod brush;
 pub mod content;
+pub mod finish;
 pub mod gallery;
 pub mod queue;
 pub mod settings;
 pub mod store;
+pub mod storyboard;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -54,6 +56,8 @@ pub enum Task {
         #[serde(default)]
         mask: Option<PathBuf>,
     },
+    /// Seamless clip extension or multi-shot storyboard chained on Wan 2.2.
+    Storyboard(storyboard::StoryboardChoices),
 }
 
 impl Task {
@@ -66,6 +70,7 @@ impl Task {
             Task::EditVideo(_) => "video edit",
             Task::Frame { .. } => "frame",
             Task::Splice { .. } => "joined video",
+            Task::Storyboard(c) => if c.prepend_clip.is_some() { "extended clip" } else { "storyboard" },
         }
     }
 
@@ -76,7 +81,16 @@ impl Task {
             Task::Edit(c) => &c.prompt,
             Task::Animate(c) => &c.prompt,
             Task::EditVideo(c) => &c.prompt,
+            Task::Storyboard(c) => c.shots.first().map_or("", |s| s.prompt.as_str()),
             Task::Frame { .. } | Task::Splice { .. } => "",
+        }
+    }
+
+    /// Every prompt belonging to this task, joined so content checks and search cover all shots.
+    pub fn all_prompts(&self) -> String {
+        match self {
+            Task::Storyboard(c) => c.joined_prompts(),
+            _ => self.prompt().to_string(),
         }
     }
 
@@ -87,6 +101,11 @@ impl Task {
             Task::Edit(c) => c.prompt = prompt,
             Task::Animate(c) => c.prompt = prompt,
             Task::EditVideo(c) => c.prompt = prompt,
+            Task::Storyboard(c) => {
+                if let Some(first) = c.shots.first_mut() {
+                    first.prompt = prompt;
+                }
+            }
             Task::Frame { .. } | Task::Splice { .. } => {}
         }
     }
@@ -96,6 +115,7 @@ impl Task {
             Task::Clip(c) => &c.negative_prompt,
             Task::Animate(c) => &c.negative_prompt,
             Task::EditVideo(c) => &c.negative_prompt,
+            Task::Storyboard(c) => &c.negative_prompt,
             _ => "",
         }
     }
@@ -107,6 +127,7 @@ impl Task {
             Task::Edit(c) => c.lora.as_ref(),
             Task::Animate(c) => c.lora.as_ref(),
             Task::EditVideo(c) => c.lora.as_ref(),
+            Task::Storyboard(c) => c.lora.as_ref(),
             Task::Frame { .. } | Task::Splice { .. } => None,
         }
     }
@@ -118,6 +139,7 @@ impl Task {
             Task::Edit(c) => Some(c.seed),
             Task::Animate(c) => Some(c.seed),
             Task::EditVideo(c) => Some(c.seed),
+            Task::Storyboard(c) => Some(c.seed),
             Task::Frame { .. } | Task::Splice { .. } => None,
         }
     }
@@ -129,6 +151,7 @@ impl Task {
             Task::Edit(c) => c.seed = seed,
             Task::Animate(c) => c.seed = seed,
             Task::EditVideo(c) => c.seed = seed,
+            Task::Storyboard(c) => c.seed = seed,
             Task::Frame { .. } | Task::Splice { .. } => {}
         }
     }
@@ -137,7 +160,7 @@ impl Task {
     pub fn model_family(&self) -> Option<&'static str> {
         match self {
             Task::Picture(_) | Task::Edit(_) => Some("picture"),
-            Task::Animate(_) => Some("animate"),
+            Task::Animate(_) | Task::Storyboard(_) => Some("animate"),
             Task::Clip(_) | Task::EditVideo(_) => Some("video"),
             Task::Frame { .. } | Task::Splice { .. } => None,
         }
@@ -159,6 +182,7 @@ impl Task {
             Task::Animate(c) => c.end_frame.as_deref().into_iter().collect(),
             Task::EditVideo(c) => c.ref_image.as_deref().into_iter().collect(),
             Task::Splice { clip, .. } => vec![clip],
+            Task::Storyboard(c) => c.prepend_clip.as_deref().into_iter().chain(c.shots.iter().filter_map(|s| s.end_frame.as_deref())).collect(),
             Task::Picture(_) | Task::Clip(_) | Task::Frame { .. } => vec![],
         }
     }
@@ -172,6 +196,9 @@ pub struct Request {
     /// Takes of the same request share this.
     #[serde(default)]
     pub group: Option<String>,
+    /// Optional post-generation AI finishing (upscale / motion smoothing / face restore).
+    #[serde(default)]
+    pub finish: finish::Finish,
 }
 
 /// What came before a request: which works it builds on, and what follows from them.
@@ -212,8 +239,9 @@ fn lora_tags(comfy: &Comfy, lora: &Lora) -> Vec<String> {
 /// Whether a request may be done. The result says whether it is adult.
 pub fn allowed(request: &Request, lineage: &Lineage, comfy: Option<&Comfy>, adult_on: bool) -> Result<bool> {
     let tags = request.task.lora().zip(comfy).map(|(l, c)| lora_tags(c, l)).unwrap_or_default();
+    let prompts = request.task.all_prompts();
     let asked = content::Asked {
-        prompt: request.task.prompt(),
+        prompt: &prompts,
         negative: request.task.negative(),
         lora: request.task.lora().map(|l| (l.name.as_str(), tags.as_slice())),
         imported: lineage.imported,
@@ -233,12 +261,12 @@ pub struct Studio<'a> {
     pub adult: bool,
 }
 
-struct Raw {
-    path: PathBuf,
-    model: String,
-    warning: Option<String>,
-    span: Option<(f64, f64)>,
-    place: Option<PathBuf>,
+pub(crate) struct Raw {
+    pub(crate) path: PathBuf,
+    pub(crate) model: String,
+    pub(crate) warning: Option<String>,
+    pub(crate) span: Option<(f64, f64)>,
+    pub(crate) place: Option<PathBuf>,
 }
 
 /// Writes out a short request for an edit or a clip in detail. What comes back follows the content rules too.
@@ -285,7 +313,22 @@ pub fn run(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMu
     let lineage = lineage(&request, &s.gallery.all()?);
     let adult = allowed(&request, &lineage, s.comfy.ok(), s.adult)?;
 
-    let made = make(s, &request, cancel, report)?;
+    let mut made = make(s, &request, cancel, report)?;
+    let is_clip = matches!(
+        request.task,
+        Task::Clip(_) | Task::Animate(_) | Task::EditVideo(_) | Task::Storyboard(_) | Task::Splice { .. }
+    );
+    if request.finish.is_active()
+        && let Err(e) = finish::apply(s, &mut made, is_clip, request.finish, cancel, report)
+    {
+        if e.is::<crate::job::Cancelled>() || cancel.is_cancelled() {
+            let _ = std::fs::remove_file(&made.path);
+            return Err(e);
+        }
+        // What was made took minutes and is still there: better without the finish than not at all.
+        tracing::warn!("finishing failed, kept as it was made: {e:#}");
+        finish::append_warning(&mut made.warning, format!("Finishing didn't work, so this is as it was made: {e:#}"));
+    }
     let saved = save(s, &made, &request, adult);
     let _ = std::fs::remove_file(&made.path);
     let (file, media) = saved?;
@@ -387,10 +430,18 @@ fn make(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(P
             video_edit::splice_with_progress(s.tools, source()?, clip, (*start, *duration), mask.as_deref().filter(|m| m.is_file()), &to, cancel, report)?;
             raw(to, String::new(), None)
         }
+        Task::Storyboard(c) => {
+            let mut c = c.clone();
+            if let Some(first_input) = c.prepend_clip.as_deref().or(request.source.as_deref()) {
+                c.seed = noise_seed(c.seed, &gallery::fingerprint(first_input)?);
+            }
+            let m = storyboard::run(s.tools, comfy()?, s.scratch, request.source.as_deref(), &c, cancel, report)?;
+            raw(m.path, m.model, m.warning)
+        }
     })
 }
 
-fn scratch_file(scratch: &Path, extension: &str) -> Result<PathBuf> {
+pub(crate) fn scratch_file(scratch: &Path, extension: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(scratch).with_context(|| format!("creating {}", scratch.display()))?;
     Ok(scratch.join(format!("cubiculum-{}.{extension}", crate::library::new_key())))
 }
@@ -502,7 +553,7 @@ mod tests {
         let (photo, from_photo, created, private) = (file("photo"), file("from photo"), file("created"), file("private"));
         let kept = |id: &str, p: &Path, imported, adult| Work { file: p.to_path_buf(), sha256: gallery::fingerprint(p).unwrap(), bytes: std::fs::metadata(p).unwrap().len(), ..work(id, imported, adult) };
         let all = [kept("a", &from_photo, true, false), kept("b", &created, false, false), kept("c", &private, false, true)];
-        let edit = |source: &Path, prompt: &str, refs: Vec<PathBuf>| Request { task: Task::Edit(edit::Choices { prompt: prompt.into(), refs, ..Default::default() }), source: Some(source.into()), group: None };
+        let edit = |source: &Path, prompt: &str, refs: Vec<PathBuf>| Request { task: Task::Edit(edit::Choices { prompt: prompt.into(), refs, ..Default::default() }), source: Some(source.into()), group: None, finish: Default::default() };
         let ok = |r: &Request| allowed(r, &lineage(r, &all), None, true);
 
         assert!(lineage(&edit(&photo, "", vec![]), &all).imported);
@@ -514,7 +565,7 @@ mod tests {
         assert!(ok(&edit(&private, "give her this face", vec![photo.clone()])).is_err());
         assert!(ok(&edit(&private, "make it evening", vec![])).unwrap());
         assert!(!ok(&edit(&photo, "make it evening", vec![])).unwrap());
-        let r = Request { task: Task::Animate(animate::Choices { prompt: "nude".into(), end_frame: Some(photo), ..Default::default() }), source: Some(created), group: None };
+        let r = Request { task: Task::Animate(animate::Choices { prompt: "nude".into(), end_frame: Some(photo), ..Default::default() }), source: Some(created), group: None, finish: Default::default() };
         assert!(ok(&r).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -528,6 +579,10 @@ mod tests {
             Task::Animate(Default::default()),
             Task::EditVideo(Default::default()),
             Task::Splice { clip: "a.mp4".into(), start: 1.0, duration: 2.0, mask: None },
+            Task::Storyboard(storyboard::StoryboardChoices {
+                shots: vec![storyboard::Shot { prompt: "clouds parting".into(), ..Default::default() }],
+                ..Default::default()
+            }),
         ] {
             assert_eq!(serde_json::from_str::<Task>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
         }
@@ -591,9 +646,100 @@ mod tests {
             task: Task::Edit(edit::Choices { prompt: "a portrait".into(), lora: Some(lora), ..Default::default() }),
             source: None,
             group: None,
+            finish: Default::default(),
         };
         let imported = Lineage { imported: true, ..Default::default() };
         assert!(allowed(&req, &imported, Some(&comfy), true).is_err(), "nude tag in LoRA metadata must block imported photo");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn storyboard_serde_content_check_and_lineage() {
+        let dir = std::env::temp_dir().join(format!("cubiculum-storyboard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, name).unwrap();
+            p
+        };
+        let (created_clip, imported_clip, private_clip, end_photo) = (file("created.mp4"), file("imported.mp4"), file("private.mp4"), file("end.png"));
+        let kept = |id: &str, p: &Path, imported, adult| Work {
+            file: p.to_path_buf(),
+            sha256: gallery::fingerprint(p).unwrap(),
+            bytes: std::fs::metadata(p).unwrap().len(),
+            ..work(id, imported, adult)
+        };
+        let all = [kept("c1", &created_clip, false, false), kept("p1", &private_clip, false, true)];
+
+        // Backwards compatibility: older Request JSON without `finish` still deserializes.
+        let legacy: Request = serde_json::from_str(r#"{"task":{"Picture":{"prompt":"dawn"}},"source":null}"#).unwrap();
+        assert_eq!(legacy.finish, finish::Finish::default());
+
+        // Storyboard vs Extended clip labels, model family, and full Request round-trip.
+        let sb = storyboard::StoryboardChoices {
+            shots: vec![
+                storyboard::Shot { prompt: "waves crash on rocks".into(), ..Default::default() },
+                storyboard::Shot { prompt: "nude statue on the cliff".into(), ..Default::default() },
+                storyboard::Shot { prompt: "sunset fades".into(), ..Default::default() },
+            ],
+            prepend_clip: Some(created_clip),
+            ..Default::default()
+        };
+        let req = Request {
+            task: Task::Storyboard(sb),
+            source: None,
+            group: None,
+            finish: finish::Finish { scale: finish::FinishScale::Uhd4k, smooth: true, faces: None },
+        };
+        assert_eq!(req.task.label(), "extended clip");
+        assert_eq!(req.task.model_family(), Some("animate"));
+        assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&req).unwrap()).unwrap(), req);
+
+        // Shot 2's prompt is checked by `allowed()`.
+        let lin = lineage(&req, &all);
+        assert_eq!(lin, Lineage { parents: vec!["c1".into()], imported: false, adult: false });
+        assert!(allowed(&req, &lin, None, false).is_err(), "adult word in shot 2 must be blocked when adult is off");
+        assert!(allowed(&req, &lin, None, true).unwrap(), "adult word in shot 2 is allowed on created clip when adult is on");
+
+        // Shot 3's prompt is checked against imported lineage propagated through `prepend_clip`.
+        let ext_imported = Request {
+            task: Task::Storyboard(storyboard::StoryboardChoices {
+                shots: vec![
+                    storyboard::Shot { prompt: "sunny meadow".into(), ..Default::default() },
+                    storyboard::Shot { prompt: "gentle breeze".into(), ..Default::default() },
+                    storyboard::Shot { prompt: "remove her clothes".into(), ..Default::default() },
+                ],
+                prepend_clip: Some(imported_clip),
+                ..Default::default()
+            }),
+            source: None,
+            group: None,
+            finish: Default::default(),
+        };
+        let lin_imp = lineage(&ext_imported, &all);
+        assert!(lin_imp.imported);
+        assert!(allowed(&ext_imported, &lin_imp, None, true).is_err(), "shot 3 sexual prompt must be blocked on imported prepend_clip");
+
+        // Adult lineage propagates through `prepend_clip` and imported status through per-shot `end_frame`.
+        let ext_private = Request {
+            task: Task::Storyboard(storyboard::StoryboardChoices {
+                shots: vec![storyboard::Shot { prompt: "camera drifts right".into(), end_frame: Some(end_photo), ..Default::default() }],
+                prepend_clip: Some(private_clip),
+                ..Default::default()
+            }),
+            source: None,
+            group: None,
+            finish: Default::default(),
+        };
+        let lin_priv = lineage(&ext_private, &all);
+        assert_eq!(lin_priv, Lineage { parents: vec!["p1".into()], imported: true, adult: true });
+        assert!(allowed(&ext_private, &lin_priv, None, true).is_err(), "mixing imported end_frame with adult prepend_clip must be blocked");
+
+        let plain_sb = Task::Storyboard(storyboard::StoryboardChoices {
+            shots: vec![storyboard::Shot { prompt: "dawn".into(), ..Default::default() }],
+            ..Default::default()
+        });
+        assert_eq!(plain_sb.label(), "storyboard");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -34,6 +34,8 @@ pub struct Tools {
     pub span4x_rgb: Option<PathBuf>,
     /// Optional native 2× SPAN model (`span2x-tensorrt.onnx` or `span2x-directml.onnx`) for the active provider.
     pub span2x: Option<PathBuf>,
+    /// Optional ONNX face restoration models (YuNet detector + CodeFormer or GFPGAN 1.4 restorer).
+    pub face: Option<crate::face::FaceModels>,
     /// What runs the AI method on this PC, if anything.
     pub ai: Option<AiEngine>,
     /// yt-dlp, for videos from web pages, and Deno, which it needs for YouTube.
@@ -104,10 +106,11 @@ impl Tools {
             Some(AiEngine::Span(provider)) => find_model(&config.models, crate::onnx::span2x_file(provider)),
             None => None,
         };
+        let face = crate::face::find(&config.models);
         let ytdlp = locate(&config.ytdlp, "yt-dlp", None);
         let deno = locate(&config.deno, "deno", ytdlp.as_deref());
         let gallery_dl = locate(&config.gallery_dl, "gallery-dl", None);
-        Ok(Self { ffmpeg, ffprobe, tensorrt_rtx, x4plus, span4x, span4x_rgb, span2x, ai, ytdlp, deno, gallery_dl })
+        Ok(Self { ffmpeg, ffprobe, tensorrt_rtx, x4plus, span4x, span4x_rgb, span2x, face, ai, ytdlp, deno, gallery_dl })
     }
 
     /// With nothing there.
@@ -121,6 +124,7 @@ impl Tools {
             span4x: None,
             span4x_rgb: None,
             span2x: None,
+            face: None,
             ai: None,
             ytdlp: None,
             deno: None,

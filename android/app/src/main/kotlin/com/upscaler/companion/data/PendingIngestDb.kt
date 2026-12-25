@@ -56,6 +56,8 @@ data class PendingIngestEntity(
     val wishSize: String? = null,
     /** For [KIND_MAKE]: a [MakeRequest] as the PC takes it. */
     val request: String? = null,
+    /** For [KIND_MAKE]: optional staged PNG inpainting mask path. */
+    val maskPath: String? = null,
 ) {
     val wish: Wish get() = Wish.fromWire(wishStyle, wishSize)
     val mode: IngestMode get() = IngestMode.fromWire(modeWire)
@@ -133,7 +135,7 @@ interface PendingIngestDao {
     suspend fun deleteById(id: Long)
 }
 
-@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 6, exportSchema = false)
+@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 7, exportSchema = false)
 abstract class PendingIngestDb : RoomDatabase() {
     abstract fun dao(): PendingIngestDao
 
@@ -171,6 +173,12 @@ abstract class PendingIngestDb : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN maskPath TEXT")
+            }
+        }
+
         @Volatile
         private var instance: PendingIngestDb? = null
 
@@ -180,7 +188,7 @@ abstract class PendingIngestDb : RoomDatabase() {
                     context.applicationContext,
                     PendingIngestDb::class.java,
                     "pending_ingest.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .build()
                     .also { instance = it }
             }
@@ -238,8 +246,8 @@ object MediaStager {
         }
 
     fun deleteStagedFile(item: PendingIngestEntity) {
-        val path = item.stagedPath ?: return
-        runCatching { File(path).delete() }
+        item.stagedPath?.let { runCatching { File(it).delete() } }
+        item.maskPath?.let { runCatching { File(it).delete() } }
     }
 
     private fun resolveDisplayName(context: Context, uri: Uri, mime: String?): String {

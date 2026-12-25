@@ -230,6 +230,13 @@ smear. It needs ComfyUI 0.43 or later and `rife_v4.26.safetensors` (22.7 MB, fro
 [Comfy-Org/frame_interpolation](https://huggingface.co/Comfy-Org/frame_interpolation)) in
 ComfyUI's `models/frame_interpolation` folder.
 
+**Face restoration.** Optional native ONNX face restoration sharpens and recovers faces in
+pictures and videos after upscaling using **YuNet** face detection and **GFPGAN v1.4** (or an
+optional manually installed `codeformer.onnx` in `models/`), with adjustable blend strength
+(`0.1`–`1.0`, default `0.65`). Install the verified models once via **GET FACE MODELS** in the app
+or `upscaler install-face-models`, then toggle **Restore faces** in the app or pass
+`--faces [STRENGTH]` on the command line.
+
 **Playlists and channels.** Paste a playlist or channel link and the app lists its videos (up
 to 200) with a tick box each. If the link also names one video, **Just this video** downloads
 only that. **Follow** looks for new videos every 6 hours, and downloads, queues or upscales
@@ -318,6 +325,8 @@ upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft vide
 upscaler run   movie.mkv --start 0:15 --end 1:30  # upscale only a trimmed clip
 upscaler run   movie.mp4 --clean 440,400,160,40  # fill in a date stamp: x,y,width,height in pixels
 upscaler run   movie.mkv --smooth   # twice the frame rate, made in your ComfyUI
+upscaler run   portrait.jpg --faces 0.7     # restore faces with ONNX (default strength 0.65)
+upscaler install-face-models        # download and verify YuNet + GFPGAN v1.4 face models
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
 upscaler run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
 upscaler run   https://example.com/album/1 --playlist   # the first 50 pictures of a gallery page
@@ -349,7 +358,8 @@ The `android/` folder contains a native Kotlin + Jetpack Compose companion app (
 - **Library:** Everything this phone sent that has finished, kept in `%APPDATA%\Upscaler\phone-library.toml`. Play it without saving it first (pictures zoom to their single pixels), save, share, or have the PC make a small copy, which also helps when the phone can't play the format. Search it by name, show only videos or pictures, sort it, or hold an item to select several to save or remove at once. **Remove** only takes it off the list; the file stays on the PC. A phone sees only what it sent.
 - **Playlists and followed channels:** Send a playlist or channel link and choose from its videos, or tap **FOLLOW** to have the PC look for new ones. The PC sheet lists what is followed. It needs the PC version that has this.
 - **Gallery pages:** Send a link to a page with many pictures and tick the ones you want. It needs `gallery-dl` on the PC (see Setup).
-- **Create a picture:** Describe a picture, or choose a photo and say what should change, and the PC makes it with Cubiculum's models. It needs ComfyUI and the picture model on the PC ([docs/cubiculum.md](docs/cubiculum.md)); Cubiculum itself doesn't have to be open. The result is in the phone's Library and in Cubiculum's gallery. Requests wait on the phone while the PC is away. Requests for adult content from a phone are always refused, whatever Cubiculum's setting.
+- **Create & finish from the phone:** Describe a picture, edit a photo (including a **touch mask brush** to paint exactly where changes apply), **animate** a photo into a 2–5 s clip, or create a **clip from text**, optionally chaining post-generation **AI finishing** (HD/4K upscale, 2× motion smoothing for clips, and ONNX face restoration). Cubiculum itself doesn't have to be open; the PC hands VRAM cleanly from ComfyUI to Upscaler, and the result lands in both the phone's Library and Cubiculum's gallery. Requests wait on the phone while the PC is away. Requests for adult content from a phone are always refused, whatever Cubiculum's setting.
+- **Cubiculum Gallery on the phone:** Browse, search, favourite, stream, and save works from the PC's Cubiculum gallery directly over Wi-Fi. Works in Cubiculum's `Private/` vault stay hidden (and blocked with HTTP 403) unless Cubiculum's Adult setting is enabled on the PC **and** the phone explicitly unlocks the vault behind Android device lock.
 - **Wake the PC:** A switch in the PC sheet, with a **Test** button (off by default). When you send something, tap SYNC or open the Library and the PC is asleep, the phone wakes it and waits up to 45 seconds. Automatic retries never wake it. It works from sleep, not after a shutdown, and the PC needs a wired connection and a network card that Windows allows to wake it. The PC then stays awake until your items are done, plus 5 minutes.
 - **Install:** `upscaler-companion-v….apk` is attached to each [GitHub release](https://github.com/seninhas/upscaller/releases/latest); download and open it on the phone, which asks once whether to allow it. It is a different app from a test build you may have (`com.upscaler.companion.debug`), so pair it anew and remove the old one.
 - **Build:** `cd android && .\gradlew.bat testDebugUnitTest lintDebug assembleDebug` (also built automatically by `.github/workflows/android.yml`).
@@ -390,6 +400,7 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/image.rs` | running an AI model on a picture in overlapping tiles |
 | `src/job.rs` | running a job: progress, cancel, partial-then-rename, the chunked AI pipeline, pictures |
 | `src/onnx.rs` | the AI model in ONNX Runtime (TensorRT-RTX or DirectML) |
+| `src/face.rs` | native ONNX face detection (YuNet) and restoration (GFPGAN v1.4 / CodeFormer) + verified model installer |
 | `assets/onnx/` | the AI model, with its licence (`scripts/build_onnx_models.py` makes it) |
 | `src/smooth.rs` | smoother motion: the pieces, resuming, and joining them for upscaling |
 | `assets/comfy/` | the small ComfyUI node that makes the frames, streaming them through FFmpeg |

@@ -750,6 +750,53 @@ pub fn extract_frame(tools: &Tools, video: &Path, at_secs: f64, output: &Path) -
     std::fs::rename(&partial, output).with_context(|| format!("renaming {} into place", partial.display()))
 }
 
+/// FFmpeg arguments that leave the last frame of `video`'s picture at `dst`, reading only from
+/// `from` seconds on.
+fn extract_last_frame_args(video: &Path, from: f64, dst: &Path) -> Vec<String> {
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y"].map(String::from).into();
+    if from > 0.0 {
+        args.extend(["-ss".into(), format!("{from:.3}")]);
+    }
+    args.extend(["-i".into(), video.display().to_string()]);
+    // Every frame is written over the one before, so the last one stays.
+    args.extend(["-map", "0:v:0", "-fps_mode", "passthrough", "-update", "1"].map(String::from));
+    args.push(dst.display().to_string());
+    args
+}
+
+/// Extracts the exact final decoded frame of `video` as a full-resolution PNG at `output`.
+///
+/// Used by seamless clip extension and multi-shot storyboards. The sound may go on after the
+/// picture ends, so it looks further back until there is a frame.
+pub fn extract_last_frame(tools: &Tools, video: &Path, output: &Path) -> Result<()> {
+    if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let duration = crate::media::Media::probe(tools, video).ok().and_then(|m| m.duration).unwrap_or(0.0);
+    let partial = crate::job::partial_path(output);
+    let mut said = String::new();
+    for back in [0.12, 1.0, 5.0, f64::INFINITY] {
+        let _ = std::fs::remove_file(&partial);
+        let out = tools
+            .ffmpeg()
+            .args(extract_last_frame_args(video, (duration - back).max(0.0), &partial))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .context("starting FFmpeg")?;
+        if out.status.success() && partial.is_file() {
+            return std::fs::rename(&partial, output).with_context(|| format!("renaming {} into place", partial.display()));
+        }
+        said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if back >= duration {
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(&partial);
+    // Never another frame instead: the next shot would start in the wrong place.
+    bail!("Couldn't read the last frame of {}: {said}", video.display());
+}
+
 /// Finished AI video edit clip.
 #[derive(Debug, Clone)]
 pub struct EditedVideo {
@@ -904,7 +951,7 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, video: &Path, choices: 
     Ok(edited)
 }
 
-fn has_h264_nvenc(tools: &Tools) -> bool {
+pub(crate) fn has_h264_nvenc(tools: &Tools) -> bool {
     static NVENC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *NVENC.get_or_init(|| {
         tools
@@ -1092,6 +1139,64 @@ mod tests {
 
         let nvenc = splice_args_with_encoder(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((1920, 1080), 30.0, 25.0), None, None, SpliceEncoder::Nvenc, true, Path::new("sp.mp4")).join(" ");
         assert!(nvenc.contains("-progress pipe:1") && nvenc.contains("-c:v h264_nvenc"), "{nvenc}");
+    }
+
+    #[test]
+    fn the_last_frame_is_the_one_that_stays() {
+        let args = extract_last_frame_args(Path::new("clip.mp4"), 2.88, Path::new("last.png")).join(" ");
+        assert!(args.ends_with("-ss 2.880 -i clip.mp4 -map 0:v:0 -fps_mode passthrough -update 1 last.png"), "{args}");
+        assert!(!extract_last_frame_args(Path::new("clip.mp4"), 0.0, Path::new("last.png")).contains(&"-ss".to_string()));
+    }
+
+    /// For real, as options come and go with FFmpeg's versions: takes the last frame of clips and
+    /// joins shots. `UPSCALER_RELEASE=<folder with ffmpeg.exe> cargo test --lib
+    /// takes_last_frames_and_joins_shots -- --ignored`
+    #[test]
+    #[ignore]
+    fn takes_last_frames_and_joins_shots() {
+        let release = std::env::var_os("UPSCALER_RELEASE").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release"), PathBuf::from);
+        let config = crate::config::Config { ffmpeg: release.join("ffmpeg.exe"), ffprobe: release.join("ffprobe.exe"), ..Default::default() };
+        let tools = Tools::find(&config).unwrap();
+        let dir = std::env::temp_dir().join(format!("upscaler-last-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Grey that gets brighter by 4 with every frame, so a frame says which one it is.
+        let make = |name: &str, frames: u32, sound: Option<&str>| {
+            let file = dir.join(name);
+            let mut cmd = tools.ffmpeg();
+            cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=832x480:r=16,format=yuv420p,geq=lum=20+4*N:cb=128:cr=128"]);
+            if let Some(secs) = sound {
+                cmd.args(["-f", "lavfi", "-t", secs, "-i", "sine", "-c:a", "aac"]);
+            }
+            assert!(cmd.args(["-frames:v", &frames.to_string(), "-c:v", "libx264", "-crf", "5"]).arg(&file).status().unwrap().success());
+            file
+        };
+        let grey = |file: &Path, frame: u32| -> i32 {
+            let vf = format!("select=eq(n\\,{frame}),scale=1:1:in_range=limited:out_range=limited,format=gray");
+            let out = tools.ffmpeg().args(["-hide_banner", "-loglevel", "error", "-i"]).arg(file).args(["-vf", &vf, "-frames:v", "1", "-f", "rawvideo", "-"]).output().unwrap();
+            i32::from(*out.stdout.first().unwrap_or_else(|| panic!("{}: no frame {frame}: {}", file.display(), String::from_utf8_lossy(&out.stderr))))
+        };
+        let clips = [make("silent.mp4", 48, None), make("sound.mp4", 48, Some("3")), make("longer sound.mp4", 48, Some("3.6")), make("much longer sound.mp4", 48, Some("9")), make("short.mp4", 2, None)];
+        for clip in &clips {
+            let last = dir.join("last.png");
+            extract_last_frame(&tools, clip, &last).unwrap();
+            let (n, first) = (if clip.ends_with("short.mp4") { 1 } else { 47 }, grey(clip, 0));
+            let (want, got) = (grey(clip, n), grey(&last, 0));
+            assert!((want - got).abs() <= 3 && (n == 1 || got > first + 100), "{}: {got}, not {want} (the first is {first})", clip.display());
+        }
+        assert!(extract_last_frame(&tools, &dir.join("missing.mp4"), &dir.join("none.png")).is_err());
+
+        // Three shots, the first with sound: the frame that starts the next one isn't shown twice.
+        let out = dir.join("joined.mp4");
+        let shots = [(clips[1].as_path(), false), (clips[0].as_path(), true), (clips[0].as_path(), true)];
+        for nvenc in [false, has_h264_nvenc(&tools)] {
+            let args = crate::studio::storyboard::join_shots_args(&shots, (832, 480), 16.0, true, 48.0 / 16.0 + 2.0 * 47.0 / 16.0, nvenc, &out);
+            assert!(tools.ffmpeg().args(args).stdout(Stdio::null()).status().unwrap().success());
+            let made = crate::media::Media::probe(&tools, &out).unwrap();
+            assert!((made.duration.unwrap() - 142.0 / 16.0).abs() < 0.1 && made.audio.len() == 1, "{:?}", made.duration);
+            // The second shot goes on with its second frame, right after the first shot's last.
+            assert!((grey(&out, 47) - grey(&clips[1], 47)).abs() <= 4 && (grey(&out, 48) - grey(&clips[0], 1)).abs() <= 4);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Splices generated clips for real: `UPSCALER_RELEASE=<folder with ffmpeg.exe> cargo test

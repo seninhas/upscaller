@@ -182,14 +182,32 @@ pub fn picture_ai(provider: Provider, plan: &picture::Plan, files: onnx::Files, 
         }
         Ok(made)
     };
-    let Some(strength) = mixed else { return Ok(Arc::unwrap_or_clone(run(plan.sharp(), report)?)) };
-    // Natural is about a tenth of the work.
-    let natural = run(false, &mut |f| report(f * 0.1))?;
-    let sharp = run(true, &mut |f| report(0.1 + f * 0.9))?;
-    if cancel.is_cancelled() {
-        bail!(Cancelled);
+    let mut out = match mixed {
+        None => Arc::unwrap_or_clone(run(plan.sharp(), report)?),
+        Some(strength) => {
+            // Natural is about a tenth of the work.
+            let natural = run(false, &mut |f| report(f * 0.1))?;
+            let sharp = run(true, &mut |f| report(0.1 + f * 0.9))?;
+            if cancel.is_cancelled() {
+                bail!(Cancelled);
+            }
+            image::mix(&natural, Arc::unwrap_or_clone(sharp), strength)
+        }
+    };
+    if let (Some(face_strength), Some(fm)) = (plan.choices.faces, files.face) {
+        if cancel.is_cancelled() {
+            bail!(Cancelled);
+        }
+        if preview {
+            crate::face::with_preview_restorer(fm, Some(provider), files.tensorrt_rtx, |r| {
+                r.restore_rgb(&mut out.data, out.width, out.height, face_strength)
+            })?;
+        } else {
+            let mut restorer = crate::face::Restorer::open(fm, Some(provider), files.tensorrt_rtx)?;
+            restorer.restore_rgb(&mut out.data, out.width, out.height, face_strength)?;
+        }
     }
-    Ok(image::mix(&natural, Arc::unwrap_or_clone(sharp), strength))
+    Ok(out)
 }
 
 /// Upscales one picture: FFmpeg alone for Fast; for AI, FFmpeg decodes it, the model upscales
@@ -218,8 +236,52 @@ fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel
         }
         match (plan.ai(), plan.ai_engine) {
             (false, _) => {
-                report(stage("Upscaling", None));
-                run_capture(settings.tools.ffmpeg().args(plan.encode_args(None, &partial)), None, cancel, "write the picture")?;
+                if let (Some(face_strength), Some(fm)) = (plan.choices.faces, settings.tools.face.as_ref()) {
+                    let _turn = crate::vram::turn(cancel, report)?;
+                    report(stage("Upscaling", None));
+                    let mut cmd = settings.tools.ffmpeg();
+                    cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
+                        .arg(&plan.input)
+                        .args([
+                            "-frames:v",
+                            "1",
+                            "-vf",
+                            &format!("scale={}:{}:flags=lanczos+accurate_rnd+full_chroma_int", plan.width, plan.height),
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "rgb24",
+                            "-",
+                        ]);
+                    let mut rgb = run_capture(&mut cmd, None, cancel, "read the picture")?;
+                    let need = plan.width as usize * plan.height as usize * 3;
+                    if rgb.len() < need {
+                        bail!("FFmpeg read the picture at an unexpected size");
+                    }
+                    rgb.truncate(need);
+                    if cancel.is_cancelled() {
+                        bail!(Cancelled);
+                    }
+                    report(stage("Restoring faces", Some(0.5)));
+                    let provider = settings.tools.ai.map(|AiEngine::Span(p)| p);
+                    if preview {
+                        crate::face::with_preview_restorer(fm, provider, settings.tools.tensorrt_rtx.as_deref(), |r| {
+                            r.restore_rgb(&mut rgb, plan.width, plan.height, face_strength)
+                        })?;
+                    } else {
+                        let mut restorer = crate::face::Restorer::open(fm, provider, settings.tools.tensorrt_rtx.as_deref())?;
+                        restorer.restore_rgb(&mut rgb, plan.width, plan.height, face_strength)?;
+                    }
+                    if cancel.is_cancelled() {
+                        bail!(Cancelled);
+                    }
+                    report(stage("Saving", Some(1.0)));
+                    let ai = AiPicture::Pipe(plan.width, plan.height);
+                    run_capture(settings.tools.ffmpeg().args(plan.encode_args(Some(&ai), &partial)), Some(rgb), cancel, "write the picture")?;
+                } else {
+                    report(stage("Upscaling", None));
+                    run_capture(settings.tools.ffmpeg().args(plan.encode_args(None, &partial)), None, cancel, "write the picture")?;
+                }
             }
             (true, Some(AiEngine::Span(provider))) => {
                 let _turn = crate::vram::turn(cancel, report)?;
@@ -420,15 +482,19 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
     let scale = if plan.use_span2x() { onnx::SpanScale::X2 } else { onnx::SpanScale::X4 };
     let mut model = Upscaler::open(provider, plan.sharp(), scale, onnx::Output::Yuv, onnx::Files::of(settings.tools), size, plan.ai_out_size())?;
     tracing::info!(provider = provider.label(), scale = ?scale, "AI model loaded");
+    let mut faces = match (plan.choices.faces, settings.tools.face.as_ref()) {
+        (Some(strength), Some(fm)) if !todo.is_empty() => Some((crate::face::Restorer::open(fm, Some(model.provider), settings.tools.tensorrt_rtx.as_deref())?, strength)),
+        _ => None,
+    };
 
     let started = Instant::now();
     let mut upscaled = 0u64; // in this run
-    for (idx, &k) in todo.iter().enumerate() {
+    for &k in &todo {
         if cancel.is_cancelled() {
             return Err(Cancelled.into());
         }
         let part = work.join(format!("seg-{k:05}.partial.mkv"));
-        let made = span_chunk(settings.tools, plan, &mut model, k * chunk, chunk, &part, cancel, &mut |n| {
+        let made = span_chunk(settings.tools, plan, &mut model, &mut faces, k * chunk, chunk, &part, cancel, &mut |n| {
             let done = upscaled + n;
             let fps = (done > 0).then(|| done as f32 / started.elapsed().as_secs_f32());
             report(estimate("AI upscaling", (resumed + done).min(total), Some(total), fps, None));
@@ -440,15 +506,8 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
         } else {
             std::fs::rename(&part, segment(k)).with_context(|| format!("renaming {}", part.display()))?;
         }
+        // A short chunk is no sign of the end: the video may go on after a gap.
         upscaled += made;
-        if made < chunk {
-            // Source reached EOF early: mark remaining chunks empty instead of spawning
-            // wasted FFmpeg decode/encode pairs past EOF.
-            for &rest in &todo[idx + 1..] {
-                std::fs::write(empty(rest), b"").with_context(|| format!("writing {}", empty(rest).display()))?;
-            }
-            break;
-        }
     }
     join_segments(settings, plan, &work, chunks, output, cancel, report)?;
     cleanup.finish();
@@ -458,7 +517,18 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
 /// One chunk through the pipes: frames `first..first + count` decoded, upscaled and encoded to
 /// `part`. Returns how many frames there were (fewer than `count` at the end of the video).
 #[allow(clippy::too_many_arguments)]
-fn span_chunk(tools: &Tools, plan: &Plan, model: &mut Upscaler, first: u64, count: u64, part: &Path, cancel: &Cancel, tick: &mut dyn FnMut(u64)) -> Result<u64> {
+fn span_chunk(
+    tools: &Tools,
+    plan: &Plan,
+    model: &mut Upscaler,
+    faces: &mut Option<(crate::face::Restorer, f32)>,
+    first: u64,
+    count: u64,
+    part: &Path,
+    cancel: &Cancel,
+    tick: &mut dyn FnMut(u64),
+) -> Result<u64> {
+    let (mw, mh) = plan.ai_out_size();
     let mut dec = tools.ffmpeg().args(plan.pipe_read_args(first, count)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
     let mut enc = match tools.ffmpeg().args(plan.pipe_segment_args(part)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
@@ -536,6 +606,12 @@ fn span_chunk(tools: &Tools, plan: &Plan, model: &mut Upscaler, first: u64, coun
                     break;
                 }
             }
+            if let Some((restorer, strength)) = faces.as_mut()
+                && let Err(e) = restorer.restore_yuv444(&mut out, mw, mh, *strength)
+            {
+                failed = Some(e);
+                break;
+            }
             if out_tx.send(out).is_err() {
                 break; // the encoder stopped; its error is reported below
             }
@@ -586,6 +662,7 @@ fn job_key(plan: &Plan, model: &str) -> u64 {
     plan.ai_chunk().hash(&mut h);
     plan.pipe_segment_args(Path::new("out")).hash(&mut h);
     plan.pipe_read_args(0, 1).hash(&mut h);
+    plan.choices.faces.map(|s| (s.clamp(0.0, 1.0) * 100.0).round() as u8).hash(&mut h);
     h.finish()
 }
 

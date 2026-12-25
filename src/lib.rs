@@ -20,6 +20,7 @@ pub mod config;
 pub mod create;
 pub mod edit;
 pub mod estimate;
+pub mod face;
 pub mod fetch;
 pub mod gallery_page;
 pub mod ffmpeg;

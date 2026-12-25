@@ -112,8 +112,13 @@ class IngestWorker(
                 } else {
                     val path = item.stagedPath
                     val file = if (path != null) File(path) else null
+                    val maskFile = item.maskPath?.let(::File)
                     val request = item.request?.takeIf { item.isMake }
-                    if (if (request == null) file == null || !file.isFile else file?.isFile == false) {
+                    if (
+                        (if (request == null) file == null || !file.isFile else file?.isFile == false) ||
+                        (request != null && maskFile != null && !maskFile.isFile)
+                    ) {
+                        MediaStager.deleteStagedFile(item)
                         dao.deleteById(item.id)
                         continue
                     }
@@ -133,7 +138,7 @@ class IngestWorker(
                     }
                     val taken = unlessRemoved(dao, item.id) {
                         if (request != null) {
-                            app.api.make(cfg, item.itemKey, request, file, item.url.orEmpty(), progress)
+                            app.api.make(cfg, item.itemKey, request, file, item.url.orEmpty(), progress, mask = maskFile)
                         } else {
                             app.api.ingestFile(cfg, file!!, item.displayName, item.mode, item.itemKey, item.wish, resume, progress)
                         }
@@ -192,7 +197,12 @@ class IngestWorker(
         runCatching {
             val stagedDir = File(app.filesDir, "staged")
             val files = stagedDir.listFiles() ?: return
-            val referenced = dao.getAll().mapNotNull { it.stagedPath }.toHashSet()
+            val referenced = buildSet {
+                for (row in dao.getAll()) {
+                    row.stagedPath?.let(::add)
+                    row.maskPath?.let(::add)
+                }
+            }
             val cutoff = System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(5)
             for (file in files) {
                 if (file.isFile && file.absolutePath !in referenced && file.lastModified() < cutoff) {

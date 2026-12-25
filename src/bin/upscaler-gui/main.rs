@@ -141,6 +141,12 @@ pub struct PreviewKey {
     pub quick_crop: bool,
     pub at_ms: u64,
     pub clean: Option<options::Area>,
+    /// Face restoration strength quantized to `0..=100`, or `None` when off.
+    pub faces: Option<u8>,
+}
+
+fn quantize_faces(s: f32) -> u8 {
+    (s.clamp(0.0, 1.0) * 100.0).round() as u8
 }
 
 /// A picture's offer and choices.
@@ -368,6 +374,10 @@ impl Item {
         }
         if offer.ai.is_err() {
             self.choices.method = Method::Fast;
+            self.choices.faces = None;
+        }
+        if self.choices.method != Method::Ai {
+            self.choices.faces = None;
         }
         if self.custom_output {
             self.output.set_extension(self.choices.container.ext());
@@ -410,10 +420,11 @@ impl Item {
                 quick_crop,
                 at_ms: 0,
                 clean: None,
+                faces: p.choices.faces.map(quantize_faces),
             };
         }
         let at = self.offer.as_ref().map_or(0.0, |o| preview::moment(&o.media, f64::from(self.preview.at)));
-        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, strength: picture::FULL, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64, clean: self.choices.clean }
+        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, strength: picture::FULL, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64, clean: self.choices.clean, faces: self.choices.faces.map(quantize_faces) }
     }
 
     /// Why this item can't start as it is, if it can't.
@@ -492,6 +503,7 @@ pub struct App {
     pub browsers: Vec<fetch::Browser>,
     pub setup: Option<Result<(Tools, Gpu), String>>,
     pub get_ffmpeg: upscaler::ui::ffmpeg::Getter,
+    pub get_face: upscaler::ui::face::GetFaceModels,
     pub items: Vec<Item>,
     pub selected: Option<u64>,
     /// Start was pressed and there may be more to do.
@@ -537,6 +549,7 @@ impl App {
             browsers: fetch::Browser::installed(),
             setup: None,
             get_ffmpeg: Default::default(),
+            get_face: Default::default(),
             items: Vec::new(),
             selected: None,
             running: false,
@@ -718,6 +731,7 @@ impl App {
                     trim_end: None,
                     clean: None,
                     smooth: false,
+                    faces: None,
                 },
                 pic: None,
                 output: PathBuf::new(),
@@ -766,11 +780,11 @@ impl App {
                 let result = Media::probe(&tools, &path)
                     .and_then(|m| {
                         if m.is_image() {
-                            picture::Offer::new(&m, tools.ai).map(|o| Analysis::Picture(Box::new(o.with_sharp_model(tools.x4plus.is_some()))))
+                            picture::Offer::new(&m, tools.ai).map(|o| Analysis::Picture(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_face_models(tools.face.is_some()))))
                         } else {
                             Offer::new(&m, &gpu, tools.ai).map(|o| {
                                 let smoother = upscaler::smooth::find(&comfyui, &models);
-                                Analysis::Video(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_span2x_model(tools.span2x.is_some()).with_smoother(smoother)))
+                                Analysis::Video(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_span2x_model(tools.span2x.is_some()).with_face_models(tools.face.is_some()).with_smoother(smoother)))
                             })
                         }
                     })
@@ -833,6 +847,7 @@ impl App {
                 trim_end: None,
                 clean: None,
                 smooth: false,
+                faces: None,
             },
             pic: None,
             output: PathBuf::new(),
@@ -952,6 +967,15 @@ impl App {
                 Msg::Setup(result) => {
                     match *result {
                         Ok((tools, gpu, comfy)) => {
+                            let has_face = tools.face.is_some();
+                            for item in &mut self.items {
+                                if let Some(o) = &mut item.offer {
+                                    o.face_models = has_face;
+                                }
+                                if let Some(p) = &mut item.pic {
+                                    p.offer.face_models = has_face;
+                                }
+                            }
                             self.comfy = comfy;
                             self.setup = Some(Ok((tools, gpu)));
                         }
@@ -1552,19 +1576,20 @@ impl App {
                 let config = self.config.clone();
                 if let Some(p) = self.item(id).and_then(|i| i.pic.as_ref()) {
                     let preferred = picture::Preferred { size: Some(p.choices.size), format: Some(p.choices.format), strength: Some(p.choices.strength) };
-                    let (method, sharp) = (p.choices.method, p.choices.sharp);
+                    let (method, sharp, faces) = (p.choices.method, p.choices.sharp, p.choices.faces);
                     for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
                         if let Some(q) = &mut i.pic {
                             let mut c = q.offer.choices_for(&preferred);
                             c.method = if q.offer.ai.is_ok() { method } else { Method::Fast };
                             c.sharp = sharp && q.offer.styles;
+                            c.faces = faces.filter(|_| q.offer.can_faces().is_ok());
                             q.choices = c;
                             i.refresh(&config);
                         }
                     }
                     return;
                 }
-                let Some((preferred, method, smooth)) = self.item(id).map(|i| (Preferred::from(&i.choices), i.choices.method, i.choices.smooth)) else { return };
+                let Some((preferred, method, smooth, faces)) = self.item(id).map(|i| (Preferred::from(&i.choices), i.choices.method, i.choices.smooth, i.choices.faces)) else { return };
                 for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
                     if let Some(offer) = &i.offer {
                         let mut c = offer.choices_for(&preferred);
@@ -1574,6 +1599,7 @@ impl App {
                         c.trim_end = i.choices.trim_end;
                         c.clean = i.choices.clean;
                         c.smooth = smooth && offer.can_smooth().is_ok();
+                        c.faces = faces.filter(|_| c.method == Method::Ai && offer.can_faces().is_ok());
                         i.choices = c;
                         i.refresh(&config);
                     }
@@ -1737,7 +1763,8 @@ impl eframe::App for App {
                     || i.copy.as_ref().is_some_and(|c| c.result.is_none())
                     || i.preview.debounce_until.is_some()
             })
-            || self.ytdlp_update.as_ref().is_some_and(Option::is_none);
+            || self.ytdlp_update.as_ref().is_some_and(Option::is_none)
+            || self.get_face.is_working();
         if busy {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
