@@ -449,6 +449,9 @@ impl Entry {
     }
 
     fn out_size(&self) -> Option<(u32, u32)> {
+        if self.state == ItemState::Done && self.output == self.path {
+            return self.media().map(|m| (m.video.width, m.video.height));
+        }
         if let (Some(o), Some(c)) = (&self.pic_offer, &self.pic_choices) {
             return Some(c.size.of(o.media.video.width, o.media.video.height));
         }

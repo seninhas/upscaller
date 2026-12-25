@@ -66,8 +66,7 @@ fn ytdlp_reads(ytdlp: &Path, url: &str) -> bool {
     if let Some(out) = child.stdout.take() {
         let _ = BufReader::new(out).read_line(&mut line);
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    fetch::kill_tree(&mut child);
     line.starts_with('[') && !line.starts_with("[UnsupportedURL]")
 }
 
@@ -113,8 +112,7 @@ fn ask(tools: &Tools, url: &str, sign_in: Option<&SignIn>, max: usize) -> Result
             break status;
         }
         if since.elapsed() > PATIENCE {
-            let _ = child.kill();
-            let _ = child.wait();
+            fetch::kill_tree(&mut child);
             bail!("The site took too long to answer. It may be asking for fewer requests: try again in a few minutes.");
         }
         std::thread::sleep(Duration::from_millis(50));

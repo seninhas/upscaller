@@ -817,9 +817,10 @@ fn update_after_failure(tools: &Tools, report: &mut dyn FnMut(Progress)) -> bool
     update_if_due(tools, UPDATE_AGAIN)
 }
 
-/// Stops yt-dlp and what it started. The official `yt-dlp.exe` is a small launcher that runs
+/// Stops yt-dlp (or gallery-dl, made the same way) and what it started. The official
+/// `yt-dlp.exe` is a small launcher that runs
 /// the real program as a second process, which killing the launcher alone leaves running.
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
         let _ = tools::command(Path::new("taskkill"))

@@ -951,6 +951,49 @@ mod tests {
         }
     }
 
+    /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, yt-dlp and gallery-dl, the network,
+    /// and in UPSCALER_TEST_GALLERY a page with at least three freely licensed pictures.
+    #[test]
+    #[ignore]
+    fn whole_window_gallery_page() {
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
+        assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
+        let mut s = Screen::new();
+        s.frame(Vec::new(), false);
+        while s.app.setup.is_none() {
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+        }
+        s.app.items.clear();
+        s.app.selected = None;
+
+        s.frame(vec![egui::Event::Paste(var("UPSCALER_TEST_GALLERY"))], false);
+        s.frame(Vec::new(), false);
+        assert!(s.shows("Looking at the link…"));
+        s.wait("PICTURES");
+        s.wait("0 OF ");
+        assert!(!s.shows("FOLLOW") && !s.shows("JUST THIS VIDEO") && s.app.items.is_empty());
+        let names: Vec<String> = match &s.app.auto.pickers[0].list {
+            Some(Ok(l)) => l.entries.iter().take(2).map(|e| e.title.clone()).collect(),
+            other => panic!("{other:?}"),
+        };
+        // The list unfolds for a moment first.
+        s.click("ALL");
+        s.click("NONE");
+        for (k, n) in names.iter().enumerate() {
+            s.click(n);
+            s.wait(&format!("{} OF ", k + 1));
+        }
+        s.click("ADD 2 TO QUEUE");
+        s.wait("2 READY");
+        assert!(s.app.auto.pickers.is_empty() && s.app.items.iter().all(|i| names.iter().any(|n| i.name().starts_with(n.as_str()))), "{names:?}");
+
+        // A page that has none goes on like any other link.
+        s.frame(vec![egui::Event::Paste("https://example.com/page".into())], false);
+        s.wait("QUEUE [3]");
+        assert!(s.app.auto.pickers.is_empty() && s.app.auto.looking.is_empty());
+    }
+
     /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, ComfyUI, and a video and a
     /// picture, both 640 × 480, in UPSCALER_TEST_CLIP and UPSCALER_TEST_PICTURE.
     #[test]

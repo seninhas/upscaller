@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use eframe::egui;
@@ -146,7 +147,18 @@ impl GuiBridge {
 
 impl CompanionBackend for GuiBridge {
     fn make_picture(&self, request: &upscaler::studio::Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
-        let tools = self.tools().context("Upscaler is still starting up")?;
+        // Asked for, or left over from last time, while the window is still looking for its tools.
+        let since = Instant::now();
+        let tools = loop {
+            if cancel.is_cancelled() {
+                return Err(upscaler::job::Cancelled.into());
+            }
+            match self.tools() {
+                Some(tools) => break tools,
+                None if since.elapsed() > Duration::from_secs(60) => bail!("Upscaler hasn't found FFmpeg yet. Open it on the PC to see what is missing."),
+                None => std::thread::sleep(Duration::from_millis(200)),
+            }
+        };
         upscaler::make::produce(&self.config, &tools, request, cancel, report)
     }
 
@@ -306,7 +318,11 @@ pub fn state_of(status: &Status) -> ItemState {
 
 fn snapshot_of(item: &Item) -> ItemSnapshot {
     let media = item.media();
-    let out_size = item.out_size();
+    let out_size = match &item.status {
+        // Kept as it is.
+        Status::Done(d) if d.output == item.path => media.map(|m| (m.video.width, m.video.height)),
+        _ => item.out_size(),
+    };
     let (state, stage, fraction, fps, speed, eta_secs, error, out_bytes, has_output, output_name) = match &item.status {
         Status::DownloadWaiting => (ItemState::DownloadWaiting, "Waiting to download".into(), None, None, None, None, None, None, false, None),
         Status::Downloading(w) => (ItemState::Downloading, w.progress.stage.clone(), w.progress.fraction, None, None, w.progress.eta.map(|d| d.as_secs()), None, None, false, None),
