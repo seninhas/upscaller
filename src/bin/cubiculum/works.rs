@@ -257,7 +257,7 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
             && source.is_file()
             && theme::micro_btn(ui, "PUT BACK INTO THE VIDEO").on_hover_text("Makes a new video with this piece in place. The original isn't changed.").clicked()
         {
-            app.add(vec![Request { task: Task::Splice { clip: w.file.clone(), start, duration, mask: w.task.mask().map(Into::into) }, source: Some(source.clone()), group: None }], None);
+            app.add(vec![Request { task: Task::Splice { clip: w.file.clone(), start, duration, mask: w.changed_in().map(Into::into) }, source: Some(source.clone()), group: None }], None);
         }
         if w.task.seed().is_some() {
             if theme::micro_btn(ui, "ANOTHER TAKE").on_hover_text("The same again with another seed").clicked() {

@@ -12,7 +12,7 @@ use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, DIVIDER, GOOD, R
 use upscaler::video_edit::{self, MAX_CLIP_SECONDS, MIN_CLIP_SECONDS, STRENGTH_RANGE};
 use upscaler::{edit, units};
 
-use crate::{App, Ask, Mode, Models, Stage, name_of};
+use crate::{App, Ask, Field, Mode, Models, Stage, name_of};
 
 pub fn left(ui: &mut egui::Ui, app: &mut App) {
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, DIVIDER));
@@ -415,7 +415,9 @@ fn create_panel(ui: &mut egui::Ui, app: &mut App) {
     let none = Vec::new();
     if app.make_clip {
         let c = &mut app.s.clip;
-        prompt(ui, "Describe it", "What is there, what happens, and how the camera moves", &mut c.prompt);
+        ui.add_enabled_ui(app.writing.is_none(), |ui| prompt(ui, "Describe it", "What is there, what happens, and how the camera moves", &mut c.prompt));
+        write_out_row(ui, app);
+        let c = &mut app.s.clip;
         negative(ui, &mut c.negative_prompt);
         let models = app.models.as_ref().map(|m| m.clip.as_slice()).unwrap_or_default();
         let picked = create::pick(models, c.model.as_deref());
@@ -473,6 +475,7 @@ fn edit_panel(ui: &mut egui::Ui, app: &mut App) {
 
 /// The prompt rewriter, for who has its model.
 fn write_out_row(ui: &mut egui::Ui, app: &mut App) {
+    let Some(field) = app.field() else { return };
     if !app.models.as_ref().and_then(|m| m.comfy.as_ref().ok()).is_some_and(upscaler::rewrite::available) {
         return;
     }
@@ -486,28 +489,34 @@ fn write_out_row(ui: &mut egui::Ui, app: &mut App) {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
             return;
         }
-        let part = app.s.edit.area.is_some() || app.s.edit.mask.is_some() || app.source().and_then(|s| s.mask.as_ref()).is_some_and(|p| !p.mask.is_empty());
+        let part = field == Field::Edit && (app.s.edit.area.is_some() || app.s.edit.mask.is_some() || app.source().and_then(|s| s.mask.as_ref()).is_some_and(|p| !p.mask.is_empty()));
+        let empty = app.text(field).trim().is_empty();
         let why_not = if app.running.is_some() || (app.queue.waiting() > 0 && !app.paused) {
             Some("After the queue is done")
         } else if part {
             Some("Only for edits of the whole picture: it can't see what you marked")
-        } else if app.source().is_none() {
+        } else if app.source().is_none() && field != Field::Clip {
             Some("Open a picture first")
-        } else if app.s.edit.prompt.trim().is_empty() {
-            Some("Say in a few words what to change first")
+        } else if empty {
+            Some(if field == Field::Edit { "Say in a few words what to change first" } else { "Say in a few words what happens first" })
         } else {
             None
         };
         let r = ui.add_enabled(why_not.is_none(), theme::micro_button("WRITE IT OUT"));
-        let r = r.on_hover_text("Looks at the picture and turns your few words into a detailed request, which you can change before you edit. Helps most with text in a picture, \"only one of these\" and new colours. Takes up to a minute.");
+        let r = r.on_hover_text(if field == Field::Edit {
+            "Looks at the picture and turns your few words into a detailed request, which you can change before you edit. Helps most with text in a picture, \"only one of these\" and new colours. Takes up to a minute."
+        } else {
+            "Turns your few words into a description of what moves and how the camera does, which you can change before you start. Takes up to a minute and a half."
+        });
         if r.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() {
             app.write_out();
         }
         if let Some((before, after)) = &app.written
-            && *after == app.s.edit.prompt
-            && theme::micro_btn(ui, "UNDO").on_hover_text(before).clicked()
+            && let (before, same) = (before.clone(), *after == *match field { Field::Edit => &app.s.edit.prompt, Field::Clip => &app.s.clip.prompt, Field::Animate => &app.s.animate.prompt })
+            && same
+            && theme::micro_btn(ui, "UNDO").on_hover_text(&before).clicked()
         {
-            app.s.edit.prompt.clone_from(before);
+            *app.text(field) = before;
             app.written = None;
         }
     });
@@ -578,13 +587,61 @@ fn where_row(ui: &mut egui::Ui, app: &mut App) {
         });
         ui.label(theme::weak("Drag to paint. Scroll to zoom, drag with the right button to move around.").size(11.0));
     }
+    if !picture && now != "ANYWHERE" {
+        follow_row(ui, app);
+    }
+}
+
+/// Whether the painted place stays put or goes with what is under it, and a look at that first.
+fn follow_row(ui: &mut egui::Ui, app: &mut App) {
+    let can = app.models.as_ref().and_then(|m| m.comfy.as_ref().ok()).is_some_and(upscaler::track::available);
+    let busy = app.running.is_some() || app.writing.is_some() || (app.queue.waiting() > 0 && !app.paused);
+    let (at, total) = (app.source().map_or(0.0, |s| s.at), app.source().and_then(|s| s.media.as_ref()).and_then(|m| m.duration));
+    ui.horizontal(|ui| {
+        let was = app.s.edit_video.follow;
+        let r = ui.add_enabled(can || was, egui::Checkbox::new(&mut app.s.edit_video.follow, RichText::new("follow it").size(12.0)));
+        r.on_hover_text("The place goes with the person, animal or thing you painted. Paint all of it, on the first frame of the piece.")
+            .on_disabled_hover_text(format!("Needs {} in ComfyUI's checkpoints folder", upscaler::track::MODEL));
+        if app.s.edit_video.follow && !was {
+            // What is painted is on the frame on show, so the piece starts there.
+            app.s.edit_video.start = at.min(total.map_or(3600.0, |t| (t - MIN_CLIP_SECONDS).max(0.0)));
+        }
+        if !app.s.edit_video.follow {
+            return;
+        }
+        if let Some(f) = &app.following {
+            if theme::micro_btn(ui, "STOP").clicked() {
+                f.cancel.cancel();
+            }
+            let stage = if f.cancel.is_cancelled() { "Stopping" } else { &f.stage };
+            ui.label(theme::mono(format!("{stage} · {}", units::duration(f.since.elapsed().as_secs_f64())), 10.5, TEXT));
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        } else {
+            let known = app.found_now().is_some();
+            let r = ui.add_enabled(!busy && !known, theme::micro_button("TRY IT"));
+            if r.on_hover_text("Shows where the place goes, before you start. Takes under a minute.").on_disabled_hover_text(if known { "Drag the bar under the video to see where it goes" } else { "After the queue is done" }).clicked() {
+                app.follow();
+            }
+        }
+    });
+    if !app.s.edit_video.follow || app.following.is_some() {
+        return;
+    }
+    let length = app.s.edit_video.duration;
+    match app.found_now().map(|f| f.place.lost()) {
+        Some(Some(at)) => ui.label(RichText::new(upscaler::track::lost_text(at)).color(BAD).size(11.5)),
+        Some(None) => ui.label(theme::weak(format!("Followed for all {length:.1} s. Drag the bar under the video to see where it goes.")).size(11.0)),
+        None => ui.label(theme::weak("Paint it on the first frame of the piece.").size(11.0)),
+    };
 }
 
 fn animate_panel(ui: &mut egui::Ui, app: &mut App) {
     source_row(ui, app);
     let src = app.source().and_then(|s| s.media.as_ref()).map(|m| (m.video.width, m.video.height));
     let c = &mut app.s.animate;
-    prompt(ui, "What happens", "What moves, and how the camera does (\"slow push in, leaves in the wind\")", &mut c.prompt);
+    ui.add_enabled_ui(app.writing.is_none(), |ui| prompt(ui, "What happens", "What moves, and how the camera does (\"slow push in, leaves in the wind\")", &mut c.prompt));
+    write_out_row(ui, app);
+    let c = &mut app.s.animate;
     negative(ui, &mut c.negative_prompt);
     let models = app.models.as_ref().map(|m| &m.wan);
     let picked = models.and_then(|m| m.pick(c.backend_id.as_deref()));

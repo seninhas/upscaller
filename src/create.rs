@@ -282,7 +282,10 @@ pub fn picture(comfy: &Comfy, scratch: &Path, c: &PictureChoices, cancel: &Cance
         bail!("ComfyUI is missing Qwen-Image-2.1's files in {}: {}.", comfy.models.display(), missing.join(", "));
     }
     // The same family as edits: the same model stays loaded.
-    let w = picture_workflow(c, &format!("made-{}", stamp()));
+    let mut w = picture_workflow(c, &format!("made-{}", stamp()));
+    if comfy.turbo(c.quality) {
+        crate::edit::with_turbo(&mut w);
+    }
     let res = with_server(comfy, scratch, cancel, report, |server, report| server.submit_and_wait("qwen-edit", w, "Preparing the picture", "Making the picture", cancel, report))?;
     Ok(Made { path: res.path, model: "Qwen-Image-2.1".into(), warning: warning(c.lora.as_ref(), res.lora_misses) })
 }
@@ -338,6 +341,18 @@ mod tests {
         assert_eq!((&w["4"]["inputs"]["width"], &w["4"]["inputs"]["height"]), (&json!(768), &json!(1376)));
         assert_eq!(w["6"]["inputs"]["model"], json!(["9", 0]));
         whole(&picture_workflow(&PictureChoices::default(), "p"));
+
+        // The same with the LoRA for few steps, which another one goes on top of.
+        for lora in [None, c.lora.clone()] {
+            let c = PictureChoices { lora: lora.clone(), ..c.clone() };
+            let mut w = picture_workflow(&c, "p");
+            crate::edit::with_turbo(&mut w);
+            whole(&w);
+            assert_eq!((&w["6"]["class_type"], &w["6"]["inputs"]["noise_seed"]), (&json!("SamplerCustom"), &json!(c.seed)));
+            assert_eq!(w["6"]["inputs"]["model"], if lora.is_some() { json!(["9", 0]) } else { json!(["t1", 0]) });
+            assert!(lora.is_none() || w["9"]["inputs"]["model"] == json!(["t1", 0]));
+            assert_eq!(w["6"]["inputs"]["latent_image"], json!(["4", 0]));
+        }
     }
 
     #[test]

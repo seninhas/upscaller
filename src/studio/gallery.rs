@@ -47,9 +47,17 @@ pub struct Work {
     /// An edited piece of a longer video: where it goes (start and length in seconds).
     #[serde(default)]
     pub span: Option<(f64, f64)>,
+    /// The place an edit followed through the piece, as a video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<PathBuf>,
 }
 
 impl Work {
+    /// Where an edit was allowed to change something: the place it followed, or the mask it had.
+    pub fn changed_in(&self) -> Option<&Path> {
+        self.place.as_deref().or(self.task.mask())
+    }
+
     pub fn is_clip(&self) -> bool {
         self.seconds.is_some()
     }
@@ -155,7 +163,7 @@ pub(crate) mod tests {
     pub(crate) fn work(id: &str, imported: bool, adult: bool) -> Work {
         Work {
             id: id.into(), file: format!("{id}.png").into(), sha256: String::new(), made_unix: 1, task: Task::Edit(crate::edit::Choices { prompt: "Stormy sky".into(), ..Default::default() }), source: None, group: None, parents: vec![], imported, adult,
-            favourite: false, width: 64, height: 64, seconds: None, bytes: 0, model: String::new(), warning: None, span: None,
+            favourite: false, width: 64, height: 64, seconds: None, bytes: 0, model: String::new(), warning: None, span: None, place: None,
         }
     }
 

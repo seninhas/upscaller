@@ -41,8 +41,11 @@ pub struct Choices {
     pub strength: f32,
     /// Optional reference picture for VACE subject/outfit/style anchoring.
     pub ref_image: Option<PathBuf>,
-    /// Optional static grayscale mask picture (white = edit, black = preserve original).
+    /// Where it may change: a picture that is white there and black elsewhere, or a video of such
+    /// pictures as long as the piece ([`crate::track`]).
     pub mask: Option<PathBuf>,
+    /// The mask is painted on the first frame of the piece, and follows what is under it.
+    pub follow: bool,
     /// Optional compatible Wan 2.2 LoRA from `models/loras/`.
     pub lora: Option<Lora>,
     pub seed: u64,
@@ -61,6 +64,7 @@ impl Default for Choices {
             strength: 1.0,
             ref_image: None,
             mask: None,
+            follow: false,
             lora: None,
             seed: 42,
             backend_id: None,
@@ -395,9 +399,15 @@ const MASKED_STRENGTH: f32 = 0.4;
 
 /// Makes a VACE workflow change only what is white in `mask`.
 fn only_under_mask(w: &mut Value, mask: &str, has_ref: bool, (width, height): (u32, u32), length: u32, strength: f32) {
-    // One mask picture counts for the first frame only; the rest would be free to change.
-    w["31"] = json!({"class_type": "LoadImage", "inputs": {"image": mask}});
-    w["33"] = json!({"class_type": "RepeatImageBatch", "inputs": {"image": ["31", 0], "amount": length}});
+    let moving = crate::track::moves(Path::new(mask));
+    if moving {
+        w["31"] = json!({"class_type": "LoadVideo", "inputs": {"file": mask}});
+        w["33"] = json!({"class_type": "GetVideoComponents", "inputs": {"video": ["31", 0]}});
+    } else {
+        // One mask picture counts for the first frame only; the rest would be free to change.
+        w["31"] = json!({"class_type": "LoadImage", "inputs": {"image": mask}});
+        w["33"] = json!({"class_type": "RepeatImageBatch", "inputs": {"image": ["31", 0], "amount": length}});
+    }
     w["32"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["33", 0], "channel": "red"}});
     // Grey under the mask asks for something new there; otherwise the model keeps what it sees.
     w["34"] = json!({"class_type": "EmptyImage", "inputs": {"width": width, "height": height, "batch_size": 1, "color": 0x80_80_80}});
@@ -415,7 +425,18 @@ fn only_under_mask(w: &mut Value, mask: &str, has_ref: bool, (width, height): (u
         w["39"] = json!({"class_type": "LatentConcat", "inputs": {"samples1": ["38", 0], "samples2": ["36", 0], "dim": "t"}});
         start = json!(["39", 0]);
     }
-    w["40"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["31", 0], "channel": "red"}});
+    if moving {
+        w["40"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["33", 0], "channel": "red"}});
+        if has_ref {
+            // Four frames make one of the model's, and the reference picture is one more at the start.
+            w["44"] = json!({"class_type": "ImageFromBatch", "inputs": {"image": ["33", 0], "batch_index": 0, "length": 1}});
+            w["45"] = json!({"class_type": "RepeatImageBatch", "inputs": {"image": ["44", 0], "amount": 4}});
+            w["46"] = json!({"class_type": "ImageBatch", "inputs": {"image1": ["45", 0], "image2": ["33", 0]}});
+            w["40"]["inputs"]["image"] = json!(["46", 0]);
+        }
+    } else {
+        w["40"] = json!({"class_type": "ImageToMask", "inputs": {"image": ["31", 0], "channel": "red"}});
+    }
     w["41"] = json!({"class_type": "SetLatentNoiseMask", "inputs": {"samples": start, "mask": ["40", 0]}});
     w["12"]["inputs"]["latent_image"] = json!(["41", 0]);
     if w.get("13").is_some() {
@@ -623,13 +644,23 @@ pub fn prepare_clip_args(src: &Path, start: f64, duration: f64, (w, h): (u32, u3
     ]
 }
 
+/// FFmpeg's input for a mask: a picture lasts as long as it is needed, a video has its own length.
+fn mask_input(mask: &Path, fps: &str, duration: f64) -> Vec<String> {
+    let mut v = Vec::new();
+    if !crate::track::moves(mask) {
+        v.extend(["-loop".into(), "1".into(), "-framerate".into(), fps.into(), "-t".into(), format!("{:.3}", duration + 1.0)]);
+    }
+    v.extend(["-i".into(), mask.display().to_string()]);
+    v
+}
+
 /// The edited clip over the one it was made from, as far as the mask is white. All three have
 /// the same size.
 fn keep_outside_args(clip: &Path, edited: &Path, mask: &Path, fps: f32, duration: f64, out: &Path) -> Vec<String> {
     let mut v: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"].map(String::from).into();
     v.push(clip.display().to_string());
     v.extend(["-i".into(), edited.display().to_string()]);
-    v.extend(["-loop".into(), "1".into(), "-framerate".into(), format!("{fps}"), "-t".into(), format!("{:.3}", duration + 1.0), "-i".into(), mask.display().to_string()]);
+    v.extend(mask_input(mask, &format!("{fps}"), duration));
     let filter = "[2:v]format=gray,gblur=sigma=3[m];[1:v]format=yuva420p[e];[e][m]alphamerge[fg];[0:v][fg]overlay=shortest=1:format=yuv420,format=yuv420p[out]";
     v.extend(["-filter_complex", filter, "-map", "[out]", "-c:v", "libx264", "-crf", "14", "-preset", "medium", "-movflags", "+faststart"].map(String::from));
     v.push(out.display().to_string());
@@ -698,8 +729,10 @@ pub fn splice_args(
     let edited = format!("[1:v]scale={orig_w}:{orig_h}:flags=lanczos,fps={orig_fps:.4},setpts=PTS-STARTPTS,setsar={sar},tpad=stop_mode=clone:stop_duration=1,trim=duration={:.3}", end - start);
     filter.push_str(&if mask.is_some() {
         // Only the masked part comes from the edited clip, which is smaller than the original.
+        // A mask that moves has as few frames as the clip.
+        let moving = if mask.is_some_and(crate::track::moves) { format!("fps={orig_fps:.4},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=1,") } else { String::new() };
         format!(
-            "{edited},format=yuva420p[e];[2:v]scale={orig_w}:{orig_h},setsar={sar},format=gray,gblur=sigma={:.1}[m];[e][m]alphamerge[fg];[0:v]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS,fps={orig_fps:.4},setsar={sar},format=yuv420p[bg];[bg][fg]overlay=shortest=1:format=yuv420,format=yuv420p[ved];",
+            "{edited},format=yuva420p[e];[2:v]scale={orig_w}:{orig_h},{moving}setsar={sar},format=gray,gblur=sigma={:.1}[m];[e][m]alphamerge[fg];[0:v]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS,fps={orig_fps:.4},setsar={sar},format=yuv420p[bg];[bg][fg]overlay=shortest=1:format=yuv420,format=yuv420p[ved];",
             (f64::from(orig_h) / 160.0).max(2.0)
         )
     } else {
@@ -718,7 +751,7 @@ pub fn splice_args(
     v.push(original.display().to_string());
     v.extend(["-i".into(), edited_clip.display().to_string()]);
     if let Some(mask) = mask {
-        v.extend(["-loop".into(), "1".into(), "-framerate".into(), format!("{orig_fps:.4}"), "-t".into(), format!("{:.3}", duration + 1.0), "-i".into(), mask.display().to_string()]);
+        v.extend(mask_input(mask, &format!("{orig_fps:.4}"), duration));
     }
     v.extend(["-filter_complex".into(), filter]);
     v.extend(["-map", "[vout]", "-map", "0:a?", "-c:v", "libx264", "-crf", "17", "-preset", "medium", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
@@ -760,7 +793,7 @@ pub struct EditedVideo {
     pub warning: Option<String>,
 }
 
-fn prepare_png(tools: &Tools, src: &Path, dst: &Path, resize: Option<(u32, u32)>) -> Result<()> {
+pub(crate) fn prepare_png(tools: &Tools, src: &Path, dst: &Path, resize: Option<(u32, u32)>) -> Result<()> {
     let mut cmd = tools.ffmpeg();
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"]).arg(src);
     if let Some((w, h)) = resize {
@@ -819,9 +852,17 @@ fn run_on_server(
     let mask_name = if let Some(mask_path) = &choices.mask
         && backend.supports_vace_controls()
     {
-        let n = format!("v2v-mask-{stamp}.png");
+        let moving = crate::track::moves(mask_path);
+        let n = format!("v2v-mask-{stamp}.{}", if moving { "mp4" } else { "png" });
         let p = server.input_dir().join(&n);
-        prepare_png(tools, mask_path, &p, Some(size))?;
+        if moving {
+            let out = tools.ffmpeg().args(prepare_clip_args(mask_path, 0.0, duration + 1.0, size, backend.fps(), length, &p)).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+            if !out.status.success() {
+                bail!("FFmpeg could not prepare the mask: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+        } else {
+            prepare_png(tools, mask_path, &p, Some(size))?;
+        }
         cleanups.push(p);
         Some(n)
     } else {
@@ -1000,6 +1041,27 @@ mod tests {
         assert_eq!(w["14"]["inputs"]["trim_amount"], json!(["9", 3]));
         assert_eq!(w["17"]["class_type"], "SaveVideo");
         assert!(w["17"]["inputs"].get("codec").is_none());
+    }
+
+    #[test]
+    fn a_mask_that_moves_is_used_frame_by_frame() {
+        let s = String::from;
+        let b = V2vBackend::WanVace14B {
+            id: s("v"), label: s("V"), high_model: s("h"), low_model: s("l"), vae: s("vae"), text_encoder: s("t"), high_lightning: Some(s("hl")), low_lightning: Some(s("ll")),
+        };
+        let c = Choices { prompt: "a red coat".into(), ..Default::default() };
+        let w = workflow(&b, ("in.mp4", None, Some("m.mp4")), (848, 480), 49, &c, "p");
+        assert_eq!((&w["31"]["class_type"], &w["33"]["class_type"], &w["40"]["inputs"]["image"]), (&json!("LoadVideo"), &json!("GetVideoComponents"), &json!(["33", 0])));
+        // A reference picture is one more frame at the start, which the mask needs too.
+        let w = workflow(&b, ("in.mp4", Some("r.png"), Some("m.mp4")), (848, 480), 49, &c, "p");
+        assert_eq!((&w["40"]["inputs"]["image"], &w["45"]["inputs"]["amount"]), (&json!(["46", 0]), &json!(4)));
+        let still = workflow(&b, ("in.mp4", None, Some("m.png")), (848, 480), 49, &c, "p");
+        assert_eq!((&still["31"]["class_type"], &still["33"]["inputs"]["amount"]), (&json!("LoadImage"), &json!(49)));
+
+        let of = |mask: &str| splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((1920, 1080), 30.0, 25.0), None, Some(Path::new(mask)), Path::new("o.mp4")).join(" ");
+        assert!(!of("m.mp4").contains("-loop") && of("m.mp4").contains("fps=30.0000,setpts=PTS-STARTPTS,tpad"));
+        assert!(of("m.png").contains("-loop 1"));
+        assert!(!keep_outside_args(Path::new("a"), Path::new("b"), Path::new("m.mp4"), 16.0, 3.0, Path::new("o")).contains(&"-loop".to_string()));
     }
 
     #[test]

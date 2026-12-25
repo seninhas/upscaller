@@ -72,6 +72,10 @@ enum Cmd {
         size: animate::Resolution,
         #[arg(long, value_enum, default_value_t = animate::Quality::Fast)]
         quality: animate::Quality,
+        /// First have it written out in detail: what moves and how the camera does. Takes up to a
+        /// minute and a half.
+        #[arg(long)]
+        write_out: bool,
         #[command(flatten)]
         common: Common,
     },
@@ -117,6 +121,10 @@ enum Cmd {
         /// The picture to end on.
         #[arg(long, value_name = "FILE")]
         end_frame: Option<PathBuf>,
+        /// First have it written out in detail: what moves and how the camera does. Takes up to a
+        /// minute and a half.
+        #[arg(long)]
+        write_out: bool,
         #[command(flatten)]
         common: Common,
     },
@@ -145,6 +153,9 @@ enum Cmd {
         /// Only change what is white in this picture.
         #[arg(long, value_name = "FILE")]
         mask: Option<PathBuf>,
+        /// The mask is for the first frame, and follows the person, animal or thing under it.
+        #[arg(long, requires = "mask")]
+        follow: bool,
         /// Also put the result back into the whole video.
         #[arg(long)]
         splice: bool,
@@ -215,7 +226,8 @@ fn run(cli: Cli) -> Result<()> {
             let lora = pick_lora(|| comfy.loras(), &common, true)?;
             (Task::Picture(create::PictureChoices { prompt, shape, side: side(size)?, quality, seed: common.seed, lora }), None, common)
         }
-        Cmd::CreateClip { prompt, negative, shape, duration, size, quality, common } => {
+        Cmd::CreateClip { prompt, negative, shape, duration, size, quality, write_out, common } => {
+            rewrite = write_out;
             let models = comfy.clip_models();
             let lora = pick_lora(|| models.first().map(|m| comfy.loras_for(m.diffusion_model())).unwrap_or_default(), &common, false)?;
             let c = create::ClipChoices { prompt, negative_prompt: negative, shape, length: duration, resolution: size, quality, seed: common.seed, lora, model: None };
@@ -229,18 +241,19 @@ fn run(cli: Cli) -> Result<()> {
             let lora = pick_lora(|| comfy.loras(), &common, true)?;
             (Task::Edit(edit::Choices { prompt, quality, side: side(size)?, seed: common.seed, lora, mask, area, refs }), Some(input), common)
         }
-        Cmd::Animate { input, prompt, negative, duration, size, quality, end_frame, common } => {
+        Cmd::Animate { input, prompt, negative, duration, size, quality, end_frame, write_out, common } => {
+            rewrite = write_out;
             let inv = comfy.wan_inventory();
             let lora = pick_lora(|| inv.backends.first().map(|b| comfy.wan_loras(b)).unwrap_or_default(), &common, false)?;
             let c = animate::Choices { prompt, negative_prompt: negative, length: duration, resolution: size, quality, seed: common.seed, end_frame, lora, backend_id: None };
             (Task::Animate(c), Some(input), common)
         }
-        Cmd::EditVideo { input, prompt, negative, start, duration, size, quality, strength, ref_image, mask, splice: back, common } => {
+        Cmd::EditVideo { input, prompt, negative, start, duration, size, quality, strength, ref_image, mask, follow, splice: back, common } => {
             splice = back;
             let start = units::parse_timestamp(&start).map_err(|e| anyhow::anyhow!("invalid --start {start}: {e}"))?;
             let inv = comfy.v2v_inventory();
             let lora = pick_lora(|| inv.backends.first().map(|b| comfy.v2v_loras(b)).unwrap_or_default(), &common, false)?;
-            let c = video_edit::Choices { prompt, negative_prompt: negative, start, duration, resolution: size, quality, strength, ref_image, mask, lora, seed: common.seed, backend_id: None };
+            let c = video_edit::Choices { prompt, negative_prompt: negative, start, duration, resolution: size, quality, strength, ref_image, mask, follow, lora, seed: common.seed, backend_id: None };
             (Task::EditVideo(c), Some(input), common)
         }
     };
@@ -262,17 +275,15 @@ fn run(cli: Cli) -> Result<()> {
             }
         })?;
         eprintln!("written out: {text}");
-        if let Task::Edit(c) = &mut task {
-            c.prompt = text;
-        }
+        task.set_prompt(text);
     }
     let group = (common.takes > 1).then(upscaler::library::new_key);
     for take in 0..common.takes {
         let mut task = task.clone();
         task.set_seed(common.seed.wrapping_add(take.into()));
-        let mask = task.mask().map(PathBuf::from);
         let mut made = one(&s, &Request { task, source: source.clone(), group: group.clone() })?;
         if let (true, Some((start, duration))) = (splice, made.span) {
+            let mask = made.changed_in().map(PathBuf::from);
             made = one(&s, &Request { task: Task::Splice { clip: made.file, start, duration, mask }, source: source.clone(), group: None })?;
         }
         if let Some(to) = &common.output {

@@ -20,6 +20,30 @@ pub const DIFFUSION_MODEL: &str = "qwen_image_2.1_int8_convrot.safetensors";
 pub const TEXT_ENCODER: &str = "qwen3vl_8b_int8_convrot.safetensors";
 pub const VAE: &str = "qwen_image_2.1_vae_bf16.safetensors";
 
+/// Makes the model need 8 steps instead of 25 to 40. Used for [`Quality::Fast`] when it is there.
+pub const TURBO: &str = "qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors";
+/// The noise at each of its steps, from ComfyUI's own workflow for it. It was made for these.
+const TURBO_SIGMAS: &str = "1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0";
+
+/// Makes a picture workflow run with [`TURBO`]. Its sampler is node 6 and its model is node 1.
+pub(crate) fn with_turbo(w: &mut Value) {
+    w["t1"] = json!({"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": TURBO, "strength_model": 1.0}});
+    // Another LoRA goes on top of it.
+    let model = if w.get("9").is_some() {
+        w["9"]["inputs"]["model"] = json!(["t1", 0]);
+        json!(["9", 0])
+    } else {
+        json!(["t1", 0])
+    };
+    w["t2"] = json!({"class_type": "ManualSigmas", "inputs": {"sigmas": TURBO_SIGMAS}});
+    w["t3"] = json!({"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}});
+    let old = w["6"]["inputs"].take();
+    w["6"] = json!({"class_type": "SamplerCustom", "inputs": {
+        "model": model, "add_noise": true, "noise_seed": old["seed"], "cfg": 1.0,
+        "positive": old["positive"], "negative": old["negative"], "latent_image": old["latent_image"],
+        "sampler": ["t3", 0], "sigmas": ["t2", 0]}});
+}
+
 /// Fast or careful.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize, Deserialize)]
 pub enum Quality {
@@ -98,6 +122,11 @@ impl Comfy {
             .filter(|(dir, file)| !self.models.join(dir).join(file).is_file())
             .map(|(dir, file)| format!("{dir}/{file}"))
             .collect()
+    }
+
+    /// Whether pictures of this quality are made with [`TURBO`].
+    pub fn turbo(&self, quality: Quality) -> bool {
+        quality == Quality::Fast && self.models.join("loras").join(TURBO).is_file()
     }
 
     /// The LoRAs in the `loras` folder matched against Qwen-Image-2.1.
@@ -222,7 +251,7 @@ fn edit_part(tools: &Tools, comfy: &Comfy, scratch: &Path, shown: &Path, (pictur
         let file = |name: &str| dir.join(name);
         ffmpeg(tools, cut_args(shown, part, None, &file("shown.png")), "cut out the part to edit")?;
         ffmpeg(tools, cut_args(mask, part, Some(size), &file("mask.png")), "cut out the mask")?;
-        let made = with_server(comfy, scratch, cancel, report, |server, report| run_on_server(server, tools, &file("shown.png"), Some((&file("mask.png"), (part.w, part.h), grow)), choices, cancel, report))?;
+        let made = with_server(comfy, scratch, cancel, report, |server, report| run_on_server(server, tools, comfy.turbo(choices.quality), &file("shown.png"), Some((&file("mask.png"), (part.w, part.h), grow)), choices, cancel, report))?;
         report(Progress { stage: "Putting it in place".into(), fraction: Some(1.0), ..Progress::default() });
         let whole = made.path.with_extension("masked.png");
         let put = ffmpeg(tools, put_back_args(picture, &made.path, &file("mask.png"), part, &whole), "put the edit in place");
@@ -280,7 +309,8 @@ fn ffmpeg(tools: &Tools, args: Vec<String>, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn run_on_server(server: &mut Server, tools: &Tools, picture: &Path, mask: Option<(&Path, (u32, u32), u32)>, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
+#[allow(clippy::too_many_arguments)]
+fn run_on_server(server: &mut Server, tools: &Tools, turbo: bool, picture: &Path, mask: Option<(&Path, (u32, u32), u32)>, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Edited> {
     if choices.prompt.trim().is_empty() {
         bail!("Say what to change first.");
     }
@@ -304,7 +334,11 @@ fn run_on_server(server: &mut Server, tools: &Tools, picture: &Path, mask: Optio
     }
     let pictures = names.len() - usize::from(within.is_some());
     let prefix = format!("edited-{stamp}");
-    let res = sent.and_then(|()| server.submit_and_wait("qwen-edit", workflow(&names[0], &names[1..pictures], within.as_ref(), choices, &prefix), "Preparing the edit", "Editing", cancel, report));
+    let mut w = workflow(&names[0], &names[1..pictures], within.as_ref(), choices, &prefix);
+    if turbo {
+        with_turbo(&mut w);
+    }
+    let res = sent.and_then(|()| server.submit_and_wait("qwen-edit", w, "Preparing the edit", "Editing", cancel, report));
     for n in &names {
         let _ = std::fs::remove_file(server.input_dir().join(n));
     }
@@ -398,7 +432,7 @@ fn edit_with(tools: &Tools, comfy: &Comfy, scratch: &Path, shown: &Path, picture
     let video = crate::media::Media::probe(tools, picture)?.video;
     let (alpha, size) = (video.alpha, (video.width, video.height));
     let Edited { path: made, warning } = match &choices.mask {
-        None => with_server(comfy, scratch, cancel, report, |server, report| run_on_server(server, tools, shown, None, choices, cancel, report))?,
+        None => with_server(comfy, scratch, cancel, report, |server, report| run_on_server(server, tools, comfy.turbo(choices.quality), shown, None, choices, cancel, report))?,
         Some(mask) => edit_part(tools, comfy, scratch, shown, (picture, size), mask, choices, cancel, report)?,
     };
     if alpha {
