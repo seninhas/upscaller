@@ -32,6 +32,14 @@ impl Kind {
             Kind::Clip => include_str!("../assets/rewriter/clip.txt"),
         }
     }
+
+    /// The request as the model gets it. It was made for edits, and takes a bare request for one.
+    fn ask(self, prompt: &str) -> String {
+        match self {
+            Kind::Edit => prompt.into(),
+            Kind::Clip => format!("Describe this video clip as it plays: {prompt}"),
+        }
+    }
 }
 
 /// Thinking and answer together, in tokens. The longest of the measured ones took about 3500.
@@ -49,7 +57,7 @@ fn workflow(kind: Kind, pictures: &[String], prompt: &str) -> Value {
     let mut w = json!({
         "1": {"class_type": "CLIPLoader", "inputs": {"clip_name": MODEL, "type": "qwen_image"}},
         "3": {"class_type": "TextGenerate", "inputs": {
-            "clip": ["1", 0], "prompt": prompt, "system_prompt": kind.instructions(), "max_length": MAX_LENGTH,
+            "clip": ["1", 0], "prompt": kind.ask(prompt), "system_prompt": kind.instructions(), "max_length": MAX_LENGTH,
             "sampling_mode": "on", "sampling_mode.temperature": 1.0, "sampling_mode.top_k": 20, "sampling_mode.top_p": 0.95,
             "sampling_mode.min_p": 0.0, "sampling_mode.repetition_penalty": 1.0, "sampling_mode.presence_penalty": 0.0, "sampling_mode.seed": 42,
             "thinking": true, "use_default_template": true, "mtp": "auto"}},
@@ -70,6 +78,9 @@ fn workflow(kind: Kind, pictures: &[String], prompt: &str) -> Value {
 /// The answer as one paragraph. `None`: it ran out of room while thinking.
 fn paragraph(answer: &str) -> Option<String> {
     let answer = answer.rsplit("</think>").next().unwrap_or_default();
+    // Now and then it puts the paragraph into JSON, under a name of its own.
+    let inside = serde_json::from_str::<Value>(answer.trim()).ok().and_then(|v| v.as_object()?.values().filter_map(Value::as_str).max_by_key(|s| s.len()).map(String::from));
+    let answer = inside.as_deref().unwrap_or(answer);
     let text = answer.split_whitespace().collect::<Vec<_>>().join(" ");
     (!text.is_empty() && !text.starts_with("<think>")).then_some(text)
 }
@@ -141,6 +152,7 @@ mod tests {
         assert_eq!(paragraph(" Add a hat.\n\nKeep the rest. ").unwrap(), "Add a hat. Keep the rest.");
         assert_eq!(paragraph("<think>A hat?</think>\nAdd a hat.").unwrap(), "Add a hat.");
         assert_eq!(paragraph("<think>A hat, or"), None);
+        assert_eq!(paragraph(r#"{"video": "A boat sails to the right.", "caption": ""}"#).unwrap(), "A boat sails to the right.");
         assert_eq!(paragraph("\n"), None);
     }
 }

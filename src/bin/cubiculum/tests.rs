@@ -218,3 +218,67 @@ fn takes_get_their_own_seeds_and_missing_things_are_said() {
     app.s.edit.area = Some(upscaler::options::Area { x: 1, y: 1, w: 8, h: 8 });
     assert_eq!(app.requests().unwrap().len(), 3);
 }
+
+/// Needs the same, SAM 3.1 in ComfyUI, and two clips of 848×480 in UPSCALER_TEST_BALL and
+/// UPSCALER_TEST_BALL_OUT: a ball of 120 pixels at (100, 180) that moves right by 130 pixels a
+/// second, and one that leaves the picture after about 2 s.
+#[test]
+#[ignore]
+fn follows_what_is_painted_and_says_when_it_is_lost() {
+    assert!(var("APPDATA").contains("scratchpad"), "this would use your own gallery");
+    let mut s = Screen::new();
+    let paint = |s: &mut Screen, clip: &str| {
+        s.app.mode = Mode::EditVideo;
+        s.app.open(vec![var(clip).into()]);
+        s.until("the video", 25, |s| s.app.source().is_some_and(|p| p.media.is_some()) && s.app.models.is_some() && s.app.tools.is_some());
+        let mut mask = Mask::new(848, 480);
+        mask.begin((160.0 / 848.0, 0.5), 62.0 / 848.0, 0.0, false);
+        s.app.video.as_mut().unwrap().mask = Some(Painting { mask, shown: None });
+    };
+    // Where the middle of what was found is, as a part of the picture's width.
+    let middle = |f: &Followed, at: f64| {
+        let frame = f.at(at).expect("a frame");
+        let on: Vec<usize> = frame.iter().enumerate().filter(|(_, p)| **p > 127).map(|(n, _)| n % f.width as usize).collect();
+        on.iter().sum::<usize>() as f32 / on.len().max(1) as f32 / f.width as f32
+    };
+
+    paint(&mut s, "UPSCALER_TEST_BALL");
+    s.click("follow it");
+    assert!(s.app.s.edit_video.follow);
+    s.click("TRY IT");
+    s.until("it to be followed", 200, |s| s.app.following.is_none());
+    assert_eq!(s.app.problem, None);
+    s.wait("Followed for all 3.0 s");
+    let found = s.app.found_now().expect("what was found");
+    for at in [0.0, 1.0, 2.5] {
+        let there = (160.0 + 130.0 * at as f32) / 848.0;
+        assert!((middle(&found.place, at) - there).abs() < 0.03, "at {at} s: {} instead of {there}", middle(&found.place, at));
+    }
+    // Another piece has to be looked at again.
+    s.app.s.edit_video.start = 0.5;
+    assert!(s.app.found_now().is_none());
+    s.app.s.edit_video.start = 0.0;
+
+    // The edit takes the same place along, and putting the piece back uses it too.
+    let before = s.app.works.len();
+    s.app.s.edit_video.prompt = "a blue ball".into();
+    s.app.run_panel();
+    s.until("the edit", 400, |s| s.app.works.len() > before || s.app.problem.is_some());
+    let edited = s.app.works.last().unwrap().clone();
+    assert!(edited.place.as_deref().is_some_and(|p| p.is_file() && upscaler::track::moves(p)), "{:?} {:?}", edited.place, s.app.problem);
+    s.click("PUT BACK INTO THE VIDEO");
+    s.until("the whole video", 60, |s| s.app.works.len() > before + 1 || s.app.problem.is_some());
+    assert!((s.app.works.last().unwrap().seconds.unwrap() - 4.0).abs() < 0.1);
+
+    // A ball that leaves the picture: said before, and no edit in the wrong place.
+    paint(&mut s, "UPSCALER_TEST_BALL_OUT");
+    assert!(s.app.s.edit_video.follow);
+    s.click("TRY IT");
+    s.until("it to be followed", 200, |s| s.app.following.is_none());
+    s.wait("It loses sight of what you painted after");
+    let works = s.app.works.len();
+    s.app.run_panel();
+    s.until("the refusal", 60, |s| s.app.queue.jobs.iter().any(|j| matches!(&j.state, State::Failed(why) if why.contains("loses sight"))));
+    assert_eq!(s.app.works.len(), works);
+    upscaler::comfy::stop_server();
+}

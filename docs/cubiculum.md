@@ -22,7 +22,9 @@ in Upscaler pass files between them.
 | create and edit pictures | Qwen-Image-2.1 (its licence is for research and personal use) |
 | turn a picture into a clip | Wan 2.2 image to video |
 | create clips from text, and edit video | Wan 2.2 Fun VACE |
-| have short edit requests written out (optional) | `qwen3.5_9b_qwen_image_2.1_pe_i2i`, 9.5 GB, from the Qwen Image 2.1 edit template |
+| have short requests written out (optional) | `qwen3.5_9b_qwen_image_2.1_pe_i2i`, 9.5 GB, from the Qwen Image 2.1 edit template |
+| make pictures from text in 4 s instead of 10 (optional) | [`qwen_image_2.1_turbo_int8_convrot`](https://huggingface.co/Comfy-Org/Qwen-Image-2.1/tree/main/diffusion_models), 7.3 GB, in `diffusion_models` (research and personal use) |
+| let a painted place follow the subject of a video (optional) | [`sam3.1_multiplex_fp16`](https://huggingface.co/Comfy-Org/sam3.1/tree/main/checkpoints), 1.7 GB, in `checkpoints` (Meta's SAM License) |
 
 The app finds what Comfy Desktop installed. For another place, set `comfyui` and
 `comfyui_models` in `upscaler.toml` next to the app; Upscaler uses the same file.
@@ -38,7 +40,10 @@ The app finds what Comfy Desktop installed. For another place, set `comfyui` and
   with new colours. It may add things you didn't ask for, such as a shop sign in a street.
 - **Animate** a picture, with an end picture if you like.
 - **Edit video**: up to 5 seconds at a time, all of it or a painted place, and put back into
-  the whole video if you want.
+  the whole video if you want. With **follow it**, the painted place goes with the person, animal
+  or thing under it. Paint all of it on the first frame of the piece; **TRY IT** shows where the
+  place goes before anything is edited. If it loses sight of the subject, it says when, and
+  doesn't edit.
 - **Takes**: 2 to 4 versions side by side. Keep the ones you like.
 - **LoRAs** from ComfyUI's `loras` folder, with the ones made for other models greyed out.
 
@@ -70,8 +75,15 @@ On an RTX 5070 Ti with 16 GB:
 | Clip from text, 2 s at 480p, Best | about 4 minutes |
 | Edit with 1, 4 or 9 more pictures, starting ComfyUI | 27 s, 62 s, 135 s |
 
-Fast takes 25 steps for a picture from text and 8 for an edit. With 8, a picture from text showed a
+Fast takes 25 steps for a picture from text (8 with the Turbo model) and 8 for an edit. With 8, a picture from text showed a
 fine grid; edits didn't, and more steps didn't change them.
+
+**Turbo**, compared on 8 pictures from text with the same seed: 3.7 s each, against 9.7 s for Fast
+without it and 27 s for Best. Lettering came out clean where Fast smeared a title, and a doubled
+raincoat and a blurred knitting pattern were gone. An old town from the air was a little softer. So
+Fast uses it when it is there. With a LoRA, Fast stays with the usual model, which LoRAs are made
+for. The same as a small LoRA file (0.9 GB) was no good: a fine mesh showed in dark places, and the
+roofs of the town came out doubled. For edits it changed neither the pictures nor the time.
 
 **Write it out** took 13 to 53 s for 12 everyday requests, on top of the edit. With it, a film poster
 had a readable title and "only one boat" left one boat; without it, neither worked with any of
@@ -87,8 +99,8 @@ model's full detail. The model starts from the picture itself and is only allowe
 is under the paint; then that part is laid over the original with a soft edge of a few pixels.
 
 A painted place in a video works the same way: the rest of the clip stays as it was, and only the
-place itself is put back at the video's full size. The place doesn't move with the picture. If the
-model leaves out what you asked for, paint a larger place or lower the strength.
+place itself is put back at the video's full size. Without **follow it**, the place stays where it
+is on the picture. If the model leaves out what you asked for, paint a larger place or lower the strength.
 
 ## Adult content
 
@@ -114,7 +126,7 @@ every job starts.
 ```
 cubiculum-cli check                                      # which models were found
 cubiculum-cli create "a lighthouse at dusk" --shape wide --takes 3
-cubiculum-cli create-clip "waves on a rocky beach" --duration 3
+cubiculum-cli create-clip "waves on a rocky beach" --duration 3 --write-out
 cubiculum-cli edit photo.jpg "make the sky stormy"
 cubiculum-cli edit photo.jpg "a red hot air balloon" --mask mask.png    # only where the mask is white
 cubiculum-cli edit photo.jpg "" --area 812,632,276,86                   # fill in a place
@@ -122,6 +134,7 @@ cubiculum-cli edit photo.jpg "wearing the coat from picture 2" --ref coat.jpg
 cubiculum-cli edit photo.jpg "only one boat" --write-out                # first in detail, by the rewriter
 cubiculum-cli animate photo.jpg "the clouds drift by"
 cubiculum-cli edit-video clip.mp4 "make it snow" --start 0:03 --splice
+cubiculum-cli edit-video clip.mp4 "a red coat" --mask first-frame.png --follow
 cubiculum-cli loras                                      # the LoRAs, and which fit
 ```
 
@@ -140,6 +153,8 @@ Results are in the gallery like the window's; `-o` also copies them somewhere.
 | `src/create.rs` | pictures and clips from text |
 | `src/edit.rs` | editing pictures |
 | `src/animate.rs`, `src/video_edit.rs` | clips from pictures, and editing video |
+| `src/track.rs` | a painted place that follows the subject of a video |
+| `src/rewrite.rs` | writing out short requests |
 | `src/comfy.rs` | finding, starting and talking to ComfyUI (also used by Upscaler) |
 | `src/handover.rs` | one window per app, and passing files between them |
 

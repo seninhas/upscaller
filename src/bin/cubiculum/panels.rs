@@ -280,8 +280,12 @@ fn shape(ui: &mut egui::Ui, value: &mut Shape, now: &str) {
     choice(ui, "Shape", now, value, Shape::ALL.map(|s| (s, s.label().to_string(), names(s).to_string())), Shape::Square);
 }
 
-fn picture_quality(ui: &mut egui::Ui, value: &mut edit::Quality, from_text: bool) {
-    let blurb = |q: edit::Quality| if from_text && q == edit::Quality::Fast { "25 steps: about 10 seconds." } else { q.blurb() };
+fn picture_quality(ui: &mut egui::Ui, value: &mut edit::Quality, from_text: bool, turbo: bool) {
+    let blurb = |q: edit::Quality| match q {
+        edit::Quality::Fast if turbo => "The Turbo model, 8 steps: about 4 seconds.",
+        edit::Quality::Fast if from_text => "25 steps: about 10 seconds.",
+        q => q.blurb(),
+    };
     choice(ui, "Quality", "", value, [edit::Quality::Fast, edit::Quality::Best].map(|q| (q, q.label().to_uppercase(), blurb(q).to_string())), edit::Quality::Fast);
 }
 
@@ -434,7 +438,8 @@ fn create_panel(ui: &mut egui::Ui, app: &mut App) {
         shape(ui, &mut c.shape, "");
         let now = crate::picture_size(c);
         picture_side(ui, &mut c.side, &now);
-        picture_quality(ui, &mut c.quality, true);
+        let turbo = c.lora.is_none() && app.models.as_ref().and_then(|m| m.comfy.as_ref().ok()).is_some_and(upscaler::comfy::Comfy::has_turbo);
+        picture_quality(ui, &mut c.quality, true, turbo);
         lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.picture_loras), "Qwen-Image-2.1");
     }
 }
@@ -468,7 +473,7 @@ fn edit_panel(ui: &mut egui::Ui, app: &mut App) {
         c.refs.truncate(edit::MAX_REFS);
     }
     picture_side(ui, &mut c.side, "");
-    picture_quality(ui, &mut c.quality, false);
+    picture_quality(ui, &mut c.quality, false, false);
     let none = Vec::new();
     lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.picture_loras), "Qwen-Image-2.1");
 }
