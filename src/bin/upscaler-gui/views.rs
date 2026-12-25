@@ -19,7 +19,7 @@ use upscaler::share;
 use upscaler::units;
 
 use crate::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, DIVIDER, GOOD, RAISED, RADIUS, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
-use crate::{Action, App, Item, Status, auto, colours, compare, presets};
+use crate::{Action, App, Item, QueueFilter, Status, auto, colours, compare, presets};
 
 // ---------------------------------------------------------------------------------------
 // Shared UI temp state helpers
@@ -183,13 +183,6 @@ fn thumbnail(ui: &mut egui::Ui, item: &Item, size: Vec2) -> egui::Response {
     r
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueueFilter {
-    All,
-    Active,
-    Done,
-}
-
 pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(10)).stroke(Stroke::new(1.0, BORDER));
     egui::Panel::left("queue").frame(frame).resizable(false).exact_size(274.0).show(ui, |ui| {
@@ -206,8 +199,7 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             });
         });
 
-        let filter_id = egui::Id::unique("queue-filter");
-        let mut filter: QueueFilter = ui.ctx().data(|d| d.get_temp(filter_id).unwrap_or(QueueFilter::All));
+        let mut filter = app.effective_filter();
         let done_count = app.items.iter().filter(|i| matches!(i.status, Status::Done(_))).count();
         let active_count = app.items.len() - done_count;
         if app.items.len() >= 4 && done_count > 0 && active_count > 0 {
@@ -217,11 +209,10 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                 theme::Segment { value: QueueFilter::Active, label: format!("ACT {active_count}"), enabled: Ok(()), hover: String::new(), recommended: false },
                 theme::Segment { value: QueueFilter::Done, label: format!("DONE {done_count}"), enabled: Ok(()), hover: String::new(), recommended: false },
             ];
-            theme::segmented(ui, &mut filter, &segs);
-        } else {
-            filter = QueueFilter::All;
+            if theme::segmented(ui, &mut filter, &segs) {
+                actions.push(Action::SetQueueFilter(filter));
+            }
         }
-        ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter));
 
         link_box(ui, app, actions);
         ui.add_space(6.0);
@@ -230,8 +221,7 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             ui.spacing_mut().item_spacing.y = 4.0;
             let chosen = app.chosen();
             for item in &app.items {
-                let is_done = matches!(item.status, Status::Done(_));
-                if (filter == QueueFilter::Active && is_done) || (filter == QueueFilter::Done && !is_done) {
+                if !app.item_visible(item) {
                     continue;
                 }
                 let selected = app.selected == Some(item.id);
@@ -380,7 +370,8 @@ pub fn inspector_panel(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Actio
         return;
     }
     let face_label = app.tools().and_then(|t| t.face.as_ref()).map(|f| f.kind.label());
-    let item_count = app.items.iter().filter(|i| i.editable()).count();
+    let is_pic = app.items[index].is_picture();
+    let item_count = app.items.iter().filter(|i| i.editable() && i.is_picture() == is_pic).count();
     let config = app.config.clone();
 
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(0)).stroke(Stroke::new(1.0, BORDER));

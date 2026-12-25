@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::animate::{self, Length, Resolution, WanBackend};
-use crate::comfy::{Comfy, Lora, with_server};
+use crate::comfy::{self, Comfy, Lora, with_server};
 use crate::edit::{DIFFUSION_MODEL, MAX_REFS, Quality};
 use crate::job::{Cancel, Progress};
 use crate::tools::Tools;
@@ -261,20 +261,7 @@ fn check(comfy: &Comfy, prompt: &str, lora: Option<&Lora>) -> Result<()> {
     if prompt.trim().is_empty() {
         bail!("Describe what to make first.");
     }
-    if let Some(l) = lora
-        && !comfy.models.join("loras").join(&l.name).is_file()
-    {
-        bail!("The LoRA {} isn't in {}.", l.name, comfy.models.join("loras").display());
-    }
-    Ok(())
-}
-
-fn warning(lora: Option<&Lora>, misses: usize) -> Option<String> {
-    lora.filter(|_| misses > 0).map(|l| format!("ComfyUI couldn't use {misses} layers of the LoRA {}, so it may not show fully.", l.name))
-}
-
-fn stamp() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+    comfy::check_lora(comfy, lora)
 }
 
 pub fn picture(tools: &Tools, comfy: &Comfy, scratch: &Path, c: &PictureChoices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Made> {
@@ -288,22 +275,22 @@ pub fn picture(tools: &Tools, comfy: &Comfy, scratch: &Path, c: &PictureChoices,
     let family = if turbo { TURBO } else { DIFFUSION_MODEL };
     let res = with_server(comfy, scratch, cancel, report, |server, report| {
         let (refs, _temp) = crate::edit::put_pictures(server, tools, c.refs.iter().take(MAX_REFS).map(PathBuf::as_path))?;
-        let mut w = picture_workflow(c, &refs, &format!("made-{}", stamp()));
+        let mut w = picture_workflow(c, &refs, &format!("made-{}", comfy::stamp()));
         if turbo {
             with_turbo(&mut w);
         }
         server.submit_and_wait(family, w, "Preparing the picture", "Making the picture", cancel, report)
     })?;
-    Ok(Made { path: res.path, model: if turbo { "Qwen-Image-2.1 Turbo" } else { "Qwen-Image-2.1" }.into(), warning: warning(c.lora.as_ref(), res.lora_misses) })
+    Ok(Made { path: res.path, model: if turbo { "Qwen-Image-2.1 Turbo" } else { "Qwen-Image-2.1" }.into(), warning: comfy::lora_warning(c.lora.as_ref(), res.lora_misses) })
 }
 
 pub fn clip(comfy: &Comfy, scratch: &Path, c: &ClipChoices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Made> {
     check(comfy, &c.prompt, c.lora.as_ref())?;
     let models = comfy.clip_models();
     let model = pick(&models, c.model.as_deref()).context("None of the video models in ComfyUI can make a clip from a description alone. Wan 2.2 Fun VACE or TI2V-5B can.")?;
-    let w = clip_workflow(model, c, &format!("clip-{}", stamp()));
+    let w = clip_workflow(model, c, &format!("clip-{}", comfy::stamp()));
     let res = with_server(comfy, scratch, cancel, report, |server, report| server.submit_and_wait(model.id(), w, "Loading the video model", "Making the clip", cancel, report))?;
-    Ok(Made { path: res.path, model: model.label().into(), warning: warning(c.lora.as_ref(), res.lora_misses) })
+    Ok(Made { path: res.path, model: model.label().into(), warning: comfy::lora_warning(c.lora.as_ref(), res.lora_misses) })
 }
 
 #[cfg(test)]

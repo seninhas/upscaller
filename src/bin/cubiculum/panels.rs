@@ -40,9 +40,10 @@ pub fn left(ui: &mut egui::Ui, app: &mut App) {
                 .corner_radius(RADIUS)
                 .min_size(Vec2::new(ui.available_width(), 32.0));
             if ui.add(b).on_hover_text(m.blurb()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+                let save_err = if app.mode == Mode::Film { app.room.save() } else { None };
                 app.mode = m;
                 app.brush.on = false;
-                app.problem = None;
+                app.problem = save_err;
                 app.view = Default::default();
             }
         }
@@ -53,9 +54,18 @@ pub fn left(ui: &mut egui::Ui, app: &mut App) {
 }
 
 fn queue(ui: &mut egui::Ui, app: &mut App) {
+    let is_private_job = |app: &App, req: &upscaler::studio::Request| {
+        !app.s.adult && (upscaler::studio::is_adult_request(req, &app.works) || app.request_uses_private_path(req))
+    };
+    let visible_count = app
+        .queue
+        .jobs
+        .iter()
+        .filter(|j| !(matches!(j.state, State::Failed(_)) && is_private_job(app, &j.request)))
+        .count();
     let waiting = app.queue.waiting();
     ui.horizontal(|ui| {
-        ui.label(theme::mono(format!("QUEUE [{}]", app.queue.jobs.len()), 11.5, TEXT));
+        ui.label(theme::mono(format!("QUEUE [{visible_count}]"), 11.5, TEXT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if theme::micro_btn(ui, "SETTINGS").clicked() {
                 app.ask = Some(Ask::Settings);
@@ -69,7 +79,7 @@ fn queue(ui: &mut egui::Ui, app: &mut App) {
             }
         });
     });
-    if app.queue.jobs.is_empty() {
+    if visible_count == 0 {
         ui.label(theme::weak("Nothing to do. You can add as much as you like; it is done one after the other.").size(11.5));
         return;
     }
@@ -87,6 +97,10 @@ fn queue(ui: &mut egui::Ui, app: &mut App) {
         let last_waiting = app.queue.jobs.iter().rev().find(|j| j.state == State::Waiting).map(|j| j.id);
         let first_waiting = app.queue.jobs.iter().find(|j| j.state == State::Waiting).map(|j| j.id);
         for j in &app.queue.jobs {
+            let private_job = is_private_job(app, &j.request);
+            if private_job && matches!(j.state, State::Failed(_)) {
+                continue;
+            }
             let id = j.id;
             let running = app.running.as_ref().filter(|(r, _, _)| *r == id).map(|(_, _, p)| p);
             let edge = match j.state {
@@ -128,9 +142,13 @@ fn queue(ui: &mut egui::Ui, app: &mut App) {
                         }
                     });
                 });
-                let about = match j.request.task.prompt() {
-                    "" => j.request.source.as_deref().map(name_of).unwrap_or_default(),
-                    p => p.to_string(),
+                let about = if private_job {
+                    "Private".to_string()
+                } else {
+                    match j.request.task.prompt() {
+                        "" => j.request.source.as_deref().map(name_of).unwrap_or_default(),
+                        p => p.to_string(),
+                    }
                 };
                 ui.add(egui::Label::new(RichText::new(&about).size(12.0)).truncate()).on_hover_text(about);
                 if let Some(p) = running {
@@ -1066,9 +1084,7 @@ fn settings(ui: &mut egui::Ui, app: &mut App, next: &mut Option<Option<Ask>>) {
     ui.label(theme::weak("When off, sexual requests are refused. When on, they are allowed for people who don't exist, never with imported photos or videos.").size(11.5));
     if app.s.adult {
         if theme::micro_btn(ui, "TURN OFF").clicked() {
-            app.s.adult = false;
-            app.problem = app.room.close();
-            app.revealed.clear();
+            app.turn_off_adult();
             app.save_settings();
         }
     } else if theme::micro_btn(ui, "TURN ON…").clicked() {

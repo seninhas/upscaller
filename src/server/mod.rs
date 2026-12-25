@@ -180,6 +180,19 @@ impl RunningServer {
         pairing_uri(&self.host_name, &self.host_ip, self.port, &self.token)
     }
 
+    /// All items currently tracked by the companion server (queue + phone AI creation jobs).
+    pub fn items(&self) -> Vec<ItemSnapshot> {
+        self.ctx.items()
+    }
+
+    /// Subscribes to live events from both the queue and phone AI creation jobs.
+    pub fn subscribe(&self) -> std::sync::mpsc::Receiver<QueueEvent> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ctx.makes.subscribe_into(tx.clone());
+        self.ctx.backend.subscribe_into(tx);
+        rx
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.ctx.wake_sse();
@@ -262,7 +275,11 @@ fn start_within(limits: Limits, backend: Arc<dyn CompanionBackend>, bind: &str, 
             if swept.is_none_or(|t| t.elapsed() >= SWEEP) {
                 swept = Some(Instant::now());
                 let dir = ctx_loop.backend.download_dir();
-                let _ = std::thread::Builder::new().name("upscaler-sweep".into()).spawn(move || upload::sweep(&dir));
+                let makes = Arc::clone(&ctx_loop.makes);
+                let _ = std::thread::Builder::new().name("upscaler-sweep".into()).spawn(move || {
+                    upload::sweep(&dir);
+                    makes.sweep_stale(upload::KEPT);
+                });
             }
             let last = *ctx_loop.last_request.lock().unwrap_or_else(|e| e.into_inner());
             awake.update(last, || ctx_loop.copies.busy() || ctx_loop.items().iter().any(|i| i.phone.is_some() && i.busy()));
@@ -1530,6 +1547,7 @@ mod tests {
                 parents: vec![],
                 imported: false,
                 adult: false,
+                minor: false,
                 favourite: false,
                 width: 1024,
                 height: 1024,
@@ -1555,6 +1573,7 @@ mod tests {
                 parents: vec![],
                 imported: false,
                 adult: false,
+                minor: false,
                 favourite: true,
                 width: 832,
                 height: 480,
@@ -1580,6 +1599,7 @@ mod tests {
                 parents: vec![],
                 imported: false,
                 adult: true,
+                minor: false,
                 favourite: false,
                 width: 1024,
                 height: 1024,
@@ -1605,6 +1625,7 @@ mod tests {
                 parents: vec![],
                 imported: false,
                 adult: false,
+                minor: false,
                 favourite: false,
                 width: 512,
                 height: 512,
@@ -1681,8 +1702,9 @@ mod tests {
         assert_eq!(thumb, png_bytes);
         assert!(cub_dir.join("thumbs").join("workprivimg00003.png").is_file(), "thumbnail cached on disk");
 
-        let (code, _, file_bytes) = call("GET", "works/workprivimg00003/file", priv_hdr);
+        let (code, file_head, file_bytes) = call("GET", "works/workprivimg00003/file", priv_hdr);
         assert_eq!((code, file_bytes), (200, png_bytes.clone()));
+        assert!(file_head.to_ascii_lowercase().contains("cache-control: no-store"), "private file must set Cache-Control: no-store: {file_head}");
 
         // Range download on public clip file.
         let (code, _, part) = call("GET", "works/workpubclip00002/file", "Range: bytes=4-9\r\n");
@@ -1708,6 +1730,50 @@ mod tests {
             let extra = if method == "POST" { "Content-Length: 0\r\n" } else { "" };
             assert_eq!(call(method, bad, extra).0, 404, "expected 404 for {bad}");
         }
+
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_and_running_server_surface_active_makes_jobs() {
+        let dir = std::env::temp_dir().join(format!("upscaler-makes-health-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = DummyBackend::new(&dir);
+        let srv = start(backend, "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1024 * 1024, false).unwrap();
+        let rx = srv.subscribe();
+
+        // Submit a slow make job so it stays Working while we inspect /api/v1/health and RunningServer::items().
+        let body = r#"{"prompt":"slow lighthouse"}"#;
+        let req = format!(
+            "POST /api/v1/make HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nX-Phone-Id: phone-aaaaaaaaaaaa\r\nX-Item-Key: key-slow11111111111\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (code, _, _) = raw_http_bytes(srv.port, req.as_bytes());
+        assert_eq!(code, 202);
+
+        // Wait until RunningServer::subscribe() delivers a Working update for the make job.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_working = false;
+        while Instant::now() < deadline {
+            if let Ok(QueueEvent::Updated { item }) = rx.recv_timeout(Duration::from_millis(100))
+                && Makes::owns(item.id)
+                && item.state == ItemState::Working
+            {
+                saw_working = true;
+                break;
+            }
+        }
+        assert!(saw_working, "RunningServer::subscribe must emit events for Makes jobs");
+        assert!(srv.items().iter().any(|i| Makes::owns(i.id) && i.state == ItemState::Working));
+
+        // /api/v1/health must report active_upscale == true while the Makes job is Working.
+        let health_req = "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nConnection: close\r\n\r\n";
+        let (code, _, hbody) = raw_http_bytes(srv.port, health_req.as_bytes());
+        assert_eq!(code, 200);
+        let health: serde_json::Value = serde_json::from_slice(&hbody).unwrap();
+        assert_eq!(health["active_upscale"], true, "health must reflect active Makes job: {health}");
 
         drop(srv);
         let _ = std::fs::remove_dir_all(&dir);

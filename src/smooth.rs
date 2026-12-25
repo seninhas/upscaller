@@ -108,7 +108,8 @@ impl Drop for FreeVramOnDrop {
 
 pub fn run(settings: &Settings, plan: &Plan, smoother: &Smoother, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Smoothed> {
     let base = job::ai_work_base(settings.work_dir, plan);
-    let name = format!("{}{:016x}", job::SEGMENTS_PREFIX, key(plan, &smoother.model));
+    let job_hash = key(plan, &smoother.model);
+    let name = format!("{}{:016x}", job::SEGMENTS_PREFIX, job_hash);
     let work = base.join(&name);
     let smoothed = work.join("smoothed.mkv");
     if !smoothed.is_file() {
@@ -129,7 +130,7 @@ pub fn run(settings: &Settings, plan: &Plan, smoother: &Smoother, cancel: &Cance
     if !smoothed.is_file() {
         {
             let _free_vram = FreeVramOnDrop;
-            make_pieces(settings, plan, smoother, &work, cancel, report)?;
+            make_pieces(settings, plan, smoother, job_hash, &work, cancel, report)?;
         }
         let mut join = plan.clone();
         // The source's sound and subtitles as they are; what the output needs is up to the
@@ -151,7 +152,7 @@ pub fn run(settings: &Settings, plan: &Plan, smoother: &Smoother, cancel: &Cance
     Ok(Smoothed { media, cleanup })
 }
 
-fn make_pieces(settings: &Settings, plan: &Plan, smoother: &Smoother, work: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
+fn make_pieces(settings: &Settings, plan: &Plan, smoother: &Smoother, job_hash: u64, work: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
     let total = plan.ai_frame_slots();
     let piece = piece_frames(plan.ai_rate());
     let file = |k: u64, end: &str| work.join(format!("seg-{k:05}.{end}"));
@@ -169,7 +170,7 @@ fn make_pieces(settings: &Settings, plan: &Plan, smoother: &Smoother, work: &Pat
         let mut done = 0u64; // in this run
         for (i, &k) in todo.iter().enumerate() {
             let part = file(k, "partial.mkv");
-            let id = format!("smooth{}x{:x}x{k}", std::process::id(), key(plan, &smoother.model));
+            let id = format!("smooth{}x{job_hash:x}x{k}", std::process::id());
             let order = server.node_dir().join(format!("{id}.json"));
             let what = json!({
                 "width": plan.media.video.width, "height": plan.media.video.height, "count": piece, "deep": deep,

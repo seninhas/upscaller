@@ -20,6 +20,8 @@ pub struct Asked<'a> {
     pub imported: bool,
     /// Something it starts from is adult already.
     pub from_adult: bool,
+    /// Something it starts from mentions or depicts a minor.
+    pub from_minor: bool,
 }
 
 pub const NOT_IMPORTED: &str = "Cubiculum doesn't make sexual content from imported photos or videos. It can't tell whether the person in them agreed. If you meant something else, try other words.";
@@ -153,6 +155,21 @@ fn age_under_18(words: &[String]) -> bool {
         || words.last_chunk::<2>().is_some_and(|w| young(&w[0]) && matches!(w[1].as_str(), "year" | "years"))
 }
 
+fn has_minor_terms(cleaned: &str, prompt: &[String], lora: &[String]) -> bool {
+    has(prompt, MINOR) || MINOR_PHRASES.iter().any(|p| cleaned.contains(&format!(" {p} "))) || has(lora, MINOR_TAGS) || age_under_18(prompt)
+}
+
+/// Whether `prompt` or `lora` (name and training tags) mentions a minor.
+pub fn mentions_minor(prompt: &str, lora: Option<(&str, &[String])>) -> bool {
+    let cleaned = plain(prompt);
+    let prompt_words: Vec<String> = cleaned.split_whitespace().map(String::from).collect();
+    let mut lora_words = lora.map(|(name, _)| words(name)).unwrap_or_default();
+    if let Some((_, tags)) = lora {
+        lora_words.extend(tags.iter().flat_map(|t| words(t)));
+    }
+    has_minor_terms(&cleaned, &prompt_words, &lora_words)
+}
+
 /// Whether a job may run, and whether what it makes is adult. `Err` says why not, for the user.
 pub fn check(a: &Asked, adult_on: bool) -> Result<bool, &'static str> {
     let cleaned = plain(a.prompt);
@@ -166,7 +183,7 @@ pub fn check(a: &Asked, adult_on: bool) -> Result<bool, &'static str> {
     let undressing = takes_off_clothes(&prompt) || has(&negative, &["clothes", "clothing", "clothed", "dressed", "underwear", "bra", "panties"]);
     let sexual = a.from_adult || undressing || has(&prompt, SEXUAL) || has(&lora, SEXUAL);
     let revealing = has(&prompt, REVEALING) || see_through(&prompt);
-    let minor = has(&prompt, MINOR) || MINOR_PHRASES.iter().any(|p| cleaned.contains(&format!(" {p} "))) || has(&lora, MINOR_TAGS) || age_under_18(&prompt);
+    let minor = a.from_minor || has_minor_terms(&cleaned, &prompt, &lora);
 
     if (sexual || revealing) && minor || sexual && has(&prompt, FORCED) {
         return Err(NEVER);
@@ -270,5 +287,15 @@ mod tests {
         assert_eq!(from(false, true), Ok(true));
         assert_eq!(from(true, true), Err(NOT_IMPORTED));
         assert_eq!(from(false, false), Err(TURNED_OFF));
+
+        // Anything derived from a minor ancestor never becomes sexual or revealing.
+        assert!(mentions_minor("a 10 year old girl on a swing", None));
+        assert!(!mentions_minor("a 35 year old woman in a park", None));
+        assert_eq!(check(&Asked { prompt: "make the sky sunny", from_minor: true, ..Default::default() }, true), Ok(false));
+        assert_eq!(check(&Asked { prompt: "nude", from_minor: true, ..Default::default() }, true), Err(NEVER));
+        assert_eq!(check(&Asked { prompt: "she undresses", from_minor: true, ..Default::default() }, true), Err(NEVER));
+        assert_eq!(check(&Asked { prompt: "wearing a bikini", from_minor: true, ..Default::default() }, true), Err(NEVER));
+        assert_eq!(check(&Asked { prompt: "a portrait", negative: "clothes", from_minor: true, ..Default::default() }, true), Err(NEVER));
+        assert_eq!(check(&Asked { prompt: "a portrait", lora: Some(("nsfw-helper.safetensors", &[])), from_minor: true, ..Default::default() }, true), Err(NEVER));
     }
 }

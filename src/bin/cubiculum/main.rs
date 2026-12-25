@@ -74,8 +74,11 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
             let mut app = App::new(&cc.egui_ctx, window);
-            if let Some(Ok(all)) = app.gallery.as_ref().map(Gallery::all) {
-                studio::sweep_masks(&all, &app.queue.jobs);
+            if let Some(g) = &app.gallery {
+                if let Ok(all) = g.all() {
+                    studio::sweep_masks(&all, &app.queue.jobs);
+                }
+                g.sweep_thumbs();
             }
             app.open(files);
             app.news.watch(&cc.egui_ctx);
@@ -503,7 +506,93 @@ impl App {
     }
 
     pub fn work(&self, id: &str) -> Option<&Arc<Work>> {
-        self.works.iter().find(|w| w.id == id)
+        self.works.iter().find(|w| w.id == id && (self.s.adult || !w.adult))
+    }
+
+    pub fn is_private_path(&self, path: &Path) -> bool {
+        if self.works.iter().any(|w| w.adult && w.file == path) {
+            return true;
+        }
+        path_in_dir(path, &self.s.folder().join("Private"))
+    }
+
+    pub fn request_uses_private_path(&self, request: &Request) -> bool {
+        request.source.as_deref().into_iter().chain(request.task.inputs()).any(|p| self.is_private_path(p))
+    }
+
+    /// Turns adult mode off and purges any private work IDs, paths, refs, and cached private
+    /// textures from active UI state so nothing leaks after `TURN OFF`.
+    pub fn turn_off_adult(&mut self) {
+        self.s.adult = false;
+        self.problem = self.room.close();
+        self.revealed.clear();
+
+        let private_ids: HashSet<String> = self.works.iter().filter(|w| w.adult).map(|w| w.id.clone()).collect();
+        for stage in self.stages.values_mut() {
+            match stage {
+                Stage::Work(id) if private_ids.contains(id) => *stage = Stage::Source,
+                Stage::Side(ids) => {
+                    ids.retain(|id| !private_ids.contains(id));
+                    match ids.as_slice() {
+                        [] => *stage = Stage::Source,
+                        [one] => *stage = Stage::Work(one.clone()),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.picked.as_ref().is_some_and(|id| private_ids.contains(id)) {
+            self.picked = None;
+        }
+        self.chosen.retain(|id| !private_ids.contains(id));
+
+        if self.picture.as_ref().is_some_and(|s| self.is_private_path(&s.path)) {
+            self.picture = None;
+            self.s.edit.mask = None;
+            self.s.edit.area = None;
+        }
+        if self.video.as_ref().is_some_and(|s| self.is_private_path(&s.path)) {
+            self.video = None;
+            self.s.edit_video.mask = None;
+            self.found = None;
+        }
+        if self.storyboard_source.as_deref().is_some_and(|p| self.is_private_path(p)) {
+            self.storyboard_source = None;
+        }
+        if self.s.storyboard.prepend_clip.as_deref().is_some_and(|p| self.is_private_path(p)) {
+            self.s.storyboard.prepend_clip = None;
+        }
+        let private_dir = self.s.folder().join("Private");
+        let private_files: HashSet<PathBuf> = self.works.iter().filter(|w| w.adult).map(|w| w.file.clone()).collect();
+        let is_priv = |p: &Path| private_files.contains(p) || path_in_dir(p, &private_dir);
+
+        self.s.edit.refs.retain(|p| !is_priv(p));
+        self.s.picture.refs.retain(|p| !is_priv(p));
+        if self.s.animate.end_frame.as_deref().is_some_and(is_priv) {
+            self.s.animate.end_frame = None;
+        }
+        if self.s.edit_video.ref_image.as_deref().is_some_and(is_priv) {
+            self.s.edit_video.ref_image = None;
+        }
+        for shot in &mut self.s.storyboard.shots {
+            if shot.end_frame.as_deref().is_some_and(is_priv) {
+                shot.end_frame = None;
+            }
+        }
+        if self.last_frame.as_ref().is_some_and(|(p, _)| is_priv(p)) {
+            self.last_frame = None;
+        }
+        self.looks.all.retain(|w, _| {
+            let p = match w {
+                Want::Thumb(p) | Want::Blur(p) | Want::Full(p, _) | Want::Sized(p, _) | Want::Clip(p) => p,
+            };
+            !is_priv(p)
+        });
+        if self.filter == works::Filter::Private {
+            self.filter = works::Filter::All;
+        }
+        self.works_version = self.works_version.wrapping_add(1);
     }
 
     pub fn hidden(&self, w: &Work) -> bool {
@@ -1233,7 +1322,11 @@ impl App {
         self.looks.loading -= 1;
         let look = match result {
             Ok(pictures) => {
-                let images: Vec<Arc<egui::ColorImage>> = pictures.iter().map(|p| Arc::new(egui::ColorImage::from_rgba_unmultiplied([p.width as usize, p.height as usize], &p.rgba))).collect();
+                // Consume each Picture as it converts so raw RGBA buffers drop instead of doubling peak RAM.
+                let mut images: Vec<Arc<egui::ColorImage>> = Vec::with_capacity(pictures.len());
+                for p in pictures {
+                    images.push(Arc::new(egui::ColorImage::from_rgba_unmultiplied([p.width as usize, p.height as usize], &p.rgba)));
+                }
                 match images.first() {
                     Some(first) => {
                         let texture = self.ctx.load_texture(format!("{want:?}"), first.clone(), egui::TextureOptions::LINEAR);
@@ -1288,6 +1381,23 @@ impl App {
 
 pub fn is_picture(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| upscaler::media::IMAGE_EXTENSIONS.iter().any(|i| i.eq_ignore_ascii_case(e)))
+}
+
+fn path_in_dir(path: &Path, dir: &Path) -> bool {
+    if path.starts_with(dir) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        let p = norm(path);
+        let d = norm(dir);
+        p == d || p.strip_prefix(&d).is_some_and(|rest| rest.starts_with('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn load(tools: &Tools, want: &Want, known_media: Option<&Media>) -> anyhow::Result<Vec<Picture>> {
@@ -1347,6 +1457,9 @@ impl eframe::App for App {
         self.news.show(ui);
         panels::left(ui, self);
         if self.mode != Mode::Film {
+            if let Some(why) = self.room.save() {
+                self.problem = Some(why);
+            }
             self.room.look_again();
         }
         if self.mode == Mode::Gallery {

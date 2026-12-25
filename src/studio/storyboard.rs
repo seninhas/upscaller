@@ -122,8 +122,35 @@ impl StoryboardChoices {
     }
 }
 
+/// Clamps/falls back frame rate to `1.0..=120.0` (matching `cut.rs`) so VFR containers don't
+/// explode into absurd frame rates.
+fn safe_fps(fps: f64) -> f64 {
+    if fps.is_finite() && (1.0..=120.0).contains(&fps) { fps } else { 16.0 }
+}
+
+/// Computes even display-aspect `(width, height)` taking non-square SAR and rotation into account.
+fn display_size(media: &crate::media::Media) -> (u32, u32) {
+    let mut w = f64::from(media.video.width);
+    let mut h = f64::from(media.video.height);
+    if let Some((n, d)) = media
+        .video
+        .pixel_aspect
+        .as_deref()
+        .and_then(|p| p.split_once('/'))
+        .and_then(|(n, d)| Some((n.parse::<f64>().ok()?, d.parse::<f64>().ok()?)))
+        .filter(|&(n, d)| n > 0.0 && d > 0.0)
+    {
+        if media.video.rotated {
+            h *= n / d;
+        } else {
+            w *= n / d;
+        }
+    }
+    ((w.round() as u32).max(2) & !1, (h.round() as u32).max(2) & !1)
+}
+
 /// Builds FFmpeg arguments to seamlessly concatenate `segments` into `out`, dropping the duplicate
-/// boundary frame 0 on every continuation shot (`drop_first_frame == true`), normalizing frame
+/// boundary frame 0 on every continuation shot (`drop_first_frame == true`), normalizing SAR, frame
 /// size and frame rate across segments, and optionally preserving/padding audio from segment 0.
 pub fn join_shots_args(
     segments: &[(&Path, bool)],
@@ -134,6 +161,8 @@ pub fn join_shots_args(
     use_nvenc: bool,
     out: &Path,
 ) -> Vec<String> {
+    let (width, height) = (width.max(2) & !1, height.max(2) & !1);
+    let fps = safe_fps(f64::from(fps)) as f32;
     let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-progress", "pipe:1"].map(String::from).into();
     for (path, _) in segments {
         args.extend(["-i".into(), path.display().to_string()]);
@@ -144,11 +173,11 @@ pub fn join_shots_args(
     for (i, &(_, drop_first_frame)) in segments.iter().enumerate() {
         if drop_first_frame {
             filter.push_str(&format!(
-                "[{i}:v]trim=start_frame=1,setpts=PTS-STARTPTS,scale={width}:{height}:flags=lanczos:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={fps:.4},setsar=1,format=yuv420p[v{i}];"
+                "[{i}:v]trim=start_frame=1,setpts=PTS-STARTPTS,scale=trunc(iw*sar/2)*2:ih,setsar=1,scale={width}:{height}:flags=lanczos:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={fps:.4},setsar=1,format=yuv420p[v{i}];"
             ));
         } else {
             filter.push_str(&format!(
-                "[{i}:v]scale={width}:{height}:flags=lanczos:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={fps:.4},setpts=PTS-STARTPTS,setsar=1,format=yuv420p[v{i}];"
+                "[{i}:v]scale=trunc(iw*sar/2)*2:ih,setsar=1,scale={width}:{height}:flags=lanczos:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={fps:.4},setpts=PTS-STARTPTS,setsar=1,format=yuv420p[v{i}];"
             ));
         }
         concat_inputs.push_str(&format!("[v{i}]"));
@@ -201,11 +230,7 @@ pub fn run(
     {
         bail!("Starting picture {} does not exist.", src.display());
     }
-    if let Some(lora) = &choices.lora
-        && !comfy.models.join("loras").join(&lora.name).is_file()
-    {
-        bail!("LoRA {} not found in {}.", lora.name, comfy.models.join("loras").display());
-    }
+    crate::comfy::check_lora(comfy, choices.lora.as_ref())?;
 
     let starts_from_t2v = choices.prepend_clip.is_none() && source.is_none();
     let needs_i2v = !starts_from_t2v || choices.shots.len() > 1;
@@ -321,8 +346,8 @@ pub fn run(
     }
 
     let first_media = crate::media::Media::probe(tools, &segments[0].0)?;
-    let size = (first_media.video.width.max(2) & !1, first_media.video.height.max(2) & !1);
-    let fps = (first_media.video.fps as f32).max(1.0);
+    let size = display_size(&first_media);
+    let fps = safe_fps(first_media.video.fps) as f32;
     let first_has_audio = !first_media.audio.is_empty();
     let mut total_duration = first_media.duration.unwrap_or(0.0);
     for (path, drop_first) in segments.iter().skip(1) {
@@ -371,15 +396,22 @@ mod tests {
     fn join_shots_args_drops_boundary_frame_on_continuations_and_preserves_audio() {
         let segs = [(Path::new("orig.mp4"), false), (Path::new("shot1.mp4"), true), (Path::new("shot2.mp4"), true)];
         let with_audio = join_shots_args(&segs, (848, 480), 16.0, true, 9.0, false, Path::new("out.mp4")).join(" ");
-        assert!(with_audio.contains("[0:v]scale=848:480"), "{with_audio}");
+        assert!(with_audio.contains("[0:v]scale=trunc(iw*sar/2)*2:ih,setsar=1,scale=848:480"), "{with_audio}");
         assert!(!with_audio.contains("[0:v]trim=start_frame=1"), "{with_audio}");
-        assert!(with_audio.contains("[1:v]trim=start_frame=1,setpts=PTS-STARTPTS,scale=848:480"), "{with_audio}");
-        assert!(with_audio.contains("[2:v]trim=start_frame=1,setpts=PTS-STARTPTS,scale=848:480"), "{with_audio}");
+        assert!(with_audio.contains("[1:v]trim=start_frame=1,setpts=PTS-STARTPTS,scale=trunc(iw*sar/2)*2:ih,setsar=1,scale=848:480"), "{with_audio}");
+        assert!(with_audio.contains("[2:v]trim=start_frame=1,setpts=PTS-STARTPTS,scale=trunc(iw*sar/2)*2:ih,setsar=1,scale=848:480"), "{with_audio}");
         assert!(with_audio.contains("[v0][v1][v2]concat=n=3:v=1:a=0[vout]"), "{with_audio}");
         assert!(with_audio.contains("[0:a]apad=whole_dur=9.000[aout]"), "{with_audio}");
         assert!(with_audio.contains("-map [vout] -map [aout]"), "{with_audio}");
         assert!(with_audio.contains("-c:v libx264 -crf 17 -preset medium"), "{with_audio}");
         assert!(with_audio.contains("-movflags +faststart"), "{with_audio}");
+
+        // Odd sizes round down to even and unbounded VFR fps falls back to 16.0.
+        let vfr_odd = join_shots_args(&segs[..2], (849, 481), 1000.0, false, 6.0, false, Path::new("out.mp4")).join(" ");
+        assert!(vfr_odd.contains("scale=848:480") && vfr_odd.contains("fps=16.0000"), "{vfr_odd}");
+        // Non-square SAR (DVD 720x480 @ 8:9) computes display aspect 640x480.
+        let dvd = crate::media::Media::parse(br#"{"streams":[{"codec_type":"video","codec_name":"mpeg2video","width":720,"height":480,"pix_fmt":"yuv420p","sample_aspect_ratio":"8:9","avg_frame_rate":"30/1"}]}"#).unwrap();
+        assert_eq!(display_size(&dvd), (640, 480));
 
         let nvenc_silent = join_shots_args(&segs[..2], (1280, 720), 24.0, false, 6.0, true, Path::new("out.mp4")).join(" ");
         assert!(nvenc_silent.contains("concat=n=2:v=1:a=0[vout]"), "{nvenc_silent}");

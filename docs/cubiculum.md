@@ -43,7 +43,7 @@ The app finds what Comfy Desktop installed. For another place, set `comfyui` and
 - **Extend & Storyboard:** Chain Wan 2.2 shots seamlessly while keeping the model warm in VRAM. Click **EXTEND** on any finished clip (or run `cubiculum-cli extend`) to continue smoothly from its final frame, or build multi-shot **STORYBOARD** sequences (`cubiculum-cli storyboard`) with per-shot prompts, durations, and optional end frames joined cleanly with FFmpeg.
 - **Film:** plan a film shot by shot, make each shot on its own, and cut them together. See
   [Films](#films).
-- **Chained AI Finishing:** Attach optional post-generation finishing directly to any picture, edit, animation, clip, extension, or storyboard: AI upscale (`--finish hd` / `--finish 4k`), 2× RIFE motion smoothing for clips (`--smooth`), and ONNX face restoration (`--faces`). ComfyUI automatically releases VRAM before Upscaler's ONNX/NVENC finishing pass runs, and the finished result lands straight in the gallery.
+- **Chained AI Finishing:** Attach optional post-generation finishing directly to any picture, edit, animation, clip, extension, or storyboard: AI upscale (`--finish hd` / `--finish 4k`), 2× RIFE motion smoothing for clips (`--smooth`), and ONNX face restoration (`--faces` or `--faces=0.8`; install the face models with `cubiculum-cli install-face-models`). ComfyUI automatically releases VRAM before Upscaler's ONNX/NVENC finishing pass runs, and the finished result lands straight in the gallery.
 - **Edit video**: up to 5 seconds at a time, all of it or a painted place, and put back into
   the whole video if you want. With **follow it**, the painted place goes with the person, animal
   or thing under it. Paint all of it on the first frame of the piece; **TRY IT** shows where the
@@ -186,6 +186,7 @@ every job starts.
 
 ```
 cubiculum-cli check                                      # which models were found
+cubiculum-cli install-face-models                        # download and verify ONNX face restoration models
 cubiculum-cli create "a lighthouse at dusk" --shape wide --takes 3 --finish 4k --faces
 cubiculum-cli create-clip "waves on a rocky beach" --duration 3 --write-out --finish hd --smooth
 cubiculum-cli edit photo.jpg "make the sky stormy"
@@ -200,7 +201,7 @@ cubiculum-cli storyboard "sunrise over misty hills" "a train crosses a stone bri
 cubiculum-cli film list                                  # your films, and how far each shot is
 cubiculum-cli film make "The lighthouse"                 # missing pictures, then clips of approved ones
 cubiculum-cli film make "The lighthouse" --shot 3        # another take of one clip
-cubiculum-cli film export "The lighthouse" --finish hd -o lighthouse.mp4
+cubiculum-cli film export "The lighthouse" --finish hd --faces -o lighthouse.mp4
 cubiculum-cli film export "The lighthouse" --format prores -o lighthouse.mov   # for an editing program
 cubiculum-cli edit-video clip.mp4 "make it snow" --start 0:03 --splice
 cubiculum-cli edit-video clip.mp4 "a red coat" --mask first-frame.png --follow

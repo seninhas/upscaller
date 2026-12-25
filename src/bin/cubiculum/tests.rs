@@ -224,6 +224,7 @@ fn storyboard_extend_and_finish_requests_work() {
         parents: vec![],
         imported: false,
         adult: false,
+        minor: false,
         favourite: false,
         width: 848,
         height: 480,
@@ -258,6 +259,91 @@ fn storyboard_extend_and_finish_requests_work() {
     assert_eq!(app.s.storyboard.seed, 55);
     assert_eq!(app.finish, Finish { scale: FinishScale::Uhd4k, smooth: false, faces: Some(upscaler::face::DEFAULT_STRENGTH) });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn turn_off_adult_purges_private_stage_picked_refs_and_blocks_lookup() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, None);
+    app.s = Settings::default();
+    let base = std::env::temp_dir().join(format!("cubiculum-adult-off-{}", std::process::id()));
+    let priv_dir = base.join("Private");
+    app.s.folder = Some(base.clone());
+    app.s.adult = true;
+
+    let make_work = |id: &str, file: PathBuf, adult: bool, is_clip: bool| {
+        Arc::new(Work {
+            id: id.into(),
+            file,
+            sha256: "abc".into(),
+            made_unix: 1,
+            task: if is_clip {
+                Task::Clip(create::ClipChoices { prompt: "waves".into(), ..Default::default() })
+            } else {
+                Task::Picture(create::PictureChoices { prompt: "portrait".into(), ..Default::default() })
+            },
+            source: None,
+            group: None,
+            parents: vec![],
+            imported: false,
+            adult,
+            minor: false,
+            favourite: false,
+            width: 512,
+            height: 512,
+            seconds: is_clip.then_some(3.0),
+            bytes: 10,
+            model: String::new(),
+            warning: None,
+            span: None,
+            place: None,
+            finish: None,
+            film: None,
+        })
+    };
+
+    let pub_pic = base.join("public.png");
+    let priv_pic = priv_dir.join("picture.png");
+    let priv_clip = priv_dir.join("clip.mp4");
+    let priv_extra = priv_dir.join("extra.png");
+
+    app.works = vec![
+        make_work("pub1", pub_pic.clone(), false, false),
+        make_work("priv1", priv_pic.clone(), true, false),
+        make_work("priv2", priv_clip.clone(), true, true),
+    ];
+    app.revealed.insert("priv1".into());
+    app.picked = Some("priv1".into());
+    app.filter = works::Filter::Private;
+    app.mode = Mode::Edit;
+    app.set_stage(Stage::Work("priv1".into()));
+    app.mode = Mode::Create;
+    app.set_stage(Stage::Side(vec!["priv1".into(), "pub1".into()]));
+    app.picture = Some(Source::new(priv_pic.clone()));
+    app.video = Some(Source::new(priv_clip.clone()));
+    app.storyboard_source = Some(priv_pic.clone());
+    app.s.storyboard.prepend_clip = Some(priv_clip.clone());
+    app.s.edit.refs = vec![pub_pic.clone(), priv_pic.clone(), priv_extra.clone()];
+    app.s.picture.refs = vec![priv_extra, pub_pic.clone()];
+
+    assert!(app.work("priv1").is_some(), "adult work accessible while adult mode is on");
+
+    app.turn_off_adult();
+
+    assert!(!app.s.adult);
+    assert!(app.revealed.is_empty());
+    assert!(app.work("priv1").is_none(), "adult work must not be returned when adult mode is off");
+    assert!(app.work("pub1").is_some(), "public work must remain accessible");
+    assert_eq!(app.picked, None);
+    assert_eq!(app.filter, works::Filter::All);
+    assert_eq!(app.stages.get(&Mode::Edit), Some(&Stage::Source));
+    assert_eq!(app.stages.get(&Mode::Create), Some(&Stage::Work("pub1".into())));
+    assert!(app.picture.is_none());
+    assert!(app.video.is_none());
+    assert!(app.storyboard_source.is_none());
+    assert!(app.s.storyboard.prepend_clip.is_none());
+    assert_eq!(app.s.edit.refs, vec![pub_pic.clone()]);
+    assert_eq!(app.s.picture.refs, vec![pub_pic]);
 }
 
 /// Needs the same, SAM 3.1 in ComfyUI, and two clips of 848×480 in UPSCALER_TEST_BALL and

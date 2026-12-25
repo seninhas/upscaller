@@ -233,6 +233,10 @@ pub trait CompanionBackend: Send + Sync {
     fn make_picture(&self, request: &crate::studio::Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf>;
     /// Why [`Self::make_picture`] can't work on this PC, if so.
     fn why_no_pictures(&self) -> Option<String>;
+    /// Why a specific Cubiculum task can't run on this PC, if so.
+    fn why_not_for_task(&self, _task: &crate::studio::Task) -> Option<String> {
+        self.why_no_pictures()
+    }
     /// Where the pictures still to be made are kept.
     fn makes_file(&self) -> Option<PathBuf> {
         crate::make::store_path()
@@ -540,21 +544,25 @@ pub fn placed(beside: PathBuf, dir: Option<&Path>) -> PathBuf {
     }
 }
 
-/// The choices for a video that starts from `saved` and was sent with a `wish`. AI on a video
-/// that wouldn't get it by itself needs a lot of space for its work; without that, it is made
-/// the way recommended for it.
+/// The choices for a video that starts from `saved` and was sent with a `wish`. AI needs scratch
+/// space for its frame work; when free space is too tight, it falls back to `Method::Fast` while
+/// preserving colour grading, motion smoothing, resolution, codec, and other non-AI choices.
 pub fn video_choices(offer: &Offer, saved: &Saved, wish: &Wish, config: &Config) -> Choices {
+    video_choices_with_free(offer, saved, wish, config, job::free_space)
+}
+
+fn video_choices_with_free(offer: &Offer, saved: &Saved, wish: &Wish, config: &Config, free_space: impl Fn(&Path) -> Option<u64>) -> Choices {
     let wished = offer.choices_wished(saved, wish);
-    let usual = Choices { smooth: wished.smooth, ..offer.choices_for(&saved.preferred) };
-    if wished == usual || wished.method != Method::Ai {
+    if wished.method != Method::Ai {
         return wished;
     }
-    let Some(res) = offer.resolution(wished.resolution) else { return usual };
+    let fallback = Choices { method: Method::Fast, sharp: false, faces: None, ..wished };
+    let Some(res) = offer.resolution(wished.resolution) else { return fallback };
     let output = options::default_output(&offer.media.path, res.width, res.height, wished.container());
-    let Ok(plan) = offer.plan(&wished, output) else { return usual };
+    let Ok(plan) = offer.plan(&wished, output) else { return fallback };
     let base = job::ai_work_base(&config.work_dir, &plan);
-    let fits = job::free_space(&base).is_none_or(|free| job::scratch_fits(job::ai_space_needed(&base, &plan), free));
-    if fits { wished } else { usual }
+    let fits = free_space(&base).is_none_or(|free| job::scratch_fits(job::ai_space_needed(&base, &plan), free));
+    if fits { wished } else { fallback }
 }
 
 struct State {
@@ -1044,6 +1052,10 @@ impl CompanionBackend for Arc<Queue> {
         crate::make::why_not(&self.config)
     }
 
+    fn why_not_for_task(&self, task: &crate::studio::Task) -> Option<String> {
+        crate::make::why_not_task(&self.config, task)
+    }
+
     fn health(&self) -> HealthSnapshot {
         let (comfy_ready, free_download_bytes) = {
             let cached = *self.health_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1052,7 +1064,7 @@ impl CompanionBackend for Arc<Queue> {
                 (comfy, free)
             } else {
                 let dl_dir = fetch::download_dir(&self.config);
-                let comfy = crate::edit::Comfy::find(&self.config.comfyui, &self.config.comfyui_models).is_ok_and(|c| c.missing().is_empty());
+                let comfy = crate::make::any_ready(&self.config);
                 let free = job::free_space(&dl_dir);
                 *self.health_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), comfy, free));
                 (comfy, free)
@@ -1485,5 +1497,44 @@ pub(crate) mod tests {
         assert_eq!(IngestMode::parse("auto-upscale"), Some(IngestMode::Upscale));
         assert_eq!(IngestMode::parse("download"), Some(IngestMode::DownloadOnly));
         assert_eq!(IngestMode::parse("unknown"), None);
+    }
+
+    #[test]
+    fn video_choices_falls_back_to_fast_preserving_grade_on_tight_scratch_for_720p() {
+        use crate::look::Grade;
+        use crate::options::{AiEngine, Provider};
+
+        let media = crate::options::tests::media(1280, 720);
+        let gpu = crate::options::tests::rtx();
+        let offer = Offer::new(&media, &gpu, Some(AiEngine::Span(Provider::DirectMl)))
+            .unwrap()
+            .with_sharp_model(true)
+            .with_face_models(true);
+        let grade = Grade { brightness: 10, contrast: 20, saturation: -5, temperature: 15, cube: None };
+        let saved = Saved {
+            preferred: options::Preferred { resolution: Some(2160), ..Default::default() },
+            method: Some(Method::Ai),
+            sharp: Some(false),
+            smooth: false,
+            faces: Some(0.6),
+            colours: grade,
+        };
+        let cfg = Config::default();
+
+        // With plenty of scratch space, Natural AI + faces + grade stay intact.
+        let ok = video_choices_with_free(&offer, &saved, &Wish::default(), &cfg, |_| Some(u64::MAX));
+        assert_eq!(ok.method, Method::Ai);
+        assert!(!ok.sharp);
+        assert_eq!(ok.faces, Some(0.6));
+        assert_eq!(ok.colours, grade);
+
+        // With tight scratch space, 720p must fall back to Method::Fast + sharp: false + faces: None
+        // while preserving colour grade and target resolution (never staying on Method::Ai or flipping Natural -> Sharp).
+        let tight = video_choices_with_free(&offer, &saved, &Wish::default(), &cfg, |_| Some(1024));
+        assert_eq!(tight.method, Method::Fast);
+        assert!(!tight.sharp);
+        assert_eq!(tight.faces, None);
+        assert_eq!(tight.colours, grade);
+        assert_eq!(tight.resolution, ok.resolution);
     }
 }

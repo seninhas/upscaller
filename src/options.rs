@@ -713,8 +713,8 @@ impl Offer {
             c.sharp = sharp && self.sharp_ok && self.sharp_model.is_ok();
         }
         c.smooth = saved.smooth && self.can_smooth().is_ok();
-        c.faces = saved.faces.filter(|_| c.method == Method::Ai && self.can_faces().is_ok());
-        c.colours = if self.can_colour().is_ok() { saved.colours } else { Grade::default() };
+        c.faces = saved.faces.filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0 && c.method == Method::Ai && self.can_faces().is_ok());
+        c.colours = if self.can_colour().is_ok() { saved.colours.sanitized() } else { Grade::default() };
         c
     }
 
@@ -728,12 +728,33 @@ impl Offer {
     /// What was set for this file before. What can't be done any more is left out (the smoother
     /// may be gone); None if it no longer fits the file at all.
     pub fn choices_again(&self, was: &Choices) -> Option<Choices> {
+        let mut colours_opts = vec![was.colours];
+        let sanitized = was.colours.sanitized();
+        if sanitized != was.colours {
+            colours_opts.push(sanitized);
+        }
+        if !colours_opts.contains(&Grade::default()) {
+            colours_opts.push(Grade::default());
+        }
         // As much of it as possible: first all, then without one of the three, then without more.
-        [0b000, 0b001, 0b010, 0b100, 0b011, 0b101, 0b110, 0b111].into_iter().find_map(|without| {
-            let kept = |bit: u8| without & bit == 0;
-            let c = Choices { smaller: was.smaller && self.smaller_ok, smooth: was.smooth && kept(1), faces: was.faces.filter(|_| kept(2)), sharp: was.sharp && kept(4), ..*was };
-            self.plan(&c, PathBuf::new()).is_ok().then_some(c)
-        })
+        let masks = [0b000u8, 0b001, 0b010, 0b100, 0b011, 0b101, 0b110, 0b111];
+        for colours in colours_opts {
+            if let Some(c) = masks.into_iter().find_map(|without| {
+                let kept = |bit: u8| without & bit == 0;
+                let c = Choices {
+                    smaller: was.smaller && self.smaller_ok,
+                    smooth: was.smooth && kept(1),
+                    faces: was.faces.filter(|s| kept(2) && s.is_finite() && *s > 0.0 && *s <= 1.0),
+                    sharp: was.sharp && kept(4),
+                    colours,
+                    ..*was
+                };
+                self.plan(&c, PathBuf::new()).is_ok().then_some(c)
+            }) {
+                return Some(c);
+            }
+        }
+        None
     }
 
     /// [`Offer::choices_saved`], with a wish on top where this file allows it.
@@ -881,6 +902,11 @@ impl Offer {
             if let Err(why) = self.can_colour() {
                 bail!("the colours can't be changed: {why}");
             }
+            if let Some(cube) = choices.colours.cube
+                && !cube.path().is_file()
+            {
+                bail!("colour table {} was not found", cube.path().display());
+            }
         }
         if choices.smooth
             && let Err(why) = self.can_smooth()
@@ -888,8 +914,8 @@ impl Offer {
             bail!("{why}");
         }
         if let Some(strength) = choices.faces {
-            if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
-                bail!("face restoration strength must be between 0.0 and 1.0");
+            if !strength.is_finite() || strength <= 0.0 || strength > 1.0 {
+                bail!("face restoration strength must be between 0.1 and 1.0");
             }
             if choices.method != Method::Ai {
                 bail!("Face restoration on video requires the AI method.");
@@ -2143,5 +2169,45 @@ pub(crate) mod tests {
         for (rate, known) in [("24000/1001", "24000/1001"), ("30/1", "30/1"), ("30", "30/1"), ("2997/100", "30000/1001"), ("1198800/40001", "30000/1001"), ("16/1", "16/1"), ("15/1", "15/1"), ("59940/1000", "60000/1001")] {
             assert_eq!(standard_rate(rate), known, "{rate}");
         }
+    }
+
+    #[test]
+    fn missing_cube_and_invalid_saved_values_are_sanitized_and_rejected_by_plan() {
+        use crate::look::Cube;
+        let span = Some(AiEngine::Span(Provider::TensorRtRtx));
+        let o = Offer::new(&media(1280, 720), &rtx(), span).unwrap().with_face_models(true);
+        let missing = Cube::at(Path::new("C:/no-such-folder/missing-lut.cube"));
+
+        // Missing .cube in Saved is stripped while keeping valid sliders, and missed() reports it.
+        let saved = Saved {
+            method: Some(Method::Ai),
+            faces: Some(0.0),
+            colours: Grade { brightness: 20, contrast: 120, cube: Some(missing), ..Default::default() },
+            ..Default::default()
+        };
+        let got = o.choices_saved(&saved);
+        assert_eq!(got.faces, None, "faces=0.0 must be dropped");
+        assert_eq!(got.colours, Grade { brightness: 20, contrast: 0, cube: None, ..Default::default() });
+        assert_eq!(saved.missed(&got), vec!["restored faces", "the colours"]);
+        assert!(o.plan(&got, PathBuf::from("o.mkv")).is_ok());
+
+        // NaN faces is also filtered out.
+        let nan_saved = Saved { method: Some(Method::Ai), faces: Some(f32::NAN), ..Default::default() };
+        assert_eq!(o.choices_saved(&nan_saved).faces, None);
+
+        // plan() rejects missing .cube, out-of-range sliders, and invalid faces directly.
+        assert!(o.plan(&Choices { colours: Grade { cube: Some(missing), ..Default::default() }, ..o.recommended }, "o.mkv".into()).is_err());
+        assert!(o.plan(&Choices { colours: Grade { contrast: -128, ..Default::default() }, ..o.recommended }, "o.mkv".into()).is_err());
+        assert!(o.plan(&Choices { method: Method::Ai, faces: Some(0.0), ..o.recommended }, "o.mkv".into()).is_err());
+        assert!(o.plan(&Choices { method: Method::Ai, faces: Some(f32::NAN), ..o.recommended }, "o.mkv".into()).is_err());
+
+        // choices_again strips missing .cube while keeping valid slider adjustments.
+        let was = Choices {
+            method: Method::Ai,
+            colours: Grade { brightness: 15, cube: Some(missing), ..Default::default() },
+            ..o.recommended
+        };
+        let recovered = o.choices_again(&was).expect("recovers without missing cube");
+        assert_eq!(recovered.colours, Grade { brightness: 15, cube: None, ..Default::default() });
     }
 }

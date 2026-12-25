@@ -186,7 +186,8 @@ fn piece_args(piece: &Piece, media: &Media, span: Span, rate: Rate, (w, h): (u32
     if jump > 0 {
         a.extend(["-ss".into(), jump.to_string()]);
     }
-    a.extend(["-i".into(), piece.file.display().to_string()]);
+    let file = std::path::absolute(&piece.file).unwrap_or_else(|_| piece.file.clone());
+    a.extend(["-i".into(), file.display().to_string()]);
 
     let mut f: Vec<String> = Vec::new();
     if v.interlaced {
@@ -215,7 +216,7 @@ fn piece_args(piece: &Piece, media: &Media, span: Span, rate: Rate, (w, h): (u32
     let pixels = output.pixels();
     match lut {
         Some(file) => f.push(format!("scale={fits}in_color_matrix={from}:out_range=full,format=gbrp10le,lut3d=file={file}:interp=tetrahedral,scale=out_color_matrix={space}:out_range=limited,format={pixels}")),
-        None if fits.is_empty() && from == space && v.pix_fmt == pixels && !media.is_image() => {}
+        None if fits.is_empty() && from == space && v.pix_fmt == pixels && v.color.range.as_deref() != Some("pc") && !media.is_image() => {}
         None => f.push(format!("scale={fits}in_color_matrix={from}:out_color_matrix={space}:out_range=limited,format={pixels}")),
     }
     if !fits.is_empty() {
@@ -250,7 +251,8 @@ fn sample(n: u64, (rn, rd): Rate) -> u64 {
 fn write_sound(tools: &Tools, piece: &Piece, media: &Media, span: Span, rate: Rate, bytes: u64, to: &mut impl Write, cancel: &Cancel) -> Result<()> {
     let mut left = bytes;
     if !media.is_image() && !media.audio.is_empty() {
-        let mut child = tools.ffmpeg().args(sound_args(&piece.file, seconds(span.from, rate), seconds(span.len(), rate))).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting FFmpeg")?;
+        let file = std::path::absolute(&piece.file).unwrap_or_else(|_| piece.file.clone());
+        let mut child = tools.ffmpeg().args(sound_args(&file, seconds(span.from, rate), seconds(span.len(), rate))).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting FFmpeg")?;
         let mut from = child.stdout.take().context("reading FFmpeg's output")?;
         let mut buffer = vec![0u8; 1 << 16];
         while left > 0 {
@@ -453,7 +455,8 @@ mod tests {
         let p = Piece { file: "phone.mp4".into(), own: true, off_start: 60.0, ..Default::default() };
         let s = span(&p, &own, (16, 1)).unwrap();
         let a = piece_args(&p, &own, s, (16, 1), (848, 480), "bt709", Some("look-000.cube"), Output::Watch, Path::new("out.mp4")).join(" ");
-        assert!(a.contains("-ss 59 -i phone.mp4") && a.contains("trim=start_frame=16:end_frame=656"), "{a}");
+        let abs_phone = std::path::absolute("phone.mp4").unwrap_or_else(|_| PathBuf::from("phone.mp4"));
+        assert!(a.contains(&format!("-ss 59 -i {}", abs_phone.display())) && a.contains("trim=start_frame=16:end_frame=656"), "{a}");
         // Bars stay black: they are added after the look.
         assert!(a.find("lut3d=file=look-000.cube").unwrap() < a.find("pad=848:480").unwrap(), "{a}");
         assert!(a.contains("force_original_aspect_ratio=decrease") && a.contains("in_color_matrix=bt709"), "{a}");
@@ -469,6 +472,11 @@ mod tests {
         assert!(!a.contains("scale=") && a.contains("colorspace=smpte170m"), "{a}");
         let a = piece_args(&p, &clip(1920, 1080, "16/1", 49), s, (16, 1), (848, 480), "bt709", None, Output::Watch, Path::new("o")).join(" ");
         assert!(a.contains("crop=848:480") && !a.contains(",pad="), "{a}");
+        // Full-range ("pc") clips must NOT take the no-scale fast-path and get mis-tagged as tv.
+        let mut full_range = same.clone();
+        full_range.video.color.range = Some("pc".into());
+        let a = piece_args(&p, &full_range, s, (16, 1), (848, 480), "bt601", None, Output::Watch, Path::new("o")).join(" ");
+        assert!(a.contains("scale=in_color_matrix=bt601:out_color_matrix=bt601:out_range=limited"), "{a}");
     }
 
     #[test]

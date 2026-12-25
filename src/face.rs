@@ -4,9 +4,7 @@
 //! Zero unsafe code and zero extra crates: shares ONNX Runtime's environment with [`crate::onnx`].
 
 use std::borrow::Cow;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -15,7 +13,6 @@ use anyhow::{Context, Result, bail};
 use ort::ep;
 use ort::session::{Session, SessionInputValue};
 use ort::value::{TensorElementType, TensorRef};
-use sha2::{Digest, Sha256};
 
 use crate::job::{Cancel, Cancelled, Progress, free_space};
 use crate::options::Provider;
@@ -171,9 +168,7 @@ pub(crate) fn install_files(files: &[ModelFile], folder: &Path, cancel: &Cancel,
     }
     let result = fetch_files(&missing, folder, &work, needed, cancel, report);
     drop(lock);
-    if let Err(e) = std::fs::remove_dir_all(&work) {
-        tracing::warn!("could not remove {}: {e}", work.display());
-    }
+    crate::ffmpeg::remove_dir_when_free(&work);
     result
 }
 
@@ -197,7 +192,7 @@ fn fetch_files(
         let mut curl = crate::ffmpeg::windows_tool("curl.exe", work);
         curl.args(["-q", "--fail", "--silent", "--show-error", "--location", "--proto-redir", "=https", "--ssl-revoke-best-effort"])
             .args(["--retry", "3", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60", "--output", model.file, model.url]);
-        run_cmd(curl, cancel, &mut || {
+        crate::ffmpeg::run(curl, cancel, &mut || {
             let have = std::fs::metadata(&dest).map_or(0, |m| m.len()).min(model.bytes);
             let fraction = ((done_before + have) as f64 / total_f).min(1.0);
             let spent = started.elapsed().as_secs_f64();
@@ -207,65 +202,13 @@ fn fetch_files(
         .with_context(|| format!("The download failed for {}", model.file))?;
 
         report(Progress { stage: format!("Verifying {}", model.file), fraction: None, ..Default::default() });
-        if checksum(&dest, cancel)? != model.sha256 {
+        if crate::ffmpeg::checksum(&dest, cancel)? != model.sha256 {
             bail!("The download for {} isn't the file it should be, so it was thrown away. Try again.", model.file);
         }
         done_before += model.bytes;
     }
     for model in missing {
-        move_into_place(&work.join(model.file), &folder.join(model.file))?;
-    }
-    Ok(())
-}
-
-fn run_cmd(mut cmd: Command, cancel: &Cancel, every_moment: &mut dyn FnMut()) -> Result<()> {
-    let name = Path::new(cmd.get_program()).display().to_string();
-    let mut child = cmd.spawn().with_context(|| format!("starting {name}"))?;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Cancelled.into());
-        }
-        every_moment();
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    if !status.success() {
-        let mut said = Vec::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_end(&mut said);
-        }
-        bail!("{}", String::from_utf8_lossy(&said).trim());
-    }
-    Ok(())
-}
-
-fn checksum(file: &Path, cancel: &Cancel) -> Result<String> {
-    let mut from = std::fs::File::open(file).context("reading the download")?;
-    let (mut hash, mut buffer) = (Sha256::new(), vec![0u8; 1 << 20]);
-    loop {
-        if cancel.is_cancelled() {
-            return Err(Cancelled.into());
-        }
-        match from.read(&mut buffer).context("reading the download")? {
-            0 => break,
-            n => hash.update(&buffer[..n]),
-        }
-    }
-    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn move_into_place(from: &Path, to: &Path) -> Result<()> {
-    let mut tries = 0;
-    while let Err(e) = std::fs::rename(from, to) {
-        tries += 1;
-        if tries == 20 {
-            return Err(e).with_context(|| format!("putting {} in place", to.display()));
-        }
-        std::thread::sleep(Duration::from_millis(250));
+        crate::ffmpeg::move_into_place(&work.join(model.file), &folder.join(model.file))?;
     }
     Ok(())
 }
@@ -494,13 +437,11 @@ pub(crate) fn feather_mask() -> &'static [f32] {
     })
 }
 
-/// Bilinearly aligns a face from `rgb` into a 512×512 NCHW `[-1.0, 1.0]` tensor and returns both
-/// the tensor buffer (`3 * 512 * 512`) and the aligned RGB24 patch (`512 * 512 * 3`).
-pub(crate) fn align_512(rgb: &[u8], w: u32, h: u32, inv_m: &[[f64; 3]; 2]) -> (Vec<f32>, Vec<u8>) {
+/// Bilinearly aligns a face from `rgb` into a 512×512 NCHW `[-1.0, 1.0]` tensor buffer.
+pub(crate) fn align_512_into(rgb: &[u8], w: u32, h: u32, inv_m: &[[f64; 3]; 2], nchw: &mut Vec<f32>) {
     let (wu, hu) = (w as usize, h as usize);
     let plane = PATCH * PATCH;
-    let mut nchw = vec![0.0f32; 3 * plane];
-    let mut aligned_rgb = vec![0u8; plane * 3];
+    nchw.resize(3 * plane, 0.0);
     for v in 0..PATCH {
         for u in 0..PATCH {
             let (sx, sy) = apply_affine(inv_m, u as f64, v as f64);
@@ -509,33 +450,23 @@ pub(crate) fn align_512(rgb: &[u8], w: u32, h: u32, inv_m: &[[f64; 3]; 2]) -> (V
             nchw[idx] = (px[0] / 255.0 - 0.5) * 2.0;
             nchw[plane + idx] = (px[1] / 255.0 - 0.5) * 2.0;
             nchw[2 * plane + idx] = (px[2] / 255.0 - 0.5) * 2.0;
-            aligned_rgb[idx * 3] = px[0].round().clamp(0.0, 255.0) as u8;
-            aligned_rgb[idx * 3 + 1] = px[1].round().clamp(0.0, 255.0) as u8;
-            aligned_rgb[idx * 3 + 2] = px[2].round().clamp(0.0, 255.0) as u8;
         }
     }
-    (nchw, aligned_rgb)
 }
 
-/// Blends `restored_rgb` (`512×512×3`) with `aligned_rgb` (`512×512×3`) using `strength` and
-/// warps it back into `dst_rgb` (`w × h × 3`) with the precomputed cosine-feathered mask.
+/// Warps `restored_rgb` (`512×512×3`) directly into `dst_rgb` (`w × h × 3`) using the precomputed
+/// cosine-feathered mask scaled by `strength`, avoiding double-bilinear resampling of original pixels.
 pub(crate) fn paste_back_feathered(
     dst_rgb: &mut [u8],
     (w, h): (u32, u32),
     m: &[[f64; 3]; 2],
     inv_m: &[[f64; 3]; 2],
-    aligned_rgb: &[u8],
     restored_rgb: &[u8],
     strength: f32,
 ) {
     let s = strength.clamp(0.0, 1.0);
     if s <= 0.0 || w == 0 || h == 0 {
         return;
-    }
-    let plane = PATCH * PATCH;
-    let mut blended = vec![0u8; plane * 3];
-    for ((out, &orig), &rest) in blended.iter_mut().zip(aligned_rgb).zip(restored_rgb) {
-        *out = (f32::from(orig) * (1.0 - s) + f32::from(rest) * s).round().clamp(0.0, 255.0) as u8;
     }
     let (wu, hu) = (w as usize, h as usize);
     let max_p = (PATCH - 1) as f64;
@@ -561,11 +492,11 @@ pub(crate) fn paste_back_feathered(
             if !(0.0..=max_p).contains(&u) || !(0.0..=max_p).contains(&v) {
                 continue;
             }
-            let alpha = sample_f32_plane_bilinear(mask, PATCH, PATCH, u, v);
+            let alpha = sample_f32_plane_bilinear(mask, PATCH, PATCH, u, v) * s;
             if alpha <= 1e-4 {
                 continue;
             }
-            let patch = sample_rgb_bilinear(&blended, PATCH, PATCH, u, v);
+            let patch = sample_rgb_bilinear(restored_rgb, PATCH, PATCH, u, v);
             let idx = (dy * wu + dx) * 3;
             let inv = 1.0 - alpha;
             dst_rgb[idx] = (f32::from(dst_rgb[idx]) * inv + patch[0] * alpha).round().clamp(0.0, 255.0) as u8;
@@ -603,55 +534,41 @@ fn rgb_pixel_to_yuv(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
     (y.clamp(16, 235) as u8, u.clamp(16, 240) as u8, v.clamp(16, 240) as u8)
 }
 
-/// Subsampled RGB24 preview (`<= 640` long side) built directly from planar `yuv444p` for fast
-/// face detection on 4K video frames.
-fn extract_yuv_preview(yuv: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
-    let long = w.max(h).max(1) as f32;
-    let scale = (DETECT_MAX_SIDE / long).min(1.0);
-    let pw = ((w as f32 * scale).round() as u32).max(1);
-    let ph = ((h as f32 * scale).round() as u32).max(1);
-    let n = w as usize * h as usize;
-    let y_plane = &yuv[..n];
-    let u_plane = &yuv[n..2 * n];
-    let v_plane = &yuv[2 * n..3 * n];
-    let mut rgb = vec![0u8; pw as usize * ph as usize * 3];
-    for py in 0..ph as usize {
-        let sy = ((py as f64 + 0.5) * f64::from(h) / f64::from(ph)).floor() as usize;
-        let sy = sy.min(h as usize - 1);
-        for px in 0..pw as usize {
-            let sx = ((px as f64 + 0.5) * f64::from(w) / f64::from(pw)).floor() as usize;
-            let sx = sx.min(w as usize - 1);
-            let si = sy * w as usize + sx;
-            let c = yuv_pixel_to_rgb(y_plane[si], u_plane[si], v_plane[si]);
-            let di = (py * pw as usize + px) * 3;
-            rgb[di..di + 3].copy_from_slice(&c);
-        }
+/// Projects the 4 corners of the `512×512` aligned patch through `inv_m` (plus a 2 px bilinear
+/// sampling margin, clamped to `0..w, 0..h`) so tilted or 3/4-profile faces never clip the
+/// feathered paste-back patch.
+pub(crate) fn roi_for_affine(inv_m: &[[f64; 3]; 2], w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+    if w == 0 || h == 0 {
+        return None;
     }
-    (pw, ph, rgb)
+    let max_p = (PATCH - 1) as f64;
+    let corners = [(0.0, 0.0), (max_p, 0.0), (0.0, max_p), (max_p, max_p)];
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (cu, cv) in corners {
+        let (dx, dy) = apply_affine(inv_m, cu, cv);
+        min_x = min_x.min(dx);
+        min_y = min_y.min(dy);
+        max_x = max_x.max(dx);
+        max_y = max_y.max(dy);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+    let x0 = (min_x.floor() as isize - 2).clamp(0, w as isize) as u32;
+    let y0 = (min_y.floor() as isize - 2).clamp(0, h as isize) as u32;
+    let x1 = (max_x.ceil() as isize + 2).clamp(0, w as isize) as u32;
+    let y1 = (max_y.ceil() as isize + 2).clamp(0, h as isize) as u32;
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
-/// Expanded `1.8×` ROI `(x0, y0, rw, rh)` around a detected face, clamped to image bounds.
-pub(crate) fn roi_for_face(det: &Detection, w: u32, h: u32) -> (u32, u32, u32, u32) {
-    let cx = (det.x1 + det.x2) * 0.5;
-    let cy = (det.y1 + det.y2) * 0.5;
-    let half_w = (det.x2 - det.x1).max(1.0) * 0.5 * 1.8;
-    let half_h = (det.y2 - det.y1).max(1.0) * 0.5 * 1.8;
-    let x0 = (cx - half_w).floor().clamp(0.0, (w.saturating_sub(1)) as f32) as u32;
-    let y0 = (cy - half_h).floor().clamp(0.0, (h.saturating_sub(1)) as f32) as u32;
-    let x1 = (cx + half_w).ceil().clamp(x0 as f32, w as f32) as u32;
-    let y1 = (cy + half_h).ceil().clamp(y0 as f32, h as f32) as u32;
-    let x1 = x1.max((x0 + 1).min(w));
-    let y1 = y1.max((y0 + 1).min(h));
-    (x0, y0, x1 - x0, y1 - y0)
-}
-
-/// Converts ONLY the `(x0, y0, rw, rh)` ROI of planar `yuv444p` to RGB24.
-pub(crate) fn extract_yuv_roi(yuv: &[u8], (w, h): (u32, u32), (x0, y0, rw, rh): (u32, u32, u32, u32)) -> Vec<u8> {
+/// Converts ONLY the `(x0, y0, rw, rh)` ROI of planar `yuv444p` into `rgb` (reusing its buffer).
+pub(crate) fn extract_yuv_roi_into(yuv: &[u8], (w, h): (u32, u32), (x0, y0, rw, rh): (u32, u32, u32, u32), rgb: &mut Vec<u8>) {
     let n = w as usize * h as usize;
     let y_plane = &yuv[..n];
     let u_plane = &yuv[n..2 * n];
     let v_plane = &yuv[2 * n..3 * n];
-    let mut rgb = vec![0u8; rw as usize * rh as usize * 3];
+    rgb.resize(rw as usize * rh as usize * 3, 0);
     for ry in 0..rh as usize {
         let sy = y0 as usize + ry;
         for rx in 0..rw as usize {
@@ -662,7 +579,6 @@ pub(crate) fn extract_yuv_roi(yuv: &[u8], (w, h): (u32, u32), (x0, y0, rw, rh): 
             rgb[di..di + 3].copy_from_slice(&c);
         }
     }
-    rgb
 }
 
 /// Writes an RGB24 ROI back into ONLY the `(x0, y0, rw, rh)` region of planar `yuv444p`.
@@ -684,15 +600,16 @@ pub(crate) fn write_yuv_roi(yuv: &mut [u8], (w, h): (u32, u32), (x0, y0, rw, rh)
     }
 }
 
-/// Builds the NCHW BGR `[1, 3, 640, 640]` `f32` input tensor (`[0.0, 255.0]`) for YuNet: the
-/// picture in the top left corner, black beside it. The model takes no other size.
-fn prepare_yunet_input(rgb: &[u8], w: u32, h: u32) -> (Vec<f32>, (usize, usize), (usize, usize)) {
+/// Fills `tensor` with the NCHW BGR `[1, 3, 640, 640]` `f32` input (`[0.0, 255.0]`) for YuNet:
+/// the picture in the top left corner, black beside it. The model takes no other size.
+fn prepare_yunet_input_into(rgb: &[u8], w: u32, h: u32, tensor: &mut Vec<f32>) -> ((usize, usize), (usize, usize)) {
     let scale = (DETECT_MAX_SIDE / w.max(h).max(1) as f32).min(1.0);
-    let rw = ((w as f32 * scale).round() as usize).max(1);
-    let rh = ((h as f32 * scale).round() as usize).max(1);
     let (pad_w, pad_h) = (DETECT_MAX_SIDE as usize, DETECT_MAX_SIDE as usize);
+    let rw = ((w as f32 * scale).round() as usize).clamp(1, pad_w);
+    let rh = ((h as f32 * scale).round() as usize).clamp(1, pad_h);
     let plane = pad_w * pad_h;
-    let mut tensor = vec![0.0f32; 3 * plane];
+    tensor.resize(3 * plane, 0.0);
+    tensor.fill(0.0);
     let (wu, hu) = (w as usize, h as usize);
     for y in 0..rh {
         let sy = ((y as f64 + 0.5) * hu as f64 / rh as f64 - 0.5).clamp(0.0, (hu - 1) as f64);
@@ -706,7 +623,51 @@ fn prepare_yunet_input(rgb: &[u8], w: u32, h: u32) -> (Vec<f32>, (usize, usize),
             tensor[2 * plane + idx] = px[0];
         }
     }
-    (tensor, (pad_w, pad_h), (rw, rh))
+    ((pad_w, pad_h), (rw, rh))
+}
+
+/// Box-averages planar BT.709 `yuv444p` directly into YuNet's `[1, 3, 640, 640]` BGR `f32`
+/// input tensor without allocating a separate preview image.
+fn prepare_yunet_input_yuv444_into(yuv: &[u8], w: u32, h: u32, tensor: &mut Vec<f32>) -> ((usize, usize), (usize, usize)) {
+    let scale = (DETECT_MAX_SIDE / w.max(h).max(1) as f32).min(1.0);
+    let (pad_w, pad_h) = (DETECT_MAX_SIDE as usize, DETECT_MAX_SIDE as usize);
+    let rw = ((w as f32 * scale).round() as usize).clamp(1, pad_w);
+    let rh = ((h as f32 * scale).round() as usize).clamp(1, pad_h);
+    let plane = pad_w * pad_h;
+    tensor.resize(3 * plane, 0.0);
+    tensor.fill(0.0);
+    let (wu, hu) = (w as usize, h as usize);
+    let n = wu * hu;
+    let y_plane = &yuv[..n];
+    let u_plane = &yuv[n..2 * n];
+    let v_plane = &yuv[2 * n..3 * n];
+    for y in 0..rh {
+        let sy0 = y * hu / rh;
+        let sy1 = ((y + 1) * hu / rh).max(sy0 + 1).min(hu);
+        for x in 0..rw {
+            let sx0 = x * wu / rw;
+            let sx1 = ((x + 1) * wu / rw).max(sx0 + 1).min(wu);
+            let (mut ys, mut us, mut vs) = (0u64, 0u64, 0u64);
+            for sy in sy0..sy1 {
+                let row = sy * wu;
+                for sx in sx0..sx1 {
+                    let si = row + sx;
+                    ys += u64::from(y_plane[si]);
+                    us += u64::from(u_plane[si]);
+                    vs += u64::from(v_plane[si]);
+                }
+            }
+            let count = ((sy1 - sy0) * (sx1 - sx0)) as u64;
+            let half = count / 2;
+            let px = yuv_pixel_to_rgb(((ys + half) / count) as u8, ((us + half) / count) as u8, ((vs + half) / count) as u8);
+            let idx = y * pad_w + x;
+            // YuNet expects BGR in [0, 255].
+            tensor[idx] = f32::from(px[2]);
+            tensor[plane + idx] = f32::from(px[1]);
+            tensor[2 * plane + idx] = f32::from(px[0]);
+        }
+    }
+    ((pad_w, pad_h), (rw, rh))
 }
 
 /// Metadata for an optional second scalar input (CodeFormer's `w` fidelity weight).
@@ -723,6 +684,10 @@ pub struct Restorer {
     image_input_name: String,
     weight_input: Option<WeightInput>,
     pub kind: RestorerKind,
+    yunet_input: Vec<f32>,
+    align_nchw: Vec<f32>,
+    patch_rgb: Vec<u8>,
+    roi_rgb: Vec<u8>,
 }
 
 impl Restorer {
@@ -749,16 +714,22 @@ impl Restorer {
             let shape = vec![1usize; rank];
             WeightInput { name: o.name().to_string(), is_f64, shape }
         });
-        Ok(Self { detector, restorer, image_input_name, weight_input, kind: models.kind })
+        let yunet_len = 3 * (DETECT_MAX_SIDE as usize) * (DETECT_MAX_SIDE as usize);
+        Ok(Self {
+            detector,
+            restorer,
+            image_input_name,
+            weight_input,
+            kind: models.kind,
+            yunet_input: vec![0.0f32; yunet_len],
+            align_nchw: Vec::new(),
+            patch_rgb: Vec::new(),
+            roi_rgb: Vec::new(),
+        })
     }
 
-    /// Detects faces in an RGB24 image.
-    pub fn detect_rgb(&mut self, rgb: &[u8], w: u32, h: u32) -> Result<Vec<Detection>> {
-        if w == 0 || h == 0 || rgb.len() < w as usize * h as usize * 3 {
-            return Ok(Vec::new());
-        }
-        let (input_buf, (pad_w, pad_h), (rw, rh)) = prepare_yunet_input(rgb, w, h);
-        let input = TensorRef::from_array_view(([1usize, 3, pad_h, pad_w], input_buf.as_slice())).map_err(|e| anyhow::anyhow!("{e}"))?;
+    fn run_yunet_on_scratch(&mut self, (pad_w, pad_h): (usize, usize), (rw, rh): (usize, usize), orig: (u32, u32)) -> Result<Vec<Detection>> {
+        let input = TensorRef::from_array_view(([1usize, 3, pad_h, pad_w], self.yunet_input.as_slice())).map_err(|e| anyhow::anyhow!("{e}"))?;
         let outputs = self.detector.run(ort::inputs![input]).map_err(|e| anyhow::anyhow!("running YuNet face detector: {e}"))?;
 
         let extract = |name: &str| -> Result<&[f32]> {
@@ -771,12 +742,31 @@ impl Restorer {
             StrideTensors { stride: 16, cls: extract("cls_16")?, obj: extract("obj_16")?, bbox: extract("bbox_16")?, kps: extract("kps_16")? },
             StrideTensors { stride: 32, cls: extract("cls_32")?, obj: extract("obj_32")?, bbox: extract("bbox_32")?, kps: extract("kps_32")? },
         ];
-        Ok(decode_yunet(&strides, (pad_w, pad_h), (rw, rh), (w, h)))
+        Ok(decode_yunet(&strides, (pad_w, pad_h), (rw, rh), orig))
     }
 
-    /// Runs the 512×512 face restorer on an aligned NCHW `[-1.0, 1.0]` patch and returns RGB24.
-    fn restore_patch(&mut self, nchw: &[f32]) -> Result<Vec<u8>> {
-        let img = TensorRef::from_array_view(([1usize, 3, PATCH, PATCH], nchw)).map_err(|e| anyhow::anyhow!("{e}"))?;
+    /// Detects faces in an RGB24 image.
+    pub fn detect_rgb(&mut self, rgb: &[u8], w: u32, h: u32) -> Result<Vec<Detection>> {
+        if w == 0 || h == 0 || rgb.len() < w as usize * h as usize * 3 {
+            return Ok(Vec::new());
+        }
+        let (pad, fit) = prepare_yunet_input_into(rgb, w, h, &mut self.yunet_input);
+        self.run_yunet_on_scratch(pad, fit, (w, h))
+    }
+
+    /// Detects faces directly in a planar BT.709 `yuv444p` frame, returning boxes and landmarks in
+    /// full `(w, h)` output coordinates with zero per-frame heap allocations on 0-face frames.
+    fn detect_yuv444(&mut self, yuv: &[u8], w: u32, h: u32) -> Result<Vec<Detection>> {
+        if w == 0 || h == 0 || yuv.len() < w as usize * h as usize * 3 {
+            return Ok(Vec::new());
+        }
+        let (pad, fit) = prepare_yunet_input_yuv444_into(yuv, w, h, &mut self.yunet_input);
+        self.run_yunet_on_scratch(pad, fit, (w, h))
+    }
+
+    /// Runs the 512×512 face restorer on `self.align_nchw` and writes RGB24 into `self.patch_rgb`.
+    fn restore_patch_into(&mut self) -> Result<()> {
+        let img = TensorRef::from_array_view(([1usize, 3, PATCH, PATCH], self.align_nchw.as_slice())).map_err(|e| anyhow::anyhow!("{e}"))?;
         let outputs = match &self.weight_input {
             None => self.restorer.run(ort::inputs![self.image_input_name.as_str() => img]),
             Some(w) if w.is_f64 => {
@@ -805,9 +795,9 @@ impl Restorer {
         if data.len() < 3 * plane {
             bail!("{} gave {} values, expected {}", self.kind.label(), data.len(), 3 * plane);
         }
-        let mut out_rgb = vec![0u8; plane * 3];
+        self.patch_rgb.resize(plane * 3, 0);
         let to_u8 = |v: f32| ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round() as u8;
-        for (px, ((&r, &g), &b)) in out_rgb
+        for (px, ((&r, &g), &b)) in self.patch_rgb
             .as_chunks_mut::<3>()
             .0
             .iter_mut()
@@ -817,27 +807,34 @@ impl Restorer {
             px[1] = to_u8(g);
             px[2] = to_u8(b);
         }
-        Ok(out_rgb)
+        Ok(())
     }
 
     fn restore_face_in_rgb(&mut self, rgb: &mut [u8], w: u32, h: u32, landmarks: &[(f32, f32); 5], strength: f32) -> Result<bool> {
         let Some(m) = estimate_similarity(landmarks, &FFHQ_TEMPLATE) else { return Ok(false) };
         let Some(inv_m) = invert_affine(m) else { return Ok(false) };
-        let (nchw, aligned_rgb) = align_512(rgb, w, h, &inv_m);
-        let restored_rgb = self.restore_patch(&nchw)?;
-        paste_back_feathered(rgb, (w, h), &m, &inv_m, &aligned_rgb, &restored_rgb, strength);
+        align_512_into(rgb, w, h, &inv_m, &mut self.align_nchw);
+        self.restore_patch_into()?;
+        paste_back_feathered(rgb, (w, h), &m, &inv_m, &self.patch_rgb, strength);
         Ok(true)
     }
 
     /// Detects and restores every face in an RGB24 buffer in place. Returns the number of restored faces.
     pub fn restore_rgb(&mut self, rgb: &mut [u8], w: u32, h: u32, strength: f32) -> Result<usize> {
+        self.restore_rgb_cancellable(rgb, w, h, strength, &Cancel::default())
+    }
+
+    /// Like [`Restorer::restore_rgb`], checking `cancel` before detection and before each face.
+    pub fn restore_rgb_cancellable(&mut self, rgb: &mut [u8], w: u32, h: u32, strength: f32, cancel: &Cancel) -> Result<usize> {
         let s = strength.clamp(0.0, 1.0);
         if s <= 0.0 || w == 0 || h == 0 {
             return Ok(0);
         }
+        cancel.check()?;
         let faces = self.detect_rgb(rgb, w, h)?;
         let mut restored = 0usize;
         for face in &faces {
+            cancel.check()?;
             if self.restore_face_in_rgb(rgb, w, h, &face.landmarks, s)? {
                 restored += 1;
             }
@@ -847,43 +844,45 @@ impl Restorer {
 
     /// Fast ROI-accelerated face restoration directly on a planar BT.709 limited-range `yuv444p`
     /// video frame. Frames with zero detected faces return immediately without touching full-res
-    /// pixels; when faces are present, only each face's `1.8×` ROI is converted to/from RGB.
+    /// pixels; when faces are present, only each face's projected `512×512` ROI is converted
+    /// to/from RGB.
     pub fn restore_yuv444(&mut self, yuv: &mut [u8], w: u32, h: u32, strength: f32) -> Result<usize> {
+        self.restore_yuv444_cancellable(yuv, w, h, strength, &Cancel::default())
+    }
+
+    /// Like [`Restorer::restore_yuv444`], checking `cancel` before detection and before each face.
+    pub fn restore_yuv444_cancellable(&mut self, yuv: &mut [u8], w: u32, h: u32, strength: f32, cancel: &Cancel) -> Result<usize> {
         let s = strength.clamp(0.0, 1.0);
         let need = w as usize * h as usize * 3;
         if s <= 0.0 || w == 0 || h == 0 || yuv.len() < need {
             return Ok(0);
         }
-        let (pw, ph, preview_rgb) = extract_yuv_preview(yuv, w, h);
-        let mut faces = self.detect_rgb(&preview_rgb, pw, ph)?;
+        cancel.check()?;
+        let faces = self.detect_yuv444(yuv, w, h)?;
         if faces.is_empty() {
             return Ok(0);
         }
-        let sx = w as f32 / pw as f32;
-        let sy = h as f32 / ph as f32;
-        for f in &mut faces {
-            f.x1 *= sx;
-            f.y1 *= sy;
-            f.x2 *= sx;
-            f.y2 *= sy;
-            for lm in &mut f.landmarks {
-                lm.0 *= sx;
-                lm.1 *= sy;
-            }
-        }
         let mut restored = 0usize;
         for face in &faces {
-            let roi @ (x0, y0, rw, rh) = roi_for_face(face, w, h);
-            let mut roi_rgb = extract_yuv_roi(yuv, (w, h), roi);
-            let mut shifted = face.landmarks;
-            for lm in &mut shifted {
-                lm.0 -= x0 as f32;
-                lm.1 -= y0 as f32;
-            }
-            if self.restore_face_in_rgb(&mut roi_rgb, rw, rh, &shifted, s)? {
-                write_yuv_roi(yuv, (w, h), roi, &roi_rgb);
-                restored += 1;
-            }
+            cancel.check()?;
+            let Some(m) = estimate_similarity(&face.landmarks, &FFHQ_TEMPLATE) else { continue };
+            let Some(inv_m) = invert_affine(m) else { continue };
+            let Some(roi @ (x0, y0, rw, rh)) = roi_for_affine(&inv_m, w, h) else { continue };
+            let (ox, oy) = (f64::from(x0), f64::from(y0));
+            let m_roi = [
+                [m[0][0], m[0][1], m[0][0] * ox + m[0][1] * oy + m[0][2]],
+                [m[1][0], m[1][1], m[1][0] * ox + m[1][1] * oy + m[1][2]],
+            ];
+            let inv_m_roi = [
+                [inv_m[0][0], inv_m[0][1], inv_m[0][2] - ox],
+                [inv_m[1][0], inv_m[1][1], inv_m[1][2] - oy],
+            ];
+            extract_yuv_roi_into(yuv, (w, h), roi, &mut self.roi_rgb);
+            align_512_into(&self.roi_rgb, rw, rh, &inv_m_roi, &mut self.align_nchw);
+            self.restore_patch_into()?;
+            paste_back_feathered(&mut self.roi_rgb, (rw, rh), &m_roi, &inv_m_roi, &self.patch_rgb, s);
+            write_yuv_roi(yuv, (w, h), roi, &self.roi_rgb);
+            restored += 1;
         }
         Ok(restored)
     }
@@ -931,6 +930,11 @@ pub fn with_preview_restorer<T>(
     }
     let (_, restorer) = kept.as_mut().expect("just loaded");
     f(restorer)
+}
+
+/// Whether a cached preview [`Restorer`] is currently loaded or busy.
+pub(crate) fn keeps_any() -> bool {
+    PREVIEW_RESTORER.try_lock().map_or(true, |k| k.is_some())
 }
 
 /// Frees the cached preview [`Restorer`] (called alongside [`crate::onnx::release_kept`]).
@@ -1003,12 +1007,72 @@ mod tests {
     /// The model file refuses every other size.
     #[test]
     fn the_detector_always_gets_640_by_640() {
+        let mut tensor = Vec::new();
         for (w, h, fits) in [(1280, 720, (640, 360)), (480, 640, (480, 640)), (100, 40, (100, 40)), (3000, 1, (640, 1))] {
             let rgb = vec![200u8; w as usize * h as usize * 3];
-            let (tensor, pad, size) = prepare_yunet_input(&rgb, w, h);
+            let (pad, size) = prepare_yunet_input_into(&rgb, w, h, &mut tensor);
             assert_eq!((tensor.len(), pad, size), (3 * 640 * 640, (640, 640), fits), "{w}x{h}");
             let inside = tensor[..640 * 640].iter().filter(|v| **v > 0.0).count();
             assert_eq!(inside, fits.0 * fits.1, "{w}x{h}: the rest stays black");
+        }
+    }
+
+    #[test]
+    fn small_face_in_4k_yuv444_frame_is_not_dropped() {
+        // 3840x2160 box-averaged directly into YuNet's 640x640 tensor maps to active area (640, 360).
+        let (orig_w, orig_h) = (3840u32, 2160u32);
+        let (pad_w, pad_h) = (640usize, 640usize);
+        let (rw, rh) = (640usize, 360usize);
+        let cols = pad_w / 8;
+        let rows = pad_h / 8;
+        let cells = rows * cols;
+        let mut cls8 = vec![0.0f32; cells];
+        let mut obj8 = vec![0.0f32; cells];
+        let mut bbox8 = vec![0.0f32; cells * 4];
+        let mut kps8 = vec![0.0f32; cells * 10];
+
+        // A 60x60 px face in 4K is 10x10 px in 640x360 YuNet space (< 24 px in 640p, >= 24 px in 4K).
+        let idx = 20 * cols + 40;
+        cls8[idx] = 0.95;
+        obj8[idx] = 0.95;
+        let ln_size = (10.0f32 / 8.0).ln();
+        bbox8[idx * 4..idx * 4 + 4].copy_from_slice(&[0.5, 0.5, ln_size, ln_size]);
+        for k in 0..5 {
+            kps8[idx * 10 + k * 2] = 0.2 + k as f32 * 0.1;
+            kps8[idx * 10 + k * 2 + 1] = 0.2 + k as f32 * 0.1;
+        }
+        let strides = [StrideTensors { stride: 8, cls: &cls8, obj: &obj8, bbox: &bbox8, kps: &kps8 }];
+        let dets = decode_yunet(&strides, (pad_w, pad_h), (rw, rh), (orig_w, orig_h));
+        assert_eq!(dets.len(), 1, "60x60 face in 4K must not be filtered out: {dets:?}");
+        let face = &dets[0];
+        assert!(((face.x2 - face.x1) - 60.0).abs() < 0.5 && ((face.y2 - face.y1) - 60.0).abs() < 0.5, "{face:?}");
+
+        // Verify direct yuv444p box-averaging into 640x640 tensor produces exact white active region.
+        let (tw, th) = (1280u32, 720u32);
+        let n = tw as usize * th as usize;
+        let mut yuv = vec![128u8; n * 3];
+        yuv[..n].fill(235); // limited-range BT.709 white -> RGB (255, 255, 255)
+        let mut tensor = Vec::new();
+        let (pad, fit) = prepare_yunet_input_yuv444_into(&yuv, tw, th, &mut tensor);
+        assert_eq!((pad, fit), ((640, 640), (640, 360)));
+        assert!((tensor[0] - 255.0).abs() < 1.0 && tensor[360 * 640] == 0.0);
+    }
+
+    #[test]
+    fn tilted_face_roi_covers_all_four_aligned_patch_corners() {
+        // 45-degree rotated face centered at (500, 500) in a 1000x1000 frame.
+        let theta = std::f64::consts::FRAC_PI_4;
+        let (c, s) = (theta.cos() * 0.5, theta.sin() * 0.5);
+        // inv_m maps patch (0..511, 0..511) around (500, 500).
+        let inv_m = [
+            [c, -s, 500.0 - 255.5 * (c - s)],
+            [s, c, 500.0 - 255.5 * (s + c)],
+        ];
+        let (x0, y0, rw, rh) = roi_for_affine(&inv_m, 1000, 1000).unwrap();
+        for (cu, cv) in [(0.0, 0.0), (511.0, 0.0), (0.0, 511.0), (511.0, 511.0)] {
+            let (dx, dy) = apply_affine(&inv_m, cu, cv);
+            assert!(dx >= f64::from(x0) && dx <= f64::from(x0 + rw), "x={dx} outside {x0}..{}", x0 + rw);
+            assert!(dy >= f64::from(y0) && dy <= f64::from(y0 + rh), "y={dy} outside {y0}..{}", y0 + rh);
         }
     }
 
@@ -1047,12 +1111,11 @@ mod tests {
     fn feathered_paste_back_blends_smoothly_without_hard_edges() {
         let (w, h) = (600u32, 600u32);
         let mut dst = vec![40u8; w as usize * h as usize * 3];
-        let aligned = vec![40u8; PATCH * PATCH * 3];
         let restored = vec![220u8; PATCH * PATCH * 3];
         // Place the 512x512 patch centered at offset (44, 44) in the 600x600 image.
         let m = [[1.0, 0.0, -44.0], [0.0, 1.0, -44.0]];
         let inv_m = invert_affine(m).unwrap();
-        paste_back_feathered(&mut dst, (w, h), &m, &inv_m, &aligned, &restored, 1.0);
+        paste_back_feathered(&mut dst, (w, h), &m, &inv_m, &restored, 1.0);
 
         let px = |x: usize, y: usize| dst[(y * w as usize + x) * 3];
         // Outside patch stays untouched (40).
@@ -1085,7 +1148,8 @@ mod tests {
         }
         let before = yuv.clone();
         let roi = (32, 24, 40, 32);
-        let mut roi_rgb = extract_yuv_roi(&yuv, (w, h), roi);
+        let mut roi_rgb = Vec::new();
+        extract_yuv_roi_into(&yuv, (w, h), roi, &mut roi_rgb);
         // Brighten the ROI slightly to simulate a face edit.
         for v in &mut roi_rgb {
             *v = v.saturating_add(15);
@@ -1120,8 +1184,8 @@ mod tests {
         std::fs::write(&f2, b"fake gfpgan bytes").unwrap();
         let url1: &'static str = format!("file:///{}", f1.display().to_string().replace('\\', "/")).leak();
         let url2: &'static str = format!("file:///{}", f2.display().to_string().replace('\\', "/")).leak();
-        let sha1: &'static str = checksum(&f1, &Cancel::default()).unwrap().leak();
-        let sha2: &'static str = checksum(&f2, &Cancel::default()).unwrap().leak();
+        let sha1: &'static str = crate::ffmpeg::checksum(&f1, &Cancel::default()).unwrap().leak();
+        let sha2: &'static str = crate::ffmpeg::checksum(&f2, &Cancel::default()).unwrap().leak();
 
         let bad = [
             ModelFile { file: "det.onnx", url: url1, bytes: 16, sha256: sha1 },

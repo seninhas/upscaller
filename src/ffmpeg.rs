@@ -57,9 +57,7 @@ pub fn install(build: &Build, folder: &Path, cancel: &Cancel, report: &mut dyn F
     }
     let result = fetch(build, folder, &work, cancel, report);
     drop(lock);
-    if let Err(e) = std::fs::remove_dir_all(&work) {
-        tracing::warn!("could not remove {}: {e}", work.display());
-    }
+    remove_dir_when_free(&work);
     result
 }
 
@@ -101,7 +99,7 @@ pub(crate) fn windows_tool(name: &str, folder: &Path) -> Command {
     cmd
 }
 
-fn run(mut cmd: Command, cancel: &Cancel, every_moment: &mut dyn FnMut()) -> Result<()> {
+pub(crate) fn run(mut cmd: Command, cancel: &Cancel, every_moment: &mut dyn FnMut()) -> Result<()> {
     let name = Path::new(cmd.get_program()).display().to_string();
     let mut child = cmd.spawn().with_context(|| format!("starting {name}"))?;
     let status = loop {
@@ -126,7 +124,7 @@ fn run(mut cmd: Command, cancel: &Cancel, every_moment: &mut dyn FnMut()) -> Res
     Ok(())
 }
 
-fn checksum(file: &Path, cancel: &Cancel) -> Result<String> {
+pub(crate) fn checksum(file: &Path, cancel: &Cancel) -> Result<String> {
     let mut from = std::fs::File::open(file).context("reading the download")?;
     let (mut hash, mut buffer) = (Sha256::new(), vec![0u8; 1 << 20]);
     loop {
@@ -142,7 +140,7 @@ fn checksum(file: &Path, cancel: &Cancel) -> Result<String> {
 }
 
 /// A virus scanner may hold on to a new program for a moment.
-fn move_into_place(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn move_into_place(from: &Path, to: &Path) -> Result<()> {
     let mut tries = 0;
     while let Err(e) = std::fs::rename(from, to) {
         tries += 1;
@@ -152,6 +150,26 @@ fn move_into_place(from: &Path, to: &Path) -> Result<()> {
         std::thread::sleep(Duration::from_millis(250));
     }
     Ok(())
+}
+
+/// Removes a temporary work folder, retrying briefly in case Windows Defender or a child process
+/// still holds a handle open.
+pub(crate) fn remove_dir_when_free(dir: &Path) {
+    let since = Instant::now();
+    loop {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return,
+            Err(e) if !dir.exists() => {
+                let _ = e;
+                return;
+            }
+            Err(e) if since.elapsed() >= Duration::from_secs(5) => {
+                tracing::warn!("could not remove {}: {e}", dir.display());
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 #[cfg(all(test, windows))]

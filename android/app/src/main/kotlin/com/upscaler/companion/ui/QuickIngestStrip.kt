@@ -323,7 +323,7 @@ internal fun QuickIngestCommandStrip(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "CREATE A PICTURE",
+                            text = "CREATE WITH AI",
                             color = UpscalerColors.Text,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,

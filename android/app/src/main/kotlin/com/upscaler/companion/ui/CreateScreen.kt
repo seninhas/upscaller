@@ -263,7 +263,11 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             CompactActionButton(
-                                label = if (maskPath != null) "EDIT MASK" else "PAINT MASK",
+                                label = when {
+                                    maskPath == null -> "PAINT MASK"
+                                    maskStrokes.isEmpty() -> "REPAINT MASK"
+                                    else -> "EDIT MASK"
+                                },
                                 accent = maskPath == null,
                                 enabled = !busy,
                                 onClick = { painting = true },

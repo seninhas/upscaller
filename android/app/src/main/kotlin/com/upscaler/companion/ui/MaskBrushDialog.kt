@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -97,11 +98,43 @@ data class MaskStroke(
     val erase: Boolean,
 )
 
+private const val MAX_PACKED_POINTS = 20_000
+
 /** Strokes as plain numbers, so that Android can keep them when it closes the screen: radius, erase, then x and y of each point. */
 fun packStrokes(strokes: List<MaskStroke>): ArrayList<FloatArray> {
-    // Android refuses to keep much more than this. The mask itself is a file, and stays.
-    if (strokes.sumOf { it.points.size } > 20_000) return arrayListOf()
-    return strokes.mapTo(ArrayList()) { s ->
+    val totalPoints = strokes.sumOf { it.points.size }
+    var prepared = if (totalPoints <= MAX_PACKED_POINTS) {
+        strokes
+    } else {
+        // Downsample dense strokes evenly (preserving start and end points) so saved state fits Android's Binder limit.
+        val step = ((totalPoints + MAX_PACKED_POINTS - 1) / MAX_PACKED_POINTS).coerceAtLeast(2)
+        strokes.map { s ->
+            if (s.points.size <= 2) {
+                s
+            } else {
+                val kept = ArrayList<Offset>(s.points.size / step + 2)
+                var idx = 0
+                while (idx < s.points.lastIndex) {
+                    kept.add(s.points[idx])
+                    idx += step
+                }
+                kept.add(s.points.last())
+                s.copy(points = kept)
+            }
+        }
+    }
+    if (prepared.sumOf { it.points.size } > MAX_PACKED_POINTS) {
+        // If thousands of tiny strokes still exceed the cap, retain the most recent strokes that fit.
+        val bounded = ArrayList<MaskStroke>()
+        var count = 0
+        for (s in prepared.asReversed()) {
+            if (count + s.points.size > MAX_PACKED_POINTS) break
+            bounded.add(s)
+            count += s.points.size
+        }
+        prepared = bounded.asReversed()
+    }
+    return prepared.mapTo(ArrayList()) { s ->
         FloatArray(2 + s.points.size * 2) { i ->
             when (i) {
                 0 -> s.radius
@@ -215,7 +248,7 @@ fun MaskBrushScreen(
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
 
-    var photoSize by remember(photoUri) { mutableStateOf(IntSize(1024, 1024)) }
+    var photoSize by remember(photoUri) { mutableStateOf<IntSize?>(null) }
     var strokes by remember(photoUri) { mutableStateOf(initialStrokes) }
     var activeStroke by remember(photoUri) { mutableStateOf<MaskStroke?>(null) }
     var eraseMode by remember { mutableStateOf(false) }
@@ -305,41 +338,45 @@ fun MaskBrushScreen(
                     .clipToBounds(),
                 contentAlignment = Alignment.Center,
             ) {
-                val boxW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
-                val boxH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-                val photoW = photoSize.width.toFloat().coerceAtLeast(1f)
-                val photoH = photoSize.height.toFloat().coerceAtLeast(1f)
-                val fitScale = min(boxW / photoW, boxH / photoH)
-                val fittedW = photoW * fitScale
-                val fittedH = photoH * fitScale
-                val fittedLeft = (boxW - fittedW) / 2f
-                val fittedTop = (boxH - fittedH) / 2f
-                val boxCenter = Offset(boxW / 2f, boxH / 2f)
+                val resolvedSize = photoSize
+                if (resolvedSize == null) {
+                    CircularProgressIndicator(color = UpscalerColors.Accent)
+                } else {
+                    val boxW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                    val boxH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                    val photoW = resolvedSize.width.toFloat().coerceAtLeast(1f)
+                    val photoH = resolvedSize.height.toFloat().coerceAtLeast(1f)
+                    val fitScale = min(boxW / photoW, boxH / photoH)
+                    val fittedW = photoW * fitScale
+                    val fittedH = photoH * fitScale
+                    val fittedLeft = (boxW - fittedW) / 2f
+                    val fittedTop = (boxH - fittedH) / 2f
+                    val boxCenter = Offset(boxW / 2f, boxH / 2f)
 
-                fun toNormalizedPhoto(screenPos: Offset): Offset {
-                    val z = latestZoom.coerceAtLeast(1f)
-                    val p = latestPan
-                    val unzoomed = (screenPos - boxCenter - p) / z + boxCenter
-                    return Offset(
-                        x = (unzoomed.x - fittedLeft) / fittedW,
-                        y = (unzoomed.y - fittedTop) / fittedH,
-                    )
-                }
+                    fun toNormalizedPhoto(screenPos: Offset): Offset {
+                        val z = latestZoom.coerceAtLeast(1f)
+                        val p = latestPan
+                        val unzoomed = (screenPos - boxCenter - p) / z + boxCenter
+                        return Offset(
+                            x = (unzoomed.x - fittedLeft) / fittedW,
+                            y = (unzoomed.y - fittedTop) / fittedH,
+                        )
+                    }
 
-                fun clampPan(rawPan: Offset, targetZoom: Float): Offset {
-                    if (targetZoom <= 1.01f) return Offset.Zero
-                    val maxX = max(0f, (fittedW * targetZoom - boxW) / 2f + boxW * 0.25f)
-                    val maxY = max(0f, (fittedH * targetZoom - boxH) / 2f + boxH * 0.25f)
-                    return Offset(
-                        x = rawPan.x.coerceIn(-maxX, maxX),
-                        y = rawPan.y.coerceIn(-maxY, maxY),
-                    )
-                }
+                    fun clampPan(rawPan: Offset, targetZoom: Float): Offset {
+                        if (targetZoom <= 1.01f) return Offset.Zero
+                        val maxX = max(0f, (fittedW * targetZoom - boxW) / 2f + boxW * 0.25f)
+                        val maxY = max(0f, (fittedH * targetZoom - boxH) / 2f + boxH * 0.25f)
+                        return Offset(
+                            x = rawPan.x.coerceIn(-maxX, maxX),
+                            y = rawPan.y.coerceIn(-maxY, maxY),
+                        )
+                    }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(photoSize, boxW, boxH) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(resolvedSize, boxW, boxH) {
                             awaitEachGesture {
                                 val firstDown = awaitFirstDown(requireUnconsumed = false)
                                 val startScreen = firstDown.position
@@ -460,6 +497,7 @@ fun MaskBrushScreen(
                         }
                     }
                 }
+                }
             }
 
             // Bottom compact industrial toolbar
@@ -545,10 +583,10 @@ fun MaskBrushScreen(
                             }
                             Button(
                                 onClick = {
+                                    val dims = photoSize ?: return@Button
                                     if (strokes.isEmpty() || saving) return@Button
                                     saving = true
                                     val snapshot = strokes.toList()
-                                    val dims = photoSize
                                     scope.launch {
                                         try {
                                             val file = withContext(Dispatchers.IO) {
@@ -567,7 +605,7 @@ fun MaskBrushScreen(
                                         }
                                     }
                                 },
-                                enabled = !saving && strokes.isNotEmpty(),
+                                enabled = !saving && photoSize != null && strokes.isNotEmpty(),
                                 shape = UpscalerRadii.Sharp,
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = UpscalerColors.Accent,

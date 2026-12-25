@@ -50,6 +50,10 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
+
+    pub fn check(&self) -> Result<()> {
+        if self.is_cancelled() { Err(Cancelled.into()) } else { Ok(()) }
+    }
 }
 
 #[derive(Debug)]
@@ -201,11 +205,11 @@ pub fn picture_ai(provider: Provider, plan: &picture::Plan, files: onnx::Files, 
         }
         if preview {
             crate::face::with_preview_restorer(fm, Some(provider), files.tensorrt_rtx, |r| {
-                r.restore_rgb(&mut out.data, out.width, out.height, face_strength)
+                r.restore_rgb_cancellable(&mut out.data, out.width, out.height, face_strength, cancel)
             })?;
         } else {
             let mut restorer = crate::face::Restorer::open(fm, Some(provider), files.tensorrt_rtx)?;
-            restorer.restore_rgb(&mut out.data, out.width, out.height, face_strength)?;
+            restorer.restore_rgb_cancellable(&mut out.data, out.width, out.height, face_strength, cancel)?;
         }
     }
     Ok(out)
@@ -268,11 +272,11 @@ fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel
                     let provider = settings.tools.ai.map(|AiEngine::Span(p)| p);
                     if preview {
                         crate::face::with_preview_restorer(fm, provider, settings.tools.tensorrt_rtx.as_deref(), |r| {
-                            r.restore_rgb(&mut rgb, plan.width, plan.height, face_strength)
+                            r.restore_rgb_cancellable(&mut rgb, plan.width, plan.height, face_strength, cancel)
                         })?;
                     } else {
                         let mut restorer = crate::face::Restorer::open(fm, provider, settings.tools.tensorrt_rtx.as_deref())?;
-                        restorer.restore_rgb(&mut rgb, plan.width, plan.height, face_strength)?;
+                        restorer.restore_rgb_cancellable(&mut rgb, plan.width, plan.height, face_strength, cancel)?;
                     }
                     if cancel.is_cancelled() {
                         bail!(Cancelled);
@@ -610,7 +614,7 @@ fn span_chunk(
                 }
             }
             if let Some((restorer, strength)) = faces.as_mut()
-                && let Err(e) = restorer.restore_yuv444(&mut out, mw, mh, *strength)
+                && let Err(e) = restorer.restore_yuv444_cancellable(&mut out, mw, mh, *strength, cancel)
             {
                 failed = Some(e);
                 break;
@@ -684,9 +688,10 @@ const STALE_CRASH_PREFIXES: &[&str] = &[
 /// plus stale crash temp folders older than 24 hours.
 pub(crate) fn remove_stale_work_dirs(base: &Path, keep: &str) {
     let Ok(entries) = std::fs::read_dir(base) else { return };
+    let own_comfy = format!("upscaler-comfy-{}", std::process::id());
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name == keep {
+        if name == keep || name == own_comfy {
             continue;
         }
         let Some(age) = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()) else {
@@ -717,9 +722,8 @@ pub fn ai_work_base(work_dir: &Path, plan: &Plan) -> PathBuf {
 /// The space the AI method needs on the drive of `base`: its work, plus the finished video
 /// when that goes to the same drive (the segments are joined into it before they're removed).
 pub fn ai_space_needed(base: &Path, plan: &Plan) -> u64 {
-    let work = estimate::ai_scratch_bytes(plan);
-    let output = if same_drive(base, &plan.output) { estimate::estimate(plan).map_or(0, |e| e.bytes) } else { 0 };
-    work + output
+    let bytes = estimate::estimate(plan).map_or(0, |e| e.bytes);
+    if same_drive(base, &plan.output) { bytes.saturating_mul(2) } else { bytes }
 }
 
 /// Whether two paths are on the same drive (by drive letter or share; relative paths are on

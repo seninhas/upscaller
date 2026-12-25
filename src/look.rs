@@ -193,6 +193,20 @@ impl Grade {
         Ok(())
     }
 
+    /// Returns a valid copy of `self`: out-of-range sliders are reset to `0`, and an unreadable
+    /// `.cube` file is stripped so callers can report it as missed while keeping valid sliders.
+    pub(crate) fn sanitized(self) -> Self {
+        let ok = |v: i8| if (-Self::MOST..=Self::MOST).contains(&v) { v } else { 0 };
+        let cube = self.cube.filter(|c| Table::read(c.path()).is_ok());
+        Self {
+            brightness: ok(self.brightness),
+            contrast: ok(self.contrast),
+            saturation: ok(self.saturation),
+            temperature: ok(self.temperature),
+            cube,
+        }
+    }
+
     fn apply(&self, c: Rgb) -> Rgb {
         let part = |v: i8| f32::from(v) / f32::from(Self::MOST);
         let mut c = c;

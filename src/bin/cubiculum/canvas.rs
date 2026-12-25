@@ -26,7 +26,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         },
         Stage::Side(ids) => {
             let all: Vec<Arc<Work>> = ids.iter().filter_map(|id| app.work(id).cloned()).collect();
-            side(ui, app, &all);
+            if all.is_empty() {
+                source(ui, app);
+            } else {
+                side(ui, app, &all);
+            }
         }
     });
 }

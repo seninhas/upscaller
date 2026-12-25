@@ -57,6 +57,13 @@ impl PresetState {
 fn plain(mut c: Choices) -> Choices {
     c.sharp &= c.method == Method::Ai;
     c.smaller &= c.codec == Codec::Av1;
+    if c.method != Method::Ai {
+        c.faces = None;
+    }
+    if c.codec.for_editing() {
+        c.quality = options::Quality::High;
+        c.container = options::Container::Mkv;
+    }
     c
 }
 
@@ -89,6 +96,7 @@ impl Item {
     pub fn apply(&mut self, video: Option<&options::Saved>, picture: Option<&picture::Saved>, config: &Config) -> Option<Vec<&'static str>> {
         let missed = if let Some(p) = &mut self.pic {
             let saved = picture?;
+            p.drop_made();
             p.choices = p.offer.choices_saved(saved);
             p.offer.missed(saved, &p.choices)
         } else {
@@ -112,14 +120,28 @@ impl App {
         std::iter::once(first).chain(more).collect()
     }
 
-    /// Ctrl and a click: this one too, or not any more. Shift: all up to this one.
+    /// Ctrl and a click: this one too, or not any more. Shift: all visible items from the anchor up to this one.
     pub fn select_more(&mut self, id: u64, range: bool) {
-        let mut chosen = self.chosen();
-        let at = |id| self.items.iter().position(|i| i.id == id);
         if range {
-            let (Some(a), Some(b)) = (self.selected.and_then(at), at(id)) else { return };
-            chosen.extend(self.items[a.min(b)..=a.max(b)].iter().map(|i| i.id));
-        } else if chosen.contains(&id) {
+            let visible = self.visible_item_ids();
+            let Some(b) = visible.iter().position(|&v| v == id) else { return };
+            let Some(anchor) = self.selected else {
+                self.select_all(vec![id]);
+                return;
+            };
+            let Some(a) = visible.iter().position(|&v| v == anchor) else {
+                self.select_all(vec![id]);
+                return;
+            };
+            let slice = &visible[a.min(b)..=a.max(b)];
+            let mut ids = Vec::with_capacity(slice.len());
+            ids.push(anchor);
+            ids.extend(slice.iter().copied().filter(|&v| v != anchor));
+            self.select_all(ids);
+            return;
+        }
+        let mut chosen = self.chosen();
+        if chosen.contains(&id) {
             if chosen.len() > 1 {
                 chosen.retain(|c| *c != id);
             }
@@ -134,6 +156,46 @@ impl App {
         let Some(&first) = ids.first() else { return };
         self.selected = Some(first);
         self.presets.more = (first, ids.into_iter().collect());
+    }
+
+    /// Updates single/multi selection after removing `id` from `self.items`.
+    pub fn selection_after_remove(&mut self, id: u64, removed_at: Option<usize>) {
+        let mut remaining: Vec<u64> = self.chosen().into_iter().filter(|&c| c != id && self.item(c).is_some()).collect();
+        if remaining.is_empty() {
+            let visible = self.visible_item_ids();
+            let next = removed_at
+                .and_then(|a| self.items.get(a.min(self.items.len().saturating_sub(1))).filter(|i| self.item_visible(i)).map(|i| i.id))
+                .or_else(|| visible.first().copied())
+                .or_else(|| self.items.first().map(|i| i.id));
+            match next {
+                Some(n) => self.select_all(vec![n]),
+                None => {
+                    self.selected = None;
+                    self.presets.more = (0, BTreeSet::new());
+                }
+            }
+        } else {
+            if self.selected != Some(id) {
+                remaining.sort_by_key(|&c| Some(c) != self.selected);
+            }
+            self.select_all(remaining);
+        }
+    }
+
+    /// Drops items from the selection that no longer exist or are hidden by the active queue filter.
+    pub fn prune_selection(&mut self) {
+        let mut remaining: Vec<u64> = self.chosen().into_iter().filter(|&id| self.item(id).is_some_and(|i| self.item_visible(i))).collect();
+        if remaining.is_empty() {
+            if let Some(first) = self.visible_item_ids().first().copied().or_else(|| self.items.first().map(|i| i.id)) {
+                self.select_all(vec![first]);
+            } else {
+                self.selected = None;
+                self.presets.more = (0, BTreeSet::new());
+            }
+        } else {
+            remaining.sort_by_key(|&c| Some(c) != self.selected);
+            self.select_all(remaining);
+        }
     }
 
     pub fn preset_do(&mut self, what: Do) {
@@ -190,7 +252,14 @@ pub fn row(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     let editable = item.editable();
     let now = app.presets.all.iter().find(|p| is_set(p, item)).map(|p| p.name.clone());
     let any: Vec<Preset> = app.presets.all.iter().filter(|p| chosen.iter().filter_map(|id| app.item(*id)).any(|i| fits(p, i))).cloned().collect();
-    let others = app.items.iter().filter(|i| i.editable()).count() > chosen.len();
+    let now_preset = now.as_deref().and_then(|n| preset::named(&app.presets.all, n));
+    let others = now_preset.is_some_and(|p| {
+        app.items.iter().any(|i| {
+            !chosen.contains(&i.id)
+                && ((i.editable() && fits(p, i))
+                    || matches!(i.status, Status::DownloadWaiting | Status::Downloading(_) | Status::DownloadFailed(_) | Status::Analysing))
+        })
+    });
     let s = &mut app.presets;
     let mut act = |a| actions.push(Action::Preset(a));
     egui::Frame::new().inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 0 }).show(ui, |ui| {
@@ -289,4 +358,31 @@ pub fn picker(ui: &mut egui::Ui, salt: &str, all: &[Preset], wish: &Wish) -> Opt
         }
     });
     new
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_normalizes_quality_and_container_for_editing_codecs() {
+        let a = Choices {
+            resolution: 2160,
+            method: Method::Fast,
+            codec: Codec::ProRes,
+            quality: options::Quality::Balanced,
+            container: options::Container::Mp4,
+            deinterlace: false,
+            smaller: false,
+            sharp: false,
+            trim_start: None,
+            trim_end: None,
+            clean: None,
+            smooth: false,
+            faces: None,
+            colours: Default::default(),
+        };
+        let b = Choices { quality: options::Quality::Maximum, container: options::Container::Mkv, ..a };
+        assert_eq!(plain(a), plain(b));
+    }
 }

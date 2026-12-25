@@ -2,9 +2,11 @@
 //! optional AI upscaling (`2×` / `1080p` / `4K`), 2× motion smoothing (clips), and face
 //! restoration, applied automatically before saving into the gallery.
 
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::comfy;
 use crate::gpu::Gpu;
 use crate::job::{self, Cancel, Cancelled, Progress};
-use crate::media::Media;
+use crate::media::{Dynamic, Media};
 use crate::options::{self, Choices as VideoChoices, Codec, Container, Method};
 use crate::picture;
 use crate::smooth;
@@ -149,21 +151,52 @@ fn replace_raw_file(raw: &mut Raw, next: PathBuf) {
 }
 
 /// Picks the target short-side resolution for a clip finish pass from `offer.resolutions`.
-fn pick_clip_resolution(scale: FinishScale, source_short: u32, resolutions: &[options::Resolution], force_for_faces: bool) -> Option<u32> {
+/// Never forces an upscale when `scale == FinishScale::Off` or the clip already meets the target.
+fn pick_clip_resolution(scale: FinishScale, source_short: u32, resolutions: &[options::Resolution]) -> Option<u32> {
     match scale {
-        FinishScale::Off => force_for_faces.then(|| resolutions.first().map(|r| r.short)).flatten(),
+        FinishScale::Off => None,
         FinishScale::Hd => {
-            if let Some(r) = resolutions.iter().find(|r| r.short == 1080) {
-                Some(r.short)
-            } else if source_short < 1080 {
-                resolutions.iter().min_by_key(|r| r.short.abs_diff(1080)).map(|r| r.short)
-            } else if force_for_faces {
-                resolutions.first().map(|r| r.short)
-            } else {
+            if source_short >= 1080 {
                 None
+            } else {
+                resolutions
+                    .iter()
+                    .find(|r| r.short == 1080)
+                    .or_else(|| resolutions.iter().min_by_key(|r| r.short.abs_diff(1080)))
+                    .map(|r| r.short)
             }
         }
-        FinishScale::Uhd4k => resolutions.iter().find(|r| r.short == 2160).or_else(|| resolutions.last()).map(|r| r.short),
+        FinishScale::Uhd4k => {
+            if source_short >= 2160 {
+                None
+            } else {
+                resolutions.iter().find(|r| r.short == 2160).or_else(|| resolutions.last()).map(|r| r.short)
+            }
+        }
+    }
+}
+
+/// Removes a per-run scratch work directory on drop so cancelled/failed finishes never orphan
+/// un-resumable `upscaler-work-*` segment folders. Never deletes a live `upscaler-comfy-*` dir.
+struct TempWorkDir(PathBuf);
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        if let Ok(entries) = std::fs::read_dir(&self.0) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("upscaler-comfy-") {
+                    continue;
+                }
+                let path = e.path();
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(&self.0);
     }
 }
 
@@ -277,10 +310,32 @@ fn apply_clip(
         Err(String::new())
     };
 
+    let ext = if format.is_some() { Container::Mov } else { Container::Mp4 }.ext();
+
     let offer = match s.tools.video_offer(&media, gpu, smoother) {
         Ok(o) => o,
         Err(e) => {
             if options::is_largest_already(&format!("{e:#}")) {
+                if want_smooth && media.video.fps < 40.0 {
+                    append_warning(&mut raw.warning, "2× motion smoothing skipped: For video up to 1080p.".into());
+                }
+                if let Some(strength) = want_faces {
+                    if media.dynamic() != Dynamic::Sdr {
+                        append_warning(&mut raw.warning, "Face restoration skipped: HDR video is not supported.".into());
+                        return Ok(());
+                    }
+                    if s.comfy.is_ok() {
+                        comfy::free_vram();
+                    }
+                    let made_to = scratch_file(s.scratch, ext)?;
+                    if let Err(err) = native_face_video(s.tools, &media, format, strength, &made_to, cancel, report) {
+                        let _ = std::fs::remove_file(&made_to);
+                        return Err(err);
+                    }
+                    replace_raw_file(raw, made_to);
+                    append_model_note(&mut raw.model, &model_suffix(true, false, None, true));
+                    return Ok(());
+                }
                 tracing::info!("clip finish skipped: {e:#}");
                 return Ok(());
             }
@@ -303,61 +358,112 @@ fn apply_clip(
         false
     };
 
-    let settings = job::Settings { tools: s.tools, work_dir: s.scratch };
-    let ext = if format.is_some() { Container::Mov } else { Container::Mp4 }.ext();
+    let run_work = s.scratch.join(format!("cubiculum-finish-{}", crate::library::new_key()));
+    std::fs::create_dir_all(&run_work).with_context(|| format!("creating {}", run_work.display()))?;
+    let _work_guard = TempWorkDir(run_work.clone());
+    let settings = job::Settings { tools: s.tools, work_dir: &run_work };
 
-    // Smooth-only path: run RIFE 2× at native resolution without upscaling, then package it.
-    if !want_scale && want_faces.is_none() {
-        if !can_smooth {
+    let target_short = pick_clip_resolution(finish.scale, media.short_side(), &offer.resolutions);
+
+    // Native-resolution path (`Raw + Smooth`, `Raw + Faces`, `Raw + Smooth + Faces`, or `Hd` on >=1080p).
+    if target_short.is_none() {
+        if !can_smooth && want_faces.is_none() {
             return Ok(());
         }
-        let Some(smoother_ref) = offer.smoother.as_ref().ok() else { return Ok(()) };
-        let made_to = scratch_file(s.scratch, ext)?;
-        let choices = VideoChoices {
-            method: Method::Fast,
-            container: Container::Mp4,
-            smooth: true,
-            faces: None,
-            ..offer.recommended
-        };
-        let plan = offer.plan(&choices, made_to.clone())?;
-        let smoothed = smooth::run(&settings, &plan, smoother_ref, cancel, &mut |mut p| {
-            p.stage = format!("Finish: {}", p.stage);
-            report(p);
-        })?;
-        if cancel.is_cancelled() {
-            return Err(Cancelled.into());
+        let mut applied_smooth = false;
+        let mut smoothed_guard = None;
+        if can_smooth
+            && let Ok(smoother_ref) = offer.smoother.as_ref()
+        {
+            // Keep ComfyUI's server directory in `s.scratch`, never inside `run_work`.
+            if let Ok(comfy) = s.comfy {
+                comfy::with_server(comfy, s.scratch, cancel, report, |_, _| Ok(()))?;
+            }
+            let dummy_out = run_work.join(format!("smooth-plan.{ext}"));
+            let choices = VideoChoices {
+                method: Method::Fast,
+                container: Container::Mp4,
+                smooth: true,
+                faces: None,
+                ..offer.recommended
+            };
+            let plan = offer.plan(&choices, dummy_out)?;
+            let smoothed = smooth::run(&settings, &plan, smoother_ref, cancel, &mut |mut p| {
+                p.stage = format!("Finish: {}", p.stage);
+                report(p);
+            })?;
+            if cancel.is_cancelled() {
+                return Err(Cancelled.into());
+            }
+            applied_smooth = true;
+            smoothed_guard = Some(smoothed);
         }
-        report(Progress { stage: "Finish: Packaging clip".into(), fraction: Some(1.0), ..Progress::default() });
-        package(s.tools, &smoothed.media, format, &made_to)?;
-        smoothed.finish();
+
+        let input_media = smoothed_guard.as_ref().map_or(&media, |sm| &sm.media);
+        let made_to = scratch_file(s.scratch, ext)?;
+        let mut applied_faces = false;
+
+        if let Some(strength) = want_faces {
+            if input_media.dynamic() != Dynamic::Sdr {
+                append_warning(&mut raw.warning, "Face restoration skipped: HDR video is not supported.".into());
+            } else {
+                if s.comfy.is_ok() {
+                    comfy::free_vram();
+                }
+                if let Err(err) = native_face_video(s.tools, input_media, format, strength, &made_to, cancel, report) {
+                    let _ = std::fs::remove_file(&made_to);
+                    return Err(err);
+                }
+                applied_faces = true;
+            }
+        }
+
+        if !applied_faces {
+            if !applied_smooth {
+                let _ = std::fs::remove_file(&made_to);
+                return Ok(());
+            }
+            if let Err(err) = package(s.tools, input_media, format, &made_to, cancel, report) {
+                let _ = std::fs::remove_file(&made_to);
+                return Err(err);
+            }
+        }
+
+        if let Some(sm) = smoothed_guard {
+            sm.finish();
+        }
         replace_raw_file(raw, made_to);
-        append_model_note(&mut raw.model, &model_suffix(true, true, None, false));
+        append_model_note(&mut raw.model, &model_suffix(true, applied_smooth, None, applied_faces));
         return Ok(());
     }
 
-    // Upscale and/or face-restoration path (with optional chained RIFE 2× inside `job::run`).
+    // Upscale path (with optional chained RIFE 2× and ONNX face restoration).
+    let target_short = target_short.expect("checked is_some above");
     let can_ai = offer.ai.is_ok();
     let method = if can_ai { Method::Ai } else { Method::Fast };
-    let applied_faces = if method == Method::Ai && offer.can_faces().is_ok() {
+    let inline_faces = if method == Method::Ai && offer.can_faces().is_ok() {
         want_faces
     } else {
-        if want_faces.is_some() {
-            append_warning(&mut raw.warning, "Face restoration skipped: AI runtime is unavailable.".into());
-        }
         None
     };
-
-    let Some(target_short) = pick_clip_resolution(finish.scale, media.short_side(), &offer.resolutions, applied_faces.is_some()) else {
-        if can_smooth {
-            // Target scale already met, but smooth was still asked for.
-            return apply_clip(s, raw, format, Finish { scale: FinishScale::Off, smooth: true, faces: None }, cancel, report);
-        }
-        return Ok(());
+    let post_faces = if inline_faces.is_none() {
+        want_faces.filter(|_| media.dynamic() == Dynamic::Sdr)
+    } else {
+        None
     };
+    if want_faces.is_some() && inline_faces.is_none() && post_faces.is_none() {
+        append_warning(&mut raw.warning, "Face restoration skipped: HDR video is not supported.".into());
+    }
+
+    if can_smooth
+        && let Ok(comfy) = s.comfy
+    {
+        // Keep ComfyUI's server directory in `s.scratch`, never inside `run_work`.
+        comfy::with_server(comfy, s.scratch, cancel, report, |_, _| Ok(()))?;
+    }
 
     // Release ComfyUI's 11-14 GB VRAM before ONNX SPAN / Face models load.
-    if s.comfy.is_ok() {
+    if !can_smooth && s.comfy.is_ok() {
         comfy::free_vram();
     }
 
@@ -367,7 +473,7 @@ fn apply_clip(
         sharp: false,
         container: Container::Mp4,
         smooth: can_smooth,
-        faces: applied_faces,
+        faces: inline_faces,
         ..offer.recommended
     };
     if let Some(res) = offer.resolution(target_short)
@@ -380,7 +486,7 @@ fn apply_clip(
 
     let made_to = scratch_file(s.scratch, ext)?;
     let plan = offer.plan(&choices, made_to.clone())?;
-    let made = match job::run(&settings, &plan, cancel, &mut |mut p| {
+    let mut made = match job::run(&settings, &plan, cancel, &mut |mut p| {
         p.stage = format!("Finish: {}", p.stage);
         report(p);
     }) {
@@ -391,20 +497,223 @@ fn apply_clip(
         }
     };
 
+    let mut applied_faces = inline_faces.is_some();
+    if let Some(strength) = post_faces {
+        if s.comfy.is_ok() {
+            comfy::free_vram();
+        }
+        let upscaled_media = Media::probe(s.tools, &made)?;
+        let faced_to = scratch_file(s.scratch, ext)?;
+        if let Err(err) = native_face_video(s.tools, &upscaled_media, format, strength, &faced_to, cancel, report) {
+            let _ = std::fs::remove_file(&faced_to);
+            let _ = std::fs::remove_file(&made);
+            return Err(err);
+        }
+        let _ = std::fs::remove_file(&made);
+        made = faced_to;
+        applied_faces = true;
+    }
+
     replace_raw_file(raw, made);
     let applied_scale = want_scale.then_some((finish.scale, method));
-    append_model_note(&mut raw.model, &model_suffix(true, can_smooth, applied_scale, applied_faces.is_some()));
+    append_model_note(&mut raw.model, &model_suffix(true, can_smooth, applied_scale, applied_faces));
     Ok(())
 }
 
-/// Puts a smoothed clip into the kind of file it is kept in.
-fn package(tools: &Tools, media: &Media, format: Option<Codec>, to: &std::path::Path) -> Result<()> {
+fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) if filled == 0 => return Ok(false),
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated video frame from FFmpeg")),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// Runs ONNX face restoration at native resolution (`yuv444p` pipe → `Restorer::restore_yuv444` →
+/// FFmpeg encode) with cancellation, audio preservation, and `+faststart`, without upscaling.
+fn native_face_video(
+    tools: &Tools,
+    media: &Media,
+    format: Option<Codec>,
+    strength: f32,
+    to: &Path,
+    cancel: &Cancel,
+    report: &mut dyn FnMut(Progress),
+) -> Result<()> {
+    let fm = tools.face.as_ref().context("Face restoration models are not installed.")?;
+    let _turn = crate::vram::turn(cancel, report)?;
+    let _gpu = crate::vram::claim_video_upscale();
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+
+    let (w, h) = (media.video.width.max(2) & !1, media.video.height.max(2) & !1);
+    let fps_valid = media.video.fps.is_finite() && (1.0..=120.0).contains(&media.video.fps);
+    let fps_str = if fps_valid && !media.video.frame_rate.is_empty() { media.video.frame_rate.as_str() } else { "30" };
+    let total = media.video.frames.or_else(|| media.duration.map(|d| (d * if fps_valid { media.video.fps } else { 30.0 }).round().max(1.0) as u64));
+
+    let provider = tools.ai.map(|options::AiEngine::Span(p)| p);
+    report(Progress { stage: "Finish: Loading face models".into(), ..Progress::default() });
+    let mut restorer = crate::face::Restorer::open(fm, provider, tools.tensorrt_rtx.as_deref())?;
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+
+    let from_matrix = crate::preview::matrix(media);
+    let mut dec_vf = Vec::new();
+    if media.video.interlaced {
+        dec_vf.push("bwdif=mode=send_frame".to_string());
+    }
+    if (media.video.width, media.video.height) != (w, h) {
+        dec_vf.push(format!("scale={w}:{h}:flags=lanczos:in_color_matrix={from_matrix}:out_color_matrix=bt709:out_range=limited"));
+    } else {
+        dec_vf.push(format!("scale=in_color_matrix={from_matrix}:out_color_matrix=bt709:out_range=limited"));
+    }
+    dec_vf.push("format=yuv444p".to_string());
+
+    let partial = job::partial_path(to);
+    let mut dec_cmd = tools.ffmpeg();
+    dec_cmd
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"])
+        .arg(&media.path)
+        .args(["-map", "0:v:0", "-vf", &dec_vf.join(","), "-f", "rawvideo", "-pix_fmt", "yuv444p", "-"]);
+
+    let mut enc_cmd = tools.ffmpeg();
+    enc_cmd
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv444p", "-s", &format!("{w}x{h}"), "-r", fps_str, "-i", "-", "-i"])
+        .arg(&media.path)
+        .args(["-map", "0:v:0", "-map", "1:a?"]);
+    if let Some(codec) = format {
+        enc_cmd.args(["-vf", options::BT709_TAGS]).args(codec.editing_args()).args(["-c:a", "pcm_s16le", "-map_metadata", "-1", "-movflags", "+faststart"]);
+    } else {
+        enc_cmd.args(["-vf", options::BT709_TAGS]);
+        if w.max(h) <= 4096 && crate::video_edit::has_h264_nvenc(tools) {
+            enc_cmd.args(["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "19", "-rc", "vbr", "-b:v", "0", "-pix_fmt", "yuv420p"]);
+        } else {
+            enc_cmd.args(["-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p"]);
+        }
+        if media.audio.iter().all(|a| matches!(a.codec.as_str(), "aac" | "ac3" | "eac3" | "mp3" | "opus" | "flac" | "alac")) {
+            enc_cmd.args(["-c:a", "copy"]);
+        } else {
+            enc_cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+        }
+        enc_cmd.args(["-map_metadata", "-1", "-movflags", "+faststart"]);
+    }
+    enc_cmd.arg(&partial);
+
+    let mut dec = dec_cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg decoder for face restoration")?;
+    let mut enc = match enc_cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = dec.kill();
+            let _ = dec.wait();
+            return Err(e).context("starting FFmpeg encoder for face restoration");
+        }
+    };
+
+    let (mut dec_out, dec_err, mut enc_in, enc_err) = (
+        dec.stdout.take().context("decoder stdout")?,
+        dec.stderr.take(),
+        enc.stdin.take().context("encoder stdin")?,
+        enc.stderr.take(),
+    );
+    let frame_len = w as usize * h as usize * 3;
+    let started = Instant::now();
+    let result = std::thread::scope(|scope| -> Result<u64> {
+        let dec_err = scope.spawn(move || dec_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
+        let enc_err = scope.spawn(move || enc_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
+
+        let mut frame = vec![0u8; frame_len];
+        let mut done = 0u64;
+        let mut failed: Option<anyhow::Error> = None;
+        loop {
+            if cancel.is_cancelled() {
+                failed = Some(Cancelled.into());
+                break;
+            }
+            match read_exact_or_eof(&mut dec_out, &mut frame) {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(e) => {
+                    failed = Some(e.into());
+                    break;
+                }
+            }
+            if let Err(e) = restorer.restore_yuv444_cancellable(&mut frame, w, h, strength, cancel) {
+                failed = Some(e);
+                break;
+            }
+            if let Err(e) = enc_in.write_all(&frame) {
+                failed = Some(e.into());
+                break;
+            }
+            done += 1;
+            let elapsed = started.elapsed().as_secs_f32();
+            let fps = (done > 0 && elapsed > 0.01).then(|| done as f32 / elapsed);
+            let fraction = total.map(|t| (done as f32 / t.max(1) as f32).clamp(0.0, 1.0));
+            report(Progress { stage: "Finish: Restoring faces".into(), fraction, frames_done: done, fps, speed: None, eta: None });
+        }
+
+        drop(enc_in);
+        drop(dec_out);
+        if failed.is_some() {
+            let _ = dec.kill();
+            let _ = enc.kill();
+        }
+        let dec_status = dec.wait()?;
+        let enc_status = enc.wait()?;
+        let dec_msg = dec_err.join().unwrap_or_default();
+        let enc_msg = enc_err.join().unwrap_or_default();
+
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        if !dec_status.success() {
+            bail!("FFmpeg decoder stopped during face restoration: {}", dec_msg.trim());
+        }
+        if !enc_status.success() {
+            bail!("FFmpeg encoder stopped during face restoration: {}", enc_msg.trim());
+        }
+        Ok(done)
+    });
+
+    match result {
+        Ok(0) => {
+            let _ = std::fs::remove_file(&partial);
+            bail!("no frames came out of the video during face restoration");
+        }
+        Ok(_) => {
+            if let Err(e) = std::fs::rename(&partial, to) {
+                let _ = std::fs::remove_file(&partial);
+                return Err(e).with_context(|| format!("renaming {} into place", partial.display()));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(e)
+        }
+    }
+}
+
+/// Puts a smoothed clip into the kind of file it is kept in (with cancellation and progress).
+fn package(tools: &Tools, media: &Media, format: Option<Codec>, to: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
     let partial = job::partial_path(to);
     let mut cmd = tools.ffmpeg();
-    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"]).arg(&media.path).args(["-map", "0:v:0", "-map", "0:a?"]);
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-progress", "pipe:1", "-i"])
+        .arg(&media.path)
+        .args(["-map", "0:v:0", "-map", "0:a?"]);
     if let Some(codec) = format {
         cmd.args(["-vf", &format!("fps={}:start_time=0,{}", media.video.frame_rate, options::BT709_TAGS)]);
-        cmd.args(codec.editing_args()).args(["-c:a", "pcm_s16le"]);
+        cmd.args(codec.editing_args()).args(["-c:a", "pcm_s16le", "-movflags", "+faststart"]);
     } else {
         cmd.args(["-c:v", "copy", "-tag:v", "hvc1"]);
         if media.audio.iter().all(|a| matches!(a.codec.as_str(), "aac" | "ac3" | "eac3" | "mp3" | "opus" | "flac" | "alac")) {
@@ -414,10 +723,9 @@ fn package(tools: &Tools, media: &Media, format: Option<Codec>, to: &std::path::
         }
         cmd.args(["-movflags", "+faststart"]);
     }
-    let out = cmd.arg(&partial).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg to package smoothed clip")?;
-    if !out.status.success() {
+    if let Err(e) = job::ffmpeg(cmd.arg(&partial), "Finish: Packaging clip", media.video.frames, cancel, report) {
         let _ = std::fs::remove_file(&partial);
-        bail!("FFmpeg could not package smoothed clip: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return Err(e);
     }
     if let Err(e) = std::fs::rename(&partial, to) {
         let _ = std::fs::remove_file(&partial);
@@ -602,12 +910,21 @@ mod tests {
             Resolution { short: 1440, width: 2560, height: 1440, name: "1440p QHD" },
             Resolution { short: 2160, width: 3840, height: 2160, name: "4K UHD" },
         ];
-        assert_eq!(pick_clip_resolution(FinishScale::Hd, 480, &res, false), Some(1080));
-        assert_eq!(pick_clip_resolution(FinishScale::Uhd4k, 480, &res, false), Some(2160));
-        assert_eq!(pick_clip_resolution(FinishScale::Off, 480, &res, false), None);
-        assert_eq!(pick_clip_resolution(FinishScale::Off, 480, &res, true), Some(720));
-        assert_eq!(pick_clip_resolution(FinishScale::Hd, 1080, &res[2..], false), None);
-        assert_eq!(pick_clip_resolution(FinishScale::Hd, 1080, &res[2..], true), Some(1440));
+        assert_eq!(pick_clip_resolution(FinishScale::Hd, 480, &res), Some(1080));
+        assert_eq!(pick_clip_resolution(FinishScale::Uhd4k, 480, &res), Some(2160));
+        assert_eq!(pick_clip_resolution(FinishScale::Off, 480, &res), None);
+        assert_eq!(pick_clip_resolution(FinishScale::Hd, 1080, &res[2..]), None);
+        assert_eq!(pick_clip_resolution(FinishScale::Uhd4k, 2160, &res), None);
+
+        // TempWorkDir cleans orphaned segment dirs on drop while preserving live upscaler-comfy-* dirs.
+        let tmp = std::env::temp_dir().join(format!("cubiculum-tempwork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("upscaler-work-abc")).unwrap();
+        std::fs::write(tmp.join("upscaler-work-abc/seg-00000.mkv"), b"seg").unwrap();
+        {
+            let _guard = TempWorkDir(tmp.clone());
+        }
+        assert!(!tmp.exists(), "TempWorkDir must remove orphaned scratch work dirs on drop");
 
         let sizes = [picture::Size::Times(2), picture::Size::Times(3), picture::Size::Times(4), picture::Size::Long(3840)];
         assert_eq!(pick_picture_size(FinishScale::Hd, 1024, 1024, &sizes), Some(picture::Size::Times(2)));
@@ -700,7 +1017,7 @@ mod tests {
             lavfi(&["-f", "lavfi", "-i", "testsrc2=s=832x480:r=48000/1001:d=1", "-f", "lavfi", "-i", "sine=d=1:r=48000", "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-x265-params", "log-level=error", "-c:a", "aac"], &smooth);
             let mut media = Media::probe(&tools, &smooth).unwrap();
             media.video.frame_rate = "48000/1001".into();
-            package(&tools, &media, Some(codec), &packed).unwrap();
+            package(&tools, &media, Some(codec), &packed, &Cancel::default(), &mut |_| {}).unwrap();
             for (file, size, rate, frames) in [(&raw.path, 1080, "24/1", 24), (&packed, 480, "48000/1001", 48)] {
                 let m = Media::probe(&tools, file).unwrap();
                 assert_eq!((m.short_side(), m.video.frame_rate.as_str(), m.video.frames), (size, rate, Some(frames)), "{codec:?}");
@@ -708,7 +1025,7 @@ mod tests {
                 assert!(m.audio.len() == 1 && m.audio[0].codec.starts_with("pcm_"), "{:?}", m.audio);
             }
             // Without a format it is as before.
-            package(&tools, &media, None, &dir.join("packed.mp4")).unwrap();
+            package(&tools, &media, None, &dir.join("packed.mp4"), &Cancel::default(), &mut |_| {}).unwrap();
             assert_eq!(Media::probe(&tools, &dir.join("packed.mp4")).unwrap().video.codec, "hevc");
         }
         let _ = std::fs::remove_dir_all(&dir);

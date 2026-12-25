@@ -77,11 +77,19 @@ struct Picks {
     /// Pictures: the output format. Default: the original's (PNG for BMP, TIFF and GIF).
     #[arg(long, value_enum)]
     format: Option<picture::Format>,
-    /// Restore faces using ONNX face restoration (optional strength 0.1..=1.0, default 0.65).
-    #[arg(long, num_args = 0..=1, default_missing_value = "0.65", value_name = "STRENGTH")]
+    /// Restore faces using ONNX face restoration (optional strength 0.1..=1.0, default 0.65; pass as `--faces=0.8`).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "0.65", value_name = "STRENGTH", value_parser = parse_face_strength)]
     faces: Option<f32>,
     #[command(flatten)]
     colours: Colours,
+}
+
+fn parse_face_strength(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|_| format!("invalid face strength {s:?}; expected a number from 0.1 to 1.0"))?;
+    if !v.is_finite() || !(0.1..=1.0).contains(&v) {
+        return Err("face strength must be between 0.1 and 1.0".into());
+    }
+    Ok(v)
 }
 
 /// Colour correction, for SDR videos and pictures.
@@ -105,6 +113,10 @@ struct Colours {
 }
 
 impl Colours {
+    fn any_set(&self) -> bool {
+        self.brightness.is_some() || self.contrast.is_some() || self.saturation.is_some() || self.temperature.is_some() || self.cube.is_some()
+    }
+
     /// These on top of what a preset set.
     fn over(&self, was: Grade) -> Result<Grade> {
         let cube = match &self.cube {
@@ -490,6 +502,37 @@ fn tell_missed(missed: &[&str]) {
     }
 }
 
+fn filter_video_missed<'a>(missed: Vec<&'a str>, picks: &Picks) -> Vec<&'a str> {
+    missed
+        .into_iter()
+        .filter(|&what| match what {
+            "the size" => picks.resolution.is_none(),
+            "the format" => picks.codec.is_none(),
+            "AI detail" => picks.method.is_none(),
+            "the Sharp style" => !(picks.sharp || picks.natural || picks.method == Some(Method::Fast)),
+            "smoother motion" => !picks.smooth,
+            "restored faces" => picks.faces.is_none(),
+            "the colours" => !picks.colours.any_set(),
+            _ => true,
+        })
+        .collect()
+}
+
+fn filter_picture_missed<'a>(missed: Vec<&'a str>, picks: &Picks) -> Vec<&'a str> {
+    missed
+        .into_iter()
+        .filter(|&what| match what {
+            "the size" => picks.scale.is_none() && picks.long.is_none(),
+            "the format" => picks.format.is_none(),
+            "AI detail" => picks.method.is_none(),
+            "the Sharp style" => !(picks.sharp || picks.natural || picks.strength.is_some() || picks.method == Some(Method::Fast)),
+            "restored faces" => picks.faces.is_none(),
+            "the colours" => !picks.colours.any_set(),
+            _ => true,
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_one_file(
     config: &Config,
@@ -515,13 +558,19 @@ fn run_one_file(
     if picks.scale.is_some() || picks.long.is_some() || picks.format.is_some() {
         bail!("--scale, --long and --format are for pictures; this is a video");
     }
+    if let Some(p) = preset
+        && p.video.is_none()
+    {
+        eprintln!("warning: preset {:?} has no video settings; using recommended settings", p.name);
+    }
     let saved = preset.and_then(|p| p.video);
     let smoother = if picks.smooth || saved.is_some_and(|s| s.smooth) { smooth::find(&config.comfyui, &config.comfyui_models) } else { Err(String::new()) };
     let offer = tools.video_offer(&media, g, smoother)?;
     let mut c = offer.recommended;
+    let mut missed = Vec::new();
     if let Some(saved) = &saved {
         c = offer.choices_saved(saved);
-        tell_missed(&saved.missed(&c));
+        missed = filter_video_missed(saved.missed(&c), picks);
     }
     c.resolution = picks.resolution.unwrap_or(c.resolution);
     c.method = picks.method.unwrap_or(c.method);
@@ -567,6 +616,7 @@ fn run_one_file(
     let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
     let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container()));
     let plan = offer.plan(&c, output)?;
+    tell_missed(&missed);
     upscale(config, tools, &plan)
 }
 
@@ -612,11 +662,17 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
     if picks.resolution.is_some() || picks.codec.is_some() || picks.quality.is_some() || picks.container.is_some() || picks.smaller || picks.smooth {
         bail!("--resolution, --codec, --quality, --container, --smaller and --smooth are for videos; pictures take --scale or --long, and --format");
     }
+    if let Some(p) = preset
+        && p.picture.is_none()
+    {
+        eprintln!("warning: preset {:?} has no picture settings; using recommended settings", p.name);
+    }
     let offer = tools.picture_offer(media)?;
     let mut c = offer.recommended;
+    let mut missed = Vec::new();
     if let Some(saved) = preset.and_then(|p| p.picture) {
         c = offer.choices_saved(&saved);
-        tell_missed(&offer.missed(&saved, &c));
+        missed = filter_picture_missed(offer.missed(&saved, &c), picks);
     }
     if let Some(k) = picks.scale {
         c.size = picture::Size::Times(k);
@@ -635,14 +691,16 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
         c.sharp = picks.sharp;
     }
     if let Some(strength) = picks.strength {
-        (c.method, c.sharp, c.strength) = (Method::Ai, true, strength);
+        (c.method, c.sharp, c.strength) = (Method::Ai, strength > 0, strength);
     }
     if !offer.sizes.contains(&c.size) {
         bail!("that size is not on offer for this picture; see `upscaler info`");
     }
     let (w, h) = c.size.of(media.video.width, media.video.height);
     let output = output.unwrap_or_else(|| picture::default_output(&media.path, w, h, c.format));
-    upscale_picture(config, tools, &offer.plan(&c, output)?)
+    let plan = offer.plan(&c, output)?;
+    tell_missed(&missed);
+    upscale_picture(config, tools, &plan)
 }
 
 fn upscale_picture(config: &Config, tools: &Tools, plan: &picture::Plan) -> Result<()> {
@@ -805,5 +863,48 @@ fn watch_loop(config: &Config, input: &Path, output: &Path, preset: Option<&Pres
             }
         }
         watch::sleep(w.poll_seconds);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faces_flag_is_not_greedy_and_validates_range() {
+        let parsed = Cli::try_parse_from(["upscaler", "run", "--faces", "input.mp4"]).expect("--faces before positional input");
+        match parsed.command {
+            Cmd::Run { input, picks, .. } => {
+                assert_eq!(input, PathBuf::from("input.mp4"));
+                assert_eq!(picks.faces, Some(0.65));
+            }
+            _ => panic!("expected Run"),
+        }
+
+        let explicit = Cli::try_parse_from(["upscaler", "run", "--faces=0.8", "input.mp4"]).expect("--faces=0.8");
+        match explicit.command {
+            Cmd::Run { input, picks, .. } => {
+                assert_eq!(input, PathBuf::from("input.mp4"));
+                assert_eq!(picks.faces, Some(0.8));
+            }
+            _ => panic!("expected Run"),
+        }
+
+        assert!(Cli::try_parse_from(["upscaler", "run", "--faces=0.0", "input.mp4"]).is_err());
+        assert!(Cli::try_parse_from(["upscaler", "run", "--faces=1.5", "input.mp4"]).is_err());
+        assert!(Cli::try_parse_from(["upscaler", "run", "--faces=NaN", "input.mp4"]).is_err());
+    }
+
+    #[test]
+    fn tell_missed_filters_cli_overridden_fields() {
+        let parsed = Cli::try_parse_from(["upscaler", "run", "clip.mp4", "--resolution", "2160", "--brightness", "10", "--natural"]).unwrap();
+        let Cmd::Run { picks, .. } = parsed.command else { panic!("expected Run") };
+        let missed = filter_video_missed(vec!["the size", "the Sharp style", "the colours", "smoother motion"], &picks);
+        assert_eq!(missed, vec!["smoother motion"]);
+
+        let parsed = Cli::try_parse_from(["upscaler", "run", "photo.jpg", "--scale", "2", "--strength", "0"]).unwrap();
+        let Cmd::Run { picks, .. } = parsed.command else { panic!("expected Run") };
+        let missed = filter_picture_missed(vec!["the size", "the Sharp style", "restored faces"], &picks);
+        assert_eq!(missed, vec!["restored faces"]);
     }
 }

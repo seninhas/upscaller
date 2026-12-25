@@ -41,7 +41,12 @@ class MakeTest {
         )
         assertEquals(strokes, unpackStrokes(packStrokes(strokes)))
         assertEquals(emptyList<MaskStroke>(), unpackStrokes(packStrokes(emptyList())))
-        assertTrue(packStrokes(listOf(MaskStroke(List(30_000) { Offset.Zero }, 0.1f, false))).isEmpty())
+        val dense = List(30_000) { i -> Offset(i / 29_999f, (i % 100) / 100f) }
+        val unpackedDense = unpackStrokes(packStrokes(listOf(MaskStroke(dense, 0.1f, false))))
+        assertEquals(1, unpackedDense.size)
+        assertTrue(unpackedDense[0].points.size in 2..20_000)
+        assertEquals(dense.first(), unpackedDense[0].points.first())
+        assertEquals(dense.last(), unpackedDense[0].points.last())
     }
     private val server = MockWebServer()
     private lateinit var cfg: ServerConfig

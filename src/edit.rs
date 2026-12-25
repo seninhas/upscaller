@@ -167,7 +167,7 @@ pub(crate) fn with_pictures(w: &mut Value, names: &[String], from: usize) {
 
 /// Puts pictures where ComfyUI reads them, until what comes with their names is dropped.
 pub(crate) fn put_pictures<'a>(server: &Server, tools: &Tools, pictures: impl Iterator<Item = &'a Path>) -> Result<(Vec<String>, TempFiles)> {
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let stamp = comfy::stamp();
     let (mut temp, mut names) = (TempFiles::new(), Vec::new());
     for (n, p) in pictures.enumerate() {
         let name = format!("edit-{stamp}-{n}.png");
@@ -205,11 +205,6 @@ pub fn workflow(input: &str, refs: &[String], within: Option<&Within>, c: &Choic
 pub struct Edited {
     pub path: PathBuf,
     pub warning: Option<String>,
-}
-
-fn lora_warning(choices: &Choices, misses: usize) -> Option<String> {
-    let lora = choices.lora.as_ref()?;
-    (misses > 0).then(|| format!("ComfyUI couldn't use {misses} layers of the LoRA {}: it may be made for another model, so it may have had little or no effect.", lora.name))
 }
 
 /// An edit under a mask, made on the part of the picture around it and put back in place.
@@ -288,7 +283,7 @@ fn run_on_server(server: &mut Server, tools: &Tools, picture: &Path, mask: Optio
     if choices.prompt.trim().is_empty() {
         bail!("Say what to change first.");
     }
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let stamp = comfy::stamp();
     let (names, mut temp) = put_pictures(server, tools, std::iter::once(picture).chain(choices.refs.iter().take(MAX_REFS).map(PathBuf::as_path)))?;
     let within = if let Some((mask, size, grow)) = mask {
         let name = format!("edit-{stamp}-mask.png");
@@ -301,7 +296,7 @@ fn run_on_server(server: &mut Server, tools: &Tools, picture: &Path, mask: Optio
     };
     let prefix = format!("edited-{stamp}");
     let res = server.submit_and_wait(DIFFUSION_MODEL, workflow(&names[0], &names[1..], within.as_ref(), choices, &prefix), "Preparing the edit", "Editing", cancel, report)?;
-    Ok(Edited { path: res.path, warning: lora_warning(choices, res.lora_misses) })
+    Ok(Edited { path: res.path, warning: comfy::lora_warning(choices.lora.as_ref(), res.lora_misses) })
 }
 
 /// Lays an edited part over the original at `part`, as far as the mask (the same part) is white.
@@ -367,11 +362,7 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices
     if !missing.is_empty() {
         bail!("ComfyUI is missing Qwen-Image-2.1's files in {}: {}. Download them in ComfyUI (the Qwen Image 2.1 edit template lists them).", comfy.models.display(), missing.join(", "));
     }
-    if let Some(lora) = &choices.lora
-        && !comfy.models.join("loras").join(&lora.name).is_file()
-    {
-        bail!("The LoRA {} isn't in {}.", lora.name, comfy.models.join("loras").display());
-    }
+    comfy::check_lora(comfy, choices.lora.as_ref())?;
     if let Some(mask) = &choices.mask
         && !mask.is_file()
     {
@@ -490,9 +481,9 @@ mod tests {
         feed(&mut c, "lora key not loaded: a\nlora key not loaded: b\ngot prompt\n");
         assert_eq!(c.lora_misses, 2);
         let with = Choices { lora: Some(Lora { name: "x.safetensors".into(), strength: 1.0 }), ..Choices::default() };
-        assert!(lora_warning(&with, 2).unwrap().contains("2 layers"));
-        assert_eq!(lora_warning(&with, 0), None);
-        assert_eq!(lora_warning(&Choices::default(), 2), None);
+        assert!(comfy::lora_warning(with.lora.as_ref(), 2).unwrap().contains("2 layers"));
+        assert_eq!(comfy::lora_warning(with.lora.as_ref(), 0), None);
+        assert_eq!(comfy::lora_warning(None, 2), None);
     }
 
     #[test]

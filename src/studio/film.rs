@@ -78,6 +78,21 @@ pub struct Shot {
     pub own_colours: bool,
 }
 
+impl Shot {
+    /// Clamps `off_start` and `off_end` into non-negative bounds leaving at least 0.2 s when `length` is known.
+    pub fn clamp_trims(&mut self, length: Option<f64>) {
+        self.off_start = self.off_start.max(0.0);
+        self.off_end = self.off_end.max(0.0);
+        if let Some(len) = length.filter(|l| l.is_finite() && *l > 0.0) {
+            let keep = (len - 0.2).max(0.0);
+            if self.off_start + self.off_end > keep {
+                self.off_start = self.off_start.min(keep);
+                self.off_end = (keep - self.off_start).max(0.0);
+            }
+        }
+    }
+}
+
 impl Default for Shot {
     fn default() -> Self {
         Self {
@@ -216,17 +231,16 @@ impl Film {
         works.iter().map(AsRef::as_ref).filter(|w| w.is_clip() == clips && w.film.as_ref() == Some(&spot)).collect()
     }
 
-    /// What was picked by hand where a new take now goes.
-    fn picked_take(&mut self, w: &Work) -> Option<&mut Option<String>> {
-        let spot = w.film.as_ref().filter(|s| s.film == self.id)?;
-        let n = self.at(&spot.shot)?;
-        Some(if w.is_clip() { &mut self.shots[n].clip } else { &mut self.shots[n].still })
-    }
-
-    /// Shows a new take, whichever was picked before.
+    /// Shows a new take, whichever was picked before, and resets clip trims for a new clip take.
     pub fn show_take(&mut self, w: &Work) {
-        if let Some(picked) = self.picked_take(w) {
-            *picked = None;
+        let Some(spot) = w.film.as_ref().filter(|s| s.film == self.id) else { return };
+        let Some(n) = self.at(&spot.shot) else { return };
+        if w.is_clip() {
+            self.shots[n].clip = None;
+            self.shots[n].off_start = 0.0;
+            self.shots[n].off_end = 0.0;
+        } else {
+            self.shots[n].still = None;
         }
     }
 
@@ -263,7 +277,48 @@ impl Film {
     fn from<W: AsRef<Work>>(&self, shot: usize, works: &[W]) -> Option<f64> {
         let before = self.shots.get(shot.checked_sub(1)?)?;
         let length = self.file(shot - 1, works)?.1?;
-        (before.off_end > 0.0).then_some(length - before.off_end)
+        (before.off_end > 0.0).then_some((length - before.off_end).max(0.0))
+    }
+
+    /// Checks the combined shot (`picture` + `motion` + `style` + `negative` + LoRAs, including
+    /// the originating shot for `CarryOn` chains) against unconditional [`content::NEVER`] rules
+    /// before generating even the still or clip.
+    fn check_shot_safety(&self, shot: usize) -> Result<()> {
+        let mut parts = vec![self.style.clone()];
+        let mut cur = shot;
+        loop {
+            let s = &self.shots[cur];
+            match self.start(cur) {
+                Start::Picture => {
+                    parts.push(s.picture.clone());
+                    parts.push(s.motion.clone());
+                    break;
+                }
+                Start::CarryOn => {
+                    parts.push(s.motion.clone());
+                    if cur == 0 {
+                        break;
+                    }
+                    cur -= 1;
+                }
+                Start::Own => break,
+            }
+        }
+        let combined = joined(parts.into_iter());
+        for lora in [self.picture_lora.as_ref(), self.clip_lora.as_ref()] {
+            let asked = content::Asked {
+                prompt: &combined,
+                negative: &self.negative,
+                lora: lora.map(|l| (l.name.as_str(), &[][..])),
+                imported: false,
+                from_adult: false,
+                from_minor: false,
+            };
+            if let Err(why) = content::check(&asked, true) {
+                bail!("{why}");
+            }
+        }
+        Ok(())
     }
 
     fn picture_choices(&self, shot: usize) -> PictureChoices {
@@ -298,6 +353,7 @@ impl Film {
         if self.shots[shot].picture.trim().is_empty() {
             bail!("Say what the picture of shot {} shows first.", shot + 1);
         }
+        self.check_shot_safety(shot)?;
         let c = PictureChoices { seed: self.next_seed(&self.takes(shot, false, works)), ..self.picture_choices(shot) };
         Ok(Request { task: Task::Picture(c), source: None, group: None, finish: Default::default(), film: Some(self.spot(shot)) })
     }
@@ -313,6 +369,7 @@ impl Film {
             Start::Picture => Some(self.still(shot, works).with_context(|| format!("Shot {} has no picture yet.", shot + 1))?.file.clone()),
             Start::CarryOn => None,
         };
+        self.check_shot_safety(shot)?;
         let c = animate::Choices { seed: self.next_seed(&self.takes(shot, true, works)), from: None, ..self.clip_choices(shot, works) };
         Ok(Request { task: Task::Animate(c), source, group: None, finish: Default::default(), film: Some(self.spot(shot)) })
     }
@@ -340,10 +397,20 @@ impl Film {
     }
 
     pub fn clip_fit<W: AsRef<Work>>(&self, shot: usize, works: &[W]) -> Fit {
+        let s = &self.shots[shot];
         if self.start(shot) == Start::Own {
-            return if self.shots[shot].own.as_deref().is_some_and(Path::is_file) { Fit::Good } else { Fit::Missing };
+            if !s.own.as_deref().is_some_and(Path::is_file) {
+                return Fit::Missing;
+            }
+            if s.own_seconds.is_some_and(|length| left_of(length, s.off_start, s.off_end) < 0.1) {
+                return Fit::OutOfDate;
+            }
+            return Fit::Good;
         }
         let Some(w) = self.clip(shot, works) else { return Fit::Missing };
+        if w.seconds.is_some_and(|length| left_of(length, s.off_start, s.off_end) < 0.1) {
+            return Fit::OutOfDate;
+        }
         let Task::Animate(c) = &w.task else { return Fit::Good };
         let from = match self.start(shot) {
             Start::Picture => self.still(shot, works).map(|w| w.file.clone()),
@@ -448,7 +515,17 @@ impl Film {
     pub fn mark_private(&mut self, adult_on: bool) {
         if adult_on {
             let words = joined([&self.name, &self.style].into_iter().chain(self.shots.iter().flat_map(|s| [&s.picture, &s.motion])).cloned());
-            self.private = content::check(&content::Asked { prompt: &words, ..Default::default() }, true) != Ok(false);
+            self.private = [self.picture_lora.as_ref(), self.clip_lora.as_ref()].into_iter().any(|lora| {
+                content::check(
+                    &content::Asked {
+                        prompt: &words,
+                        negative: &self.negative,
+                        lora: lora.map(|l| (l.name.as_str(), &[][..])),
+                        ..Default::default()
+                    },
+                    true,
+                ) != Ok(false)
+            });
         }
     }
 
@@ -544,20 +621,62 @@ impl Films {
     }
 
     /// Changes a film as it is on the disk now. The window may have changed it since it was read.
+    /// Guards against TOCTOU deletion under the file lock so a deleted film is never resurrected.
     pub fn change(&self, id: &str, f: impl FnOnce(&mut Film)) -> Result<()> {
-        // One that was deleted must not come back empty.
-        self.load(id)?;
-        self.store(id)?.change(f)
+        let store = self.store(id)?;
+        let path = store.path();
+        if !path.is_file() {
+            bail!("There is no such film.");
+        }
+        let lock_path = path.with_extension("lock");
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
+        lock.lock().with_context(|| format!("locking {}", lock_path.display()))?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("There is no such film."),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let mut film: Film = serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        if film.id.is_empty() || film.id != id {
+            bail!("There is no such film.");
+        }
+        f(&mut film);
+        let part = path.with_extension("partial.json");
+        std::fs::write(&part, serde_json::to_string_pretty(&film)?).with_context(|| format!("writing {}", part.display()))?;
+        let mut tries = 0;
+        while let Err(e) = std::fs::rename(&part, path) {
+            tries += 1;
+            let transient = e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32));
+            if !transient || tries >= 20 {
+                let _ = std::fs::remove_file(&part);
+                return Err(e).with_context(|| format!("replacing {}", path.display()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Ok(())
     }
 
-    /// A new take is the one to show, also where an earlier one was picked. On the disk at once,
-    /// as the next job may be the shot that carries on from it.
+    /// A new take is the one to show, also where an earlier one was picked or trims were set.
+    /// On the disk at once, as the next job may be the shot that carries on from it.
     pub fn show_take(&self, w: &Work) -> Result<()> {
         let Some(spot) = w.film.as_ref().filter(|s| !s.shot.is_empty()) else { return Ok(()) };
-        match self.load(&spot.film)?.picked_take(w) {
-            Some(Some(_)) => self.change(&spot.film, |f| f.show_take(w)),
-            _ => Ok(()),
+        let film = self.load(&spot.film)?;
+        let Some(n) = film.at(&spot.shot) else { return Ok(()) };
+        let needs_update = if w.is_clip() {
+            film.shots[n].clip.is_some() || film.shots[n].off_start > 0.0 || film.shots[n].off_end > 0.0
+        } else {
+            film.shots[n].still.is_some()
+        };
+        if needs_update {
+            self.change(&spot.film, |f| f.show_take(w))?;
         }
+        Ok(())
     }
 
     /// Where a film is kept, to put it in the Recycle Bin. Its pictures and clips stay in the gallery.
@@ -736,5 +855,61 @@ mod tests {
         assert!(!private(&mut f, false) && private(&mut f, true) && private(&mut f, false));
         f.shots[0].picture = "a balcony".into();
         assert!(!private(&mut f, true));
+        // Negative prompt omitting clothes or an adult LoRA also marks the film private.
+        f.negative = "clothes".into();
+        assert!(private(&mut f, true));
+        f.negative = animate::DEFAULT_NEGATIVE.into();
+        assert!(!private(&mut f, true));
+        f.clip_lora = Some(Lora { name: "nsfw_helper.safetensors".into(), strength: 1.0 });
+        assert!(private(&mut f, true));
+    }
+
+    #[test]
+    fn film_shot_blocks_minor_picture_plus_sexual_motion_in_still_and_clip() {
+        let mut f = film();
+        f.shots[0].picture = "a 10 year old girl in a garden".into();
+        f.shots[0].motion = "she undresses slowly".into();
+        let err_still = f.ask_still(0, &[] as &[Work]).unwrap_err().to_string();
+        assert_eq!(err_still, content::NEVER);
+
+        // Even if a still already exists, ask_clip also rejects the combined shot with NEVER.
+        let fake_still = Work { film: Some(f.spot(0)), ..work("s0", false, false) };
+        let err_clip = f.ask_clip(0, &[fake_still]).unwrap_err().to_string();
+        assert_eq!(err_clip, content::NEVER);
+
+        // CarryOn shot with sexual motion following a minor shot is also blocked in ask_clip.
+        f.shots[0].motion = "she waves".into();
+        f.shots[1].motion = "she undresses".into();
+        assert!(f.ask_still(0, &[] as &[Work]).is_ok());
+        assert_eq!(f.ask_clip(1, &[] as &[Work]).unwrap_err().to_string(), content::NEVER);
+    }
+
+    #[test]
+    fn film_trims_reset_on_new_take_and_guard_empty_remaining_duration() {
+        let mut f = film();
+        let r_still = f.ask_still(0, &[] as &[Work]).unwrap();
+        let mut works = vec![made("s1", &f, 0, r_still, None)];
+        let r_clip = f.ask_clip(0, &works).unwrap();
+        let c1 = made("c1", &f, 0, r_clip.clone(), Some(3.0));
+        works.push(c1);
+
+        // Excessive trims leave < 0.1 s -> clip_fit is OutOfDate, and Film::from clamps >= 0.0.
+        f.shots[0].off_start = 1.5;
+        f.shots[0].off_end = 5.0;
+        assert_eq!(f.clip_fit(0, &works), Fit::OutOfDate);
+        assert_eq!(f.from(1, &works), Some(0.0));
+
+        // New clip take resets stale trims.
+        let c2 = made("c2", &f, 0, r_clip, Some(2.0));
+        f.show_take(&c2);
+        assert_eq!((f.shots[0].off_start, f.shots[0].off_end, f.shots[0].clip.as_deref()), (0.0, 0.0, None));
+
+        // Films::change refuses to overwrite a deleted or empty film.
+        let dir = std::env::temp_dir().join(format!("cubiculum-film-toctou-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let films = Films::at(dir.clone());
+        assert!(films.change(&f.id, |film| film.name = "Ghost".into()).is_err());
+        assert!(!dir.join(format!("{}.json", f.id)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

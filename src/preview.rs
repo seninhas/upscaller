@@ -105,7 +105,7 @@ pub fn before(tools: &Tools, plan: &Plan, at: f64) -> Result<Picture> {
 
 /// One frame through SPAN, exactly as the job does it: the same RGB conversion, the same
 /// model, then shown from the yuv444p it returns.
-fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider) -> Result<Picture> {
+fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider, cancel: &Cancel) -> Result<Picture> {
     let m = &plan.media;
     let (sw, sh) = (m.video.width, m.video.height);
     let mut cmd = tools.ffmpeg();
@@ -127,7 +127,7 @@ fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider) -> Result
     // another with the same settings.
     let mut yuv = onnx::with_preview_model(provider, plan.sharp(), scale, onnx::Files::of(tools), (sw, sh), (mw, mh), |model| model.run_ref(&rgb))?;
     if let (Some(strength), Some(fm)) = (plan.choices.faces, tools.face.as_ref()) {
-        crate::face::with_preview_restorer(fm, Some(provider), tools.tensorrt_rtx.as_deref(), |r| r.restore_yuv444(&mut yuv, mw, mh, strength))?;
+        crate::face::with_preview_restorer(fm, Some(provider), tools.tensorrt_rtx.as_deref(), |r| r.restore_yuv444_cancellable(&mut yuv, mw, mh, strength, cancel))?;
     }
     if (mw, mh) == (plan.width, plan.height) {
         return Ok(Picture { width: plan.width, height: plan.height, rgba: onnx::yuv444_to_rgba(&yuv, plan.width, plan.height) });
@@ -144,10 +144,12 @@ fn resize_raw_to_rgba(tools: &Tools, raw: &[u8], pix_fmt: &str, (w, h): (u32, u3
     cmd.args(["-vf", &format!("scale={ow}:{oh}:{scale_opts},format=rgba"), "-f", "rawvideo", "pipe:1"]);
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
     let mut stdin = child.stdin.take().context("FFmpeg's input")?;
-    let frame = raw.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&frame));
-    let out = child.wait_with_output().context("running FFmpeg")?;
-    let _ = writer.join();
+    let out = std::thread::scope(|s| {
+        let writer = s.spawn(move || stdin.write_all(raw));
+        let out = child.wait_with_output().context("running FFmpeg");
+        let _ = writer.join();
+        out
+    })?;
     let need = ow as usize * oh as usize * 4;
     if !out.status.success() || out.stdout.len() < need {
         bail!("FFmpeg could not resize the frame: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -176,7 +178,7 @@ pub fn after(tools: &Tools, plan: &Plan, at: f64, cancel: &Cancel) -> Result<Pic
     }
     crate::vram::claim_picture_ai();
     match plan.ai_engine {
-        Some(AiEngine::Span(provider)) => after_span(tools, plan, at, provider),
+        Some(AiEngine::Span(provider)) => after_span(tools, plan, at, provider, cancel),
         None => bail!("no AI runtime was found on this PC"),
     }
 }
@@ -244,7 +246,7 @@ fn crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Res
                 "-frames:v",
                 "1",
                 "-vf",
-                &format!("crop={cw}:{ch}:{x0}:{y0},scale={ow}:{oh}:flags={flags}:out_range=full,format=rgba"),
+                &format!("crop={cw}:{ch}:{x0}:{y0}:exact=1,scale={ow}:{oh}:flags={flags}:out_range=full,format=rgba"),
                 "-f",
                 "rawvideo",
                 "pipe:1",
@@ -262,7 +264,7 @@ fn crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Res
                 rgb.extend_from_slice(&[r, g, b]);
             }
             let provider = tools.ai.map(|AiEngine::Span(p)| p);
-            crate::face::with_preview_restorer(fm, provider, tools.tensorrt_rtx.as_deref(), |r| r.restore_rgb(&mut rgb, ow, oh, strength))?;
+            crate::face::with_preview_restorer(fm, provider, tools.tensorrt_rtx.as_deref(), |r| r.restore_rgb_cancellable(&mut rgb, ow, oh, strength, cancel))?;
             for (dst, &[r, g, b]) in after.rgba.as_chunks_mut::<4>().0.iter_mut().zip(rgb.as_chunks::<3>().0) {
                 dst[0] = r;
                 dst[1] = g;
@@ -276,31 +278,53 @@ fn crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Res
         Some(AiEngine::Span(provider)) => {
             let _turn = crate::vram::turn(cancel, &mut |_| {})?;
             crate::vram::claim_picture_ai();
+            let has_alpha = plan.media.video.alpha;
+            let pix_fmt = if has_alpha { "rgba" } else { "rgb24" };
+            let bpp = if has_alpha { 4 } else { 3 };
             let mut cmd = tools.ffmpeg();
             cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
             cmd.arg(&plan.input);
-            cmd.args(["-frames:v", "1", "-vf", &format!("crop={cw}:{ch}:{x0}:{y0}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
+            cmd.args(["-frames:v", "1", "-vf", &format!("crop={cw}:{ch}:{x0}:{y0}:exact=1"), "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"]);
             let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
             if cancel.is_cancelled() {
                 return Err(Cancelled.into());
             }
-            let need = cw as usize * ch as usize * 3;
+            let need = cw as usize * ch as usize * bpp;
             if !out.status.success() || out.stdout.len() < need {
                 bail!("FFmpeg could not read the picture: {}", String::from_utf8_lossy(&out.stderr).trim());
             }
             let mut raw = out.stdout;
             raw.truncate(need);
-            let crop = crate::image::Rgb::new(cw, ch, raw).context("FFmpeg read the picture crop at an unexpected size")?;
+            let (before, crop) = if has_alpha {
+                let mut rgb = Vec::with_capacity(cw as usize * ch as usize * 3);
+                for &[r, g, b, _] in raw.as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&[r, g, b]);
+                }
+                let crop = crate::image::Rgb::new(cw, ch, rgb).context("FFmpeg read the picture crop at an unexpected size")?;
+                (Picture { width: cw, height: ch, rgba: raw }, crop)
+            } else {
+                let crop = crate::image::Rgb::new(cw, ch, raw).context("FFmpeg read the picture crop at an unexpected size")?;
+                (rgb_to_rgba(&crop), crop)
+            };
             let up = crate::job::picture_ai(provider, plan, onnx::Files::of(tools), &crop, true, cancel, &mut |_| {})?;
             if cancel.is_cancelled() {
                 return Err(Cancelled.into());
             }
-            let before = rgb_to_rgba(&crop);
-            let after = if (up.width, up.height) == (ow, oh) {
+            let mut after = if (up.width, up.height) == (ow, oh) {
                 rgb_to_rgba(&up)
             } else {
                 resize_raw_to_rgba(tools, &up.data, "rgb24", (up.width, up.height), (ow, oh), "flags=lanczos+accurate_rnd+full_chroma_int")?
             };
+            if has_alpha {
+                let alpha_src = if (cw, ch) == (ow, oh) {
+                    before.rgba.clone()
+                } else {
+                    resize_raw_to_rgba(tools, &before.rgba, "rgba", (cw, ch), (ow, oh), "flags=lanczos+accurate_rnd+full_chroma_int")?.rgba
+                };
+                for (dst, src) in after.rgba.as_chunks_mut::<4>().0.iter_mut().zip(alpha_src.as_chunks::<4>().0) {
+                    dst[3] = src[3];
+                }
+            }
             Ok((before, after))
         }
         None => bail!("no AI runtime was found on this PC"),
@@ -332,11 +356,18 @@ pub fn frame(tools: &Tools, media: &Media, at: f64, longest: u32) -> Result<Pict
     grab(tools, &media.path, at.clamp(0.0, last), &to_screen(media, media.video.interlaced), &screen_scale(media, w, h), w, h)
 }
 
-/// Every frame of a short clip, at most `longest` pixels on its longer side.
+/// Every frame of a short clip (capped at 24 fps and 240 frames), at most `longest` pixels on its longer side.
 pub fn clip_frames(tools: &Tools, media: &Media, longest: u32) -> Result<Vec<Picture>> {
     use std::io::Read;
+    const MAX_FRAMES: usize = 240;
     let (w, h) = shrunk(media, longest);
     let mut vf = to_screen(media, media.video.interlaced);
+    if media.video.fps > 24.0 {
+        if !vf.is_empty() {
+            vf.push(',');
+        }
+        vf.push_str("fps=24");
+    }
     if !vf.is_empty() {
         vf.push(',');
     }
@@ -344,7 +375,7 @@ pub fn clip_frames(tools: &Tools, media: &Media, longest: u32) -> Result<Vec<Pic
     let mut cmd = tools.ffmpeg();
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]).arg(&media.path);
     let mut child = cmd
-        .args(["-map", "0:v:0", "-vf", &vf, "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"])
+        .args(["-map", "0:v:0", "-vf", &vf, "-fps_mode", "passthrough", "-frames:v", "240", "-f", "rawvideo", "pipe:1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -353,7 +384,7 @@ pub fn clip_frames(tools: &Tools, media: &Media, longest: u32) -> Result<Vec<Pic
     let size = w as usize * h as usize * 4;
     let mut frames = Vec::new();
     if let Some(mut stdout) = child.stdout.take() {
-        loop {
+        while frames.len() < MAX_FRAMES {
             let mut rgba = vec![0u8; size];
             match stdout.read_exact(&mut rgba) {
                 Ok(()) => frames.push(Picture { width: w, height: h, rgba }),

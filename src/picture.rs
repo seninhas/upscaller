@@ -47,7 +47,7 @@ impl Size {
     /// The output size for a `width` × `height` original, keeping its shape.
     pub fn of(self, width: u32, height: u32) -> (u32, u32) {
         match self {
-            Size::Times(k) => (width * k, height * k),
+            Size::Times(k) => (width.saturating_mul(k), height.saturating_mul(k)),
             Size::Long(long) => {
                 let (w, h) = (u64::from(width.max(1)), u64::from(height.max(1)));
                 let l = u64::from(long);
@@ -383,8 +383,8 @@ impl Offer {
         if let Some(sharp) = saved.sharp {
             c.sharp = sharp && self.styles && self.sharp_model.is_ok();
         }
-        c.faces = saved.faces.filter(|_| self.can_faces().is_ok());
-        c.colours = if self.can_colour().is_ok() { saved.colours } else { Grade::default() };
+        c.faces = saved.faces.filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0 && self.can_faces().is_ok());
+        c.colours = if self.can_colour().is_ok() { saved.colours.sanitized() } else { Grade::default() };
         c
     }
 
@@ -412,10 +412,34 @@ impl Offer {
         .collect()
     }
 
-    /// What was set for this picture before, without the faces if they can't be restored any
-    /// more; None if it no longer fits.
+    /// What was set for this picture before, dropping only what can't be done any more (such as
+    /// missing face/Sharp models or a deleted `.cube` file); None if it no longer fits.
     pub fn choices_again(&self, was: &Choices) -> Option<Choices> {
-        [*was, Choices { faces: None, ..*was }].into_iter().find(|c| self.plan(c, PathBuf::new()).is_ok())
+        let mut colours_opts = vec![was.colours];
+        let sanitized = was.colours.sanitized();
+        if sanitized != was.colours {
+            colours_opts.push(sanitized);
+        }
+        if !colours_opts.contains(&Grade::default()) {
+            colours_opts.push(Grade::default());
+        }
+        let masks = [0b00u8, 0b01, 0b10, 0b11];
+        for colours in colours_opts {
+            if let Some(c) = masks.into_iter().find_map(|without| {
+                let kept = |bit: u8| without & bit == 0;
+                let c = Choices {
+                    faces: was.faces.filter(|s| kept(1) && s.is_finite() && *s > 0.0 && *s <= 1.0),
+                    sharp: was.sharp && kept(2),
+                    strength: was.strength.min(FULL),
+                    colours,
+                    ..*was
+                };
+                self.plan(&c, PathBuf::new()).is_ok().then_some(c)
+            }) {
+                return Some(c);
+            }
+        }
+        None
     }
 
     /// [`Offer::choices_saved`], with a wish on top where this picture allows it.
@@ -455,6 +479,7 @@ impl Offer {
         }
         if choices.method == Method::Ai
             && choices.sharp
+            && choices.strength > 0
             && self.styles
             && let Err(why) = &self.sharp_model
         {
@@ -465,10 +490,15 @@ impl Offer {
             if let Err(why) = self.can_colour() {
                 bail!("the colours can't be changed: {why}");
             }
+            if let Some(cube) = choices.colours.cube
+                && !cube.path().is_file()
+            {
+                bail!("colour table {} was not found", cube.path().display());
+            }
         }
         if let Some(strength) = choices.faces {
-            if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
-                bail!("face restoration strength must be between 0.0 and 1.0");
+            if !strength.is_finite() || strength <= 0.0 || strength > 1.0 {
+                bail!("face restoration strength must be between 0.1 and 1.0");
             }
             if let Err(why) = self.can_faces() {
                 bail!("{why}");
@@ -757,5 +787,46 @@ mod tests {
         let p = o.plan(&o.recommended, PathBuf::from("out.png")).unwrap();
         assert!(p.filter(true).ends_with("[bg][up]overlay=format=auto[o];[o][a]alphamerge[out]"));
         assert!(o.plan(&Choices { format: Format::Jpeg, ..o.recommended }, PathBuf::from("x.jpg")).is_err());
+    }
+
+    #[test]
+    fn missing_cube_invalid_values_and_zero_strength_without_sharp_model() {
+        use crate::look::Cube;
+        let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap().with_face_models(true);
+        let missing = Cube::at(Path::new("C:/no-such-folder/missing-pic.cube"));
+
+        // choices_saved drops invalid faces (0.0 / NaN), resets out-of-range sliders, and strips missing cube.
+        let saved = Saved {
+            faces: Some(0.0),
+            colours: Grade { saturation: -40, brightness: 125, cube: Some(missing), ..Default::default() },
+            ..Default::default()
+        };
+        let got = o.choices_saved(&saved);
+        assert_eq!(got.faces, None);
+        assert_eq!(got.colours, Grade { saturation: -40, brightness: 0, cube: None, ..Default::default() });
+        assert_eq!(o.missed(&saved, &got), vec!["restored faces", "the colours"]);
+        assert!(o.plan(&got, PathBuf::from("o.jpg")).is_ok());
+
+        let nan_saved = Saved { faces: Some(f32::NAN), ..Default::default() };
+        assert_eq!(o.choices_saved(&nan_saved).faces, None);
+
+        // plan() rejects missing cube, out-of-range sliders, and invalid faces.
+        assert!(o.plan(&Choices { colours: Grade { cube: Some(missing), ..Default::default() }, ..o.recommended }, "o.jpg".into()).is_err());
+        assert!(o.plan(&Choices { colours: Grade { brightness: -120, ..Default::default() }, ..o.recommended }, "o.jpg".into()).is_err());
+        assert!(o.plan(&Choices { faces: Some(0.0), ..o.recommended }, "o.jpg".into()).is_err());
+        assert!(o.plan(&Choices { faces: Some(f32::NAN), ..o.recommended }, "o.jpg".into()).is_err());
+
+        // choices_again drops missing sharp model / cube while keeping valid settings.
+        let no_sharp = o.clone().with_sharp_model(false);
+        let was = Choices { sharp: true, strength: FULL, faces: Some(0.6), colours: Grade { saturation: -20, cube: Some(missing), ..Default::default() }, ..o.recommended };
+        let again = no_sharp.choices_again(&was).expect("recovers without sharp and missing cube");
+        assert!(!again.sharp && again.faces == Some(0.6) && again.colours == Grade { saturation: -20, cube: None, ..Default::default() });
+
+        // strength == 0 runs Natural only and does not require x4plus.
+        let zero_sharp = Choices { method: Method::Ai, sharp: true, strength: 0, ..no_sharp.recommended };
+        assert!(no_sharp.plan(&zero_sharp, PathBuf::from("o.jpg")).is_ok());
+
+        // saturating_mul prevents overflow panic on huge Times(k).
+        assert_eq!(Size::Times(u32::MAX).of(800, 600), (u32::MAX, u32::MAX));
     }
 }

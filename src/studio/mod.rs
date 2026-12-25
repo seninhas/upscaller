@@ -106,7 +106,12 @@ impl Task {
     pub fn all_prompts(&self) -> String {
         match self {
             Task::Storyboard(c) => c.joined_prompts(),
-            Task::Film(c) => format!("{} · {}", c.name, c.words),
+            Task::Film(c) => match (c.name.is_empty(), c.words.is_empty()) {
+                (false, false) => format!("{} · {}", c.name, c.words),
+                (false, true) => c.name.clone(),
+                (true, false) => c.words.clone(),
+                (true, true) => String::new(),
+            },
             _ => self.prompt().to_string(),
         }
     }
@@ -193,7 +198,7 @@ impl Task {
     }
 
     /// The pictures and videos that go into it, besides its source. A mask only says where.
-    fn inputs(&self) -> Vec<&Path> {
+    pub fn inputs(&self) -> Vec<&Path> {
         match self {
             Task::Picture(c) => c.refs.iter().map(PathBuf::as_path).collect(),
             Task::Edit(c) => c.refs.iter().map(PathBuf::as_path).collect(),
@@ -229,23 +234,81 @@ pub struct Lineage {
     pub parents: Vec<String>,
     pub imported: bool,
     pub adult: bool,
+    pub minor: bool,
 }
 
 pub fn lineage(request: &Request, works: &[Work]) -> Lineage {
     let mut l = Lineage::default();
+    let mut visited = std::collections::HashSet::<&str>::new();
+    let mut stack: Vec<&Work> = Vec::new();
     for file in request.source.as_deref().into_iter().chain(request.task.inputs()) {
         match gallery::made_here(works, file) {
             Some(w) => {
-                l.imported |= w.imported;
-                l.adult |= w.adult;
                 if !l.parents.contains(&w.id) {
                     l.parents.push(w.id.clone());
+                }
+                if visited.insert(w.id.as_str()) {
+                    stack.push(w);
                 }
             }
             None => l.imported = true,
         }
     }
+    while let Some(w) = stack.pop() {
+        l.imported |= w.imported;
+        l.adult |= w.adult;
+        l.minor |= w.minor;
+        let lora = w.task.lora().map(|lr| (lr.name.as_str(), &[][..]));
+        if content::mentions_minor(&w.task.all_prompts(), lora) {
+            l.minor = true;
+        }
+        for pid in &w.parents {
+            if visited.insert(pid.as_str())
+                && let Some(parent) = works.iter().find(|o| o.id == *pid)
+            {
+                stack.push(parent);
+            }
+        }
+    }
     l
+}
+
+/// Whether a request reads as adult content or builds on an adult work.
+pub fn is_adult_request<W: AsRef<Work>>(request: &Request, works: &[W]) -> bool {
+    let has_adult_input = request
+        .source
+        .as_deref()
+        .into_iter()
+        .chain(request.task.inputs())
+        .any(|p| works.iter().map(AsRef::as_ref).any(|w| w.adult && w.file == p));
+    if has_adult_input {
+        return true;
+    }
+    let prompts = request.task.all_prompts();
+    let asked = content::Asked {
+        prompt: &prompts,
+        negative: request.task.negative(),
+        lora: request.task.lora().map(|l| (l.name.as_str(), &[][..])),
+        imported: false,
+        from_adult: false,
+        from_minor: false,
+    };
+    content::check(&asked, true) != Ok(false)
+}
+
+/// Video stream duration in seconds when known, preferring the video frame count over a
+/// potentially longer container/audio duration.
+pub fn video_seconds(media: &Media) -> Option<f64> {
+    let from_frames = media
+        .video
+        .frames
+        .filter(|&n| n > 0 && media.video.fps.is_finite() && (1.0..=120.0).contains(&media.video.fps))
+        .map(|n| n as f64 / media.video.fps);
+    match (from_frames, media.duration.filter(|d| d.is_finite() && *d > 0.0)) {
+        (Some(v), Some(d)) => Some(v.min(d)),
+        (Some(v), None) => Some(v),
+        (None, d) => d,
+    }
 }
 
 /// The tags a LoRA was trained on most, from its file.
@@ -268,6 +331,7 @@ pub fn allowed(request: &Request, lineage: &Lineage, comfy: Option<&Comfy>, adul
         lora: request.task.lora().map(|l| (l.name.as_str(), tags.as_slice())),
         imported: lineage.imported,
         from_adult: lineage.adult,
+        from_minor: lineage.minor,
     };
     content::check(&asked, adult_on).map_err(anyhow::Error::msg)
 }
@@ -352,6 +416,8 @@ pub fn run(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMu
     }
     let lineage = lineage(&request, &works);
     let adult = allowed(&request, &lineage, s.comfy.ok(), s.adult)?;
+    let lora_tags_now = request.task.lora().zip(s.comfy.ok()).map(|(l, c)| lora_tags(c, l)).unwrap_or_default();
+    let minor = lineage.minor || content::mentions_minor(&request.task.all_prompts(), request.task.lora().map(|l| (l.name.as_str(), lora_tags_now.as_slice())));
 
     let mut made = make(s, &request, cancel, report)?;
     let is_clip = request.task.makes_clip();
@@ -378,10 +444,11 @@ pub fn run(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMu
         parents: lineage.parents,
         imported: lineage.imported,
         adult,
+        minor,
         favourite: false,
         width: media.video.width,
         height: media.video.height,
-        seconds: (!media.is_image()).then_some(media.duration.unwrap_or(0.0)),
+        seconds: (!media.is_image()).then_some(video_seconds(&media).unwrap_or(0.0)),
         bytes: std::fs::metadata(&file).map_or(0, |m| m.len()),
         model: made.model,
         warning: made.warning,
@@ -545,6 +612,17 @@ pub(crate) fn strip_png_metadata(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn save_video_args(input: &Path, extension: &str, out: &Path) -> Vec<String> {
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"].map(String::from).into();
+    args.push(input.display().to_string());
+    args.extend(["-map", "0", "-map_metadata", "-1", "-c", "copy"].map(String::from));
+    if extension.eq_ignore_ascii_case("mp4") || extension.eq_ignore_ascii_case("mov") {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    args.push(out.display().to_string());
+    args
+}
+
 /// Copies what was made into the user's folder, stripping any ComfyUI workflow/prompt metadata.
 /// PNGs are stripped in-process (defense-in-depth alongside `--disable-metadata`); video
 /// containers strip metadata via FFmpeg stream copy.
@@ -562,10 +640,7 @@ fn save(s: &Studio, made: &Raw, request: &Request, adult: bool) -> Result<(PathB
         let out = s
             .tools
             .ffmpeg()
-            .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
-            .arg(&made.path)
-            .args(["-map", "0", "-map_metadata", "-1", "-c", "copy"])
-            .arg(&partial)
+            .args(save_video_args(&made.path, extension, &partial))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()
@@ -619,7 +694,7 @@ mod tests {
         let ok = |r: &Request| allowed(r, &lineage(r, &all), None, true);
 
         assert!(lineage(&edit(&photo, "", vec![]), &all).imported);
-        assert_eq!(lineage(&edit(&from_photo, "", vec![]), &all), Lineage { parents: vec!["a".into()], imported: true, adult: false });
+        assert_eq!(lineage(&edit(&from_photo, "", vec![]), &all), Lineage { parents: vec!["a".into()], imported: true, adult: false, minor: false });
         assert!(ok(&edit(&created, "nude", vec![])).unwrap());
         assert!(ok(&edit(&from_photo, "nude", vec![])).is_err());
         assert!(ok(&edit(&created, "nude", vec![photo.clone()])).is_err());
@@ -628,7 +703,7 @@ mod tests {
         assert!(ok(&edit(&private, "make it evening", vec![])).unwrap());
         // A picture made from words follows the same rules for who is put into it.
         let with = |prompt: &str, refs: Vec<PathBuf>| Request { task: Task::Picture(create::PictureChoices { prompt: prompt.into(), refs, ..Default::default() }), source: None, group: None, finish: Default::default(), film: None };
-        assert_eq!(lineage(&with("", vec![created.clone(), from_photo.clone()]), &all), Lineage { parents: vec!["b".into(), "a".into()], imported: true, adult: false });
+        assert_eq!(lineage(&with("", vec![created.clone(), from_photo.clone()]), &all), Lineage { parents: vec!["b".into(), "a".into()], imported: true, adult: false, minor: false });
         assert!(ok(&with("nude", vec![photo.clone()])).is_err() && ok(&with("in this place", vec![private.clone(), photo.clone()])).is_err());
         assert!(!ok(&with("in this place", vec![created.clone(), photo.clone()])).unwrap());
         assert!(!ok(&edit(&photo, "make it evening", vec![])).unwrap());
@@ -766,7 +841,7 @@ mod tests {
 
         // Shot 2's prompt is checked by `allowed()`.
         let lin = lineage(&req, &all);
-        assert_eq!(lin, Lineage { parents: vec!["c1".into()], imported: false, adult: false });
+        assert_eq!(lin, Lineage { parents: vec!["c1".into()], imported: false, adult: false, minor: false });
         assert!(allowed(&req, &lin, None, false).is_err(), "adult word in shot 2 must be blocked when adult is off");
         assert!(allowed(&req, &lin, None, true).unwrap(), "adult word in shot 2 is allowed on created clip when adult is on");
 
@@ -803,7 +878,7 @@ mod tests {
             film: None,
         };
         let lin_priv = lineage(&ext_private, &all);
-        assert_eq!(lin_priv, Lineage { parents: vec!["p1".into()], imported: true, adult: true });
+        assert_eq!(lin_priv, Lineage { parents: vec!["p1".into()], imported: true, adult: true, minor: false });
         assert!(allowed(&ext_private, &lin_priv, None, true).is_err(), "mixing imported end_frame with adult prepend_clip must be blocked");
 
         // A film is checked as a whole: one private shot and one from outside can't be cut together.
@@ -826,6 +901,91 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(plain_sb.label(), "storyboard");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn minor_lineage_propagates_transitively_and_blocks_sexual_followups() {
+        let dir = std::env::temp_dir().join(format!("cubiculum-minor-lineage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, name).unwrap();
+            p
+        };
+        let (p_minor, p_benign_edit, p_cycle_a, p_cycle_b) = (file("minor.png"), file("benign_edit.png"), file("cyc_a.png"), file("cyc_b.png"));
+        let make_work = |id: &str, p: &Path, task: Task, parents: Vec<String>| Work {
+            file: p.to_path_buf(),
+            sha256: gallery::fingerprint(p).unwrap(),
+            bytes: std::fs::metadata(p).unwrap().len(),
+            task,
+            parents,
+            ..work(id, false, false)
+        };
+        let w_minor = make_work("w1", &p_minor, Task::Picture(create::PictureChoices { prompt: "10 year old girl".into(), ..Default::default() }), vec![]);
+        let w_benign = make_work("w2", &p_benign_edit, Task::Edit(edit::Choices { prompt: "make the background sunny".into(), ..Default::default() }), vec!["w1".into()]);
+        // Cycle guard: cyclic parent links must not infinite-loop.
+        let w_cyc_a = make_work("ca", &p_cycle_a, Task::Edit(edit::Choices { prompt: "blue sky".into(), ..Default::default() }), vec!["cb".into()]);
+        let w_cyc_b = make_work("cb", &p_cycle_b, Task::Edit(edit::Choices { prompt: "a child playing".into(), ..Default::default() }), vec!["ca".into()]);
+        let works = [w_minor, w_benign, w_cyc_a, w_cyc_b];
+
+        // (a) 2-step: Picture("10 year old girl") -> Edit("nude") blocked with NEVER.
+        let step2 = Request {
+            task: Task::Edit(edit::Choices { prompt: "nude".into(), ..Default::default() }),
+            source: Some(p_minor.clone()),
+            group: None,
+            finish: Default::default(),
+            film: None,
+        };
+        let lin2 = lineage(&step2, &works);
+        assert!(lin2.minor);
+        assert_eq!(allowed(&step2, &lin2, None, true).unwrap_err().to_string(), content::NEVER);
+
+        // (b) Transitive 3-step: Picture("10 year old girl") -> Edit(benign) -> Animate("undresses") blocked with NEVER.
+        let step3_bad = Request {
+            task: Task::Animate(animate::Choices { prompt: "she undresses".into(), ..Default::default() }),
+            source: Some(p_benign_edit.clone()),
+            group: None,
+            finish: Default::default(),
+            film: None,
+        };
+        let lin3 = lineage(&step3_bad, &works);
+        assert!(lin3.minor);
+        assert_eq!(allowed(&step3_bad, &lin3, None, true).unwrap_err().to_string(), content::NEVER);
+        assert_eq!(allowed(&step3_bad, &lin3, None, false).unwrap_err().to_string(), content::NEVER);
+
+        // Benign follow-up on a minor ancestor remains allowed.
+        let step3_ok = Request {
+            task: Task::Animate(animate::Choices { prompt: "clouds drift across the sky".into(), ..Default::default() }),
+            source: Some(p_benign_edit),
+            group: None,
+            finish: Default::default(),
+            film: None,
+        };
+        assert!(!allowed(&step3_ok, &lineage(&step3_ok, &works), None, true).unwrap());
+
+        // Cyclic parent links terminate cleanly and still detect minor ancestor.
+        let cyc_req = Request {
+            task: Task::Edit(edit::Choices { prompt: "nude".into(), ..Default::default() }),
+            source: Some(p_cycle_a),
+            group: None,
+            finish: Default::default(),
+            film: None,
+        };
+        let lin_cyc = lineage(&cyc_req, &works);
+        assert!(lin_cyc.minor);
+        assert_eq!(allowed(&cyc_req, &lin_cyc, None, true).unwrap_err().to_string(), content::NEVER);
+
+        // save_video_args preserves +faststart on mp4/mov and Task::Film all_prompts omits trailing separator.
+        let mp4_args = save_video_args(Path::new("in.mp4"), "mp4", Path::new("out.partial.mp4")).join(" ");
+        assert!(mp4_args.contains("-movflags +faststart"), "{mp4_args}");
+        let mov_args = save_video_args(Path::new("in.mov"), "mov", Path::new("out.partial.mov")).join(" ");
+        assert!(mov_args.contains("-movflags +faststart"), "{mov_args}");
+        let mkv_args = save_video_args(Path::new("in.mkv"), "mkv", Path::new("out.partial.mkv")).join(" ");
+        assert!(!mkv_args.contains("+faststart"), "{mkv_args}");
+        let empty_words_film = Task::Film(cut::Cut { name: "Harbour".into(), words: String::new(), ..Default::default() });
+        assert_eq!(empty_words_film.all_prompts(), "Harbour");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

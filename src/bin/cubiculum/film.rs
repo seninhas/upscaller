@@ -92,6 +92,7 @@ impl Room {
         self.tab = Tab::Shot;
         self.show_clip = true;
         self.list = None;
+        self.for_shot = None;
     }
 
     /// Writes the open film if it changed. What went wrong is for the user, and it is tried again.
@@ -248,7 +249,7 @@ impl App {
             let found = Media::probe(&tools, &path).map_err(|e| format!("{e:#}")).and_then(|m| match m {
                 m if m.is_image() => Err(format!("{} is a picture. Shots of your own are videos.", name_of(&path))),
                 m if m.dynamic() != Dynamic::Sdr => Err(format!("{} is an HDR video, and films are made in SDR. Turn it into SDR in Upscaler first.", name_of(&path))),
-                m => Ok(m.duration),
+                m => Ok(studio::video_seconds(&m)),
             });
             let _ = tx.send(Msg::OwnClip(spot, path, found));
         });
@@ -310,7 +311,14 @@ impl App {
             self.problem = Some(why);
             return;
         }
-        let film = Film::from_storyboard(&name, &self.s.storyboard);
+        let mut film = Film::from_storyboard(&name, &self.s.storyboard);
+        if self.s.storyboard.prepend_clip.is_none()
+            && let Some(src) = &self.storyboard_source
+            && let Some(w) = self.works.iter().find(|w| !w.is_clip() && w.file == *src && (self.s.adult || !w.adult))
+            && let Some(first) = film.shots.first_mut()
+        {
+            first.still = Some(w.id.clone());
+        }
         // How long the clip it goes on from is, is still to be found out.
         let own = film.shots[0].own.clone().map(|p| (film.spot(0), p));
         self.room.start(film);
@@ -458,9 +466,7 @@ fn paint(ui: &egui::Ui, app: &mut App, rect: Rect, face: Option<&Face>) {
     let want = if hidden { Want::Blur(file) } else { Want::Thumb(file) };
     if let Some(t) = app.look(&want) {
         let [w, h] = t.size();
-        let (pic, room) = (w as f32 / h.max(1) as f32, rect.width() / rect.height());
-        let cut = if pic > room { Vec2::new((1.0 - room / pic) / 2.0, 0.0) } else { Vec2::new(0.0, (1.0 - pic / room) / 2.0) };
-        painter.image(t.id(), rect, Rect::from_min_max(cut.to_pos2(), (Vec2::splat(1.0) - cut).to_pos2()), if hidden { Color32::from_gray(130) } else { Color32::WHITE });
+        painter.image(t.id(), rect, works::cover_uv((w as u32, h as u32), rect), if hidden { Color32::from_gray(130) } else { Color32::WHITE });
     } else if app.look_failed(&want).is_some() {
         painter.text(rect.center(), egui::Align2::CENTER_CENTER, "GONE", egui::FontId::monospace(11.0), WEAK);
     }
@@ -475,10 +481,12 @@ fn state(app: &App, f: &Film, n: usize, works: &Works) -> (&'static str, Color32
         None => {}
     }
     match f.clip_fit(n, works) {
+        Fit::Good if f.still_fit(n, works) == Fit::Changed => ("CHANGED", WARN),
         Fit::Good => ("READY", GOOD),
         Fit::Changed => ("CHANGED", WARN),
         Fit::OutOfDate => ("OUT OF DATE", WARN),
         Fit::Missing if f.start(n) == Start::Own => ("CHOOSE", WARN),
+        Fit::Missing if f.still_fit(n, works) == Fit::Changed => ("CHANGED", WARN),
         Fit::Missing if f.is_approved(n, works) => ("APPROVED", TEXT),
         Fit::Missing if f.still(n, works).is_some() => ("PICTURE", TEXT),
         Fit::Missing => ("EMPTY", WEAK),
@@ -662,7 +670,14 @@ fn middle(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
                     let on = shown.as_ref().is_some_and(|w| w.id == t.id);
                     ui.painter().rect_stroke(rect, RADIUS, if on { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.0, BORDER) }, egui::StrokeKind::Inside);
                     if r.on_hover_text("Use this take").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        *(if clips { &mut f.shots[n].clip } else { &mut f.shots[n].still }) = Some(t.id.clone());
+                        if clips {
+                            if shown.as_ref().map(|w| w.id.as_str()) != Some(t.id.as_str()) {
+                                f.shots[n].clip = Some(t.id.clone());
+                                (f.shots[n].off_start, f.shots[n].off_end) = (0.0, 0.0);
+                            }
+                        } else {
+                            f.shots[n].still = Some(t.id.clone());
+                        }
                     }
                 }
             });
@@ -719,9 +734,11 @@ fn shot_actions(ui: &mut egui::Ui, app: &mut App, f: &mut Film, n: usize, works:
             }
         }
         let can = f.start(n) == Start::CarryOn || f.still(n, works).is_some();
+        let prev_ready = f.start(n) != Start::CarryOn || (n > 0 && (f.file(n - 1, works).is_some() || is_busy(app, &f.spot(n - 1), true)));
         if can {
             let label = if f.clip(n, works).is_some() { "ANOTHER CLIP" } else { "MAKE THE CLIP" };
-            let r = ui.add_enabled(!busy_clip, theme::micro_button(label)).on_disabled_hover_text("It is in the queue");
+            let why = if busy_clip { "It is in the queue".to_string() } else { format!("Make the clip of shot {n} first") };
+            let r = ui.add_enabled(!busy_clip && prev_ready, theme::micro_button(label)).on_disabled_hover_text(why);
             if r.on_hover_text("A minute or more. Clips made before stay to choose from.").clicked() {
                 if let Some(w) = f.still(n, works) {
                     f.shots[n].approved = Some(w.id.clone());
@@ -816,6 +833,9 @@ fn shot_panel(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
     }
     if let Some((_, Some(length))) = f.file(n, works) {
         let s = &mut f.shots[n];
+        if s.off_start + s.off_end > (length - 0.2).max(0.0) {
+            s.clamp_trims(Some(length));
+        }
         panels::gap(ui);
         theme::spec_header(ui, "Trim", &format!("{:.1} OF {length:.1} S", (length - s.off_start - s.off_end).max(0.0)));
         ui.horizontal(|ui| {
@@ -981,10 +1001,14 @@ fn make_row(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
                 ui.selectable_value(&mut f.format, c, theme::mono(name(c), 10.5, TEXT)).on_hover_text(c.map_or("To watch and to share", Codec::blurb));
             }
         });
-        let waiting = is_busy(app, &Spot { film: f.id.clone(), shot: String::new() }, true) || app.room.asking;
+        let film_busy = app.queue.jobs.iter().any(|j| {
+            matches!(j.state, State::Waiting | State::Running)
+                && j.request.film.as_ref().is_some_and(|s| s.film == f.id)
+        });
+        let waiting = film_busy || app.room.asking;
         let on = tools && missing == 0 && !waiting;
         let b = egui::Button::new(theme::mono("EXPORT", 12.0, if on { Color32::WHITE } else { WEAK })).fill(if on { ACCENT } else { RAISED }).stroke(Stroke::new(1.0, if on { ACCENT_HI } else { BORDER })).corner_radius(RADIUS).min_size(Vec2::new(ui.available_width(), 30.0));
-        let why = if waiting { "It is in the queue".to_string() } else { format!("{missing} shot{} without a clip", if missing == 1 { "" } else { "s" }) };
+        let why = if waiting { "A job for this film is in the queue".to_string() } else { format!("{missing} shot{} without a clip", if missing == 1 { "" } else { "s" }) };
         if ui.add_enabled(on, b).on_hover_text(if f.format.is_some() { "The whole film for an editing program, into the gallery. A video player may not show it." } else { "The whole film in full quality, into the gallery" }).on_disabled_hover_text(why).clicked() {
             app.ask_for(f, vec![f.ask_film(works, app.finish.for_kind(true))]);
         }
