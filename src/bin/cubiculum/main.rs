@@ -237,7 +237,7 @@ struct Looks {
 }
 
 pub enum Msg {
-    Tools(Result<Tools, String>),
+    Tools(Result<Box<Tools>, String>),
     Models(Box<Models>),
     Opened(PathBuf, Result<Box<Media>, String>),
     Looked(Want, Result<Vec<Picture>, String>),
@@ -433,7 +433,7 @@ impl App {
     pub fn find_programs(&self) {
         let config = self.config.clone();
         self.spawn(move |tx| {
-            let _ = tx.send(Msg::Tools(Tools::find(&config).map_err(|e| format!("{e:#}"))));
+            let _ = tx.send(Msg::Tools(Tools::find(&config).map(Box::new).map_err(|e| format!("{e:#}"))));
             let _ = tx.send(Msg::Models(Box::new(Models::find(&config))));
         });
     }
@@ -773,7 +773,7 @@ impl App {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Tools(t) => {
-                    self.tools = Some(t);
+                    self.tools = Some(t.map(|t| *t));
                     let waiting: Vec<PathBuf> = [&self.picture, &self.video].into_iter().flatten().filter(|s| s.media.is_none()).map(|s| s.path.clone()).collect();
                     waiting.into_iter().for_each(|p| self.probe(p));
                 }

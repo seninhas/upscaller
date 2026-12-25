@@ -38,6 +38,8 @@ pub struct Tools {
     /// yt-dlp, for videos from web pages, and Deno, which it needs for YouTube.
     pub ytdlp: Option<PathBuf>,
     pub deno: Option<PathBuf>,
+    /// gallery-dl, for pages with many pictures.
+    pub gallery_dl: Option<PathBuf>,
 }
 
 /// `program` started with no console window (the window app has none to share) and no stdin.
@@ -99,7 +101,14 @@ impl Tools {
         };
         let ytdlp = locate(&config.ytdlp, "yt-dlp", None);
         let deno = locate(&config.deno, "deno", ytdlp.as_deref());
-        Ok(Self { ffmpeg, ffprobe, realesrgan, tensorrt_rtx, x4plus, span2x, ai, ytdlp, deno })
+        let gallery_dl = locate(&config.gallery_dl, "gallery-dl", None);
+        Ok(Self { ffmpeg, ffprobe, realesrgan, tensorrt_rtx, x4plus, span2x, ai, ytdlp, deno, gallery_dl })
+    }
+
+    /// With nothing there.
+    #[cfg(test)]
+    pub fn none() -> Self {
+        Self { ffmpeg: "ffmpeg.exe".into(), ffprobe: "ffprobe.exe".into(), realesrgan: None, tensorrt_rtx: None, x4plus: None, span2x: None, ai: None, ytdlp: None, deno: None, gallery_dl: None }
     }
 
     pub fn ffmpeg(&self) -> Command {

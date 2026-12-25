@@ -536,7 +536,11 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
             let mut health = serde_json::to_value(ctx.backend.health()).unwrap_or_default();
             health["wake"] = serde_json::to_value(ctx.wake.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
             // What an app can count on here, as it may be newer than this program.
-            health["features"] = serde_json::json!(["library", "copy", "playlist", "follow", "resume", "wishes", "make"]);
+            let mut features = vec!["library", "copy", "playlist", "follow", "resume", "wishes", "make"];
+            if ctx.backend.tools().is_some_and(|t| t.gallery_dl.is_some()) {
+                features.push("gallery");
+            }
+            health["features"] = serde_json::json!(features);
             let _ = req.respond(json_response(200, &health));
         }
         (Method::Get, "/api/v1/items") => {
@@ -607,6 +611,13 @@ fn handle_request(mut req: Request, ctx: &ServerCtx) {
             let _ = match ctx.backend.playlist(&asked.url, MAX_LISTED) {
                 Ok(p) => req.respond(json_response(200, &p)),
                 Err(e) => req.respond(error_response(422, format!("{e:#}"))),
+            };
+        }
+        // Whether a link is a page with pictures to choose from; then `playlist` lists them.
+        (Method::Post, "/api/v1/gallery") => {
+            let _ = match read_json::<InfoReq>(&mut req) {
+                Some(asked) => req.respond(json_response(200, &serde_json::json!({ "gallery": ctx.backend.is_gallery(&asked.url) }))),
+                None => req.respond(error_response(400, "Invalid JSON: expected { \"url\": \"...\" }")),
             };
         }
         (method, path) if path == "/api/v1/follows" || path.starts_with("/api/v1/follows/") => {

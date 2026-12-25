@@ -16,7 +16,7 @@ use upscaler::follow::{Follows, Shown};
 use upscaler::options::Wish;
 use upscaler::power::{self, WhenDone};
 use upscaler::queue::{IngestMode, ItemSnapshot, ItemState};
-use upscaler::{comfy, make, server, units};
+use upscaler::{comfy, gallery_page, make, server, units};
 
 use crate::theme::{self, ACCENT_HI, BAD, DIVIDER, GOOD, RADIUS, TEXT, WARN, WEAK};
 use crate::{Action, App, Msg, Status};
@@ -58,6 +58,8 @@ pub enum News {
     Thumb(u64, Option<egui::ColorImage>),
     ServerFailed(String),
     Playlist(String, Result<Playlist, String>),
+    /// Whether a link is a page with pictures to choose from.
+    Gallery(String, bool),
     Follows(Result<Vec<Shown>, String>),
     FollowDone(Result<String, String>),
     /// Whether the user's own ComfyUI is working.
@@ -68,6 +70,8 @@ pub enum News {
 /// A playlist or channel link waiting for the user's choice.
 pub struct Picker {
     pub url: String,
+    /// A page with pictures instead.
+    pictures: bool,
     asked: bool,
     list: Option<Result<Playlist, String>>,
     ticked: HashSet<usize>,
@@ -81,6 +85,8 @@ pub struct AutoState {
     thumbs: HashMap<u64, Option<egui::TextureHandle>>,
     server_error: Option<String>,
     pub pickers: VecDeque<Picker>,
+    /// Links that may be pages with pictures: being found out.
+    pub looking: Vec<String>,
     pub panel: bool,
     follows: Vec<Shown>,
     busy: bool,
@@ -160,11 +166,24 @@ impl App {
 
     /// A link the user gave: a playlist or channel is asked about first.
     pub fn link_given(&mut self, url: String) {
-        if !fetch::is_collection_link(&url) {
-            return self.add_link(url, None, Wish::default(), None);
+        if fetch::is_collection_link(&url) {
+            return self.choose_from(url, false);
         }
+        let Some(tools) = self.tools().filter(|t| gallery_page::may_be_one(t, &url)).cloned() else {
+            return self.add_link(url, None, Wish::default(), None);
+        };
+        if !self.auto.looking.contains(&url) {
+            self.auto.looking.push(url.clone());
+            self.auto_spawn("upscaler-gallery", move || {
+                let is = gallery_page::is_one(&tools, &url);
+                Some(News::Gallery(url, is))
+            });
+        }
+    }
+
+    fn choose_from(&mut self, url: String, pictures: bool) {
         if !self.auto.pickers.iter().any(|p| p.url == url) {
-            self.auto.pickers.push_back(Picker { url, asked: false, list: None, ticked: HashSet::new(), mode: IngestMode::Queue, following: false });
+            self.auto.pickers.push_back(Picker { url, pictures, asked: false, list: None, ticked: HashSet::new(), mode: IngestMode::Queue, following: false });
         }
     }
 
@@ -209,6 +228,14 @@ impl App {
             News::Playlist(url, result) => {
                 if let Some(p) = self.auto.pickers.iter_mut().find(|p| p.url == url) {
                     p.list = Some(result);
+                }
+            }
+            News::Gallery(url, is) => {
+                self.auto.looking.retain(|u| *u != url);
+                if is {
+                    self.choose_from(url, true);
+                } else {
+                    self.add_link(url, None, Wish::default(), None);
                 }
             }
             News::Follows(result) => match result {
@@ -371,7 +398,7 @@ impl App {
             matches!(i.status, Status::Analysing | Status::Queued | Status::Working(_) | Status::Downloading(_) | Status::DownloadWaiting) || i.copy.as_ref().is_some_and(|c| c.result.is_none())
         });
         let there = self.auto.server.as_ref().is_some_and(|s| s.receiving > 0 || s.items.iter().any(ItemSnapshot::busy));
-        self.setup.is_some() && !here && !there && !comfy::working() && !make::busy() && server::receiving() == 0 && self.auto.pickers.is_empty() && !self.auto.busy
+        self.setup.is_some() && !here && !there && !comfy::working() && !make::busy() && server::receiving() == 0 && self.auto.pickers.is_empty() && self.auto.looking.is_empty() && !self.auto.busy
     }
 
     /// Something that closing the window would stop.
@@ -621,13 +648,13 @@ fn playlist(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     let modal = egui::Modal::new(egui::Id::unique("playlist")).show(ui.ctx(), |ui| {
         ui.set_width(520.0);
         let channel = fetch::is_channel_link(&p.url);
-        ui.label(theme::mono(if channel { "CHANNEL" } else { "PLAYLIST" }, 13.0, TEXT));
+        ui.label(theme::mono(if p.pictures { "PICTURES" } else if channel { "CHANNEL" } else { "PLAYLIST" }, 13.0, TEXT));
         match &p.list {
             Some(Ok(l)) if !l.title.is_empty() => ui.add(egui::Label::new(theme::strong(&l.title, 15.0)).truncate()),
             _ => ui.add(egui::Label::new(theme::mono(&p.url, 11.0, WEAK)).truncate()),
         };
         ui.add_space(6.0);
-        if fetch::names_one_video(&p.url) {
+        if !p.pictures && fetch::names_one_video(&p.url) {
             if theme::primary(ui, "Just this video", true).clicked() {
                 act(Auto::JustThis);
             }
@@ -638,14 +665,14 @@ fn playlist(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(theme::weak("Reading the list…"));
+                    ui.label(theme::weak(if p.pictures { "Looking for pictures on the page…" } else { "Reading the list…" }));
                 });
             }
             Some(Err(e)) => {
                 ui.add(egui::Label::new(RichText::new(e).color(BAD).size(12.0)).wrap());
             }
             Some(Ok(list)) if list.entries.is_empty() => {
-                ui.label(theme::weak("There are no videos in it."));
+                ui.label(theme::weak(if p.pictures { "There are no pictures on this page." } else { "There are no videos in it." }));
             }
             Some(Ok(list)) => {
                 let can: Vec<usize> = list.entries.iter().enumerate().filter(|(_, e)| !e.live).map(|(k, _)| k).collect();
@@ -687,17 +714,19 @@ fn playlist(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                 });
             }
         }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.label(theme::weak("Follow it: new videos are looked for every 6 hours and then"));
-        ui.horizontal(|ui| {
-            ui.allocate_ui(Vec2::new(300.0, 32.0), |ui| mode_picker(ui, &mut p.mode));
-            if p.following {
-                ui.spinner();
-            } else if theme::micro_btn(ui, "FOLLOW").clicked() {
-                act(Auto::Follow);
-            }
-        });
+        if !p.pictures {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(theme::weak("Follow it: new videos are looked for every 6 hours and then"));
+            ui.horizontal(|ui| {
+                ui.allocate_ui(Vec2::new(300.0, 32.0), |ui| mode_picker(ui, &mut p.mode));
+                if p.following {
+                    ui.spinner();
+                } else if theme::micro_btn(ui, "FOLLOW").clicked() {
+                    act(Auto::Follow);
+                }
+            });
+        }
         if let Some(Err(e)) = &note {
             ui.add(egui::Label::new(RichText::new(e).color(BAD).size(12.0)).wrap());
         }

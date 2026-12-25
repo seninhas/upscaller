@@ -171,7 +171,7 @@ impl CompanionBackend for GuiBridge {
             bail!("{why}");
         }
         if fetch::is_direct(url) {
-            let m = Media::probe(&tools, Path::new(url))?;
+            let m = Media::probe(&tools, Path::new(fetch::plain_link(url)))?;
             return Ok(fetch::LinkInfo {
                 site: "Direct link".into(),
                 title: fetch::direct_name(url),

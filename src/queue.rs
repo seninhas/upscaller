@@ -187,6 +187,10 @@ pub trait CompanionBackend: Send + Sync {
     fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()>;
     /// The videos of a playlist or channel, at most `max`.
     fn playlist(&self, url: &str, max: usize) -> Result<fetch::Playlist>;
+    /// Whether this link is a page with pictures, which [`Self::playlist`] can list.
+    fn is_gallery(&self, url: &str) -> bool {
+        self.tools().is_some_and(|t| crate::gallery_page::is_one(&t, url))
+    }
     fn start_item(&self, id: u64) -> Result<ItemSnapshot>;
     fn start_all(&self) -> usize;
     fn cancel_item(&self, id: u64) -> Result<()>;
@@ -435,7 +439,7 @@ impl Entry {
         if self.path.as_os_str().is_empty()
             && let Some(link) = &self.link
         {
-            return link.clone();
+            return fetch::link_label(link);
         }
         self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.path.display().to_string())
     }
@@ -1017,7 +1021,7 @@ impl CompanionBackend for Arc<Queue> {
             bail!("{why}");
         }
         if fetch::is_direct(url) {
-            let m = Media::probe(&self.tools, Path::new(url))?;
+            let m = Media::probe(&self.tools, Path::new(fetch::plain_link(url)))?;
             return Ok(fetch::LinkInfo {
                 site: "Direct link".into(),
                 title: fetch::direct_name(url),

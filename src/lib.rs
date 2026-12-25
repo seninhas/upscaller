@@ -21,6 +21,7 @@ pub mod create;
 pub mod edit;
 pub mod estimate;
 pub mod fetch;
+pub mod gallery_page;
 pub mod ffmpeg;
 pub mod follow;
 pub mod gpu;

@@ -35,6 +35,9 @@ models = ""
 # streams (.mp4, .m3u8, ...) need neither: FFmpeg downloads those.
 ytdlp = ""
 deno = ""
+# For pages with many pictures (albums, galleries): gallery-dl.exe. Empty: next to the app,
+# then PATH. Without it, only links straight to a picture work.
+gallery_dl = ""
 # Where videos from links are saved. Empty: a "Downloaded" folder in your Videos folder.
 download_dir = ""
 # For videos a site shows only to signed-in viewers: "firefox", "edge", "chrome" or "brave",
