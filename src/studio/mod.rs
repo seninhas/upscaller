@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::comfy::{Comfy, Lora, safetensors_header};
 use crate::job::{Cancel, Progress};
 use crate::media::Media;
+use crate::rewrite::Kind;
 use crate::tools::Tools;
-use crate::{animate, create, edit, video_edit};
+use crate::{animate, create, edit, track, video_edit};
 use gallery::{Gallery, Work};
 
 pub const APP_NAME: &str = "Cubiculum";
@@ -76,6 +77,17 @@ impl Task {
             Task::Animate(c) => &c.prompt,
             Task::EditVideo(c) => &c.prompt,
             Task::Frame { .. } | Task::Splice { .. } => "",
+        }
+    }
+
+    pub fn set_prompt(&mut self, prompt: String) {
+        match self {
+            Task::Picture(c) => c.prompt = prompt,
+            Task::Clip(c) => c.prompt = prompt,
+            Task::Edit(c) => c.prompt = prompt,
+            Task::Animate(c) => c.prompt = prompt,
+            Task::EditVideo(c) => c.prompt = prompt,
+            Task::Frame { .. } | Task::Splice { .. } => {}
         }
     }
 
@@ -226,19 +238,40 @@ struct Raw {
     model: String,
     warning: Option<String>,
     span: Option<(f64, f64)>,
+    place: Option<PathBuf>,
 }
 
-/// Writes out an edit's short request in detail. What comes back follows the content rules too.
+/// Writes out a short request for an edit or a clip in detail. What comes back follows the content rules too.
 pub fn write_out(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<String> {
-    let (Task::Edit(c), Some(source)) = (&request.task, &request.source) else { bail!("Only an edit's request can be written out.") };
+    let source = || request.source.clone().context("Choose a picture first.");
+    let (kind, pictures) = match &request.task {
+        Task::Edit(c) => (Kind::Edit, std::iter::once(source()?).chain(c.refs.iter().take(edit::MAX_REFS).cloned()).collect()),
+        Task::Animate(c) => (Kind::Clip, std::iter::once(source()?).chain(c.end_frame.clone()).collect()),
+        Task::Clip(_) => (Kind::Clip, vec![]),
+        _ => bail!("Only a request for an edit or a clip can be written out."),
+    };
     let comfy = s.comfy.map_err(|e| anyhow::anyhow!("{e}"))?;
     let lineage = lineage(request, &s.gallery.all()?);
     allowed(request, &lineage, Some(comfy), s.adult)?;
-    let pictures: Vec<PathBuf> = std::iter::once(source).chain(c.refs.iter().take(edit::MAX_REFS)).cloned().collect();
-    let text = crate::rewrite::run(s.tools, comfy, s.scratch, &pictures, &c.prompt, cancel, report)?;
-    let longer = Request { task: Task::Edit(edit::Choices { prompt: text.clone(), ..c.clone() }), ..request.clone() };
+    let text = crate::rewrite::run(s.tools, comfy, s.scratch, kind, &pictures, request.task.prompt(), cancel, report)?;
+    let mut longer = request.clone();
+    longer.task.set_prompt(text.clone());
     allowed(&longer, &lineage, Some(comfy), s.adult).context("What the rewriter wrote isn't allowed")?;
     Ok(text)
+}
+
+/// Follows what is painted on the first frame of a video edit's piece. What was followed before
+/// is only read again. The first is the mask that moves.
+pub fn follow(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<(PathBuf, track::Followed)> {
+    let (Task::EditVideo(c), Some(source)) = (&request.task, &request.source) else { bail!("Only what is painted in a video can be followed.") };
+    let painted = c.mask.as_deref().context("Paint over what to follow first.")?;
+    let dir = masks_dir().context("APPDATA isn't set")?;
+    let to = track::kept_at(&dir, &gallery::fingerprint(source)?, &gallery::fingerprint(painted)?, c);
+    let followed = match track::Followed::read(s.tools, &to) {
+        Ok(f) if to.is_file() => f,
+        _ => track::run(s.tools, s.comfy.map_err(|e| anyhow::anyhow!("{e}"))?, s.scratch, source, painted, c, &to, cancel, report)?,
+    };
+    Ok((to, followed))
 }
 
 /// Does one request and puts the result into the gallery.
@@ -273,6 +306,7 @@ pub fn run(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMu
         model: made.model,
         warning: made.warning,
         span: made.span,
+        place: made.place,
         task: request.task,
         file,
     };
@@ -288,7 +322,7 @@ pub fn masks_dir() -> Option<PathBuf> {
 /// Removes the painted masks that no work and no job uses any more.
 pub fn sweep_masks(works: &[Work], jobs: &[queue::Job]) {
     let Some(entries) = masks_dir().and_then(|d| std::fs::read_dir(d).ok()) else { return };
-    let used: Vec<&Path> = works.iter().map(|w| &w.task).chain(jobs.iter().map(|j| &j.request.task)).filter_map(Task::mask).collect();
+    let used: Vec<&Path> = works.iter().map(|w| &w.task).chain(jobs.iter().map(|j| &j.request.task)).filter_map(Task::mask).chain(works.iter().filter_map(|w| w.place.as_deref())).collect();
     for e in entries.flatten() {
         if !used.contains(&e.path().as_path()) {
             let _ = std::fs::remove_file(e.path());
@@ -308,7 +342,7 @@ fn make(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(P
     let comfy = || s.comfy.map_err(|e| anyhow::anyhow!("{e}"));
     let source = || request.source.as_deref().context("Choose a picture or video first.");
     let noise = |seed| anyhow::Ok(noise_seed(seed, &gallery::fingerprint(source()?)?));
-    let raw = |path, model: String, warning| Raw { path, model, warning, span: None };
+    let raw = |path, model: String, warning| Raw { path, model, warning, span: None, place: None };
     Ok(match &request.task {
         Task::Picture(c) => {
             let m = create::picture(comfy()?, s.scratch, c, cancel, report)?;
@@ -329,9 +363,18 @@ fn make(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(P
             raw(m.path, m.backend_label, m.warning)
         }
         Task::EditVideo(c) => {
-            let c = &video_edit::Choices { seed: noise(c.seed)?, ..c.clone() };
-            let m = video_edit::run(s.tools, comfy()?, s.scratch, source()?, c, cancel, report)?;
-            Raw { path: m.path, model: m.backend_label, warning: m.warning, span: Some((m.start, m.duration)) }
+            let mut c = video_edit::Choices { seed: noise(c.seed)?, ..c.clone() };
+            let mut place = None;
+            if c.follow && c.mask.is_some() {
+                let (mask, followed) = follow(s, request, cancel, report)?;
+                if let Some(at) = followed.lost() {
+                    bail!("{}", track::lost_text(at));
+                }
+                c.mask = Some(mask.clone());
+                place = Some(mask);
+            }
+            let m = video_edit::run(s.tools, comfy()?, s.scratch, source()?, &c, cancel, report)?;
+            Raw { path: m.path, model: m.backend_label, warning: m.warning, span: Some((m.start, m.duration)), place }
         }
         Task::Frame { at } => {
             let to = scratch_file(s.scratch, "png")?;

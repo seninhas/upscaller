@@ -76,6 +76,7 @@ fn source(ui: &mut egui::Ui, app: &mut App) {
     match texture {
         Some(t) => {
             let overlay = painted(ui, app, size);
+            let overlay = if video && app.s.edit_video.follow { followed(ui, app, at, overlay) } else { overlay };
             let area = app.s.edit.area.filter(|_| app.mode == Mode::Edit);
             app.view.brush = app.brush.on.then_some(app.brush.radius);
             if !app.view.marking {
@@ -114,6 +115,20 @@ fn scrubber(ui: &mut egui::Ui, app: &mut App, total: f64) {
             upscaler::shell::play(&path);
         }
     });
+}
+
+/// Where the painted thing is at this moment. The painting itself only counts on the first frame.
+fn followed(ui: &egui::Ui, app: &mut App, at: f64, painting: Option<egui::TextureId>) -> Option<egui::TextureId> {
+    let into = at - app.s.edit_video.start;
+    let on_first = into.abs() < 0.05;
+    let Some(f) = app.found_now().filter(|_| into > -0.05) else { return painting.filter(|_| on_first) };
+    let n = (into.max(0.0) * 100.0).round() as u64;
+    if f.shown.as_ref().is_none_or(|(of, _)| *of != n) {
+        let pixels = f.place.at(into)?.iter().map(|&a| Color32::from_rgba_unmultiplied(239, 68, 68, (u16::from(a) * 3 / 5) as u8)).collect();
+        let image = egui::ColorImage::new([f.place.width as usize, f.place.height as usize], pixels);
+        f.shown = Some((n, ui.ctx().load_texture("followed", image, egui::TextureOptions::LINEAR)));
+    }
+    f.shown.as_ref().map(|(_, t)| t.id())
 }
 
 /// Takes what the brush did, and gives what is painted as something to lay over the picture.

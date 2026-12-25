@@ -46,6 +46,7 @@ pub mod shell;
 pub mod smooth;
 pub mod studio;
 pub mod tools;
+pub mod track;
 pub mod ui;
 pub mod units;
 pub mod upload;

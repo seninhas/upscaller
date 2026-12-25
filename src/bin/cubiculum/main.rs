@@ -34,6 +34,7 @@ use upscaler::studio::queue::Queue;
 use upscaler::studio::settings::Settings;
 use upscaler::studio::{self, Request, Studio, Task};
 use upscaler::tools::Tools;
+use upscaler::track::Followed;
 use upscaler::ui::{compare, theme};
 use upscaler::video_edit::V2vInventory;
 use upscaler::{edit, library, notify, shell};
@@ -247,17 +248,53 @@ pub enum Msg {
     Done(u64, Option<Result<Box<Work>, String>>),
     Deleted(Vec<String>, Result<(), String>),
     Writing(Progress),
-    /// An edit's request, written out. None is cancelled.
+    /// A request, written out. None is cancelled.
     Written(Option<Result<String, String>>),
+    Following(Progress),
+    /// Where the painted thing is through the piece. None is cancelled.
+    Followed(Option<Result<Box<Followed>, String>>),
 }
 
-/// The rewriter at work on an edit's request.
+/// The rewriter at work on a request.
 pub struct Writing {
     pub cancel: Cancel,
     pub stage: String,
     pub since: Instant,
-    /// What it was asked to write out.
+    /// What it was asked to write out, and where that stands.
     prompt: String,
+    field: Field,
+}
+
+/// The requests that can be written out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Edit,
+    Clip,
+    Animate,
+}
+
+/// Looking for what was painted, through the piece of a video.
+pub struct Following {
+    pub cancel: Cancel,
+    pub stage: String,
+    pub since: Instant,
+    of: Place,
+}
+
+/// What was asked to be followed. Another painting or piece needs another look.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    start: f64,
+    duration: f64,
+    mask: Option<PathBuf>,
+    painted: Vec<u8>,
+}
+
+/// What was found, and the frame of it on show.
+pub struct Found {
+    of: Place,
+    pub place: Followed,
+    pub shown: Option<(u64, egui::TextureHandle)>,
 }
 
 pub enum Ask {
@@ -286,8 +323,10 @@ pub struct App {
     pub paused: bool,
     pub running: Option<(u64, Cancel, Progress)>,
     pub writing: Option<Writing>,
-    /// An edit's request as the user wrote it, and written out.
+    /// A request as the user wrote it, and written out.
     pub written: Option<(String, String)>,
+    pub following: Option<Following>,
+    pub found: Option<Found>,
     /// Finished and failed while nobody looked.
     unseen: (usize, usize),
 
@@ -351,6 +390,8 @@ impl App {
             running: None,
             writing: None,
             written: None,
+            following: None,
+            found: None,
             unseen: (0, 0),
             mode: Mode::Create,
             make_clip: false,
@@ -469,6 +510,7 @@ impl App {
             self.video = source;
             self.s.edit_video.start = 0.0;
             self.s.edit_video.mask = None;
+            self.found = None;
         } else {
             self.picture = source;
             self.s.edit.mask = None;
@@ -591,7 +633,7 @@ impl App {
 
     /// Starts the next job, if nothing runs.
     fn go_on(&mut self) {
-        if self.paused || self.running.is_some() || self.writing.is_some() || self.models.is_none() {
+        if self.paused || self.running.is_some() || self.writing.is_some() || self.following.is_some() || self.models.is_none() {
             return;
         }
         let (Some(Ok(tools)), Some(gallery)) = (self.tools.clone(), self.gallery.clone()) else { return };
@@ -616,9 +658,28 @@ impl App {
         });
     }
 
-    /// Has the rewriter write out the edit's request, into the same field.
+    /// The request on show that can be written out.
+    pub fn field(&self) -> Option<Field> {
+        match self.mode {
+            Mode::Edit => Some(Field::Edit),
+            Mode::Animate => Some(Field::Animate),
+            Mode::Create if self.make_clip => Some(Field::Clip),
+            _ => None,
+        }
+    }
+
+    pub fn text(&mut self, field: Field) -> &mut String {
+        match field {
+            Field::Edit => &mut self.s.edit.prompt,
+            Field::Clip => &mut self.s.clip.prompt,
+            Field::Animate => &mut self.s.animate.prompt,
+        }
+    }
+
+    /// Has the rewriter write out the request, into the same field.
     pub fn write_out(&mut self) {
-        if self.writing.is_some() || self.running.is_some() {
+        let Some(field) = self.field() else { return };
+        if self.writing.is_some() || self.following.is_some() || self.running.is_some() {
             return;
         }
         let request = match self.requests() {
@@ -631,7 +692,7 @@ impl App {
         let (Some(Ok(tools)), Some(gallery), Some(models)) = (self.tools.clone(), self.gallery.clone(), &self.models) else { return };
         self.problem = None;
         let cancel = Cancel::default();
-        self.writing = Some(Writing { cancel: cancel.clone(), stage: "Starting".into(), since: Instant::now(), prompt: request.task.prompt().to_string() });
+        self.writing = Some(Writing { cancel: cancel.clone(), stage: "Starting".into(), since: Instant::now(), prompt: request.task.prompt().to_string(), field });
         let comfy = models.comfy.clone();
         let (scratch, folder, adult) = (job::scratch_dir(&self.config.work_dir), self.s.folder(), self.s.adult);
         let ctx = self.ctx.clone();
@@ -646,6 +707,65 @@ impl App {
                 r => Some(r.map_err(|e| format!("{e:#}"))),
             };
             let _ = tx.send(Msg::Written(result));
+        });
+    }
+
+    /// What there is to follow now, if anything is painted.
+    pub fn place(&self) -> Option<Place> {
+        let c = &self.s.edit_video;
+        let painted = self.video.as_ref().and_then(|s| s.mask.as_ref()).map(|p| &p.mask).filter(|m| !m.is_empty()).map(|m| m.amount.clone()).unwrap_or_default();
+        (c.follow && (!painted.is_empty() || c.mask.is_some())).then(|| Place { start: c.start, duration: c.duration, mask: c.mask.clone().filter(|_| painted.is_empty()), painted })
+    }
+
+    /// What was found for the painting and the piece as they are now.
+    pub fn found_now(&mut self) -> Option<&mut Found> {
+        let now = self.place()?;
+        self.found.as_mut().filter(|f| f.of == now)
+    }
+
+    /// Looks where the painted thing goes, before anything is edited.
+    pub fn follow(&mut self) {
+        if self.writing.is_some() || self.following.is_some() || self.running.is_some() {
+            return;
+        }
+        let (Some(of), Some(source)) = (self.place(), self.video.as_ref().map(|s| s.path.clone())) else { return };
+        let (Some(Ok(tools)), Some(gallery), Some(models)) = (self.tools.clone(), self.gallery.clone(), &self.models) else { return };
+        self.problem = None;
+        self.found = None;
+        self.brush.on = false;
+        let cancel = Cancel::default();
+        self.following = Some(Following { cancel: cancel.clone(), stage: "Starting".into(), since: Instant::now(), of });
+        let mask = self.video.as_ref().and_then(|s| s.mask.as_ref()).map(|p| p.mask.clone()).filter(|m| !m.is_empty());
+        let comfy = models.comfy.clone();
+        let mut c = self.s.edit_video.clone();
+        let (scratch, folder, adult) = (job::scratch_dir(&self.config.work_dir), self.s.folder(), self.s.adult);
+        let ctx = self.ctx.clone();
+        self.spawn(move |tx| {
+            let s = Studio { tools: &tools, comfy: comfy.as_ref().map_err(String::as_str), scratch: &scratch, gallery: &gallery, folder: &folder, adult };
+            let result = (|| {
+                let mut drawn = None;
+                if let Some(mask) = mask {
+                    std::fs::create_dir_all(&scratch)?;
+                    let to = scratch.join(format!("paint-{}.png", library::new_key()));
+                    mask.save(&tools, &to)?;
+                    c.mask = Some(to.clone());
+                    drawn = Some(to);
+                }
+                let request = Request { task: Task::EditVideo(c), source: Some(source), group: None };
+                let found = studio::follow(&s, &request, &cancel, &mut |p| {
+                    let _ = tx.send(Msg::Following(p));
+                    ctx.request_repaint();
+                });
+                if let Some(f) = drawn {
+                    let _ = std::fs::remove_file(f);
+                }
+                found
+            })();
+            let result = match result {
+                Err(e) if e.is::<Cancelled>() || cancel.is_cancelled() => None,
+                r => Some(r.map(|(_, place)| Box::new(place)).map_err(|e| format!("{e:#}"))),
+            };
+            let _ = tx.send(Msg::Followed(result));
         });
     }
 
@@ -688,15 +808,28 @@ impl App {
                     }
                 }
                 Msg::Written(result) => {
-                    let asked = self.writing.take().map(|w| w.prompt).unwrap_or_default();
+                    let Some(Writing { prompt: asked, field, .. }) = self.writing.take() else { continue };
                     match result {
                         // The request may be another one by now.
-                        Some(Ok(text)) if self.s.edit.prompt == asked => {
-                            self.s.edit.prompt.clone_from(&text);
+                        Some(Ok(text)) if *self.text(field) == asked => {
+                            self.text(field).clone_from(&text);
                             self.written = Some((asked, text));
                         }
                         Some(Err(why)) => self.problem = Some(why),
                         _ => {}
+                    }
+                }
+                Msg::Following(p) => {
+                    if let Some(f) = self.following.as_mut().filter(|f| !f.cancel.is_cancelled()) {
+                        f.stage = p.stage;
+                    }
+                }
+                Msg::Followed(result) => {
+                    let Some(Following { of, .. }) = self.following.take() else { continue };
+                    match result {
+                        Some(Ok(place)) => self.found = Some(Found { of, place: *place, shown: None }),
+                        Some(Err(why)) => self.problem = Some(why),
+                        None => {}
                     }
                 }
                 Msg::Deleted(ids, result) => {
@@ -1029,7 +1162,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let cancel = self.running.as_ref().map(|(_, c, _)| c).or(self.writing.as_ref().map(|w| &w.cancel)).cloned();
+        let cancel = self.running.as_ref().map(|(_, c, _)| c).or(self.writing.as_ref().map(|w| &w.cancel)).or(self.following.as_ref().map(|f| &f.cancel)).cloned();
         // Saved while it still runs, so it waits in the queue next time.
         self.save_queue();
         self.save_settings();

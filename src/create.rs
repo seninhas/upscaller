@@ -113,6 +113,30 @@ pub fn picture_steps(quality: Quality) -> u32 {
     }
 }
 
+/// The same model, trained further to need 8 steps for a picture from nothing. [`Quality::Fast`]
+/// uses it when it is there.
+pub const TURBO: &str = "qwen_image_2.1_turbo_int8_convrot.safetensors";
+/// The noise at each of its steps, from ComfyUI's own workflow for it. It was made for these.
+const TURBO_SIGMAS: &str = "1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0";
+
+impl Comfy {
+    pub fn has_turbo(&self) -> bool {
+        self.models.join("diffusion_models").join(TURBO).is_file()
+    }
+}
+
+/// Makes a picture workflow use [`TURBO`].
+fn with_turbo(w: &mut Value) {
+    w["1"]["inputs"]["unet_name"] = json!(TURBO);
+    w["t1"] = json!({"class_type": "ManualSigmas", "inputs": {"sigmas": TURBO_SIGMAS}});
+    w["t2"] = json!({"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}});
+    let old = w["6"]["inputs"].take();
+    w["6"] = json!({"class_type": "SamplerCustom", "inputs": {
+        "model": old["model"], "add_noise": true, "noise_seed": old["seed"], "cfg": 1.0,
+        "positive": old["positive"], "negative": old["negative"], "latent_image": old["latent_image"],
+        "sampler": ["t2", 0], "sigmas": ["t1", 0]}});
+}
+
 pub fn picture_workflow(c: &PictureChoices, prefix: &str) -> Value {
     let (width, height) = c.shape.picture_size(c.side);
     let mut w = json!({
@@ -282,9 +306,14 @@ pub fn picture(comfy: &Comfy, scratch: &Path, c: &PictureChoices, cancel: &Cance
         bail!("ComfyUI is missing Qwen-Image-2.1's files in {}: {}.", comfy.models.display(), missing.join(", "));
     }
     // The same family as edits: the same model stays loaded.
-    let w = picture_workflow(c, &format!("made-{}", stamp()));
+    let mut w = picture_workflow(c, &format!("made-{}", stamp()));
+    // LoRAs are made for the usual model, so they get it.
+    let turbo = c.quality == Quality::Fast && c.lora.is_none() && comfy.has_turbo();
+    if turbo {
+        with_turbo(&mut w);
+    }
     let res = with_server(comfy, scratch, cancel, report, |server, report| server.submit_and_wait("qwen-edit", w, "Preparing the picture", "Making the picture", cancel, report))?;
-    Ok(Made { path: res.path, model: "Qwen-Image-2.1".into(), warning: warning(c.lora.as_ref(), res.lora_misses) })
+    Ok(Made { path: res.path, model: if turbo { "Qwen-Image-2.1 Turbo" } else { "Qwen-Image-2.1" }.into(), warning: warning(c.lora.as_ref(), res.lora_misses) })
 }
 
 pub fn clip(comfy: &Comfy, scratch: &Path, c: &ClipChoices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Made> {
@@ -338,6 +367,13 @@ mod tests {
         assert_eq!((&w["4"]["inputs"]["width"], &w["4"]["inputs"]["height"]), (&json!(768), &json!(1376)));
         assert_eq!(w["6"]["inputs"]["model"], json!(["9", 0]));
         whole(&picture_workflow(&PictureChoices::default(), "p"));
+
+        // The same with the model for few steps.
+        let mut w = picture_workflow(&c, "p");
+        with_turbo(&mut w);
+        whole(&w);
+        assert_eq!((&w["6"]["class_type"], &w["6"]["inputs"]["noise_seed"], &w["1"]["inputs"]["unet_name"]), (&json!("SamplerCustom"), &json!(c.seed), &json!(TURBO)));
+        assert_eq!((&w["6"]["inputs"]["model"], &w["6"]["inputs"]["latent_image"]), (&json!(["9", 0]), &json!(["4", 0])));
     }
 
     #[test]
