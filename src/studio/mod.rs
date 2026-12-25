@@ -190,13 +190,14 @@ impl Task {
     /// The pictures and videos that go into it, besides its source. A mask only says where.
     fn inputs(&self) -> Vec<&Path> {
         match self {
+            Task::Picture(c) => c.refs.iter().map(PathBuf::as_path).collect(),
             Task::Edit(c) => c.refs.iter().map(PathBuf::as_path).collect(),
             Task::Animate(c) => c.end_frame.as_deref().into_iter().collect(),
             Task::EditVideo(c) => c.ref_image.as_deref().into_iter().collect(),
             Task::Splice { clip, .. } => vec![clip],
             Task::Storyboard(c) => c.prepend_clip.as_deref().into_iter().chain(c.shots.iter().filter_map(|s| s.end_frame.as_deref())).collect(),
             Task::Film(c) => c.pieces.iter().map(|p| p.file.as_path()).collect(),
-            Task::Picture(_) | Task::Clip(_) | Task::Frame { .. } => vec![],
+            Task::Clip(_) | Task::Frame { .. } => vec![],
         }
     }
 }
@@ -421,7 +422,7 @@ fn make(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(P
     let raw = |path, model: String, warning| Raw { path, model, warning, span: None, place: None };
     Ok(match &request.task {
         Task::Picture(c) => {
-            let m = create::picture(comfy()?, s.scratch, c, cancel, report)?;
+            let m = create::picture(s.tools, comfy()?, s.scratch, c, cancel, report)?;
             raw(m.path, m.model, m.warning)
         }
         Task::Clip(c) => {
@@ -617,6 +618,11 @@ mod tests {
         // Nothing sexual in the words, but a photo joins an adult picture.
         assert!(ok(&edit(&private, "give her this face", vec![photo.clone()])).is_err());
         assert!(ok(&edit(&private, "make it evening", vec![])).unwrap());
+        // A picture made from words follows the same rules for who is put into it.
+        let with = |prompt: &str, refs: Vec<PathBuf>| Request { task: Task::Picture(create::PictureChoices { prompt: prompt.into(), refs, ..Default::default() }), source: None, group: None, finish: Default::default(), film: None };
+        assert_eq!(lineage(&with("", vec![created.clone(), from_photo.clone()]), &all), Lineage { parents: vec!["b".into(), "a".into()], imported: true, adult: false });
+        assert!(ok(&with("nude", vec![photo.clone()])).is_err() && ok(&with("in this place", vec![private.clone(), photo.clone()])).is_err());
+        assert!(!ok(&with("in this place", vec![created.clone(), photo.clone()])).unwrap());
         assert!(!ok(&edit(&photo, "make it evening", vec![])).unwrap());
         let r = Request { task: Task::Animate(animate::Choices { prompt: "nude".into(), end_frame: Some(photo), ..Default::default() }), source: Some(created), group: None, finish: Default::default(), film: None };
         assert!(ok(&r).is_err());

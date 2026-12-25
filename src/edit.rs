@@ -156,17 +156,36 @@ pub(crate) fn base_workflow(prompt: &str, side: u32, steps: u32, cfg: f32, seed:
     w
 }
 
+/// Shows the model more pictures, the first of them as picture `from`.
+pub(crate) fn with_pictures(w: &mut Value, names: &[String], from: usize) {
+    for (n, name) in names.iter().enumerate() {
+        let node = format!("r{n}");
+        w["5"]["inputs"][format!("images.image_{}", n + from)] = json!([node, 0]);
+        w[node] = json!({"class_type": "LoadImage", "inputs": {"image": name}});
+    }
+}
+
+/// Puts pictures where ComfyUI reads them, until what comes with their names is dropped.
+pub(crate) fn put_pictures<'a>(server: &Server, tools: &Tools, pictures: impl Iterator<Item = &'a Path>) -> Result<(Vec<String>, TempFiles)> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let (mut temp, mut names) = (TempFiles::new(), Vec::new());
+    for (n, p) in pictures.enumerate() {
+        let name = format!("edit-{stamp}-{n}.png");
+        let dst = server.input_dir().join(&name);
+        temp.push(dst.clone());
+        comfy::prepare_png(tools, p, &dst, None, None, true)?;
+        names.push(name);
+    }
+    Ok((names, temp))
+}
+
 /// The ComfyUI workflow (API form) for one Qwen-Image-2.1 edit of `input`, all of it or what
 /// is `within` a mask.
 pub fn workflow(input: &str, refs: &[String], within: Option<&Within>, c: &Choices, prefix: &str) -> Value {
     let mut w = base_workflow(&c.prompt, c.side, c.quality.steps(), c.quality.cfg(), c.seed, json!(["5", 2]), c.lora.as_ref(), prefix);
     w["4"] = json!({"class_type": "LoadImage", "inputs": {"image": input}});
     w["5"]["inputs"]["images.image_1"] = json!(["4", 0]);
-    for (n, name) in refs.iter().enumerate() {
-        let node = format!("r{n}");
-        w["5"]["inputs"][format!("images.image_{}", n + 2)] = json!([node, 0]);
-        w[node] = json!({"class_type": "LoadImage", "inputs": {"image": name}});
-    }
+    with_pictures(&mut w, refs, 2);
     if let Some(m) = within {
         // The model starts from the picture itself and only gets to redo what is under the mask.
         w["m1"] = json!({"class_type": "LoadImage", "inputs": {"image": m.name}});
@@ -270,15 +289,7 @@ fn run_on_server(server: &mut Server, tools: &Tools, picture: &Path, mask: Optio
         bail!("Say what to change first.");
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let mut temp = TempFiles::new();
-    let mut names = Vec::new();
-    for (n, p) in std::iter::once(picture).chain(choices.refs.iter().take(MAX_REFS).map(PathBuf::as_path)).enumerate() {
-        let name = format!("edit-{stamp}-{n}.png");
-        let dst = server.input_dir().join(&name);
-        temp.push(dst.clone());
-        comfy::prepare_png(tools, p, &dst, None, None, true)?;
-        names.push(name);
-    }
+    let (names, mut temp) = put_pictures(server, tools, std::iter::once(picture).chain(choices.refs.iter().take(MAX_REFS).map(PathBuf::as_path)))?;
     let within = if let Some((mask, size, grow)) = mask {
         let name = format!("edit-{stamp}-mask.png");
         let dst = server.input_dir().join(&name);

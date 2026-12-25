@@ -81,6 +81,10 @@ enum Cmd {
         size: u32,
         #[arg(long, value_enum, default_value_t = edit::Quality::Fast)]
         quality: edit::Quality,
+        /// A picture of who or what is in it ("the woman from picture 1 rows a boat"). Repeat it
+        /// for more.
+        #[arg(long = "ref", value_name = "FILE")]
+        refs: Vec<PathBuf>,
         #[command(flatten)]
         common: Common,
     },
@@ -437,9 +441,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             return Ok(());
         }
-        Cmd::Create { prompt, shape, size, quality, common } => {
+        Cmd::Create { prompt, shape, size, quality, refs, common } => {
+            if refs.len() > edit::MAX_REFS {
+                bail!("at most {} --ref pictures", edit::MAX_REFS);
+            }
             let lora = pick_lora(|| comfy.loras(), &common, true)?;
-            (Task::Picture(create::PictureChoices { prompt, shape, side: side(size)?, quality, seed: common.seed, lora }), None, false, common)
+            (Task::Picture(create::PictureChoices { prompt, shape, side: side(size)?, quality, seed: common.seed, lora, refs }), None, false, common)
         }
         Cmd::CreateClip { prompt, negative, shape, duration, size, quality, write_out, common } => {
             rewrite = write_out;

@@ -48,6 +48,7 @@ impl Settings {
     /// Prompts and files belong to one piece of work, not to the next.
     pub fn without_content(mut self) -> Self {
         self.picture.prompt.clear();
+        self.picture.refs.clear();
         self.clip.prompt.clear();
         self.storyboard = StoryboardChoices { shots: Vec::new(), prepend_clip: None, ..self.storyboard };
         self.edit = edit::Choices { prompt: String::new(), mask: None, area: None, refs: Vec::new(), ..self.edit };
