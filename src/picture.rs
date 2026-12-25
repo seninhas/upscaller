@@ -16,10 +16,12 @@
 //! carries over, and puts the original's transparency back, scaled with Lanczos.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::look::{Grade, TableFile};
 use crate::media::{Dynamic, Media};
 use crate::options::{AiEngine, Method, Style, UPSCALED_MARK, Wish, WishedSize};
 
@@ -159,6 +161,9 @@ pub struct Choices {
     /// Optional ONNX face restoration strength (`0.1..=1.0`, `None` = off).
     #[serde(default)]
     pub faces: Option<f32>,
+    /// Colour correction, for SDR (see [`crate::look::Grade`]).
+    #[serde(default)]
+    pub colours: Grade,
 }
 
 /// All of the Sharp style, as it always was.
@@ -185,6 +190,7 @@ pub struct Saved {
     pub method: Option<Method>,
     pub sharp: Option<bool>,
     pub faces: Option<f32>,
+    pub colours: Grade,
 }
 
 impl Saved {
@@ -202,6 +208,7 @@ impl Saved {
         }));
         out.push(p.format.map_or("format as the original", Format::label).into());
         out.extend(self.faces.map(|f| format!("faces {:.0}%", f * 100.0)));
+        out.extend((!self.colours.is_neutral()).then(|| self.colours.describe()));
         out.join(", ")
     }
 }
@@ -291,7 +298,7 @@ impl Offer {
         Ok(Self {
             media: media.clone(),
             sizes,
-            recommended: Choices { size, method: if ai.is_ok() { Method::Ai } else { Method::Fast }, sharp: styles, strength: FULL, format, faces: None },
+            recommended: Choices { size, method: if ai.is_ok() { Method::Ai } else { Method::Fast }, sharp: styles, strength: FULL, format, faces: None, colours: Grade::default() },
             ai,
             ai_engine,
             styles,
@@ -377,6 +384,7 @@ impl Offer {
             c.sharp = sharp && self.styles && self.sharp_model.is_ok();
         }
         c.faces = saved.faces.filter(|_| self.can_faces().is_ok());
+        c.colours = if self.can_colour().is_ok() { saved.colours } else { Grade::default() };
         c
     }
 
@@ -385,7 +393,7 @@ impl Offer {
         // The format only when it isn't simply the original's.
         let format = (choices.format != self.recommended.format).then_some(choices.format);
         let sharp = (choices.method == Method::Ai && self.styles).then_some(choices.sharp);
-        Saved { preferred: Preferred { size: Some(choices.size), format, strength: (choices.strength != FULL).then_some(choices.strength) }, method: Some(choices.method), sharp, faces: choices.faces }
+        Saved { preferred: Preferred { size: Some(choices.size), format, strength: (choices.strength != FULL).then_some(choices.strength) }, method: Some(choices.method), sharp, faces: choices.faces, colours: choices.colours }
     }
 
     /// What of `saved` this picture didn't get, in a few words each.
@@ -397,6 +405,7 @@ impl Offer {
             (ai && got.method != Method::Ai, "AI detail"),
             (ai && got.method == Method::Ai && saved.sharp == Some(true) && !got.sharp, "the Sharp style"),
             (saved.faces.is_some() && got.faces.is_none(), "restored faces"),
+            (saved.colours != got.colours, "the colours"),
         ]
         .into_iter()
         .filter_map(|(missed, what)| missed.then_some(what))
@@ -427,6 +436,11 @@ impl Offer {
         c
     }
 
+    /// Whether the colours can be changed: HDR would need tables of another kind.
+    pub fn can_colour(&self) -> Result<(), String> {
+        if self.media.dynamic() == Dynamic::Sdr { Ok(()) } else { Err("Not for HDR.".into()) }
+    }
+
     pub fn plan(&self, choices: &Choices, output: PathBuf) -> Result<Plan> {
         if !self.sizes.contains(&choices.size) {
             bail!("that size is not on offer for this picture");
@@ -446,6 +460,12 @@ impl Offer {
         {
             bail!("{why}");
         }
+        if !choices.colours.is_neutral() {
+            choices.colours.check()?;
+            if let Err(why) = self.can_colour() {
+                bail!("the colours can't be changed: {why}");
+            }
+        }
         if let Some(strength) = choices.faces {
             if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
                 bail!("face restoration strength must be between 0.0 and 1.0");
@@ -455,7 +475,7 @@ impl Offer {
             }
         }
         let (width, height) = choices.size.of(self.media.video.width, self.media.video.height);
-        Ok(Plan { input: self.media.path.clone(), output, media: self.media.clone(), choices: *choices, width, height, ai_engine: self.ai_engine })
+        Ok(Plan { input: self.media.path.clone(), output, media: self.media.clone(), choices: *choices, width, height, ai_engine: self.ai_engine, table: None })
     }
 }
 
@@ -476,6 +496,8 @@ pub struct Plan {
     pub width: u32,
     pub height: u32,
     pub ai_engine: Option<AiEngine>,
+    /// The colour table's file, once it is written (see [`Plan::with_table`]).
+    pub table: Option<Arc<TableFile>>,
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -490,6 +512,27 @@ pub enum AiPicture {
 }
 
 impl Plan {
+    /// This plan with its colour table written out, which FFmpeg needs before it runs any of it.
+    pub fn with_table(&self) -> Result<Plan> {
+        Ok(Plan { table: self.choices.colours.file()?, ..self.clone() })
+    }
+
+    /// Changes the finished picture's colours, with a comma before it; empty without any. It is
+    /// the last step, so that trying other colours doesn't need the AI again.
+    fn colour_filter(&self) -> String {
+        if self.choices.colours.is_neutral() {
+            return String::new();
+        }
+        let v = &self.media.video;
+        let format = match (v.alpha, v.bit_depth > 8) {
+            (false, false) => "gbrp",
+            (true, false) => "gbrap",
+            (false, true) => "gbrp16le",
+            (true, true) => "gbrap16le",
+        };
+        format!(",format={format},{}", self.table.as_ref().map_or_else(|| "lut3d".into(), |t| t.filter()))
+    }
+
     pub fn ai(&self) -> bool {
         self.choices.method == Method::Ai
     }
@@ -523,7 +566,7 @@ impl Plan {
     pub fn filter(&self, ai: bool) -> String {
         let (w, h) = (self.width, self.height);
         let scale = format!("scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int");
-        let fin = self.choices.format.final_filter().map(|f| format!(",{f}")).unwrap_or_default();
+        let fin = self.colour_filter() + &self.choices.format.final_filter().map(|f| format!(",{f}")).unwrap_or_default();
         match (ai, self.media.video.alpha) {
             (false, _) => format!("[0:v]{scale}{fin}[out]"),
             (true, false) => format!("[0:v]{scale},format=rgb24[bg];[1:v]{scale}[up];[bg][up]overlay=format=auto{fin}[out]"),
@@ -590,7 +633,7 @@ mod tests {
     #[test]
     fn a_small_photo_gets_4x_sharp_ai_in_its_own_format() {
         let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap();
-        assert_eq!(o.recommended, Choices { size: Size::Times(4), method: Method::Ai, sharp: true, strength: FULL, format: Format::Jpeg, faces: None });
+        assert_eq!(o.recommended, Choices { size: Size::Times(4), method: Method::Ai, sharp: true, strength: FULL, format: Format::Jpeg, faces: None, colours: Grade::default() });
         assert_eq!(o.sizes, vec![Size::Times(2), Size::Times(3), Size::Times(4), Size::Long(3840), Size::Long(7680)]);
         assert!(o.styles);
     }
@@ -622,10 +665,10 @@ mod tests {
     #[test]
     fn a_preset_gives_each_picture_what_fits_it() {
         let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap().with_face_models(true);
-        let set = Choices { size: Size::Times(3), method: Method::Ai, sharp: true, strength: 60, faces: Some(0.5), ..o.recommended };
+        let set = Choices { size: Size::Times(3), method: Method::Ai, sharp: true, strength: 60, faces: Some(0.5), colours: Grade { saturation: -100, ..Default::default() }, ..o.recommended };
         let saved = o.to_save(&set);
         assert_eq!(o.choices_saved(&saved), set);
-        assert_eq!(saved.describe(), "3×, AI detail (Sharp 60%), format as the original, faces 50%");
+        assert_eq!(saved.describe(), "3×, AI detail (Sharp 60%), format as the original, faces 50%, saturation -100");
         // JPEG was simply the original's format, so a PNG stays one.
         let png = Offer::new(&picture("png", 800, 600, "rgba"), SPAN).unwrap();
         let c = png.choices_saved(&saved);
@@ -635,6 +678,19 @@ mod tests {
         let big = Offer::new(&picture("mjpeg", 6000, 4000, "yuvj420p"), SPAN).unwrap();
         let c = big.choices_saved(&Saved { preferred: Preferred { format: Some(Format::Webp), ..saved.preferred }, ..saved });
         assert!(big.plan(&c, PathBuf::from("o")).is_ok() && c.method == Method::Fast);
+    }
+
+    #[test]
+    fn colours_come_last_with_the_transparency_and_the_depth_kept() {
+        let filter = |codec: &str, pix_fmt: &str, ai: bool| {
+            let o = Offer::new(&picture(codec, 500, 500, pix_fmt), SPAN).unwrap();
+            let c = Choices { colours: Grade { brightness: 10, ..Default::default() }, format: Format::Avif, ..o.recommended };
+            let c = if o.media.video.alpha { Choices { format: Format::Png, ..c } } else { c };
+            o.plan(&c, PathBuf::from("o")).unwrap().filter(ai)
+        };
+        assert!(filter("png", "rgb24", true).ends_with("overlay=format=auto,format=gbrp,lut3d,scale=out_color_matrix=bt709:out_range=full,format=yuv444p[out]"));
+        assert!(filter("png", "rgba", true).ends_with("alphamerge,format=gbrap,lut3d[out]"));
+        assert!(filter("png", "rgb48be", false).contains(",format=gbrp16le,lut3d,"));
     }
 
     #[test]

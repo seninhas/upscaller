@@ -1251,6 +1251,32 @@ mod tests {
         s.click("FOR ALL");
         assert_eq!(codec(&s, 2), Codec::Hevc);
 
+        // Colours: the panel opens, the preview shows them, a preset has them, and they go again.
+        use upscaler::look::Grade;
+        s.click("COLOURS · AS THEY ARE");
+        s.wait("TEMPERATURE");
+        settings_fit(&mut s);
+        let grade = Grade { brightness: -100, saturation: -100, temperature: 100, cube: Some(upscaler::look::Cube::at(std::path::Path::new(&var("UPSCALER_TEST_CUBE")))), ..Default::default() };
+        s.app.items[0].choices.colours = grade;
+        let config = s.app.config.clone();
+        s.app.items[0].refresh(&config);
+        s.app.items[0].preview.debounce();
+        while s.app.items[0].preview.shown.as_ref().is_none_or(|(k, _, _)| k.colours != grade) {
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+            assert_eq!(s.app.items[0].preview.error, None);
+        }
+        settings_fit(&mut s);
+        s.click("SAVE…");
+        s.frame(vec![egui::Event::Text("Dark".into())], false);
+        s.click("SAVE");
+        s.click("FOR ALL");
+        assert!(s.app.items[..3].iter().all(|i| i.choices.colours == grade));
+        s.click("RESET");
+        s.wait("COLOURS · AS THEY ARE");
+        assert_eq!((s.app.items[0].choices.colours, s.app.items[1].choices.colours), (Grade::default(), grade));
+        s.app.preset_do(crate::presets::Do::Delete("Dark".into()));
+
         // SYNC does the same without a preset, for files of the same kind.
         let picture = s.app.items[3].pic.as_ref().unwrap().choices;
         s.app.items[1].choices.quality = Quality::Balanced;

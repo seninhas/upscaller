@@ -112,7 +112,7 @@ fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider) -> Result
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss", &format!("{at:.3}"), "-i"]);
     cmd.arg(&m.path);
     let deint = if plan.choices.deinterlace { "bwdif=mode=send_frame," } else { "" };
-    let vf = format!("{}{deint}scale=in_color_matrix={}:out_range=full,format=rgb24", plan.clean_filter(), plan.source_matrix());
+    let vf = format!("{}{deint}scale=in_color_matrix={}:out_range=full,{}format=rgb24", plan.clean_filter(), plan.source_matrix(), plan.colour_filter());
     cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "pipe:1"]);
     let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
     let need = sw as usize * sh as usize * 3;
@@ -162,9 +162,13 @@ pub fn after(tools: &Tools, plan: &Plan, at: f64, cancel: &Cancel) -> Result<Pic
     if cancel.is_cancelled() {
         return Err(Cancelled.into());
     }
+    let plan = &plan.with_table()?;
     let m = &plan.media;
     let (w, h) = (plan.width, plan.height);
-    let lanczos = format!("scale={w}:{h}:flags=lanczos:in_color_matrix={}:out_range=full", matrix(m));
+    let mut lanczos = format!("scale={w}:{h}:flags=lanczos:in_color_matrix={}:out_range=full", matrix(m));
+    if !plan.choices.colours.is_neutral() {
+        lanczos = format!("scale=in_color_matrix={}:out_range=full,{}{lanczos}", matrix(m), plan.colour_filter());
+    }
     if plan.choices.method == Method::Fast {
         let clean = plan.clean_filter();
         let filter = format!("{clean}{}", to_screen(m, plan.choices.deinterlace));
@@ -212,6 +216,14 @@ fn rgb_to_rgba(rgb: &crate::image::Rgb) -> Picture {
 /// the centre (about a second even for a large picture with Sharp) and returns `(before, after)` at the
 /// chosen upscale ratio.
 pub fn picture_crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Result<(Picture, Picture)> {
+    let (before, mut after) = crop_pair(tools, plan, cancel)?;
+    if let Some(table) = plan.choices.colours.table()? {
+        table.paint(&mut after.rgba);
+    }
+    Ok((before, after))
+}
+
+fn crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Result<(Picture, Picture)> {
     if cancel.is_cancelled() {
         return Err(Cancelled.into());
     }
@@ -393,6 +405,50 @@ pub fn fit_box(width: u32, height: u32, box_w: f32, box_h: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The colours in a preview are those of the finished file. On the processor alone, with
+    /// UPSCALER_TEST_CLIP, UPSCALER_TEST_PICTURE and UPSCALER_TEST_CUBE (and UPSCALER_RELEASE).
+    #[test]
+    #[ignore = "needs FFmpeg and test files; run with --ignored"]
+    fn a_preview_has_the_colours_of_the_result() {
+        use crate::look::{Cube, Grade};
+        use crate::options::{Choices, Codec};
+        let var = |n: &str| std::path::PathBuf::from(std::env::var_os(n).unwrap_or_else(|| panic!("{n} isn't set")));
+        let release = var("UPSCALER_RELEASE");
+        let mut tools = Tools::find(&crate::config::Config { ffmpeg: release.join("ffmpeg.exe"), ffprobe: release.join("ffprobe.exe"), ..Default::default() }).unwrap();
+        tools.ai = None;
+        let colours = Grade { brightness: 35, contrast: 40, saturation: -40, temperature: 60, cube: Some(Cube::at(&var("UPSCALER_TEST_CUBE"))) };
+        let dir = std::env::temp_dir().join(format!("upscaler-preview-colours-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = crate::job::Settings { tools: &tools, work_dir: &dir };
+        let off = |a: &Picture, b: &Picture| {
+            assert_eq!((a.width, a.height), (b.width, b.height));
+            a.rgba.iter().zip(&b.rgba).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.rgba.len() as f64
+        };
+
+        let media = Media::probe(&tools, &var("UPSCALER_TEST_CLIP")).unwrap();
+        let gpu = crate::gpu::detect(&tools);
+        let offer = tools.video_offer(&media, &gpu, Err(String::new())).unwrap();
+        let choices = Choices { method: Method::Fast, codec: Codec::H264, resolution: 1080, trim_end: Some(0.5), colours, ..offer.recommended };
+        let plan = offer.plan(&choices, dir.join("o.mkv")).unwrap();
+        crate::job::run(&settings, &plan, &Cancel::default(), &mut |_| {}).unwrap();
+        let made = Media::probe(&tools, &plan.output).unwrap();
+        let shown = after(&tools, &plan, 0.0, &Cancel::default()).unwrap();
+        let result = before(&tools, &Plan { media: made, ..plan.clone() }, 0.0).unwrap();
+        let plain = after(&tools, &offer.plan(&Choices { colours: Grade::default(), ..choices }, dir.join("p.mkv")).unwrap(), 0.0, &Cancel::default()).unwrap();
+        println!("video: {:.2} off the result, {:.2} without the colours", off(&shown, &result), off(&plain, &result));
+        assert!(off(&shown, &result) < 2.5 && off(&plain, &result) > 4.0 * off(&shown, &result));
+
+        let media = Media::probe(&tools, &var("UPSCALER_TEST_PICTURE")).unwrap();
+        let offer = tools.picture_offer(&media).unwrap();
+        let plan = offer.plan(&crate::picture::Choices { size: crate::picture::Size::Times(2), colours, ..offer.recommended }, dir.join("o.png")).unwrap();
+        crate::job::run_picture(&settings, &plan, &Cancel::default(), &mut |_| {}).unwrap();
+        let (_, crop) = picture_crop_pair(&tools, &plan, &Cancel::default()).unwrap();
+        let (_, whole) = picture_pair(&tools, &plan.input, &plan.output, (plan.width, plan.height)).unwrap();
+        println!("picture: {:.2} off the result", off(&crop, &whole));
+        assert!(off(&crop, &whole) < 0.6);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Times ten Sharp previews along a video, as moving the preview slider does. Needs the
     /// release build's tools: `UPSCALER_PREVIEW_CLIP=<video> cargo test --release --lib

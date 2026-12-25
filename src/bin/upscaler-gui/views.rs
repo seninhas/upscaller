@@ -19,7 +19,7 @@ use upscaler::share;
 use upscaler::units;
 
 use crate::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, DIVIDER, GOOD, RAISED, RADIUS, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
-use crate::{Action, App, Item, Status, auto, compare, presets};
+use crate::{Action, App, Item, Status, auto, colours, compare, presets};
 
 // ---------------------------------------------------------------------------------------
 // Shared UI temp state helpers
@@ -133,7 +133,8 @@ fn summary(item: &Item) -> String {
             (Method::Ai, false) => "AI",
         };
         let faces = if p.choices.faces.is_some() { " · FACES" } else { "" };
-        return format!("→ {} · {method} · {}{faces}", p.choices.size.label(), p.choices.format.label());
+        let colours = if p.choices.colours.is_neutral() { "" } else { " · COLOURS" };
+        return format!("→ {} · {method} · {}{faces}{colours}", p.choices.size.label(), p.choices.format.label());
     }
     let Some(offer) = &item.offer else { return String::new() };
     let to = offer.resolution(item.choices.resolution).map(|r| short_name(r.short)).unwrap_or_default();
@@ -144,7 +145,8 @@ fn summary(item: &Item) -> String {
     };
     let smooth = if item.choices.smooth { " · SMOOTH" } else { "" };
     let faces = if item.choices.faces.is_some() { " · FACES" } else { "" };
-    format!("→ {to} · {method} · {}{smooth}{faces}", codec_short(item.choices.codec))
+    let colours = if item.choices.colours.is_neutral() { "" } else { " · COLOURS" };
+    format!("→ {to} · {method} · {}{smooth}{faces}{colours}", codec_short(item.choices.codec))
 }
 
 /// The Sharp style for a picture, with its strength when that isn't all of it.
@@ -695,6 +697,10 @@ fn video_inspector(
                     ];
                     changed |= theme::segmented(ui, &mut choices.smooth, &motion);
 
+                    // COLOURS
+                    ui.add_space(6.0);
+                    changed |= colours::control(ui, item_id, &mut choices.colours, offer.can_colour());
+
                     if own_file {
                         ui.add_space(6.0);
                         if let Some(mark) = mark_row(ui, choices.clean, preview.view.marking, offer.can_clean()) {
@@ -918,6 +924,10 @@ fn picture_inspector(
                     })
                     .collect();
                 changed |= theme::segmented(ui, &mut c.format, &fmt_segs);
+
+                // COLOURS
+                ui.add_space(6.0);
+                changed |= colours::control(ui, item.id, &mut c.colours, offer.can_colour());
 
                 // OUTPUT PATH & SYNC
                 ui.add_space(6.0);

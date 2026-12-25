@@ -467,6 +467,7 @@ fn apply_picture(
                 strength: 0,
                 format: picture::Format::Png,
                 faces,
+                colours: Default::default(),
             };
             let plan = offer.plan(&choices, out_png.clone())?;
             (plan, Some((finish.scale, method)), faces.is_some())
@@ -513,10 +514,12 @@ fn native_face_picture_plan(media: &Media, output: PathBuf, strength: f32, ai_en
             strength: 0,
             format: picture::Format::Png,
             faces: Some(strength),
+            colours: Default::default(),
         },
         width: media.video.width,
         height: media.video.height,
         ai_engine,
+        table: None,
     }
 }
 

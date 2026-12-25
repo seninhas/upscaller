@@ -97,6 +97,7 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
     if let Some(dir) = plan.output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
+    let plan = &plan.with_table()?;
     let partial = partial_path(&plan.output);
     let started = Instant::now();
     tracing::info!(input = %plan.input.display(), output = %plan.output.display(), encoder = plan.encoder_name(), "starting");
@@ -226,6 +227,7 @@ fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel
     if let Some(dir) = plan.output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
+    let plan = &plan.with_table()?;
     let partial = partial_path(&plan.output);
     let started = Instant::now();
     tracing::info!(input = %plan.input.display(), output = %plan.output.display(), ai = plan.ai(), sharp = plan.sharp(), "starting a picture");
@@ -661,7 +663,9 @@ fn job_key(plan: &Plan, model: &str) -> u64 {
     plan.use_span2x().hash(&mut h);
     plan.ai_chunk().hash(&mut h);
     plan.pipe_segment_args(Path::new("out")).hash(&mut h);
-    plan.pipe_read_args(0, 1).hash(&mut h);
+    // The table's file has another name each time; what is in it counts.
+    Plan { table: None, ..plan.clone() }.pipe_read_args(0, 1).hash(&mut h);
+    plan.choices.colours.mark().hash(&mut h);
     plan.choices.faces.map(|s| (s.clamp(0.0, 1.0) * 100.0).round() as u8).hash(&mut h);
     h.finish()
 }
@@ -887,5 +891,17 @@ mod tests {
             guard.finish();
         }
         assert!(!dir.exists(), "finished job cleans the entire work folder");
+    }
+
+    #[test]
+    fn a_job_with_other_colours_starts_afresh_and_the_same_goes_on() {
+        use crate::look::Grade;
+        use crate::options::tests::{media, rtx};
+        use crate::options::{Choices, Offer};
+        let o = Offer::new(&media(1280, 720), &rtx(), None).unwrap();
+        let plan = |brightness| o.plan(&Choices { colours: Grade { brightness, ..Default::default() }, ..o.recommended }, "o.mkv".into()).unwrap().with_table().unwrap();
+        assert_eq!(job_key(&plan(5), "m"), job_key(&plan(5), "m"));
+        assert_ne!(job_key(&plan(5), "m"), job_key(&plan(6), "m"));
+        assert_ne!(job_key(&plan(5), "m"), job_key(&plan(0), "m"));
     }
 }

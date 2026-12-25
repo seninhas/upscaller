@@ -20,11 +20,13 @@
 //!   devices but cannot carry picture subtitles, and some audio formats are converted.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::gpu::Gpu;
+use crate::look::{Grade, TableFile};
 use crate::media::{Dynamic, Media};
 use crate::smooth::Smoother;
 
@@ -221,6 +223,9 @@ pub struct Choices {
     /// Optional ONNX face restoration strength (`0.1..=1.0`, `None` = off).
     #[serde(default)]
     pub faces: Option<f32>,
+    /// Colour correction, for SDR (see [`crate::look::Grade`]).
+    #[serde(default)]
+    pub colours: Grade,
 }
 
 impl Choices {
@@ -296,6 +301,7 @@ pub struct Saved {
     pub sharp: Option<bool>,
     pub smooth: bool,
     pub faces: Option<f32>,
+    pub colours: Grade,
 }
 
 impl From<Preferred> for Saved {
@@ -321,6 +327,7 @@ impl Saved {
         out.extend(p.smaller.filter(|&s| s).map(|_| "smaller files".into()));
         out.extend(self.smooth.then(|| "smoother motion".into()));
         out.extend(self.faces.map(|f| format!("faces {:.0}%", f * 100.0)));
+        out.extend((!self.colours.is_neutral()).then(|| self.colours.describe()));
         out.join(", ")
     }
 
@@ -335,6 +342,7 @@ impl Saved {
             (ai && got.method == Method::Ai && self.sharp == Some(true) && !got.sharp, "the Sharp style"),
             (self.smooth && !got.smooth, "smoother motion"),
             (self.faces.is_some() && got.faces.is_none(), "restored faces"),
+            (self.colours != got.colours, "the colours"),
         ]
         .into_iter()
         .filter_map(|(missed, what)| missed.then_some(what))
@@ -580,6 +588,7 @@ impl Offer {
                 clean: None,
                 smooth: false,
                 faces: None,
+                colours: Grade::default(),
             },
             notes,
         })
@@ -652,6 +661,7 @@ impl Offer {
         }
         c.smooth = saved.smooth && self.can_smooth().is_ok();
         c.faces = saved.faces.filter(|_| c.method == Method::Ai && self.can_faces().is_ok());
+        c.colours = if self.can_colour().is_ok() { saved.colours } else { Grade::default() };
         c
     }
 
@@ -659,7 +669,7 @@ impl Offer {
     pub fn to_save(&self, choices: &Choices) -> Saved {
         // The style only where there was one to choose.
         let sharp = (choices.method == Method::Ai && self.sharp_ok).then_some(choices.sharp);
-        Saved { preferred: Preferred::from(choices), method: Some(choices.method), sharp, smooth: choices.smooth, faces: choices.faces }
+        Saved { preferred: Preferred::from(choices), method: Some(choices.method), sharp, smooth: choices.smooth, faces: choices.faces, colours: choices.colours }
     }
 
     /// What was set for this file before. What can't be done any more is left out (the smoother
@@ -766,6 +776,11 @@ impl Offer {
         if known && self.media.dynamic() == Dynamic::Sdr { Ok(()) } else { Err("Only for ordinary 8-bit video: this one would lose colour depth.".into()) }
     }
 
+    /// Whether the colours can be changed: HDR would need tables of another kind.
+    pub fn can_colour(&self) -> Result<(), String> {
+        if self.media.dynamic() == Dynamic::Sdr { Ok(()) } else { Err("Not for HDR.".into()) }
+    }
+
     pub fn plan(&self, choices: &Choices, output: PathBuf) -> Result<Plan> {
         let res = self.resolution(choices.resolution).cloned().ok_or_else(|| anyhow::anyhow!("that size is not on offer"))?;
         if let Some(why) = self.why_not(choices.codec, &res) {
@@ -805,6 +820,12 @@ impl Offer {
                 bail!("the area to clean up must lie inside the video, a pixel from its edges");
             }
         }
+        if !choices.colours.is_neutral() {
+            choices.colours.check()?;
+            if let Err(why) = self.can_colour() {
+                bail!("the colours can't be changed: {why}");
+            }
+        }
         if choices.smooth
             && let Err(why) = self.can_smooth()
         {
@@ -829,12 +850,13 @@ impl Offer {
             width: res.width,
             height: res.height,
             engine: self.engine,
-            // The filling runs on the CPU, so the frames start there.
-            gpu_decode: self.gpu_decode && choices.clean.is_none(),
+            // The filling and the colours run on the CPU, so the frames start there.
+            gpu_decode: self.gpu_decode && choices.clean.is_none() && choices.colours.is_neutral(),
             ai_engine: self.ai_engine,
             split_encode: self.engine == Engine::Nvidia && self.split_encode.contains(&choices.codec),
             span2x_model: self.span2x_model,
             smoother: self.smoother.as_ref().ok().filter(|_| choices.smooth).cloned(),
+            table: None,
         })
     }
 }
@@ -913,6 +935,8 @@ pub struct Plan {
     pub span2x_model: bool,
     /// Set when the frame rate is to be doubled first.
     pub smoother: Option<Smoother>,
+    /// The colour table's file, once it is written (see [`Plan::with_table`]).
+    pub table: Option<Arc<TableFile>>,
 }
 
 /// `rate` times two, in the same form.
@@ -928,6 +952,31 @@ fn s(v: &[&str]) -> Vec<String> {
 }
 
 impl Plan {
+    /// This plan with its colour table written out, which FFmpeg needs before it runs any of it.
+    pub fn with_table(&self) -> Result<Plan> {
+        Ok(Plan { table: self.choices.colours.file()?, ..self.clone() })
+    }
+
+    /// Applies the colours to full-range RGB, with a comma after it; empty without any.
+    pub(crate) fn colour_filter(&self) -> String {
+        if self.choices.colours.is_neutral() {
+            return String::new();
+        }
+        // More than 8 bits in between, so that no steps show.
+        format!("format=gbrp10le,{},", self.table.as_ref().map_or_else(|| "lut3d".into(), |t| t.filter()))
+    }
+
+    /// The colours for the fast method: to RGB, changed, and back to what the source was.
+    fn recolour(&self, format: &str) -> Vec<String> {
+        let (matrix, range) = (self.source_matrix(), if self.media.video.color.range.as_deref() == Some("pc") { "full" } else { "limited" });
+        vec![
+            format!("scale=in_color_matrix={matrix}:out_range=full"),
+            self.colour_filter().trim_end_matches(',').into(),
+            format!("scale=out_color_matrix={matrix}:out_range={range}"),
+            format!("format={format}"),
+        ]
+    }
+
     /// The Sharp AI style is on and applies (see [`Choices::sharp`]).
     pub fn sharp(&self) -> bool {
         self.choices.method == Method::Ai && self.choices.sharp && matches!(self.ai_engine, Some(AiEngine::Span(_)))
@@ -1040,9 +1089,19 @@ impl Plan {
         let deint = self.choices.deinterlace;
         let fmt = self.pixel_format();
         let mut f: Vec<String> = Vec::new();
+        let colours = !self.choices.colours.is_neutral();
+        // The colours come before the scaling, where there are fewer pixels, and after the
+        // deinterlacing, as colour is stored for a field at a time.
+        if colours && deint {
+            f.push("bwdif=mode=send_field".into());
+        }
+        let deint = deint && !colours;
         match self.engine {
             Engine::Nvidia => {
-                if !self.gpu_decode {
+                if colours {
+                    f.extend(self.recolour(self.upload_format(self.media.video.bit_depth > 8 || self.choices.codec.ten_bit())));
+                    f.push("hwupload".into());
+                } else if !self.gpu_decode {
                     f.push(format!("format={}", self.upload_format(self.media.video.bit_depth > 8)));
                     f.push("hwupload".into());
                 }
@@ -1054,6 +1113,9 @@ impl Plan {
             Engine::Cpu => {
                 if deint {
                     f.push("bwdif=mode=send_field".into());
+                }
+                if colours {
+                    f.extend(self.recolour("yuv444p10le"));
                 }
                 f.push(format!("scale={w}:{h}:flags=lanczos"));
                 f.push(format!("format={fmt}"));
@@ -1286,9 +1348,10 @@ impl Plan {
         // Only the first chunk pads from the start of the file; later ones start mid-stream.
         let start = if first == 0 { format!(":start_time={base_time:.6}") } else { String::new() };
         a.push(format!(
-            "{deint}fps={}{start},select='gte(t,{from:.6})*lt(t,{to:.6})',scale=in_color_matrix={}:out_range=full,format=rgb24",
+            "{deint}fps={}{start},select='gte(t,{from:.6})*lt(t,{to:.6})',scale=in_color_matrix={}:out_range=full,{}format=rgb24",
             self.out_frame_rate(),
-            self.source_matrix()
+            self.source_matrix(),
+            self.colour_filter()
         ));
         a.extend(s(&["-fps_mode", "passthrough", "-frames:v", &count.to_string(), "-f", "rawvideo", "pipe:1"]));
         a
@@ -1337,10 +1400,10 @@ impl Plan {
     }
 
     /// The upscaling that is left once `media`, the smoothed video, is there: trimming,
-    /// deinterlacing and cleaning up are done.
+    /// deinterlacing, cleaning up and the colours are done.
     pub fn smoothed(&self, media: Media) -> Plan {
-        let choices = Choices { smooth: false, deinterlace: false, trim_start: None, trim_end: None, clean: None, ..self.choices };
-        Plan { input: media.path.clone(), media, choices, gpu_decode: self.engine == Engine::Nvidia, smoother: None, ..self.clone() }
+        let choices = Choices { smooth: false, deinterlace: false, trim_start: None, trim_end: None, clean: None, colours: Grade::default(), ..self.choices };
+        Plan { table: None, input: media.path.clone(), media, choices, gpu_decode: self.engine == Engine::Nvidia, smoother: None, ..self.clone() }
     }
 
     /// The SPAN engine's output: frames at the final size as raw yuv444p (BT.709, limited
@@ -1902,5 +1965,35 @@ pub(crate) mod tests {
         assert!(o.plan(&Choices { trim_end: Some(0.0), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
         assert!(o.plan(&Choices { trim_start: Some(5.0), trim_end: Some(5.0), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
         assert!(o.plan(&Choices { trim_start: Some(6.0), trim_end: Some(3.0), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
+    }
+
+    #[test]
+    fn colours_come_before_the_scaling_and_go_back_to_what_the_source_was() {
+        let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
+        let colours = Grade { temperature: -20, ..Default::default() };
+        let c = Choices { codec: Codec::Hevc, colours, ..o.recommended };
+        let plan = o.plan(&c, "o.mkv".into()).unwrap();
+        assert!(!plan.gpu_decode && !plan.fast_args(Path::new("o.mkv")).contains(&"-hwaccel".to_string()));
+        let recolour = "scale=in_color_matrix=bt709:out_range=full,format=gbrp10le,lut3d,scale=out_color_matrix=bt709:out_range=limited";
+        assert!(plan.filter().starts_with(&format!("{recolour},format=p010le,hwupload,scale_cuda=")), "{}", plan.filter());
+        // An 8-bit result is uploaded as such; fields are put together before their colours change.
+        let old = o.plan(&Choices { codec: Codec::H264, deinterlace: true, ..c }, "o.mkv".into()).unwrap().filter();
+        assert!(old.starts_with(&format!("bwdif=mode=send_field,{recolour},format=nv12,hwupload,scale_cuda=")) && !old.contains("bwdif_cuda"), "{old}");
+        // The AI's input, on the way to RGB anyway.
+        let read = plan.pipe_read_args(0, 10).join(" ");
+        assert!(read.contains("scale=in_color_matrix=bt709:out_range=full,format=gbrp10le,lut3d,format=rgb24"), "{read}");
+        // The table's file is there for as long as the plan.
+        let ready = plan.with_table().unwrap();
+        assert!(ready.filter().contains("lut3d=file='") && ready.pipe_read_args(0, 10).join(" ").contains("lut3d=file='"));
+        // Without any, everything is as it was.
+        let none = o.plan(&Choices { colours: Grade::default(), ..c }, "o.mkv".into()).unwrap();
+        assert!(none.gpu_decode && none.with_table().unwrap().table.is_none() && !none.filter().contains("lut3d"));
+        // Smoother motion takes them along in its own step.
+        assert!(plan.smoothed(plan.smoothed_media()).choices.colours.is_neutral());
+
+        let mut hdr = media(1920, 1080);
+        hdr.video.color.transfer = Some("smpte2084".into());
+        let o = Offer::new(&hdr, &rtx(), None).unwrap();
+        assert!(o.plan(&Choices { colours, ..o.recommended }, "o.mkv".into()).is_err());
     }
 }

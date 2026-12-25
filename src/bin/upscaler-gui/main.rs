@@ -25,6 +25,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod auto;
+mod colours;
 mod companion;
 mod presets;
 mod views;
@@ -144,6 +145,7 @@ pub struct PreviewKey {
     pub clean: Option<options::Area>,
     /// Face restoration strength quantized to `0..=100`, or `None` when off.
     pub faces: Option<u8>,
+    pub colours: upscaler::look::Grade,
 }
 
 fn quantize_faces(s: f32) -> u8 {
@@ -424,10 +426,11 @@ impl Item {
                 at_ms: 0,
                 clean: None,
                 faces: p.choices.faces.map(quantize_faces),
+                colours: p.choices.colours,
             };
         }
         let at = self.offer.as_ref().map_or(0.0, |o| preview::moment(&o.media, f64::from(self.preview.at)));
-        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, strength: picture::FULL, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64, clean: self.choices.clean, faces: self.choices.faces.map(quantize_faces) }
+        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, strength: picture::FULL, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64, clean: self.choices.clean, faces: self.choices.faces.map(quantize_faces), colours: self.choices.colours }
     }
 
     /// Why this item can't start as it is, if it can't.
@@ -744,6 +747,7 @@ impl App {
                     clean: None,
                     smooth: false,
                     faces: None,
+                    colours: Default::default(),
                 },
                 pic: None,
                 output: PathBuf::new(),
@@ -858,6 +862,7 @@ impl App {
                 clean: None,
                 smooth: false,
                 faces: None,
+                colours: Default::default(),
             },
             pic: None,
             output: PathBuf::new(),

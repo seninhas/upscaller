@@ -214,12 +214,18 @@ programs aren't signed, so Windows may ask the first time: **More info**, then *
    running asks first.
 
 **Presets.** Under **Preset**, at the top of a file's settings, **Save…** keeps them all under a
-name: size, engine, format, quality, motion and faces, but not the trim or a marked area. Choose
+name: size, engine, format, quality, motion, faces and colours, but not the trim or a marked area. Choose
 one from the list for the selected file, or for several: Ctrl+click adds a file to the selection,
 Shift+click takes all up to it, and Ctrl+A every one. **For all** uses it for the whole queue.
 Each file takes what fits it, and the window says what was left out. Saving a picture's settings
 under the name of a preset for videos makes it good for both. The watched folder and each followed
 channel can have a preset of their own, under **Auto**. Presets don't change your usual settings.
+
+**Colours.** Open **Colours** in a file's settings for brightness, contrast, saturation and
+temperature, each from -100 to 100, and for a colour table of your own (a `.cube` file, which goes
+before the sliders). The preview shows the result. It works for videos and pictures, but not for HDR.
+They are changed on the processor, at about 180 frames a second for
+1080p; AI detail is slower than that anyway, and the time shown for a file includes it.
 
 **Clean up an area.** Under **Trim**, **Draw a box** marks a place in your own video, such as a
 date stamp or a scratch, and fills it in from what is around it, before upscaling. The preview
@@ -337,6 +343,7 @@ upscaler run   movie.mkv --start 0:15 --end 1:30  # upscale only a trimmed clip
 upscaler run   movie.mp4 --clean 440,400,160,40  # fill in a date stamp: x,y,width,height in pixels
 upscaler run   movie.mkv --smooth   # twice the frame rate, made in your ComfyUI
 upscaler run   portrait.jpg --faces 0.7     # restore faces with ONNX (default strength 0.65)
+upscaler run   movie.mp4 --brightness 15 --temperature -20 --cube film.cube  # colours; --contrast and --saturation too
 upscaler presets                    # the presets saved in the window
 upscaler run   movie.mkv --preset "TV"   # with one of them; other options go on top (watch has it too)
 upscaler install-face-models        # download and verify YuNet + GFPGAN v1.4 face models
@@ -386,6 +393,7 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 |---|---|
 | `src/bin/upscaler-gui/main.rs` | the window app (egui): the queue, background work, messages |
 | `src/bin/upscaler-gui/companion.rs` | Phone Companion bridge and QR pairing state for the window app |
+| `src/bin/upscaler-gui/colours.rs` | the colour correction in the settings |
 | `src/bin/upscaler-gui/presets.rs` | choosing and saving presets, and selecting several files |
 | `src/bin/upscaler-gui/auto.rs` | the background server's items, playlists, followed channels, the watched folder's settings and "when done" |
 | `src/bin/upscaler-daemon.rs` | low-energy, windowless Windows background companion daemon |
@@ -402,6 +410,7 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/report.rs` | self-check reports sent by the phone |
 | `src/server/` | Wi-Fi LAN HTTP/1.1 + SSE + Range companion server (`mod`, `auth`, `qr`, `routes`, `startup`), QR pairing, mDNS |
 | `src/client.rs` | how the window talks to the background server |
+| `src/look.rs` | colour tables: correction for one file, and matching and looks for films |
 | `src/preset.rs` | settings saved under a name, shared by the window, the background server and the command line |
 | `src/chores.rs` | what goes on by itself: checking followed channels, the watched folder, yt-dlp updates |
 | `src/follow.rs` | followed channels and which of their videos are new |

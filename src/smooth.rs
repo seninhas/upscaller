@@ -91,7 +91,8 @@ fn key(plan: &Plan, model: &str) -> u64 {
     model.hash(&mut h);
     plan.media.file_size.hash(&mut h);
     std::fs::metadata(&plan.input).and_then(|m| m.modified()).ok().hash(&mut h);
-    plan.smooth_read_args(0, piece_frames(plan.ai_rate())).hash(&mut h);
+    Plan { table: None, ..plan.clone() }.smooth_read_args(0, piece_frames(plan.ai_rate())).hash(&mut h);
+    plan.choices.colours.mark().hash(&mut h);
     plan.choices.trim_end.map(f64::to_bits).hash(&mut h);
     plan.smooth_write_args(Path::new("out")).hash(&mut h);
     h.finish()
@@ -245,24 +246,25 @@ mod tests {
 
     #[test]
     fn a_preset_gives_each_video_what_fits_it() {
+        use crate::look::Grade;
         use crate::options::{AiEngine, Codec, Container, Method, Preferred, Provider, Saved};
         let span = Some(AiEngine::Span(Provider::TensorRtRtx));
         let full = |w, h| Offer::new(&media(w, h), &rtx(), span).unwrap().with_smoother(Ok(smoother())).with_face_models(true);
         let from = full(854, 480);
-        let set = Choices { resolution: 1080, method: Method::Ai, sharp: true, codec: Codec::Hevc, quality: Quality::Maximum, container: Container::Mp4, smooth: true, faces: Some(0.4), trim_end: Some(3.0), ..from.recommended };
+        let set = Choices { resolution: 1080, method: Method::Ai, sharp: true, codec: Codec::Hevc, quality: Quality::Maximum, container: Container::Mp4, smooth: true, faces: Some(0.4), trim_end: Some(3.0), colours: Grade { contrast: 15, ..Default::default() }, ..from.recommended };
         let saved = from.to_save(&set);
         // The same again on such a video, but for what is about one video alone.
         assert_eq!(from.choices_saved(&saved), Choices { trim_end: None, ..set });
         assert_eq!(from.choices_saved(&saved).keeping(&set), set);
         assert!(saved.missed(&set).is_empty());
-        assert_eq!(saved.describe(), "1080p, AI detail (Sharp), HEVC (H.265), Maximum, MP4, smoother motion, faces 40%");
+        assert_eq!(saved.describe(), "1080p, AI detail (Sharp), HEVC (H.265), Maximum, MP4, smoother motion, faces 40%, contrast +15");
         // On others whatever is possible, never something that can't be done.
         let hdr = { let mut m = media(1280, 720); m.video.color.transfer = Some("smpte2084".into()); Offer::new(&m, &rtx(), span).unwrap() };
         for (o, want) in [
             (full(1280, 720), vec![]),
             (full(1920, 1080), vec!["the size", "the Sharp style"]),
             (Offer::new(&media(640, 360), &rtx(), None).unwrap(), vec!["AI detail", "smoother motion", "restored faces"]),
-            (hdr, vec!["AI detail", "smoother motion", "restored faces"]),
+            (hdr, vec!["AI detail", "smoother motion", "restored faces", "the colours"]),
         ] {
             for method in [None, Some(Method::Fast), Some(Method::Ai)] {
                 for sharp in [None, Some(false), Some(true)] {

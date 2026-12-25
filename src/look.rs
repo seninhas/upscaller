@@ -1,6 +1,8 @@
 //! Colours: matching one clip to another, ready-made looks and the user's own `.cube` files, all
 //! baked into one table that FFmpeg's `lut3d` applies.
 //!
+//! [`Grade`] is what Upscaler offers for one file: four sliders and a table of the user's own.
+//!
 //! Matching moves the average and the spread of lightness and colour towards the other clip's, in
 //! Oklab, where equal steps look equal. The moves are limited, so a night shot next to a day shot
 //! comes closer but stays a night shot.
@@ -8,6 +10,9 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Once};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -111,6 +116,185 @@ impl Look {
     pub fn is_neutral(&self) -> bool {
         self.strength <= 0.0 || (self.preset == Preset::None && self.cube.is_none())
     }
+}
+
+/// A `.cube` file of the user's, by its path. It can be copied like the settings it is part of:
+/// each path is kept once, for as long as the program runs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Cube(&'static Path);
+
+impl Cube {
+    pub fn at(path: &Path) -> Self {
+        static KNOWN: LazyLock<Mutex<std::collections::HashSet<&'static Path>>> = LazyLock::new(Mutex::default);
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = known.get(path) {
+            return Self(p);
+        }
+        let kept: &'static Path = Box::leak(path.to_path_buf().into_boxed_path());
+        known.insert(kept);
+        Self(kept)
+    }
+
+    pub fn path(self) -> &'static Path {
+        self.0
+    }
+
+    pub fn name(self) -> String {
+        self.0.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
+}
+
+impl std::fmt::Debug for Cube {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Serialize for Cube {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Cube {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        PathBuf::deserialize(d).map(|p| Self::at(&p))
+    }
+}
+
+/// Colour correction for one file: the user's own table, then four sliders, each from -100 to
+/// 100 with 0 for no change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Grade {
+    /// Lighter or darker in the middle; black and white stay.
+    pub brightness: i8,
+    pub contrast: i8,
+    /// -100 is black and white.
+    pub saturation: i8,
+    /// Warmer (more orange) above 0, cooler (more blue) below, white included: it takes out the
+    /// tint of the light.
+    pub temperature: i8,
+    pub cube: Option<Cube>,
+}
+
+impl Grade {
+    /// How far each slider goes, both ways.
+    pub const MOST: i8 = 100;
+
+    pub fn is_neutral(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if [self.brightness, self.contrast, self.saturation, self.temperature].iter().any(|v| !(-Self::MOST..=Self::MOST).contains(v)) {
+            bail!("colour settings go from -{0} to {0}", Self::MOST);
+        }
+        Ok(())
+    }
+
+    fn apply(&self, c: Rgb) -> Rgb {
+        let part = |v: i8| f32::from(v) / f32::from(Self::MOST);
+        let mut c = c;
+        if self.temperature != 0 {
+            // Red against blue, as light of another colour does it, at the same luminance.
+            let by = 2f32.powf(part(self.temperature) * 0.4);
+            let light = |[r, g, b]: Rgb| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let was = c.map(to_linear);
+            let new = [was[0] * by, was[1], was[2] / by];
+            let same = if light(new) > 0.0 { light(was) / light(new) } else { 1.0 };
+            c = new.map(|v| from_linear(v * same));
+        }
+        let (bright, contrast, colour) = (part(self.brightness) * 0.7, part(self.contrast) * 0.45, part(self.saturation));
+        if bright == 0.0 && contrast == 0.0 && colour == 0.0 {
+            return c;
+        }
+        let [l, a, b] = to_oklab(c);
+        let l = l + bright * l * (1.0 - l);
+        let l = l + contrast * (l - 0.5) * (1.0 - l) * l * 4.0;
+        let colour = 1.0 + if colour > 0.0 { colour * 0.8 } else { colour };
+        from_oklab([l, a * colour, b * colour])
+    }
+
+    /// All of it as one table; None when nothing changes.
+    pub fn table(&self) -> Result<Option<Table>> {
+        self.check()?;
+        let cube = self.cube.map(|c| Table::read(c.path())).transpose()?;
+        Ok(match cube {
+            None if self.is_neutral() => None,
+            None => Some(Table::of(|c| self.apply(c))),
+            // As the user made it.
+            Some(t) if (Self { cube: None, ..*self }).is_neutral() => Some(t),
+            // With as many points as the user's, within reason.
+            Some(t) => Some(Table::with_points(t.size.clamp(SIZE, 65), |c| self.apply(t.at(c)))),
+        })
+    }
+
+    /// [`Grade::table`] in a file for FFmpeg.
+    pub fn file(&self) -> Result<Option<Arc<TableFile>>> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        static SWEPT: Once = Once::new();
+        let Some(table) = self.table()? else { return Ok(None) };
+        SWEPT.call_once(remove_old_files);
+        let name = format!("{FILE_PREFIX}{}-{}.cube", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        let file = TableFile(std::env::temp_dir().join(name));
+        table.write(&file.0)?;
+        Ok(Some(Arc::new(file)))
+    }
+
+    /// Changes whenever the result would, also when the user's table does.
+    pub fn mark(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut h);
+        self.cube.and_then(|c| std::fs::metadata(c.path()).ok()).map(|m| (m.len(), m.modified().ok())).hash(&mut h);
+        h.finish()
+    }
+
+    /// In a few words, e.g. "brightness +20, film.cube".
+    pub fn describe(&self) -> String {
+        let sliders = [("brightness", self.brightness), ("contrast", self.contrast), ("saturation", self.saturation), ("temperature", self.temperature)];
+        let sliders = sliders.into_iter().filter(|(_, v)| *v != 0).map(|(what, v)| format!("{what} {v:+}"));
+        self.cube.map(Cube::name).into_iter().chain(sliders).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// What the files of [`Grade::file`] start with.
+const FILE_PREFIX: &str = "upscaler-colours-";
+
+/// Removes what a program that died left behind. Long after, as an AI job can take days and
+/// needs its table all that time.
+fn remove_old_files() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for e in entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(FILE_PREFIX)) {
+        let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > Duration::from_secs(14 * 24 * 3600)) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// A table in the temporary folder, there for as long as something holds this.
+#[derive(Debug)]
+pub struct TableFile(PathBuf);
+
+impl TableFile {
+    /// The filter that applies it to RGB.
+    pub fn filter(&self) -> String {
+        lut_filter(&self.0)
+    }
+}
+
+impl Drop for TableFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The path is escaped twice: for the filter's options, then for the chain of filters.
+fn lut_filter(path: &Path) -> String {
+    let path = path.display().to_string().replace('\\', "/").replace(':', "\\:").replace('\'', "\\'");
+    format!("lut3d=file='{}':interp=tetrahedral", path.replace('\'', "'\\''"))
 }
 
 /// The table for one clip: first matched `from` its colours `to` another's, then the look. None
@@ -220,9 +404,13 @@ pub struct Table {
 
 impl Table {
     fn of(f: impl Fn(Rgb) -> Rgb) -> Self {
-        let v = |i: usize| i as f32 / (SIZE - 1) as f32;
-        let points = (0..SIZE.pow(3)).map(|n| f([v(n % SIZE), v(n / SIZE % SIZE), v(n / SIZE / SIZE)]).map(|c| c.clamp(0.0, 1.0))).collect();
-        Self { size: SIZE, points }
+        Self::with_points(SIZE, f)
+    }
+
+    fn with_points(size: usize, f: impl Fn(Rgb) -> Rgb) -> Self {
+        let v = |i: usize| i as f32 / (size - 1) as f32;
+        let points = (0..size.pow(3)).map(|n| f([v(n % size), v(n / size % size), v(n / size / size)]).map(|c| c.clamp(0.0, 1.0))).collect();
+        Self { size, points }
     }
 
     /// Reads a `.cube` file, of the kind with one table for all colours or one curve per channel.
@@ -282,28 +470,48 @@ impl Table {
         }
     }
 
-    /// The colour for `c`, in straight lines between the points around it.
+    /// The colour for `c`, between the four points around it, as FFmpeg's `tetrahedral` does it:
+    /// greys lie between greys only, so they stay even.
     pub fn at(&self, c: Rgb) -> Rgb {
         let top = self.size - 1;
-        let place: [(usize, f32); 3] = c.map(|v| {
+        let (mut index, mut step) = (0, 1);
+        let mut ways: [(f32, usize); 3] = c.map(|v| {
             let x = v.clamp(0.0, 1.0) * top as f32;
             let i = (x as usize).min(top - 1);
-            (i, x - i as f32)
+            index += i * step;
+            let way = (x - i as f32, step);
+            step *= self.size;
+            way
         });
-        let mut out = [0f32; 3];
-        for corner in 0..8 {
-            let (mut index, mut weight, mut step) = (0, 1.0, 1);
-            for (axis, (i, f)) in place.iter().enumerate() {
-                let up = corner >> axis & 1;
-                index += (i + up) * step;
-                weight *= if up == 1 { *f } else { 1.0 - f };
-                step *= self.size;
-            }
+        // From the lowest corner to the highest, the longest way first.
+        ways.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut out = self.points[index].map(|v| v * (1.0 - ways[0].0));
+        for (n, (_, step)) in ways.iter().enumerate() {
+            index += step;
+            let share = ways[n].0 - ways.get(n + 1).map_or(0.0, |w| w.0);
             for (o, p) in out.iter_mut().zip(self.points[index]) {
-                *o += p * weight;
+                *o += p * share;
             }
         }
         out
+    }
+
+    /// Colours a picture of 8-bit RGBA, for the screen.
+    pub fn paint(&self, rgba: &mut [u8]) {
+        let threads = std::thread::available_parallelism().map_or(4, usize::from);
+        let piece = (rgba.len() / 4).div_ceil(threads).max(1) * 4;
+        std::thread::scope(|s| {
+            for part in rgba.chunks_mut(piece) {
+                s.spawn(|| {
+                    for px in part.as_chunks_mut::<4>().0 {
+                        let c = self.at([px[0], px[1], px[2]].map(|v| f32::from(v) / 255.0));
+                        for (to, from) in px.iter_mut().zip(c) {
+                            *to = (from * 255.0).round() as u8;
+                        }
+                    }
+                });
+            }
+        });
     }
 
     /// Writes it as a `.cube` file.
@@ -316,8 +524,16 @@ impl Table {
     }
 }
 
+fn to_linear(v: f32) -> f32 {
+    if v <= 0.04045 { v.max(0.0) / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+fn from_linear(v: f32) -> f32 {
+    if v <= 0.003_130_8 { v.max(0.0) * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }.clamp(0.0, 1.0)
+}
+
 fn to_oklab(c: Rgb) -> Rgb {
-    let [r, g, b] = c.map(|v| if v <= 0.04045 { v.max(0.0) / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) });
+    let [r, g, b] = c.map(to_linear);
     let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
     let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
     let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
@@ -329,7 +545,7 @@ fn from_oklab([l, a, b]: Rgb) -> Rgb {
     let y = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
     let z = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
     let rgb = [4.076_741_7 * x - 3.307_711_6 * y + 0.230_969_94 * z, -1.268_438 * x + 2.609_757_4 * y - 0.341_319_4 * z, -0.004_196_086_3 * x - 0.703_418_6 * y + 1.707_614_7 * z];
-    rgb.map(|v| if v <= 0.003_130_8 { v.max(0.0) * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }.clamp(0.0, 1.0))
+    rgb.map(from_linear)
 }
 
 #[cfg(test)]
@@ -377,6 +593,73 @@ mod tests {
             let greys: Vec<f32> = (0..=64).map(|n| t.at([n as f32 / 64.0; 3]).iter().sum()).collect();
             assert!(greys.windows(2).all(|w| w[1] >= w[0] - 1e-4), "{p:?}");
         }
+    }
+
+    #[test]
+    fn sliders_do_what_they_say() {
+        let table = |g: Grade| g.table().unwrap().unwrap();
+        let light = |c: Rgb| to_oklab(c)[0];
+        let colour = |c: Rgb| to_oklab(c)[1].hypot(to_oklab(c)[2]);
+        let none = Grade::default();
+        assert!(none.table().unwrap().is_none() && none.file().unwrap().is_none());
+        for v in [-100i8, -40, 40, 100] {
+            let up = |a: f32, b: f32| if v > 0 { a > b + 0.01 } else { a < b - 0.01 };
+            let t = table(Grade { brightness: v, ..none });
+            assert!(up(light(t.at([0.5; 3])), light([0.5; 3])) && close(t.at([0.0; 3]), [0.0; 3], 1e-3) && close(t.at([1.0; 3]), [1.0; 3], 2e-3));
+            let t = table(Grade { contrast: v, ..none });
+            assert!(up(light(t.at([0.7; 3])), light([0.7; 3])) && !up(light(t.at([0.12; 3])), light([0.12; 3])));
+            let t = table(Grade { saturation: v, ..none });
+            assert!(up(colour(t.at([0.6, 0.45, 0.4])), colour([0.6, 0.45, 0.4])) && close(t.at([0.5; 3]), [0.5; 3], 4e-3));
+            // White gets it too, or the tint of a lamp could not be taken out.
+            let t = table(Grade { temperature: v, ..none });
+            for grey in [0.5, 1.0] {
+                let [r, g, b] = t.at([grey; 3]);
+                assert!(up(r, b) && (light([r, g, b]) - light([grey; 3])).abs() < 0.05, "{v} {r} {g} {b}");
+            }
+        }
+        assert!(colour(table(Grade { saturation: -100, ..none }).at([0.8, 0.3, 0.2])) < 0.005);
+        // No band turns over, even with all of them at the end.
+        for (brightness, contrast) in [(100, 100), (100, -100), (-100, 100), (-100, -100)] {
+            let t = table(Grade { brightness, contrast, ..none });
+            let greys: Vec<f32> = (0..=64).map(|n| t.at([n as f32 / 64.0; 3])[1]).collect();
+            assert!(greys.windows(2).all(|w| w[1] >= w[0] - 1e-4), "{brightness} {contrast} {greys:?}");
+        }
+        assert!(Grade { contrast: -128, ..none }.table().is_err());
+        assert_eq!(Grade { brightness: 20, temperature: -5, cube: Some(Cube::at(Path::new("a/film.cube"))), ..none }.describe(), "film.cube, brightness +20, temperature -5");
+    }
+
+    #[test]
+    fn a_table_of_the_users_comes_first_and_stays_as_it_is_alone() {
+        let dir = std::env::temp_dir().join(format!("upscaler-grade-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("swap.cube");
+        let swap = Table::with_points(5, |[r, g, b]| [b, g, r]);
+        swap.write(&path).unwrap();
+        let grade = Grade { cube: Some(Cube::at(&path)), ..Default::default() };
+        assert_eq!(grade.table().unwrap().unwrap(), swap);
+        let grey = Grade { saturation: -100, ..grade }.table().unwrap().unwrap().at([0.9, 0.2, 0.1]);
+        assert!(close(grey, Grade { saturation: -100, ..Default::default() }.apply([0.1, 0.2, 0.9]), 0.02));
+        // Kept and read back as a plain path; the same file is the same setting.
+        let text = serde_json::to_string(&grade).unwrap();
+        assert_eq!(serde_json::from_str::<Grade>(&text).unwrap(), grade);
+        assert_eq!(serde_json::from_str::<Grade>("{}").unwrap(), Grade::default());
+        // Another table under the same name is another result.
+        let before = grade.mark();
+        Table::with_points(3, |c| c).write(&path).unwrap();
+        assert_ne!(grade.mark(), before);
+
+        let mut rgba = [230, 51, 26, 7].repeat(5);
+        swap.paint(&mut rgba);
+        assert_eq!(rgba, [26, 51, 230, 7].repeat(5));
+
+        let file = grade.file().unwrap().unwrap();
+        let at = file.0.clone();
+        assert!(at.is_file());
+        drop(file);
+        assert!(!at.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(format!("{:#}", grade.table().unwrap_err()).contains("swap.cube"));
+        assert_eq!(lut_filter(Path::new(r"C:\it's\a.cube")), r"lut3d=file='C\:/it\'\''s/a.cube':interp=tetrahedral");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 
 use upscaler::config::Config;
 use upscaler::job::{self, Cancel, Settings};
+use upscaler::look::{Cube, Grade};
 use upscaler::media::Media;
 use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, Saved, UPSCALED_MARK};
 use upscaler::picture;
@@ -79,6 +80,48 @@ struct Picks {
     /// Restore faces using ONNX face restoration (optional strength 0.1..=1.0, default 0.65).
     #[arg(long, num_args = 0..=1, default_missing_value = "0.65", value_name = "STRENGTH")]
     faces: Option<f32>,
+    #[command(flatten)]
+    colours: Colours,
+}
+
+/// Colour correction, for SDR videos and pictures.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct Colours {
+    /// Lighter (up to 100) or darker (down to -100); black and white stay.
+    #[arg(long, value_name = "-100..100", allow_hyphen_values = true, value_parser = clap::value_parser!(i8).range(-100..=100))]
+    brightness: Option<i8>,
+    /// More or less difference between light and dark.
+    #[arg(long, value_name = "-100..100", allow_hyphen_values = true, value_parser = clap::value_parser!(i8).range(-100..=100))]
+    contrast: Option<i8>,
+    /// Stronger or weaker colours; -100 is black and white.
+    #[arg(long, value_name = "-100..100", allow_hyphen_values = true, value_parser = clap::value_parser!(i8).range(-100..=100))]
+    saturation: Option<i8>,
+    /// Warmer (up to 100) or cooler (down to -100).
+    #[arg(long, value_name = "-100..100", allow_hyphen_values = true, value_parser = clap::value_parser!(i8).range(-100..=100))]
+    temperature: Option<i8>,
+    /// A colour table of your own (.cube). It goes before the others.
+    #[arg(long, value_name = "FILE")]
+    cube: Option<PathBuf>,
+}
+
+impl Colours {
+    /// These on top of what a preset set.
+    fn over(&self, was: Grade) -> Result<Grade> {
+        let cube = match &self.cube {
+            Some(p) => Some(Cube::at(&std::path::absolute(p).with_context(|| format!("finding {}", p.display()))?)),
+            None => was.cube,
+        };
+        let grade = Grade {
+            brightness: self.brightness.unwrap_or(was.brightness),
+            contrast: self.contrast.unwrap_or(was.contrast),
+            saturation: self.saturation.unwrap_or(was.saturation),
+            temperature: self.temperature.unwrap_or(was.temperature),
+            cube,
+        };
+        // A table that can't be used is told now, not after a download or a wait.
+        grade.table()?;
+        Ok(grade)
+    }
 }
 
 #[derive(Subcommand)]
@@ -490,6 +533,7 @@ fn run_one_file(
     }
     c.smaller |= picks.smaller;
     c.clean = picks.clean;
+    c.colours = picks.colours.over(c.colours)?;
     c.smooth |= picks.smooth;
     // Faces need the AI method: the preset's go if that was turned off here.
     c.faces = picks.faces.or(c.faces.filter(|_| c.method == Method::Ai));
@@ -575,6 +619,7 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
     c.method = picks.method.unwrap_or(c.method);
     c.format = picks.format.unwrap_or(c.format);
     c.faces = picks.faces.or(c.faces);
+    c.colours = picks.colours.over(c.colours)?;
     if (picks.sharp || picks.strength.is_some()) && !offer.styles {
         bail!("--sharp and --strength need an AI runtime and a picture AI can take");
     }

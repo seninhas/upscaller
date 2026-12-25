@@ -53,6 +53,10 @@ const SHARP_DIRECTML_SRC_PX_PER_S: f64 = SHARP_TENSORRT_SRC_PX_PER_S / 2.0;
 /// When the CPU decodes (ProRes, 4:2:2), it decoded 1080p at about 90 fps.
 const CPU_DECODE_1080P_FPS: f64 = 90.0;
 
+/// Changing the colours runs on the CPU, and so does the decoding then: 1080p H.264 at about
+/// 180 fps, measured without the encoder.
+const COLOURS_1080P_FPS: f64 = 180.0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Estimate {
     pub bytes: u64,
@@ -92,6 +96,7 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
     };
     let src_px = f64::from(v.width) * f64::from(v.height);
     let rate = match plan.choices.method {
+        Method::Fast if !plan.choices.colours.is_neutral() => encode_fps.min(COLOURS_1080P_FPS * 1920.0 * 1080.0 / src_px),
         Method::Fast if !plan.gpu_decode => encode_fps.min(CPU_DECODE_1080P_FPS * 1920.0 * 1080.0 / src_px),
         Method::Fast => encode_fps,
         Method::Ai if plan.sharp() => match plan.ai_engine {
