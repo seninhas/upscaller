@@ -232,7 +232,7 @@ fn storyboard_extend_and_finish_requests_work() {
         model: "Wan 2.2 + RIFE 2× + SPAN 1080p".into(),
         warning: None,
         span: None,
-        place: None,
+        place: None, finish: None,
     };
     app.extend_work(&work);
     assert_eq!(app.mode, Mode::Create);

@@ -572,6 +572,20 @@ impl Offer {
         c
     }
 
+    /// What was set for this file before. What can't be done any more is left out (the smoother
+    /// may be gone); None if it no longer fits the file at all.
+    pub fn choices_again(&self, was: &Choices) -> Option<Choices> {
+        let mut c = Choices { smaller: was.smaller && self.smaller_ok, ..*was };
+        let leave_out: [fn(&mut Choices); 4] = [|_| {}, |c| c.smooth = false, |c| c.faces = None, |c| c.sharp = false];
+        for less in leave_out {
+            less(&mut c);
+            if self.plan(&c, PathBuf::new()).is_ok() {
+                return Some(c);
+            }
+        }
+        None
+    }
+
     /// [`Offer::choices_for`], with a wish on top where this file allows it.
     pub fn choices_wished(&self, preferred: &Preferred, wish: Wish) -> Choices {
         let short = self.media.short_side();

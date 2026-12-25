@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::Task;
+use super::finish::Finish;
 use super::store::Store;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,12 +54,20 @@ pub struct Work {
     /// The place an edit followed through the piece, as a video.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<PathBuf>,
+    /// The finishing that was asked for. None in works from before 0.6.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<Finish>,
 }
 
 impl Work {
     /// Where an edit was allowed to change something: the place it followed, or the mask it had.
     pub fn changed_in(&self) -> Option<&Path> {
         self.place.as_deref().or(self.task.mask())
+    }
+
+    /// The finishing that was asked for, or what an older work's model says about it.
+    pub fn finishing(&self) -> Finish {
+        self.finish.unwrap_or_else(|| Finish::from_model_label(&self.model))
     }
 
     pub fn is_clip(&self) -> bool {
@@ -194,7 +203,7 @@ pub(crate) mod tests {
     pub(crate) fn work(id: &str, imported: bool, adult: bool) -> Work {
         Work {
             id: id.into(), file: format!("{id}.png").into(), sha256: String::new(), made_unix: 1, task: Task::Edit(crate::edit::Choices { prompt: "Stormy sky".into(), ..Default::default() }), source: None, group: None, parents: vec![], imported, adult,
-            favourite: false, width: 64, height: 64, seconds: None, bytes: 0, model: String::new(), warning: None, span: None, place: None,
+            favourite: false, width: 64, height: 64, seconds: None, bytes: 0, model: String::new(), warning: None, span: None, place: None, finish: None,
         }
     }
 

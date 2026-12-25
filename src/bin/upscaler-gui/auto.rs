@@ -1099,6 +1099,49 @@ mod tests {
         s.wait("1 READY");
     }
 
+    /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, and an SDR clip and a picture in
+    /// UPSCALER_TEST_CLIP and UPSCALER_TEST_PICTURE.
+    #[test]
+    #[ignore]
+    fn whole_window_keeps_what_was_set_for_each_file() {
+        use upscaler::options::{Codec, Container, Quality};
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
+        assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
+        let ready = || {
+            let mut s = screen();
+            while s.app.setup.is_none() {
+                std::thread::sleep(Duration::from_millis(30));
+                s.frame(Vec::new(), false);
+            }
+            s
+        };
+        let mut s = ready();
+        s.app.items.clear();
+        s.app.add(vec![var("UPSCALER_TEST_CLIP").into(), var("UPSCALER_TEST_PICTURE").into()]);
+        s.wait("2 READY");
+        let named = std::path::PathBuf::from(var("APPDATA")).join("my name.mp4");
+        let v = &mut s.app.items[0];
+        (v.choices.codec, v.choices.quality, v.choices.container) = (Codec::H264, Quality::Maximum, Container::Mp4);
+        (v.choices.trim_start, v.choices.trim_end) = (Some(0.5), Some(1.0));
+        (v.output, v.custom_output) = (named.clone(), true);
+        let p = s.app.items[1].pic.as_mut().unwrap();
+        (p.choices.size, p.choices.format) = (upscaler::picture::Size::Times(3), upscaler::picture::Format::Webp);
+        let (video, picture) = (s.app.items[0].choices, s.app.items[1].pic.as_ref().unwrap().choices);
+        s.app.save_queue();
+
+        // Closed before it had read the files, it still knows. The next time it has read them.
+        drop(s);
+        let mut s = screen();
+        s.app.save_queue();
+        drop(s);
+        s = ready();
+        s.wait("2 READY");
+        assert_eq!((s.app.items[0].choices, s.app.items[1].pic.as_ref().unwrap().choices), (video, picture));
+        assert_eq!((&s.app.items[0].output, s.app.items[0].custom_output, s.app.items[1].custom_output), (&named, true, false));
+        s.app.items.clear();
+        s.app.save_queue();
+    }
+
     /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, and a picture of up to a
     /// megapixel in UPSCALER_TEST_PICTURE.
     #[test]

@@ -1078,7 +1078,7 @@ impl App {
             Task::EditVideo(_) => self.mode = Mode::EditVideo,
             Task::Frame { .. } | Task::Splice { .. } => return,
         }
-        self.finish = Finish::from_model_label(&w.model);
+        self.finish = w.finishing();
         if self.mode == Mode::Create {
             self.set_stage(Stage::Source);
         } else {
@@ -1106,7 +1106,7 @@ impl App {
         });
         let next = used.filter_map(|o| o.task.seed()).max().unwrap_or(0).wrapping_add(1);
         task.set_seed(next);
-        let finish = Finish::from_model_label(&w.model).for_kind(w.is_clip());
+        let finish = w.finishing().for_kind(w.is_clip());
         self.add(vec![Request { task, source: w.source.clone(), group: None, finish }], None);
     }
 

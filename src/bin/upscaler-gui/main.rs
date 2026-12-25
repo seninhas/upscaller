@@ -281,6 +281,8 @@ pub struct Item {
     pub from: Option<Origin>,
     /// That phone's library has it.
     recorded: bool,
+    /// What was set for it in the last run, until the file has been read again.
+    kept: (Option<Choices>, Option<picture::Choices>),
     /// The last small copy asked for.
     pub copy: Option<CopyState>,
     /// From the watched folder: where the result goes.
@@ -577,12 +579,10 @@ impl App {
         let mut restore_files = Vec::new();
         let mut from_before = Vec::new();
         let mut restore_links = Vec::new();
-        for s in saved.items {
-            if let Some(p) = s.path.filter(|p| p.is_file()) {
-                if s.from.is_some() || s.download_only {
-                    from_before.push((p.clone(), s.download_only, s.wish, s.from));
-                }
-                restore_files.push(p);
+        for mut s in saved.items {
+            if let Some(p) = s.path.take().filter(|p| p.is_file()) {
+                restore_files.push(p.clone());
+                from_before.push(prefs::SavedItem { path: Some(p), ..s });
             } else if let Some(l) = s.link.filter(|l| fetch::is_link(l)) {
                 restore_links.push((l, s.download_only.then_some(IngestMode::DownloadOnly), s.wish, s.from));
             }
@@ -605,10 +605,13 @@ impl App {
         let (links, files): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|a| fetch::is_link(&a.to_string_lossy()));
         restore_files.extend(files);
         app.add(restore_files);
-        for (path, download_only, wish, from) in from_before {
-            if let Some(i) = app.items.iter_mut().find(|i| i.path == path) {
-                i.remote_mode = download_only.then_some(IngestMode::DownloadOnly);
-                (i.wish, i.from) = (wish, from);
+        for s in from_before {
+            if let Some(i) = app.items.iter_mut().find(|i| Some(&i.path) == s.path.as_ref()) {
+                i.remote_mode = s.download_only.then_some(IngestMode::DownloadOnly);
+                (i.wish, i.from, i.kept) = (s.wish, s.from, (s.video, s.picture));
+                if let Some(output) = s.custom_output {
+                    (i.output, i.custom_output) = (output, true);
+                }
             }
         }
         app.save_queue();
@@ -636,6 +639,8 @@ impl App {
                 download_only: i.remote_mode == Some(IngestMode::DownloadOnly),
                 wish: i.wish,
                 from: i.from.clone(),
+                video: if i.offer.is_some() { Some(i.choices) } else { i.kept.0 },
+                picture: i.pic.as_ref().map(|p| p.choices).or(i.kept.1),
             })
             .collect();
         prefs::SavedQueue { items }.save();
@@ -748,7 +753,8 @@ impl App {
                 wish: Wish::default(),
                 from: None,
                 recorded: false,
-                copy: None,
+                kept: (None, None),
+            copy: None,
                 out_dir: None,
                 probing: false,
             });
@@ -864,6 +870,7 @@ impl App {
             wish,
             from,
             recorded: false,
+            kept: (None, None),
             copy: None,
             out_dir: None,
             probing: false,
@@ -1026,14 +1033,16 @@ impl App {
                         Ok((analysis, _)) => {
                             match analysis {
                                 Analysis::Video(offer) => {
-                                    item.choices = queue::video_choices(&offer, &preferred, item.wish, &config);
+                                    let kept = item.kept.0.take().and_then(|was| offer.choices_again(&was));
+                                    item.choices = kept.unwrap_or_else(|| queue::video_choices(&offer, &preferred, item.wish, &config));
                                     item.offer = Some(offer);
                                 }
                                 Analysis::Picture(offer) => {
+                                    let kept = item.kept.1.take().and_then(|was| offer.choices_again(&was));
                                     let v = &offer.media.video;
                                     item.preview.quick_crop = preview::is_large_picture(v.width, v.height);
                                     item.pic = Some(PictureItem {
-                                        choices: offer.choices_wished(&preferred_picture, item.wish),
+                                        choices: kept.unwrap_or_else(|| offer.choices_wished(&preferred_picture, item.wish)),
                                         offer,
                                         made: None,
                                     });
@@ -1587,6 +1596,7 @@ impl App {
                             i.refresh(&config);
                         }
                     }
+                    self.save_queue();
                     return;
                 }
                 let Some((preferred, method, smooth, faces)) = self.item(id).map(|i| (Preferred::from(&i.choices), i.choices.method, i.choices.smooth, i.choices.faces)) else { return };
@@ -1604,6 +1614,7 @@ impl App {
                         i.refresh(&config);
                     }
                 }
+                self.save_queue();
             }
             Action::Retry(id) => {
                 if let Some(i) = self.item_mut(id) {

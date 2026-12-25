@@ -350,6 +350,7 @@ pub fn run(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMu
         warning: made.warning,
         span: made.span,
         place: made.place,
+        finish: Some(request.finish),
         task: request.task,
         file,
     };

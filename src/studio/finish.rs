@@ -627,6 +627,14 @@ mod tests {
         );
         assert_eq!(Finish::from_model_label("Qwen-Image-2.1 + SPAN 2×"), Finish { scale: FinishScale::Hd, smooth: false, faces: None });
         assert_eq!(Finish::from_model_label("Qwen-Image-2.1"), Finish::default());
+
+        // A work knows it exactly; one from before 0.6.1 only what its model says.
+        let asked = Finish { scale: FinishScale::Hd, smooth: false, faces: Some(0.3) };
+        let old = crate::studio::gallery::Work { model: "Qwen-Image-2.1 + Faces".into(), ..crate::studio::gallery::tests::work("a", false, false) };
+        assert_eq!(old.finishing(), Finish { faces: Some(crate::face::DEFAULT_STRENGTH), ..Finish::default() });
+        let new = crate::studio::gallery::Work { finish: Some(asked), ..old };
+        let back: crate::studio::gallery::Work = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!(back.finishing(), asked);
     }
 
     /// Finishes a picture and a clip for real, both with a face or without:

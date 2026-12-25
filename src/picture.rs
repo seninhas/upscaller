@@ -330,6 +330,12 @@ impl Offer {
         c
     }
 
+    /// What was set for this picture before, without the faces if they can't be restored any
+    /// more; None if it no longer fits.
+    pub fn choices_again(&self, was: &Choices) -> Option<Choices> {
+        [*was, Choices { faces: None, ..*was }].into_iter().find(|c| self.plan(c, PathBuf::new()).is_ok())
+    }
+
     /// [`Offer::choices_for`], with a wish on top where this picture allows it.
     pub fn choices_wished(&self, preferred: &Preferred, wish: Wish) -> Choices {
         let wanted = wish.size.map(|s| match s {
