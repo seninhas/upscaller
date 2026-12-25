@@ -754,7 +754,7 @@ impl App {
                 from: None,
                 recorded: false,
                 kept: (None, None),
-            copy: None,
+                copy: None,
                 out_dir: None,
                 probing: false,
             });

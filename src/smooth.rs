@@ -244,6 +244,18 @@ mod tests {
     }
 
     #[test]
+    fn what_was_set_before_loses_only_what_is_gone() {
+        use crate::options::{AiEngine, Method, Provider};
+        let offer = || Offer::new(&media(1280, 720), &rtx(), Some(AiEngine::Span(Provider::TensorRtRtx))).unwrap();
+        let was = Choices { method: Method::Ai, smooth: true, faces: Some(0.4), ..offer().recommended };
+        let again = |o: Offer| o.choices_again(&was).map(|c| (c.smooth, c.faces));
+        assert_eq!(again(offer().with_smoother(Ok(smoother())).with_face_models(true)), Some((true, Some(0.4))));
+        assert_eq!(again(offer().with_smoother(Ok(smoother()))), Some((true, None)), "the face models are gone, the smoother isn't");
+        assert_eq!(again(offer().with_face_models(true)), Some((false, Some(0.4))));
+        assert_eq!(again(offer()), Some((false, None)));
+    }
+
+    #[test]
     fn the_frame_rate_doubles_and_the_rest_is_done_first() {
         let o = Offer::new(&media(1280, 720), &rtx(), None).unwrap().with_smoother(Ok(smoother()));
         assert!(o.can_smooth().is_ok());

@@ -575,15 +575,12 @@ impl Offer {
     /// What was set for this file before. What can't be done any more is left out (the smoother
     /// may be gone); None if it no longer fits the file at all.
     pub fn choices_again(&self, was: &Choices) -> Option<Choices> {
-        let mut c = Choices { smaller: was.smaller && self.smaller_ok, ..*was };
-        let leave_out: [fn(&mut Choices); 4] = [|_| {}, |c| c.smooth = false, |c| c.faces = None, |c| c.sharp = false];
-        for less in leave_out {
-            less(&mut c);
-            if self.plan(&c, PathBuf::new()).is_ok() {
-                return Some(c);
-            }
-        }
-        None
+        // As much of it as possible: first all, then without one of the three, then without more.
+        [0b000, 0b001, 0b010, 0b100, 0b011, 0b101, 0b110, 0b111].into_iter().find_map(|without| {
+            let kept = |bit: u8| without & bit == 0;
+            let c = Choices { smaller: was.smaller && self.smaller_ok, smooth: was.smooth && kept(1), faces: was.faces.filter(|_| kept(2)), sharp: was.sharp && kept(4), ..*was };
+            self.plan(&c, PathBuf::new()).is_ok().then_some(c)
+        })
     }
 
     /// [`Offer::choices_for`], with a wish on top where this file allows it.
