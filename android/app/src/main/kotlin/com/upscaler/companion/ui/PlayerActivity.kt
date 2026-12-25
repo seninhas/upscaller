@@ -201,7 +201,7 @@ private fun Video(app: UpscalerApp, key: String, onTrouble: (Trouble) -> Unit) {
     var position by rememberSaveable(key) { mutableStateOf(0L) }
     val player = remember(key) {
         val cfg = app.vault.current()
-        val source = OkHttpDataSource.Factory(ApiClient.defaultHttpClient()).setDefaultRequestProperties(app.api.headers(cfg))
+        val source = OkHttpDataSource.Factory(app.api.httpClient).setDefaultRequestProperties(app.api.headers(cfg))
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(source))
             .setHandleAudioBecomingNoisy(true)

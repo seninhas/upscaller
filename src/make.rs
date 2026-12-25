@@ -203,12 +203,13 @@ struct State {
 /// What phones asked this PC to make.
 pub struct Makes {
     store: Option<Store>,
+    upload_dir: Option<PathBuf>,
     state: Mutex<State>,
 }
 
 impl Makes {
     /// With what is left from before, if it is kept in `file`.
-    pub fn open(file: Option<PathBuf>) -> Arc<Self> {
+    pub fn open(file: Option<PathBuf>, upload_dir: Option<PathBuf>) -> Arc<Self> {
         let store = file.map(Store::at);
         let kept: File = store.as_ref().and_then(|s| s.read().map_err(|e| tracing::warn!("{e:#}")).ok()).unwrap_or_default();
         let mut state = State { photos: kept.photos, ..State::default() };
@@ -216,7 +217,17 @@ impl Makes {
             state.jobs.push(Job::new(FIRST_ID + state.next, s));
             state.next += 1;
         }
-        Arc::new(Self { store, state: Mutex::new(state) })
+        Arc::new(Self { store, upload_dir, state: Mutex::new(state) })
+    }
+
+    /// Removes an uploaded source photo if it lives inside our upload or temp directory.
+    fn cleanup_source(&self, source: Option<&Path>) {
+        let Some(p) = source else { return };
+        let in_upload = self.upload_dir.as_deref().is_some_and(|d| p.starts_with(d));
+        let in_temp = p.starts_with(std::env::temp_dir());
+        if in_upload || in_temp {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -258,17 +269,34 @@ impl Makes {
 
     pub fn subscribe(&self) -> Receiver<QueueEvent> {
         let (tx, rx) = channel();
-        self.lock().listeners.push(tx);
+        self.subscribe_into(tx);
         rx
     }
 
-    /// Keeps a photo until its request comes.
+    pub fn subscribe_into(&self, tx: Sender<QueueEvent>) {
+        self.lock().listeners.push(tx);
+    }
+
+    /// Keeps a photo until its request comes, deleting any displaced photo for the same origin.
     pub fn photo_arrived(&self, from: Origin, file: PathBuf) -> ItemSnapshot {
+        let mut displaced = Vec::new();
         let mut st = self.lock();
-        st.photos.retain(|(o, _)| *o != from);
+        st.photos.retain(|(o, p)| {
+            if *o == from {
+                if *p != file {
+                    displaced.push(p.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
         st.photos.push((from.clone(), file));
         self.save(&st);
         drop(st);
+        for old in displaced {
+            let _ = std::fs::remove_file(old);
+        }
         Self::photo_item(&from)
     }
 
@@ -302,8 +330,19 @@ impl Makes {
         } else {
             None
         };
-        let request = wanted.request(photo)?;
+        let request = match wanted.request(photo) {
+            Ok(req) => req,
+            Err(e) => {
+                if wanted.photo {
+                    self.forget_photo(&from);
+                }
+                return Err(e);
+            }
+        };
         if let Some(why) = backend.why_no_pictures() {
+            if wanted.photo {
+                self.forget_photo(&from);
+            }
             bail!("{why}");
         }
         let mut st = self.lock();
@@ -312,7 +351,7 @@ impl Makes {
         }
         let id = FIRST_ID + st.next;
         st.next += 1;
-        let job = Job::new(id, Saved { from: from.clone(), request, created_unix_ms: library::now_unix_ms(), error: None });
+        let job = Job::new(id, Saved { from: from.clone(), request, created_unix_ms: crate::queue::now_unix_ms(), error: None });
         let item = job.snapshot();
         st.jobs.push(job);
         st.photos.retain(|(o, _)| *o != from);
@@ -366,6 +405,7 @@ impl Makes {
             Some(((media.video.width, media.video.height), crate::queue::make_thumbnail_png(&tools, &media).ok()))
         });
         let stopping = self.lock().stopping;
+        let finished_source = made.is_ok().then(|| request.source.clone()).flatten();
         self.change(id, |j| match made {
             Ok(file) => {
                 (j.size, j.thumbnail) = read.map_or((None, None), |(s, t)| (Some(s), t));
@@ -379,6 +419,7 @@ impl Makes {
                 (j.state, j.progress) = (ItemState::Failed, Progress::default());
             }
         });
+        self.cleanup_source(finished_source.as_deref());
         let mut st = self.lock();
         let mut done = st.jobs.iter().filter(|j| j.state == ItemState::Done).count();
         let mut gone = Vec::new();
@@ -423,13 +464,18 @@ impl Makes {
         Ok(item)
     }
 
-    /// Takes it off the list. What was made stays.
+    /// Takes it off the list. What was made stays; any temporary uploaded source photo is cleaned up.
     pub fn remove(&self, id: u64) -> Result<()> {
-        let mut st = self.lock();
-        let n = st.jobs.iter().position(|j| j.id == id).context("not found")?;
-        st.jobs.remove(n).cancel.cancel();
-        self.save(&st);
-        Self::tell(&mut st, QueueEvent::Removed { id });
+        let removed = {
+            let mut st = self.lock();
+            let n = st.jobs.iter().position(|j| j.id == id).context("not found")?;
+            let job = st.jobs.remove(n);
+            job.cancel.cancel();
+            self.save(&st);
+            Self::tell(&mut st, QueueEvent::Removed { id });
+            job.request.source
+        };
+        self.cleanup_source(removed.as_deref());
         Ok(())
     }
 

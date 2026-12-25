@@ -25,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,9 +60,10 @@ fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val features by app.prefs.features.collectAsState()
-    var mode by remember { mutableStateOf(startMode) }
+    var mode by rememberSaveable(url) { mutableStateOf(startMode) }
     var list by remember { mutableStateOf<Playlist?>(null) }
-    var ticked by remember { mutableStateOf(emptySet<Int>()) }
+    var tickedList by rememberSaveable(url) { mutableStateOf(emptyList<Int>()) }
+    val ticked = remember(tickedList) { tickedList.toSet() }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
@@ -127,9 +129,9 @@ fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose
                     entries != null -> {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             CompactActionButton(label = "ALL", accent = false, enabled = !busy) {
-                                ticked = entries.indices.filterNot { entries[it].live }.toSet()
+                                tickedList = entries.indices.filterNot { entries[it].live }
                             }
-                            CompactActionButton(label = "NONE", accent = false, enabled = !busy) { ticked = emptySet() }
+                            CompactActionButton(label = "NONE", accent = false, enabled = !busy) { tickedList = emptyList() }
                             Text(
                                 "${ticked.size} OF ${entries.size}",
                                 color = UpscalerColors.Weak,
@@ -142,7 +144,7 @@ fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose
                                 Row(
                                     modifier = Modifier.fillMaxWidth()
                                         .toggleable(i in ticked, enabled = !e.live && !busy, role = Role.Checkbox) { on ->
-                                            ticked = if (on) ticked + i else ticked - i
+                                            tickedList = if (on) (ticked + i).toList() else (ticked - i).toList()
                                         }
                                         .padding(vertical = 8.dp),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),

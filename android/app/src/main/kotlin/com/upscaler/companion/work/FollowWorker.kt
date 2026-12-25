@@ -23,9 +23,9 @@ import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.LibraryItem
 import com.upscaler.companion.data.PcQueueItem
 import com.upscaler.companion.data.SentItemEntity
-import com.upscaler.companion.ui.LibraryActivity
 import com.upscaler.companion.ui.MainActivity
 import com.upscaler.companion.ui.PlayerActivity
+import com.upscaler.companion.ui.Route
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,7 +61,8 @@ enum class Outcome {
  *
  * While the PC is busy with it, this stays connected to the PC's live updates and shows a quiet
  * notification. Android allows that for six hours a day, and not when started in the background;
- * otherwise, and while nothing moves, it looks again every 15 minutes.
+ * when foreground is unavailable or MainActivity already holds an active SSE stream, it performs
+ * a fast one-shot check and exits cleanly instead of holding a redundant connection.
  */
 class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
     private enum class End { ALL_DONE, NOTHING_MOVES, LOST }
@@ -73,22 +74,47 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
     override suspend fun doWork(): Result {
         dao.forgetSentBefore(System.currentTimeMillis() - TimeUnit.DAYS.toMillis(7))
         if (dao.sent().isEmpty() || !app.vault.current().isPaired) return Result.success()
+
+        // If MainActivity already holds an active foreground SSE stream, do a quick one-shot check and exit.
+        if (app.foregroundDeckActive.get()) {
+            val done = checkOnce()
+            if (!done && dao.sent().isNotEmpty()) enqueue(applicationContext, later = true)
+            return Result.success()
+        }
+
         val mayStay = runCatching { setForeground(foregroundInfo(progress("Waiting for ${app.vault.current().pcName}…", null, null))) }.isSuccess
-        val done = if (mayStay) follow() else withTimeoutOrNull(8 * 60_000L) { follow() } ?: false
+        // When background foreground-service start is denied, run a fast one-shot check instead of
+        // holding an 8-minute background SSE stream with 5s timeout wakeups.
+        val done = if (mayStay) follow() else checkOnce()
         if (!done && dao.sent().isNotEmpty()) enqueue(applicationContext, later = true)
         return Result.success()
+    }
+
+    /** Fast one-shot `/api/v1/items` check without holding an SSE socket open. */
+    private suspend fun checkOnce(): Boolean {
+        if (!app.reachPc(wake = false)) return false
+        val items = try {
+            app.api.items(app.vault.current())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return false
+        }
+        return settle(items, HashMap(), updateForeground = false) == End.ALL_DONE
     }
 
     /** True once nothing is left to follow; false when it is better to look again later. */
     private suspend fun follow(): Boolean {
         var lostAt: Long? = null
         while (true) {
+            if (app.foregroundDeckActive.get()) return false
             val connectedAt = SystemClock.elapsedRealtime()
             when (watch()) {
                 End.ALL_DONE -> return true
                 End.NOTHING_MOVES -> return false
                 End.LOST -> {}
             }
+            if (app.foregroundDeckActive.get()) return false
             val now = SystemClock.elapsedRealtime()
             // A connection that held for a while means that the PC only just went away.
             if (lostAt == null || now - connectedAt > 60_000) lostAt = now
@@ -119,6 +145,7 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
         var known = false
         try {
             while (true) {
+                if (app.foregroundDeckActive.get()) return End.NOTHING_MOVES
                 // Without news, look at the list again anyway: something may have been sent.
                 var event = withTimeoutOrNull(5_000) { events.receive() }
                 while (event != null) {
@@ -135,7 +162,7 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
                     event = events.tryReceive().getOrNull()
                 }
                 if (!known) continue
-                settle(items.values, missingSince)?.let { return it }
+                settle(items.values, missingSince, updateForeground = true)?.let { return it }
             }
         } finally {
             source.cancel()
@@ -143,7 +170,11 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
     }
 
     /** Tells what has finished and shows how the rest is doing. */
-    private suspend fun settle(items: Collection<PcQueueItem>, missingSince: MutableMap<String, Long>): End? {
+    private suspend fun settle(
+        items: Collection<PcQueueItem>,
+        missingSince: MutableMap<String, Long>,
+        updateForeground: Boolean,
+    ): End? {
         val busy = ArrayList<PcQueueItem>()
         var waiting = 0
         val missing = ArrayList<SentItemEntity>()
@@ -165,9 +196,11 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
         val left = dao.sent().size
         if (left == 0) return End.ALL_DONE
         if (busy.isEmpty() && waiting == left) return End.NOTHING_MOVES
-        busy.maxByOrNull { it.fraction ?: -1f }?.let { item ->
-            val more = if (busy.size > 1) " · ${busy.size - 1} more" else ""
-            show(item.stage.ifBlank { "Waiting its turn" } + more, item.fraction, item)
+        if (updateForeground) {
+            busy.maxByOrNull { it.fraction ?: -1f }?.let { item ->
+                val more = if (busy.size > 1) " · ${busy.size - 1} more" else ""
+                show(item.stage.ifBlank { "Waiting its turn" } + more, item.fraction, item)
+            }
         }
         return null
     }
@@ -201,13 +234,13 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
     private suspend fun finished(key: String, name: String, kind: String?) {
         dao.deleteSent(key)
         val autoSave = app.prefs.autoSave.value
-        if (autoSave) SaveWorker.enqueue(applicationContext, key, name, kind)
+        if (autoSave) SaveWorker.enqueue(applicationContext, key, name, kind, byUser = false)
         val open = PlayerActivity.intent(applicationContext, key, name, kind)
         val note = NotificationCompat.Builder(applicationContext, UpscalerApp.CHANNEL_DONE)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle("Finished")
             .setContentText(name)
-            .setContentIntent(screen(key, Intent(applicationContext, LibraryActivity::class.java)))
+            .setContentIntent(screen(key, MainActivity.intent(applicationContext, Route.Library)))
             .setAutoCancel(true)
             .addAction(0, if (kind == "image") "View" else "Play", screen("play$key", open))
         if (!autoSave) note.addAction(0, "Save", SaveReceiver.intent(applicationContext, key, name, kind))
@@ -227,7 +260,7 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
                 .setContentTitle("Failed: ${row.name}")
                 .setContentText(why)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(why))
-                .setContentIntent(screen(row.itemKey, Intent(applicationContext, MainActivity::class.java)))
+                .setContentIntent(screen(row.itemKey, MainActivity.intent(applicationContext, Route.Deck)))
                 .setAutoCancel(true)
                 .build(),
         )
@@ -253,7 +286,7 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(item?.name ?: "Your PC is working")
             .setContentText(text)
-            .setContentIntent(screen("main", Intent(applicationContext, MainActivity::class.java)))
+            .setContentIntent(screen("main", MainActivity.intent(applicationContext, Route.Deck)))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, ((fraction ?: 0f) * 100).toInt(), fraction == null)
@@ -262,19 +295,19 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
 
     private fun foregroundInfo(n: Notification): ForegroundInfo =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ForegroundInfo(NOTIFICATION, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            ForegroundInfo(UpscalerApp.NOTIF_FOLLOW, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
-            ForegroundInfo(NOTIFICATION, n)
+            ForegroundInfo(UpscalerApp.NOTIF_FOLLOW, n)
         }
 
     companion object {
         private const val WORK = "upscaler_follow"
-        private const val NOTIFICATION = 4103
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         /** One notification for each item, replaced as things go on. */
         fun notify(context: Context, key: String, n: Notification) {
-            (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(key, 4200, n)
+            (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .notify(key, UpscalerApp.NOTIF_DONE, n)
         }
 
         fun enqueue(context: Context, later: Boolean = false) {

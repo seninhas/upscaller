@@ -40,6 +40,14 @@ pub trait TileModel {
     fn tile(&self) -> u32;
     fn scale(&self) -> u32;
     fn run(&mut self, rgb: Vec<u8>) -> Result<Vec<u8>>;
+    /// Runs the model on a borrowed `tile` × `tile` rgb24 slice and writes the upscaled rgb24
+    /// bytes into `out`, reusing its allocation.
+    fn run_into(&mut self, rgb: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        let made = self.run(rgb.to_vec())?;
+        out.clear();
+        out.extend_from_slice(&made);
+        Ok(())
+    }
 }
 
 /// `natural` and `sharp`, two versions of one picture, mixed: `strength` percent of `sharp`.
@@ -83,9 +91,10 @@ pub fn mirror(i: u32, len: u32) -> u32 {
     if i < len { i } else { period - i }
 }
 
-/// The `tile` × `tile` piece of `img` at (`x0`, `y0`), mirrored past the right and bottom.
-fn cut(img: &Rgb, x0: u32, y0: u32, tile: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(tile as usize * tile as usize * 3);
+/// Writes the `tile` × `tile` piece of `img` at (`x0`, `y0`), mirrored past the right and bottom,
+/// into `out` (reusing its allocation).
+fn cut_into(img: &Rgb, x0: u32, y0: u32, tile: u32, out: &mut Vec<u8>) {
+    out.clear();
     let w = img.width as usize;
     for y in 0..tile {
         let sy = mirror(y0 + y, img.height) as usize;
@@ -99,7 +108,6 @@ fn cut(img: &Rgb, x0: u32, y0: u32, tile: u32) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 /// How much of a new tile's pixel to take, at `pos` pixels into a band of `band` pixels where
@@ -139,6 +147,8 @@ pub fn upscale(model: &mut dyn TileModel, img: &Rgb, cancel: &Cancel, progress: 
     let (xs, ys) = (starts(img.width, tile, OVERLAP), starts(img.height, tile, OVERLAP));
     let total = xs.len() * ys.len();
     let ot = (tile * scale) as usize;
+    let mut tile_in = Vec::with_capacity(tile as usize * tile as usize * 3);
+    let mut up = Vec::with_capacity(ot * ot * 3);
     let mut done = 0;
     for (row, &y0) in ys.iter().enumerate() {
         // Rows of this tile already written by the tile above, in output pixels.
@@ -148,7 +158,8 @@ pub fn upscale(model: &mut dyn TileModel, img: &Rgb, cancel: &Cancel, progress: 
                 return Err(Cancelled.into());
             }
             let band_x = if col == 0 { 0 } else { (xs[col - 1] + tile).saturating_sub(x0) * scale };
-            let up = model.run(cut(img, x0, y0, tile))?;
+            cut_into(img, x0, y0, tile, &mut tile_in);
+            model.run_into(&tile_in, &mut up)?;
             if up.len() != ot * ot * 3 {
                 bail!("the AI model gave {} bytes for a tile, expected {}", up.len(), ot * ot * 3);
             }
@@ -207,16 +218,21 @@ mod tests {
             2
         }
         fn run(&mut self, rgb: Vec<u8>) -> Result<Vec<u8>> {
+            let mut out = Vec::with_capacity(self.tile as usize * self.tile as usize * 12);
+            self.run_into(&rgb, &mut out)?;
+            Ok(out)
+        }
+        fn run_into(&mut self, rgb: &[u8], out: &mut Vec<u8>) -> Result<()> {
             self.runs += 1;
             let t = self.tile as usize;
             assert_eq!(rgb.len(), t * t * 3);
-            let mut out = Vec::with_capacity(t * t * 12);
+            out.clear();
             for y in 0..t * 2 {
                 for x in 0..t * 2 {
                     out.extend_from_slice(&rgb[((y / 2) * t + x / 2) * 3..][..3]);
                 }
             }
-            Ok(out)
+            Ok(())
         }
     }
 

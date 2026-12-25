@@ -200,6 +200,17 @@ pub trait CompanionBackend: Send + Sync {
     fn output_file(&self, id: u64) -> Option<PathBuf>;
     fn update_ytdlp(&self) -> Result<String>;
     fn subscribe(&self) -> Receiver<QueueEvent>;
+    /// Subscribes by delivering events directly into `tx`, avoiding extra forwarding threads.
+    fn subscribe_into(&self, tx: Sender<QueueEvent>) {
+        let rx = self.subscribe();
+        let _ = std::thread::Builder::new().name("upscaler-sse-fwd".into()).spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                if tx.send(ev).is_err() {
+                    break;
+                }
+            }
+        });
+    }
     fn download_dir(&self) -> PathBuf;
     /// For making small copies; none while the program is still starting.
     fn tools(&self) -> Option<Tools>;
@@ -335,8 +346,7 @@ impl Store {
         if now == self.saved {
             return;
         }
-        let part = self.path.with_extension("partial.toml");
-        let done = toml::to_string_pretty(&now).map_err(std::io::Error::other).and_then(|text| std::fs::write(&part, text)).and_then(|()| std::fs::rename(&part, &self.path));
+        let done = toml::to_string_pretty(&now).map_err(std::io::Error::other).and_then(|text| crate::prefs::atomic_write(&self.path, text));
         match done {
             Ok(()) => self.saved = now,
             Err(e) => tracing::warn!("could not save {}: {e}", self.path.display()),
@@ -538,7 +548,7 @@ pub fn video_choices(offer: &Offer, preferred: &Preferred, wish: Wish, config: &
     }
     let Some(res) = offer.resolution(wished.resolution) else { return usual };
     let output = options::default_output(&offer.media.path, res.width, res.height, wished.container);
-    let Ok(plan) = offer.plan(&wished, output, &config.realesrgan_model) else { return usual };
+    let Ok(plan) = offer.plan(&wished, output) else { return usual };
     let base = job::ai_work_base(&config.work_dir, &plan);
     let fits = job::free_space(&base).is_none_or(|free| job::scratch_fits(job::ai_space_needed(&base, &plan), free));
     if fits { wished } else { usual }
@@ -558,6 +568,9 @@ impl State {
     }
 }
 
+/// TTL for caching filesystem/ComfyUI checks in `Queue::health()`.
+const HEALTH_CACHE_TTL: Duration = Duration::from_secs(10);
+
 /// Thread-safe headless ingestion and upscaling queue.
 pub struct Queue {
     config: Config,
@@ -569,14 +582,38 @@ pub struct Queue {
     host_name: String,
     next_id: AtomicU64,
     state: Mutex<State>,
+    health_cache: Mutex<Option<(Instant, bool, Option<u64>)>>,
 }
 
-fn now_unix_ms() -> u64 {
+pub fn now_unix_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-fn host_name() -> String {
+pub fn host_name() -> String {
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Upscaler PC".into())
+}
+
+/// Looks up link metadata for either a direct media URL or a yt-dlp-supported page.
+pub fn link_info(tools: &Tools, url: &str, sign_in: Option<&SignIn>) -> Result<fetch::LinkInfo> {
+    let url = url.trim();
+    if let Some(why) = fetch::why_not(tools, url) {
+        bail!("{why}");
+    }
+    if fetch::is_direct(url) {
+        let m = Media::probe(tools, Path::new(fetch::plain_link(url)))?;
+        return Ok(fetch::LinkInfo {
+            site: "Direct link".into(),
+            title: fetch::direct_name(url),
+            seconds: m.duration,
+            width: Some(m.video.width),
+            height: Some(m.video.height),
+            fps: (!m.is_image()).then_some(m.video.fps),
+            video_codec: Some(m.video.codec),
+            audio_codec: m.audio.first().map(|a| a.codec.clone()),
+            size: (m.file_size > 0).then_some(m.file_size),
+        });
+    }
+    fetch::link_info(tools, url, sign_in)
 }
 
 impl Queue {
@@ -591,6 +628,7 @@ impl Queue {
             host_name: host_name(),
             next_id: AtomicU64::new(1),
             state: Mutex::new(State { items: Vec::new(), listeners: Vec::new(), store: None }),
+            health_cache: Mutex::new(None),
         })
     }
 
@@ -650,12 +688,17 @@ impl Queue {
         st.listeners.retain(|tx| tx.send(event.clone()).is_ok());
     }
 
-    /// Tells the listeners about a changed item, and keeps the change.
+    /// Tells the listeners about a changed item, and keeps the change on disk.
     fn broadcast_item(&self, st: &mut State, id: u64) {
         if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
             item.record(&self.tools);
         }
         st.save();
+        self.broadcast_progress(st, id);
+    }
+
+    /// Tells the listeners about a volatile progress update without writing to disk.
+    fn broadcast_progress(&self, st: &mut State, id: u64) {
         if let Some(snap) = st.items.iter().find(|i| i.id == id).map(Entry::snapshot) {
             st.listeners.retain(|tx| tx.send(QueueEvent::Updated { item: Box::new(snap.clone()) }).is_ok());
         }
@@ -699,14 +742,14 @@ impl Queue {
                 let mut last_emit = Instant::now() - Duration::from_secs(1);
                 let result = fetch::download(&q.tools, &url, &dir, sign_in.as_ref(), &cancel, &mut |p| {
                     let now = Instant::now();
-                    let throttle = now.duration_since(last_emit) >= Duration::from_millis(250);
+                    if now.duration_since(last_emit) < Duration::from_millis(250) {
+                        return;
+                    }
+                    last_emit = now;
                     let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
                         item.progress = p;
-                        if throttle {
-                            last_emit = now;
-                            q.broadcast_item(&mut st, id);
-                        }
+                        q.broadcast_progress(&mut st, id);
                     }
                 });
                 let next_probe = {
@@ -809,7 +852,7 @@ impl Queue {
                                     let c = video_choices(&offer, &prefs.choices, wish, &q.config);
                                     let res = offer.resolution(c.resolution).cloned();
                                     let out = res.map(|r| item.place(options::default_output(&media.path, r.width, r.height, c.container))).unwrap_or_default();
-                                    item.estimate = offer.plan(&c, out.clone(), &q.config.realesrgan_model).ok().and_then(|p| estimate::estimate(&p));
+                                    item.estimate = offer.plan(&c, out.clone()).ok().and_then(|p| estimate::estimate(&p));
                                     item.output = out;
                                     item.video_choices = Some(c);
                                     item.offer = Some(offer);
@@ -869,7 +912,7 @@ impl Queue {
                         }
                     }
                 } else if let (Some(offer), Some(choices)) = (&item.offer, &item.video_choices) {
-                    match offer.plan(choices, item.output.clone(), &self.config.realesrgan_model) {
+                    match offer.plan(choices, item.output.clone()) {
                         Ok(plan) => {
                             item.state = ItemState::Working;
                             item.error = None;
@@ -903,20 +946,20 @@ impl Queue {
         };
         let q = Arc::clone(self);
         let _ = std::thread::Builder::new().name("upscaler-queue-job".into()).spawn(move || {
-            let settings = Settings { tools: &q.tools, realesrgan_model: &q.config.realesrgan_model, work_dir: &q.config.work_dir };
+            let settings = Settings { tools: &q.tools, work_dir: &q.config.work_dir };
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let (id, result) = match job {
                 NextJob::Video(id, plan, cancel) => {
                     let res = job::run(&settings, &plan, &cancel, &mut |p| {
                         let now = Instant::now();
-                        let throttle = now.duration_since(last_emit) >= Duration::from_millis(250);
+                        if now.duration_since(last_emit) < Duration::from_millis(250) {
+                            return;
+                        }
+                        last_emit = now;
                         let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
                             item.progress = p;
-                            if throttle {
-                                last_emit = now;
-                                q.broadcast_item(&mut st, id);
-                            }
+                            q.broadcast_progress(&mut st, id);
                         }
                     });
                     (id, res)
@@ -924,14 +967,14 @@ impl Queue {
                 NextJob::Picture(id, plan, cancel) => {
                     let res = job::run_picture(&settings, &plan, &cancel, &mut |p| {
                         let now = Instant::now();
-                        let throttle = now.duration_since(last_emit) >= Duration::from_millis(250);
+                        if now.duration_since(last_emit) < Duration::from_millis(250) {
+                            return;
+                        }
+                        last_emit = now;
                         let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
                             item.progress = p;
-                            if throttle {
-                                last_emit = now;
-                                q.broadcast_item(&mut st, id);
-                            }
+                            q.broadcast_progress(&mut st, id);
                         }
                     });
                     (id, res)
@@ -998,9 +1041,21 @@ impl CompanionBackend for Arc<Queue> {
     }
 
     fn health(&self) -> HealthSnapshot {
+        let (comfy_ready, free_download_bytes) = {
+            let cached = *self.health_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, comfy, free)) = cached.filter(|(at, _, _)| at.elapsed() < HEALTH_CACHE_TTL) {
+                let _ = at;
+                (comfy, free)
+            } else {
+                let dl_dir = fetch::download_dir(&self.config);
+                let comfy = crate::edit::Comfy::find(&self.config.comfyui, &self.config.comfyui_models).is_ok_and(|c| c.missing().is_empty());
+                let free = job::free_space(&dl_dir);
+                *self.health_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), comfy, free));
+                (comfy, free)
+            }
+        };
         let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let dl_dir = fetch::download_dir(&self.config);
         HealthSnapshot {
             app: crate::APP_NAME.into(),
             host_name: self.host_name.clone(),
@@ -1009,8 +1064,8 @@ impl CompanionBackend for Arc<Queue> {
             ai_engine: self.tools.ai.map(|a| a.label()),
             ytdlp_ready: self.tools.ytdlp.is_some(),
             deno_ready: self.tools.deno.is_some(),
-            comfy_ready: crate::edit::Comfy::find(&self.config.comfyui, &self.config.comfyui_models).is_ok_and(|c| c.missing().is_empty()),
-            free_download_bytes: job::free_space(&dl_dir),
+            comfy_ready,
+            free_download_bytes,
             active_downloads: st.items.iter().filter(|i| i.state == ItemState::Downloading).count(),
             active_upscale: st.items.iter().any(|i| i.state == ItemState::Working),
             queued_count: st.items.iter().filter(|i| matches!(i.state, ItemState::Queued | ItemState::Ready | ItemState::DownloadWaiting)).count(),
@@ -1019,25 +1074,7 @@ impl CompanionBackend for Arc<Queue> {
     }
 
     fn link_info(&self, url: &str) -> Result<fetch::LinkInfo> {
-        let url = url.trim();
-        if let Some(why) = fetch::why_not(&self.tools, url) {
-            bail!("{why}");
-        }
-        if fetch::is_direct(url) {
-            let m = Media::probe(&self.tools, Path::new(fetch::plain_link(url)))?;
-            return Ok(fetch::LinkInfo {
-                site: "Direct link".into(),
-                title: fetch::direct_name(url),
-                seconds: m.duration,
-                width: Some(m.video.width),
-                height: Some(m.video.height),
-                fps: (!m.is_image()).then_some(m.video.fps),
-                video_codec: Some(m.video.codec),
-                audio_codec: m.audio.first().map(|a| a.codec.clone()),
-                size: (m.file_size > 0).then_some(m.file_size),
-            });
-        }
-        fetch::link_info(&self.tools, url, self.sign_in().as_ref())
+        link_info(&self.tools, url, self.sign_in().as_ref())
     }
 
     fn items(&self) -> Vec<ItemSnapshot> {
@@ -1225,11 +1262,15 @@ impl CompanionBackend for Arc<Queue> {
 
     fn subscribe(&self) -> Receiver<QueueEvent> {
         let (tx, rx) = mpsc::channel();
+        self.subscribe_into(tx);
+        rx
+    }
+
+    fn subscribe_into(&self, tx: Sender<QueueEvent>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let items = st.items.iter().map(Entry::snapshot).collect();
         let _ = tx.send(QueueEvent::Snapshot { items });
         st.listeners.push(tx);
-        rx
     }
 
     fn download_dir(&self) -> PathBuf {

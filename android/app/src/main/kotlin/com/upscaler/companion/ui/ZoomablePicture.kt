@@ -38,10 +38,14 @@ import androidx.compose.ui.unit.IntSize
 import coil.imageLoader
 import coil.request.ImageRequest
 import coil.size.Precision
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.ceil
@@ -118,14 +122,28 @@ class Fit(private val view: IntSize, private val picture: IntSize) {
     }
 }
 
+private val decoderCloseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
 /** A picture on this phone: small as a whole, and in parts at full size. */
-private class Opened(val whole: ImageBitmap, val size: IntSize, private val parts: BitmapRegionDecoder?, private val context: Context, private val file: File) {
+private class Opened(
+    val whole: ImageBitmap,
+    val size: IntSize,
+    private val parts: BitmapRegionDecoder?,
+    private val context: Context,
+    private val file: File,
+) {
+    private val decoderLock = Mutex()
+    private var closed = false
+
     /** [part], as sharp as [zoom] needs it; with a format that has no parts, all of it, as large as is safe. */
     suspend fun detail(fit: Fit, zoom: Zoom, part: IntRect): Pair<ImageBitmap, IntRect>? = withContext(Dispatchers.IO) {
         try {
             if (parts != null) {
-                val options = BitmapFactory.Options().apply { inSampleSize = fit.sample(zoom, part) }
-                parts.decodeRegion(Rect(part.left, part.top, part.right, part.bottom), options)?.let { it.asImageBitmap() to part }
+                decoderLock.withLock {
+                    if (closed) return@withLock null
+                    val options = BitmapFactory.Options().apply { inSampleSize = fit.sample(zoom, part) }
+                    parts.decodeRegion(Rect(part.left, part.top, part.right, part.bottom), options)?.let { it.asImageBitmap() to part }
+                }
             } else {
                 val s = Fit.sampleWithin(size, Fit.MAX_PIXELS)
                 load(context, file, size.width / s, size.height / s)?.let { it.asImageBitmap() to IntRect(IntOffset.Zero, size) }
@@ -143,8 +161,13 @@ private class Opened(val whole: ImageBitmap, val size: IntSize, private val part
     /** False for formats that only come as a whole: getting that once is enough. */
     val inParts: Boolean get() = parts != null
 
-    fun close() {
-        parts?.recycle()
+    suspend fun close() {
+        decoderLock.withLock {
+            if (!closed) {
+                closed = true
+                parts?.recycle()
+            }
+        }
     }
 }
 
@@ -157,7 +180,8 @@ private suspend fun load(context: Context, file: File, width: Int, height: Int):
 
 @SuppressLint("ExifInterface")
 private suspend fun openPicture(context: Context, file: File, view: IntSize): Opened? = withContext(Dispatchers.IO) {
-    val whole = load(context, file, view.width, view.height) ?: return@withContext null
+    val maxSide = max(view.width, view.height).coerceAtLeast(1080)
+    val whole = load(context, file, maxSide, maxSide) ?: return@withContext null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, bounds)
     val turned = runCatching { ExifInterface(file.path).getAttributeInt(ExifInterface.TAG_ORIENTATION, 0) }.getOrDefault(0)
@@ -188,22 +212,28 @@ fun ZoomablePicture(file: File, name: String, onUnreadable: () -> Unit, modifier
     val scope = rememberCoroutineScope()
     BoxWithConstraints(modifier) {
         val view = IntSize(constraints.maxWidth, constraints.maxHeight)
-        var opened by remember(file, view) { mutableStateOf<Opened?>(null) }
-        LaunchedEffect(file, view) {
+        if (view.width <= 0 || view.height <= 0) return@BoxWithConstraints
+
+        var opened by remember(file) { mutableStateOf<Opened?>(null) }
+        LaunchedEffect(file) {
             val new = openPicture(context, file, view)
             if (new == null) onUnreadable() else opened = new
         }
         DisposableEffect(opened) {
             val current = opened
-            onDispose { current?.close() }
+            onDispose {
+                if (current != null) {
+                    decoderCloseScope.launch { current.close() }
+                }
+            }
         }
         val picture = opened ?: return@BoxWithConstraints
-        val fit = remember(picture) { Fit(view, picture.size) }
+        val fit = remember(picture, view) { Fit(view, picture.size) }
         var zoom by remember(picture) { mutableStateOf(Zoom()) }
         var detail by remember(picture) { mutableStateOf<Pair<ImageBitmap, IntRect>?>(null) }
         var moving by remember(picture) { mutableStateOf<Job?>(null) }
 
-        LaunchedEffect(picture, zoom) {
+        LaunchedEffect(picture, fit, zoom) {
             // The whole one is as sharp as the screen until it is zoomed.
             if (picture.whole.width >= picture.size.width * min(1f, fit.ratio * zoom.scale) * 0.95f) {
                 detail = null
@@ -222,13 +252,13 @@ fun ZoomablePicture(file: File, name: String, onUnreadable: () -> Unit, modifier
             Modifier
                 .fillMaxSize()
                 .semantics { contentDescription = name }
-                .pointerInput(picture) {
+                .pointerInput(picture, fit) {
                     detectTransformGestures { at, pan, factor, _ ->
                         moving?.cancel()
                         zoom = fit.change(zoom, factor, at - middle, pan)
                     }
                 }
-                .pointerInput(picture) {
+                .pointerInput(picture, fit) {
                     detectTapGestures(onDoubleTap = { at ->
                         moving?.cancel()
                         val start = zoom.scale

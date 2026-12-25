@@ -14,7 +14,7 @@ use std::process::Stdio;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::comfy::{Comfy, Lora, safetensors_header};
+use crate::comfy::{Comfy, Lora, safetensors_metadata};
 use crate::job::{Cancel, Progress};
 use crate::media::Media;
 use crate::rewrite::Kind;
@@ -201,8 +201,8 @@ pub fn lineage(request: &Request, works: &[Work]) -> Lineage {
 
 /// The tags a LoRA was trained on most, from its file.
 fn lora_tags(comfy: &Comfy, lora: &Lora) -> Vec<String> {
-    let Ok(header) = safetensors_header(&comfy.models.join("loras").join(&lora.name)) else { return Vec::new() };
-    let Some(text) = header.get("__metadata__").and_then(|m| m.get("ss_tag_frequency")).and_then(|t| t.as_str()) else { return Vec::new() };
+    let Ok(Some(meta)) = safetensors_metadata(&comfy.models.join("loras").join(&lora.name)) else { return Vec::new() };
+    let Some(text) = meta.get("ss_tag_frequency").and_then(|t| t.as_str()) else { return Vec::new() };
     let Ok(sets) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text) else { return Vec::new() };
     let mut tags: Vec<(u64, String)> = sets.values().filter_map(|s| s.as_object()).flatten().map(|(tag, n)| (n.as_u64().unwrap_or(0), tag.clone())).collect();
     tags.sort_by(|a, b| b.cmp(a));
@@ -384,7 +384,7 @@ fn make(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(P
         Task::Splice { clip, start, duration, mask } => {
             report(Progress { stage: "Putting the clip back".into(), ..Progress::default() });
             let to = scratch_file(s.scratch, "mp4")?;
-            video_edit::splice(s.tools, source()?, clip, (*start, *duration), mask.as_deref().filter(|m| m.is_file()), &to)?;
+            video_edit::splice_with_progress(s.tools, source()?, clip, (*start, *duration), mask.as_deref().filter(|m| m.is_file()), &to, cancel, report)?;
             raw(to, String::new(), None)
         }
     })
@@ -395,31 +395,84 @@ fn scratch_file(scratch: &Path, extension: &str) -> Result<PathBuf> {
     Ok(scratch.join(format!("cubiculum-{}.{extension}", crate::library::new_key())))
 }
 
-/// Copies what was made into the user's folder. ComfyUI writes its whole workflow, prompt
-/// included, into the files it saves, so that is left out on the way.
+const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+
+/// Removes `tEXt`, `iTXt`, and `zTXt` chunks from a PNG byte stream while preserving all other
+/// chunks (including `IHDR`, `IDAT`, `IEND`, and color profile chunks) and their CRCs verbatim.
+pub(crate) fn strip_png_metadata(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.len() < PNG_SIG.len() || bytes[..PNG_SIG.len()] != PNG_SIG {
+        bail!("not a valid PNG file");
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&PNG_SIG);
+    let mut pos = PNG_SIG.len();
+    let mut saw_iend = false;
+    while pos < bytes.len() {
+        if bytes.len() - pos < 12 {
+            bail!("truncated PNG chunk header");
+        }
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let total = len.checked_add(12).context("PNG chunk length overflow")?;
+        if bytes.len() - pos < total {
+            bail!("truncated PNG chunk payload");
+        }
+        if !matches!(chunk_type, b"tEXt" | b"iTXt" | b"zTXt") {
+            out.extend_from_slice(&bytes[pos..pos + total]);
+        }
+        pos += total;
+        if chunk_type == b"IEND" {
+            saw_iend = true;
+            break;
+        }
+    }
+    if !saw_iend {
+        bail!("PNG is missing IEND chunk");
+    }
+    Ok(out)
+}
+
+/// Copies what was made into the user's folder, stripping any ComfyUI workflow/prompt metadata.
+/// PNGs are stripped in-process (defense-in-depth alongside `--disable-metadata`); video
+/// containers strip metadata via FFmpeg stream copy.
 fn save(s: &Studio, made: &Raw, request: &Request, adult: bool) -> Result<(PathBuf, Media)> {
     let extension = made.path.extension().and_then(|e| e.to_str()).unwrap_or("png");
     let dir = if adult { s.folder.join("Private") } else { s.folder.to_path_buf() };
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let output = gallery::file_name(&dir, request.task.prompt(), request.task.label(), adult, extension, |p| p.exists());
     let partial = crate::job::partial_path(&output);
-    let out = s
-        .tools
-        .ffmpeg()
-        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
-        .arg(&made.path)
-        .args(["-map", "0", "-map_metadata", "-1", "-c", "copy"])
-        .arg(&partial)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .context("starting FFmpeg")?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&partial);
-        bail!("FFmpeg could not save the result: {}", String::from_utf8_lossy(&out.stderr).trim());
+    if extension.eq_ignore_ascii_case("png") {
+        let raw = std::fs::read(&made.path).with_context(|| format!("reading {}", made.path.display()))?;
+        let clean = strip_png_metadata(&raw).with_context(|| format!("stripping metadata from {}", made.path.display()))?;
+        std::fs::write(&partial, clean).with_context(|| format!("writing {}", partial.display()))?;
+    } else {
+        let out = s
+            .tools
+            .ffmpeg()
+            .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
+            .arg(&made.path)
+            .args(["-map", "0", "-map_metadata", "-1", "-c", "copy"])
+            .arg(&partial)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .context("starting FFmpeg")?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&partial);
+            bail!("FFmpeg could not save the result: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
     }
-    let media = Media::probe(s.tools, &partial)?;
-    std::fs::rename(&partial, &output).with_context(|| format!("renaming {} into place", partial.display()))?;
+    let media = match Media::probe(s.tools, &partial) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+    };
+    if let Err(e) = std::fs::rename(&partial, &output) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e).with_context(|| format!("renaming {} into place", partial.display()));
+    }
     Ok((output, media))
 }
 
@@ -480,5 +533,67 @@ mod tests {
         }
         let t: Task = serde_json::from_str(r#"{"Edit": {"prompt": "sky"}}"#).unwrap();
         assert_eq!((t.prompt(), t.seed()), ("sky", Some(42)));
+    }
+
+    fn png_chunk(kind: &[u8; 4], payload: &[u8], crc: [u8; 4]) -> Vec<u8> {
+        let mut c = (payload.len() as u32).to_be_bytes().to_vec();
+        c.extend_from_slice(kind);
+        c.extend_from_slice(payload);
+        c.extend_from_slice(&crc);
+        c
+    }
+
+    #[test]
+    fn strip_png_metadata_removes_text_chunks_and_preserves_image_chunks() {
+        let ihdr = png_chunk(b"IHDR", &[0; 13], [1, 2, 3, 4]);
+        let prompt_txt = png_chunk(b"tEXt", b"prompt\0{\"1\":{\"prompt\":\"secret\"}}", [5, 6, 7, 8]);
+        let workflow_txt = png_chunk(b"tEXt", b"workflow\0{\"nodes\":[]}", [9, 10, 11, 12]);
+        let itxt = png_chunk(b"iTXt", b"parameters\0\0\0\0\0secret", [13, 14, 15, 16]);
+        let ztxt = png_chunk(b"zTXt", b"Comment\0\0compressed", [17, 18, 19, 20]);
+        let idat = png_chunk(b"IDAT", b"pixelbytes", [21, 22, 23, 24]);
+        let iend = png_chunk(b"IEND", b"", [0xAE, 0x42, 0x60, 0x82]);
+
+        let mut input = PNG_SIG.to_vec();
+        for chunk in [&ihdr, &prompt_txt, &workflow_txt, &itxt, &ztxt, &idat, &iend] {
+            input.extend_from_slice(chunk);
+        }
+
+        let cleaned = strip_png_metadata(&input).unwrap();
+        let mut expected = PNG_SIG.to_vec();
+        expected.extend_from_slice(&ihdr);
+        expected.extend_from_slice(&idat);
+        expected.extend_from_slice(&iend);
+        assert_eq!(cleaned, expected);
+        assert!(!cleaned.windows(6).any(|w| w == b"prompt" || w == b"secret"));
+    }
+
+    #[test]
+    fn lora_tags_extracts_ss_tag_frequency_from_safetensors_metadata() {
+        let dir = std::env::temp_dir().join(format!("cubiculum-lora-tags-{}", std::process::id()));
+        let loras_dir = dir.join("loras");
+        std::fs::create_dir_all(&loras_dir).unwrap();
+        let header = serde_json::json!({
+            "__metadata__": {
+                "ss_tag_frequency": "{\"10_ds\": {\"nude\": 42, \"1girl\": 100, \"smile\": 5}}"
+            },
+            "diffusion_model.layer.lora_A.weight": { "dtype": "F16", "shape": [8, 8], "data_offsets": [0, 128] }
+        })
+        .to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        std::fs::write(loras_dir.join("innocent_name.safetensors"), bytes).unwrap();
+
+        let comfy = Comfy { root: PathBuf::new(), python: PathBuf::new(), models: dir.clone() };
+        let lora = Lora { name: "innocent_name.safetensors".into(), strength: 1.0 };
+        assert_eq!(lora_tags(&comfy, &lora), vec!["1girl", "nude", "smile"]);
+
+        let req = Request {
+            task: Task::Edit(edit::Choices { prompt: "a portrait".into(), lora: Some(lora), ..Default::default() }),
+            source: None,
+            group: None,
+        };
+        let imported = Lineage { imported: true, ..Default::default() };
+        assert!(allowed(&req, &imported, Some(&comfy), true).is_err(), "nude tag in LoRA metadata must block imported photo");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

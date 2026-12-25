@@ -114,7 +114,7 @@ TensorRT-RTX). Three ways fit:
 > Editing has since moved to its own app: [cubiculum.md](cubiculum.md). It adds painting where an
 > edit may change things, more pictures to take from, and rules for adult content.
 
-Built as described below (`src/edit.rs`, the "Edit with AI" card, `upscaler edit`). What the
+Built as described below (`src/edit.rs`, now in Cubiculum with `cubiculum-cli edit`). What the
 build added or changed from the plan:
 
 - **Starting ComfyUI**: `.venv\Scripts\python.exe -s main.py` from the install, on a port the
@@ -154,7 +154,7 @@ The plan, as written before the build:
   "Edit, then Upscale 4×" is the natural pair.
 - **Settings**: Fast (8 steps, CFG 1, about 5–9 s) or Best (40 steps, CFG 4, about 40 s).
   Size: about 1 MP by default, up to 2K.
-- **Finding it**: a `comfyui_dir` setting in `upscaler.toml`, defaulting to Comfy Desktop's
+- **Finding it**: a `comfyui` setting in `upscaler.toml`, defaulting to Comfy Desktop's
   install and shared models folder. `upscaler check` reports whether the Qwen-Image-2.1 files
   are there.
 - **Pure parts to test**: building the workflow JSON from the choices, reading progress

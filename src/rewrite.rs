@@ -6,12 +6,11 @@
 //! takes 13 to 53 s. So it is a button whose result the user reads, not a step of every edit.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::comfy::{Comfy, with_server};
+use crate::comfy::{self, Comfy, TempFiles, with_server};
 use crate::job::{Cancel, Progress};
 use crate::tools::Tools;
 
@@ -96,41 +95,20 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, kind: Kind, pictures: &
     if !available(comfy) {
         bail!("ComfyUI is missing the prompt rewriter in {}: text_encoders/{MODEL}.", comfy.models.display());
     }
-    let _gpu = crate::vram::claim_edit();
     let answer = with_server(comfy, scratch, cancel, report, |server, report| {
         let key = crate::library::new_key();
+        let mut temp = TempFiles::new();
         let names: Vec<String> = (0..pictures.len()).map(|n| format!("rewrite-{key}-{n}.png")).collect();
-        let result = (|| {
-            for (p, name) in pictures.iter().zip(&names) {
-                shrink(tools, p, &server.input_dir().join(name))?;
-            }
-            // It counts words, up to a limit it doesn't reach: no share of the work to show.
-            let mut told = |p: Progress| report(Progress { stage: if p.fraction.is_some() { "Writing it out".into() } else { p.stage }, ..Progress::default() });
-            server.submit_for_text("qwen-rewrite", workflow(kind, &names, prompt), "4", if names.is_empty() { "Reading the request" } else { "Reading the picture" }, cancel, &mut told)
-        })();
-        for n in &names {
-            let _ = std::fs::remove_file(server.input_dir().join(n));
+        for (p, name) in pictures.iter().zip(&names) {
+            let dst = server.input_dir().join(name);
+            temp.push(dst.clone());
+            comfy::prepare_png(tools, p, &dst, None, Some(MAX_SIDE), false)?;
         }
-        result
+        // It counts words, up to a limit it doesn't reach: no share of the work to show.
+        let mut told = |p: Progress| report(Progress { stage: if p.fraction.is_some() { "Writing it out".into() } else { p.stage }, ..Progress::default() });
+        server.submit_for_text(MODEL, workflow(kind, &names, prompt), "4", if names.is_empty() { "Reading the request" } else { "Reading the picture" }, cancel, &mut told)
     })?;
     paragraph(&answer).context("The rewriter thought for too long and gave no answer. Try again, or say it differently.")
-}
-
-fn shrink(tools: &Tools, picture: &Path, to: &Path) -> Result<()> {
-    let out = tools
-        .ffmpeg()
-        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
-        .arg(picture)
-        .args(["-vf", &format!("scale='min({MAX_SIDE},iw)':'min({MAX_SIDE},ih)':force_original_aspect_ratio=decrease:flags=lanczos"), "-frames:v", "1", "-update", "1", "-pix_fmt", "rgb24"])
-        .arg(to)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .context("starting FFmpeg")?;
-    if !out.status.success() {
-        bail!("FFmpeg could not read {}: {}", picture.display(), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

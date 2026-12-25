@@ -377,8 +377,6 @@ fn s(v: &[&str]) -> Vec<String> {
 pub enum AiPicture {
     /// rgb24 of this size on stdin (the ONNX models).
     Pipe(u32, u32),
-    /// A picture file (Real-ESRGAN's output).
-    File(PathBuf),
 }
 
 impl Plan {
@@ -409,23 +407,6 @@ impl Plan {
         a
     }
 
-    /// FFmpeg writing the picture, upright and as plain RGB, to a PNG Real-ESRGAN can read
-    /// (it ignores EXIF orientation and knows only PNG, JPEG and WebP).
-    pub fn esrgan_input_args(&self, png: &Path) -> Vec<String> {
-        let mut a = s(&["-hide_banner", "-nostdin", "-v", "error", "-y", "-i"]);
-        a.push(self.input.display().to_string());
-        a.extend(s(&["-frames:v", "1", "-pix_fmt", "rgb24", "-f", "image2", "-update", "1"]));
-        a.push(png.display().to_string());
-        a
-    }
-
-    /// Real-ESRGAN (ncnn) on one picture: x4plus, the model for photos.
-    pub fn esrgan_args(&self, from: &Path, to: &Path) -> Vec<String> {
-        let mut a = vec!["-i".to_string(), from.display().to_string(), "-o".into(), to.display().to_string()];
-        a.extend(s(&["-n", "realesrgan-x4plus", "-s", "4", "-f", "png"]));
-        a
-    }
-
     /// The filter graph that makes the output picture. Fast scales the original. AI lays the
     /// model's picture (input 1) over the scaled original, which carries the colour profile
     /// along, then puts the original's transparency back.
@@ -449,7 +430,6 @@ impl Plan {
         a.push(self.input.display().to_string());
         match ai {
             Some(AiPicture::Pipe(w, h)) => a.extend(s(&["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-i", "-"])),
-            Some(AiPicture::File(f)) => a.extend(["-i".to_string(), f.display().to_string()]),
             None => a.push("-nostdin".into()),
         }
         a.extend(s(&["-filter_complex", &self.filter(ai.is_some()), "-map", "[out]", "-frames:v", "1"]));
@@ -530,11 +510,9 @@ mod tests {
     }
 
     #[test]
-    fn deep_pictures_and_other_engines() {
+    fn deep_pictures_and_no_engine() {
         let o = Offer::new(&picture("png", 500, 500, "rgb48be"), SPAN).unwrap();
         assert!(o.ai.is_err());
-        let o = Offer::new(&picture("png", 500, 500, "rgb24"), Some(AiEngine::RealEsrgan)).unwrap();
-        assert!(o.ai.is_ok() && !o.styles && !o.recommended.sharp);
         assert!(Offer::new(&picture("png", 500, 500, "rgb24"), None).unwrap().ai.is_err());
         assert_eq!(Offer::new(&picture("bmp", 500, 500, "bgr24"), SPAN).unwrap().recommended.format, Format::Png);
     }
@@ -557,9 +535,6 @@ mod tests {
         // Too big for AI, and 4K already: as recommended.
         let o = Offer::new(&picture("mjpeg", 6000, 4000, "yuvj420p"), SPAN).unwrap();
         assert_eq!(o.choices_wished(&any, wish(Some("natural"), Some("4k"))), o.recommended);
-        // Another engine has no styles.
-        let o = Offer::new(&picture("png", 500, 500, "rgb24"), Some(AiEngine::RealEsrgan)).unwrap();
-        assert_eq!(o.choices_wished(&any, wish(Some("sharp"), None)), o.recommended);
     }
 
     #[test]
@@ -593,9 +568,6 @@ mod tests {
         let a = p.encode_args(None, Path::new("o.avif")).join(" ");
         assert!(a.contains("-filter_complex [0:v]scale=1600:1200:flags=lanczos+accurate_rnd+full_chroma_int,scale=out_color_matrix=bt709:out_range=full,format=yuv444p[out]"), "{a}");
         assert!(!a.contains("rawvideo") && a.contains("-nostdin"));
-        let a = p.encode_args(Some(&AiPicture::File("up.png".into())), Path::new("o.avif")).join(" ");
-        assert!(a.contains(r"-i D:\Pictures\cat.jpg -i up.png -filter_complex"), "{a}");
-        assert_eq!(p.esrgan_args(Path::new("a.png"), Path::new("b.png")).join(" "), "-i a.png -o b.png -n realesrgan-x4plus -s 4 -f png");
 
         let o = Offer::new(&picture("png", 300, 200, "rgba"), SPAN).unwrap();
         let p = o.plan(&o.recommended, PathBuf::from("out.png")).unwrap();

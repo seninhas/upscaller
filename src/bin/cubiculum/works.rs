@@ -13,11 +13,22 @@ use upscaler::units;
 
 use crate::{App, Ask, Mode, Stage, Want, canvas, name_of};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Filter {
+    #[default]
     All,
     Favourites,
     Private,
+}
+
+/// Cached filtered gallery list so searching doesn't allocate lowercased strings on every frame.
+#[derive(Default)]
+pub struct ShownCache {
+    works_version: u64,
+    filter: Filter,
+    search: String,
+    initialized: bool,
+    results: Vec<Arc<Work>>,
 }
 
 /// "832×480 · 3.1 s"
@@ -32,17 +43,6 @@ pub fn short_title(w: &Work) -> String {
         p => p.to_string(),
     };
     if text.chars().count() > 28 { text.chars().take(27).chain(['…']).collect() } else { text }
-}
-
-fn ago(unix: u64) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let plural = |n: u64, what: &str| format!("{n} {what}{} ago", if n == 1 { "" } else { "s" });
-    match now.saturating_sub(unix) {
-        0..=59 => "just now".into(),
-        s @ 60..=3599 => plural(s / 60, "minute"),
-        s @ 3600..=86399 => plural(s / 3600, "hour"),
-        s => plural(s / 86400, "day"),
-    }
 }
 
 /// Where a work goes to be seen whole in `rect`.
@@ -62,8 +62,17 @@ pub fn badge(painter: &egui::Painter, at: Pos2, text: &str, accent: bool) {
 }
 
 /// The newest first. Private ones only show up in their own part.
-fn shown(app: &App) -> Vec<Arc<Work>> {
-    app.works
+fn shown(app: &mut App) -> Vec<Arc<Work>> {
+    if app.shown_cache.initialized
+        && app.shown_cache.works_version == app.works_version
+        && app.shown_cache.filter == app.filter
+        && app.shown_cache.search == app.search
+    {
+        return app.shown_cache.results.clone();
+    }
+    let terms: Vec<String> = app.search.to_lowercase().split_whitespace().map(String::from).collect();
+    let results: Vec<Arc<Work>> = app
+        .works
         .iter()
         .rev()
         .filter(|w| match app.filter {
@@ -71,9 +80,21 @@ fn shown(app: &App) -> Vec<Arc<Work>> {
             Filter::Favourites => w.favourite && !w.adult,
             Filter::Private => w.adult,
         })
-        .filter(|w| w.matches(&app.search))
+        .filter(|w| {
+            if terms.is_empty() {
+                return true;
+            }
+            let text = format!("{} {} {}", w.task.prompt(), w.task.label(), w.file.file_name().unwrap_or_default().to_string_lossy()).to_lowercase();
+            terms.iter().all(|term| text.contains(term))
+        })
         .cloned()
-        .collect()
+        .collect();
+    app.shown_cache.works_version = app.works_version;
+    app.shown_cache.filter = app.filter;
+    app.shown_cache.search.clone_from(&app.search);
+    app.shown_cache.initialized = true;
+    app.shown_cache.results = results.clone();
+    results
 }
 
 fn filters(ui: &mut egui::Ui, app: &mut App) {
@@ -121,7 +142,7 @@ fn thumb(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>, size: Vec2, on: bool) 
         painter.text(rect.right_top() + Vec2::new(-6.0, 4.0), egui::Align2::RIGHT_TOP, "★", egui::FontId::proportional(15.0), theme::WARN);
     }
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if hidden { r } else { r.on_hover_text(format!("{}\n{} · {}", match w.task.prompt() { "" => name_of(&w.file), p => p.into() }, w.task.label(), ago(w.made_unix))) }
+    if hidden { r } else { r.on_hover_text(format!("{}\n{} · {}", match w.task.prompt() { "" => name_of(&w.file), p => p.into() }, w.task.label(), upscaler::ui::ago(w.made_unix))) }
 }
 
 pub fn strip(ui: &mut egui::Ui, app: &mut App) {
@@ -352,7 +373,7 @@ fn settings_of(w: &Work) -> Vec<(&'static str, String)> {
     if !w.model.is_empty() {
         out.push(("Model", w.model.clone()));
     }
-    out.push(("Made", ago(w.made_unix)));
+    out.push(("Made", upscaler::ui::ago(w.made_unix)));
     out
 }
 

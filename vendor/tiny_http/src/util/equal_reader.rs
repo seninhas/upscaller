@@ -1,13 +1,15 @@
 use std::io::Read;
 use std::io::Result as IoResult;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 
 /// A `Reader` that reads exactly the number of bytes from a sub-reader.
 ///
 /// If the limit is reached, it returns EOF. If the limit is not reached
 /// when the destructor is called, the remaining bytes will be read and
-/// thrown away.
+/// thrown away unless `skip_drain` is set.
 pub struct EqualReader<R>
 where
     R: Read,
@@ -15,6 +17,7 @@ where
     reader: R,
     size: usize,
     last_read_signal: Sender<IoResult<()>>,
+    skip_drain: Arc<AtomicBool>,
 }
 
 impl<R> EqualReader<R>
@@ -22,12 +25,21 @@ where
     R: Read,
 {
     pub fn new(reader: R, size: usize) -> (EqualReader<R>, Receiver<IoResult<()>>) {
+        Self::new_with_skip(reader, size, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn new_with_skip(
+        reader: R,
+        size: usize,
+        skip_drain: Arc<AtomicBool>,
+    ) -> (EqualReader<R>, Receiver<IoResult<()>>) {
         let (tx, rx) = channel();
 
         let r = EqualReader {
             reader,
             size,
             last_read_signal: tx,
+            skip_drain,
         };
 
         (r, rx)
@@ -64,6 +76,9 @@ where
     R: Read,
 {
     fn drop(&mut self) {
+        if self.skip_drain.load(Ordering::Acquire) {
+            return;
+        }
         let mut remaining_to_read = self.size;
         // Changed from 0.12.0: that reserved memory for all that remained, as announced by the client.
         let mut buf = [0; 8 * 1024];

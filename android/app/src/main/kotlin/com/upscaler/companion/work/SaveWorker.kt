@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
@@ -15,13 +16,15 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.ApiClient
-import com.upscaler.companion.ui.LibraryActivity
+import com.upscaler.companion.ui.MainActivity
 import com.upscaler.companion.ui.PlayerActivity
+import com.upscaler.companion.ui.Route
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -32,39 +35,64 @@ import java.util.concurrent.TimeUnit
 class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
         val app = applicationContext as UpscalerApp
-        val key = inputData.getString(KEY) ?: return Result.success()
+        val key = inputData.getString(KEY)
+        val itemId = inputData.getLong(ITEM_ID, -1L)
+        if (key == null && itemId < 0L) return Result.success()
+
+        val workKey = key ?: queueKey(itemId)
         val name = inputData.getString(NAME).orEmpty().ifBlank { "upscaled" }
         val kind = inputData.getString(KIND)
+        val byUser = inputData.getBoolean(BY_USER, false)
+
         if (!GallerySaver.mayWrite(applicationContext)) {
             // Only a screen can ask for it, and there this file waits.
-            val library = PendingIntent.getActivity(
-                applicationContext, "library$key".hashCode(), Intent(applicationContext, LibraryActivity::class.java),
+            val openIntent = if (key != null) {
+                MainActivity.intent(applicationContext, Route.Library)
+            } else {
+                MainActivity.intent(applicationContext, Route.Deck)
+            }
+            val open = PendingIntent.getActivity(
+                applicationContext, "library$workKey".hashCode(), openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            tell(key, "Not saved", "This app may not save to your phone yet. Tap SAVE in the library to allow it.", library)
+            tell(workKey, "Not saved", "This app may not save to your phone yet. Tap SAVE in the app to allow it.", open)
             return Result.failure()
         }
+
+        val playIntent = if (key != null) {
+            PlayerActivity.intent(applicationContext, key, name, kind)
+        } else {
+            MainActivity.intent(applicationContext, Route.Deck)
+        }
         val play = PendingIntent.getActivity(
-            applicationContext, "play$key".hashCode(), PlayerActivity.intent(applicationContext, key, name, kind),
+            applicationContext, "play$workKey".hashCode(), playIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        runCatching { setForeground(foregroundInfo(progress(name, -1))) }
+        runCatching { setForeground(foregroundInfo(workKey, progress(name, -1))) }
         return try {
-            // Woken for the tap only, not again and again.
-            if (!app.reachPc(wake = runAttemptCount == 0)) throw IOException("Your PC doesn't answer")
-            var last = -1
+            // Woken for an explicit user tap only, not again and again.
+            if (!app.reachPc(wake = byUser && runAttemptCount == 0)) throw IOException("Your PC doesn't answer")
+            var lastPct = -1
+            var lastUpdateMs = 0L
             turns.withPermit {
-                GallerySaver.save(applicationContext, key, name, kind) { to ->
-                    app.api.downloadFromLibrary(app.vault.current(), key, to) { done, total ->
-                        val pct = if (total > 0) (done * 100 / total).toInt() else -1
-                        if (pct != last) {
-                            last = pct
-                            runCatching { setForegroundAsync(foregroundInfo(progress(name, pct))) }
+                GallerySaver.save(applicationContext, workKey, name, kind) { to ->
+                    val onProgress: (Long, Long) -> Unit = { done, total ->
+                        val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else -1
+                        val now = SystemClock.elapsedRealtime()
+                        if (pct != lastPct && (pct == 100 || lastPct < 0 || (pct - lastPct >= 5 && now - lastUpdateMs >= 500))) {
+                            lastPct = pct
+                            lastUpdateMs = now
+                            runCatching { setForegroundAsync(foregroundInfo(workKey, progress(name, pct))) }
                         }
+                    }
+                    if (key != null) {
+                        app.api.downloadFromLibrary(app.vault.current(), key, to, onProgress)
+                    } else {
+                        app.api.downloadOutput(app.vault.current(), itemId, to, onProgress)
                     }
                 }
             }
-            tell(key, "Saved to your gallery", name, play)
+            tell(workKey, "Saved to your gallery", name, play)
             Result.success()
         } catch (e: CancellationException) {
             throw e
@@ -72,7 +100,7 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
             app.diag.add("Saving failed: ${e.javaClass.simpleName} ${e.message.orEmpty()}")
             val lost = ApiClient.isLost(e)
             if (lost && runAttemptCount + 1 < TRIES) return Result.retry()
-            tell(key, "Not saved", if (lost) "The connection to your PC was lost. Save it again to go on where it stopped." else e.message ?: "The file didn't arrive", play)
+            tell(workKey, "Not saved", if (lost) "The connection to your PC was lost. Save it again to go on where it stopped." else e.message ?: "The file didn't arrive", play)
             Result.failure()
         }
     }
@@ -102,8 +130,8 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
             .setProgress(100, percent.coerceAtLeast(0), percent < 0)
             .build()
 
-    private fun foregroundInfo(n: Notification): ForegroundInfo {
-        val id = 5000 + (inputData.getString(KEY).hashCode() and 0xFFF)
+    private fun foregroundInfo(workKey: String, n: Notification): ForegroundInfo {
+        val id = UpscalerApp.NOTIF_SAVE_BASE + (workKey.hashCode() and 0xFFF)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(id, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -112,23 +140,57 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
     }
 
     companion object {
+        const val TAG = "upscaler_save"
+        private const val KEY_TAG_PREFIX = "upscaler_save_key:"
         private const val KEY = "key"
+        private const val ITEM_ID = "item_id"
+        private const val NAME = "name"
+        private const val KIND = "kind"
+        private const val BY_USER = "by_user"
 
         /** Many can be saved with one tap. All at once, each would crawl. */
         private val turns = Semaphore(2)
 
         /** With growing pauses in between, about seven minutes in all. */
         private const val TRIES = 8
-        private const val NAME = "name"
-        private const val KIND = "kind"
 
-        fun enqueue(context: Context, key: String, name: String, kind: String?) {
+        fun queueKey(itemId: Long): String = "item-$itemId"
+
+        fun keyTag(key: String): String = "$KEY_TAG_PREFIX$key"
+
+        fun extractKey(info: WorkInfo): String? =
+            info.tags.firstOrNull { it.startsWith(KEY_TAG_PREFIX) }?.removePrefix(KEY_TAG_PREFIX)
+
+        /**
+         * Enqueues a library file save. Explicit user taps ([byUser] = true) allow any connected
+         * network (including Tailscale); automatic background saves require unmetered Wi-Fi.
+         */
+        fun enqueue(context: Context, key: String, name: String, kind: String?, byUser: Boolean = false) {
+            val network = if (byUser) NetworkType.CONNECTED else NetworkType.UNMETERED
             val request = OneTimeWorkRequestBuilder<SaveWorker>()
-                .setInputData(workDataOf(KEY to key, NAME to name, KIND to kind))
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .addTag(TAG)
+                .addTag(keyTag(key))
+                .setInputData(workDataOf(KEY to key, NAME to name, KIND to kind, BY_USER to byUser))
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(network).build())
                 .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.SECONDS)
                 .build()
-            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork("upscaler_save_$key", ExistingWorkPolicy.KEEP, request)
+            WorkManager.getInstance(context.applicationContext)
+                .enqueueUniqueWork("upscaler_save_$key", ExistingWorkPolicy.KEEP, request)
+        }
+
+        /** Enqueues a PC queue output save (for items without a phone library key). */
+        fun enqueueQueueItem(context: Context, itemId: Long, name: String, kind: String?, byUser: Boolean = true) {
+            val workKey = queueKey(itemId)
+            val network = if (byUser) NetworkType.CONNECTED else NetworkType.UNMETERED
+            val request = OneTimeWorkRequestBuilder<SaveWorker>()
+                .addTag(TAG)
+                .addTag(keyTag(workKey))
+                .setInputData(workDataOf(ITEM_ID to itemId, NAME to name, KIND to kind, BY_USER to byUser))
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(network).build())
+                .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.SECONDS)
+                .build()
+            WorkManager.getInstance(context.applicationContext)
+                .enqueueUniqueWork("upscaler_save_$workKey", ExistingWorkPolicy.KEEP, request)
         }
     }
 }
@@ -136,7 +198,13 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
 /** The Save button of a notification. */
 class SaveReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        SaveWorker.enqueue(context, intent.getStringExtra("key") ?: return, intent.getStringExtra("name").orEmpty(), intent.getStringExtra("kind"))
+        SaveWorker.enqueue(
+            context = context,
+            key = intent.getStringExtra("key") ?: return,
+            name = intent.getStringExtra("name").orEmpty(),
+            kind = intent.getStringExtra("kind"),
+            byUser = true,
+        )
     }
 
     companion object {

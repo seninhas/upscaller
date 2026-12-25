@@ -97,6 +97,14 @@ fn key(plan: &Plan, model: &str) -> u64 {
     h.finish()
 }
 
+struct FreeVramOnDrop;
+
+impl Drop for FreeVramOnDrop {
+    fn drop(&mut self) {
+        comfy::free_vram();
+    }
+}
+
 pub fn run(settings: &Settings, plan: &Plan, smoother: &Smoother, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Smoothed> {
     let base = job::ai_work_base(settings.work_dir, plan);
     let name = format!("{}{:016x}", job::SEGMENTS_PREFIX, key(plan, &smoother.model));
@@ -118,7 +126,10 @@ pub fn run(settings: &Settings, plan: &Plan, smoother: &Smoother, cancel: &Cance
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
     let cleanup = RemoveOnDrop::resumable(work.clone());
     if !smoothed.is_file() {
-        make_pieces(settings, plan, smoother, &work, cancel, report)?;
+        {
+            let _free_vram = FreeVramOnDrop;
+            make_pieces(settings, plan, smoother, &work, cancel, report)?;
+        }
         let mut join = plan.clone();
         // The source's sound and subtitles as they are; what the output needs is up to the
         // upscaling after this.
@@ -132,7 +143,6 @@ pub fn run(settings: &Settings, plan: &Plan, smoother: &Smoother, cancel: &Cance
             }
         }
     }
-    comfy::free_vram();
     let mut media = Media::probe(settings.tools, &smoothed)?;
     // Matroska rounds times to milliseconds, so the rate read back is a little off.
     let exact = plan.smoothed_media().video;
@@ -173,7 +183,7 @@ fn make_pieces(settings: &Settings, plan: &Plan, smoother: &Smoother, work: &Pat
                 // A number that differs each time, or ComfyUI would skip a piece it remembers.
                 "2": {"class_type": "UpscalerSmooth", "inputs": {"interp_model": ["1", 0], "job": id, "run": started.elapsed().as_nanos() as u64 as f64}},
             });
-            let result = server.submit_and_wait("smooth", workflow, "Smoothing motion", "Smoothing motion", cancel, &mut |p| {
+            let result = server.submit_and_wait(&smoother.model, workflow, "Smoothing motion", "Smoothing motion", cancel, &mut |p| {
                 let made = done as f64 + f64::from(p.fraction.unwrap_or(0.0)) * piece as f64;
                 let fraction = ((resumed as f64 + made) / total as f64).min(1.0);
                 let rate = made / started.elapsed().as_secs_f64().max(0.001);
@@ -199,11 +209,18 @@ fn make_pieces(settings: &Settings, plan: &Plan, smoother: &Smoother, work: &Pat
             if frames == 0 {
                 // Past the end of the video (its length is rounded up).
                 let _ = std::fs::remove_file(&part);
-                std::fs::write(file(k, "empty"), b"")?;
+                for &rest in &todo[i..] {
+                    std::fs::write(file(rest, "empty"), b"")?;
+                }
+                break;
             } else {
                 std::fs::rename(&part, file(k, "mkv")).with_context(|| format!("renaming {}", part.display()))?;
                 if frames < piece && i + 1 < todo.len() {
                     tracing::info!(piece = k, frames, "the video is shorter than it says");
+                    for &rest in &todo[i + 1..] {
+                        std::fs::write(file(rest, "empty"), b"")?;
+                    }
+                    break;
                 }
             }
             done += piece;
@@ -237,7 +254,7 @@ mod tests {
         let o = Offer::new(&media(1280, 720), &rtx(), None).unwrap().with_smoother(Ok(smoother()));
         assert!(o.can_smooth().is_ok());
         let c = Choices { smooth: true, trim_start: Some(2.0), trim_end: Some(6.0), ..o.recommended };
-        let plan = o.plan(&c, "o.mp4".into(), "").unwrap();
+        let plan = o.plan(&c, "o.mp4".into()).unwrap();
         let read = plan.smooth_read_args(720, 721).join(" ");
         assert!(read.contains("fps=24000/1001") && read.contains("format=rgb24") && read.ends_with("-frames:v 721 -f rawvideo pipe:1"), "{read}");
         let write = plan.smooth_write_args(Path::new("s.mkv")).join(" ");
@@ -247,11 +264,11 @@ mod tests {
         assert!(after.smoother.is_none() && !after.choices.smooth && after.choices.trim_start.is_none() && after.gpu_decode);
         assert_eq!((after.out_frame_rate().as_str(), after.width, after.height), ("48000/1001", plan.width, plan.height));
         assert_eq!(after.trimmed_duration(), Some(4.0));
-        let (with, without) = (estimate::estimate(&plan).unwrap(), estimate::estimate(&o.plan(&Choices { smooth: false, ..c }, "o.mp4".into(), "").unwrap()).unwrap());
+        let (with, without) = (estimate::estimate(&plan).unwrap(), estimate::estimate(&o.plan(&Choices { smooth: false, ..c }, "o.mp4".into()).unwrap()).unwrap());
         assert!(with.time > without.time + Duration::from_secs(10) && with.bytes > without.bytes);
 
         // Another output size or quality uses the same smoothed video, another trim doesn't.
-        let other = |c: Choices| key(&o.plan(&c, "o.mkv".into(), "").unwrap(), MODEL);
+        let other = |c: Choices| key(&o.plan(&c, "o.mkv".into()).unwrap(), MODEL);
         assert_eq!(key(&plan, MODEL), other(Choices { resolution: 1440, quality: Quality::Balanced, ..c }));
         assert_ne!(key(&plan, MODEL), other(Choices { trim_end: Some(5.0), ..c }));
         assert_ne!(key(&plan, MODEL), other(Choices { trim_start: None, ..c }));
@@ -270,6 +287,6 @@ mod tests {
         m.video.color.transfer = Some("smpte2084".into());
         assert!(can(&m).is_err());
         let o = Offer::new(&media(1280, 720), &rtx(), None).unwrap();
-        assert!(o.can_smooth().is_err() && o.plan(&Choices { smooth: true, ..o.recommended }, "o.mkv".into(), "").is_err());
+        assert!(o.can_smooth().is_err() && o.plan(&Choices { smooth: true, ..o.recommended }, "o.mkv".into()).is_err());
     }
 }

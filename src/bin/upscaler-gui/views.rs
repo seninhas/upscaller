@@ -73,7 +73,6 @@ pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                         let (ai_lbl, ai_col) = match tools.ai {
                             Some(AiEngine::Span(Provider::TensorRtRtx)) => ("SPAN · TRT", GOOD),
                             Some(AiEngine::Span(Provider::DirectMl)) => ("SPAN · DML", GOOD),
-                            Some(AiEngine::RealEsrgan) => ("ESRGAN", GOOD),
                             None => ("AI OFF", WEAK),
                         };
                         theme::pill_dot(ui, ai_lbl, ai_col).on_hover_text(match tools.ai {
@@ -82,7 +81,6 @@ pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                                 "SPAN running on DirectML. Add TensorRT-RTX in \"{}\" for ~2× speed.",
                                 upscaler::tools::TENSORRT_RTX_FOLDER
                             ),
-                            Some(AiEngine::RealEsrgan) => "Real-ESRGAN (ai_engine = \"realesrgan\").".to_string(),
                             None => "No AI runtime found.".to_string(),
                         });
                         if g.has_nvenc() {
@@ -388,324 +386,338 @@ pub fn inspector_panel(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Actio
 }
 
 fn video_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable_items: usize, actions: &mut Vec<Action>) {
-    let Some(offer) = item.offer.clone() else { return };
-    let rec = offer.recommended;
+    if item.offer.is_none() {
+        return;
+    }
     let editable = item.editable();
+    let own_file = item.own_file();
+    let item_id = item.id;
+    let has_blocker = item.blocker(config).is_some();
+    let scratch = item.ai_scratch(config).unwrap_or(0);
+    let free_scratch = item.free_scratch;
     let mut changed = false;
 
     // Reserve anchored telemetry footer at bottom of inspector
-    let footer_h = if item.blocker(config).is_some() || item.output.exists() || item.free_output.is_some_and(|f| item.estimate.is_some_and(|e| f < e.bytes)) {
+    let footer_h = if has_blocker || item.output_exists || item.free_output.is_some_and(|f| item.estimate.is_some_and(|e| f < e.bytes)) {
         66.0
     } else {
         42.0
     };
     let scroll_h = (ui.available_height() - footer_h).max(120.0);
 
-    egui::ScrollArea::vertical().max_height(scroll_h).auto_shrink([false, false]).show(ui, |ui| {
-        egui::Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add_enabled_ui(editable, |ui| {
-                // TARGET
-                let res_readout = offer
-                    .resolution(item.choices.resolution)
-                    .map(|r| format!("{:.1}× · {}×{}", f64::from(r.short) / f64::from(offer.media.short_side()), r.width, r.height))
-                    .unwrap_or_default();
-                theme::spec_header(ui, "Target", &res_readout);
-                let res_segs: Vec<theme::Segment<u32>> = offer
-                    .resolutions
-                    .iter()
-                    .map(|r| theme::Segment {
-                        value: r.short,
-                        label: short_name(r.short),
-                        enabled: Ok(()),
-                        hover: format!("{} × {} ({:.1}× source)", r.width, r.height, f64::from(r.short) / f64::from(offer.media.short_side())),
-                        recommended: r.short == rec.resolution,
-                    })
-                    .collect();
-                changed |= theme::segmented(ui, &mut item.choices.resolution, &res_segs);
+    {
+        let Some(offer) = item.offer.as_deref() else { return };
+        let rec = offer.recommended;
+        let choices = &mut item.choices;
+        let preview = &mut item.preview;
+        let output = &mut item.output;
+        let custom_output = &mut item.custom_output;
 
-                // ENGINE (unified 3-way: FAST | AI NAT | AI SHARP)
-                ui.add_space(6.0);
-                let scratch = item.ai_scratch(config).unwrap_or(0);
-                let fits = item.free_scratch.is_none_or(|f| upscaler::job::scratch_fits(scratch, f));
-                let ai_enabled = match &offer.ai {
-                    Ok(()) if fits => Ok(()),
-                    Ok(()) => Err(format!("Needs {} free scratch; only {} free.", units::bytes(scratch), units::bytes(item.free_scratch.unwrap_or(0)))),
-                    Err(why) => Err(why.clone()),
-                };
-                let engine_readout = match (item.choices.method, item.choices.sharp && offer.sharp_ok) {
-                    (Method::Fast, _) => match offer.engine {
-                        Engine::Nvidia => "NVENC LANCZOS",
-                        Engine::Cpu => "CPU LANCZOS",
-                    },
-                    (Method::Ai, true) => "ESRGAN X4PLUS",
-                    (Method::Ai, false) => match offer.ai_engine {
-                        Some(AiEngine::Span(Provider::TensorRtRtx)) => "SPAN · TRT",
-                        Some(AiEngine::Span(Provider::DirectMl)) => "SPAN · DML",
-                        _ => "AI NEURAL",
-                    },
-                };
-                theme::spec_header(ui, "Engine", engine_readout);
-                let mut eng = match (item.choices.method, item.choices.sharp && offer.sharp_ok) {
-                    (Method::Fast, _) => EngineChoice::Fast,
-                    (Method::Ai, false) => EngineChoice::AiNatural,
-                    (Method::Ai, true) => EngineChoice::AiSharp,
-                };
-                let mut eng_segs = vec![
-                    theme::Segment {
-                        value: EngineChoice::Fast,
-                        label: "FAST".into(),
-                        enabled: Ok(()),
-                        hover: "Lanczos GPU scaling + hardware encode. Multi-realtime speed.".into(),
-                        recommended: rec.method == Method::Fast,
-                    },
-                    theme::Segment {
-                        value: EngineChoice::AiNatural,
-                        label: if offer.sharp_ok { "AI NAT".into() } else { "AI".into() },
-                        enabled: ai_enabled.clone(),
-                        hover: "SPAN neural upscale: faithful detail without hallucinated texture (~40 fps 720p→4K on TRT).".into(),
-                        recommended: rec.method == Method::Ai && !rec.sharp,
-                    },
-                ];
-                if offer.sharp_ok {
-                    let sharp_ok = ai_enabled.and_then(|()| offer.sharp_model.clone());
-                    eng_segs.push(theme::Segment {
-                        value: EngineChoice::AiSharp,
-                        label: "AI SHARP".into(),
-                        enabled: sharp_ok,
-                        hover: "Real-ESRGAN x4plus: crisp edges for soft/compressed footage (~10× slower).".into(),
-                        recommended: rec.method == Method::Ai && rec.sharp,
-                    });
-                }
-                if theme::segmented(ui, &mut eng, &eng_segs) {
-                    match eng {
-                        EngineChoice::Fast => {
-                            item.choices.method = Method::Fast;
-                        }
-                        EngineChoice::AiNatural => {
-                            item.choices.method = Method::Ai;
-                            item.choices.sharp = false;
-                        }
-                        EngineChoice::AiSharp => {
-                            item.choices.method = Method::Ai;
-                            item.choices.sharp = true;
-                        }
-                    }
-                    changed = true;
-                }
+        egui::ScrollArea::vertical().max_height(scroll_h).auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add_enabled_ui(editable, |ui| {
+                    // TARGET
+                    let res_readout = offer
+                        .resolution(choices.resolution)
+                        .map(|r| format!("{:.1}× · {}×{}", f64::from(r.short) / f64::from(offer.media.short_side()), r.width, r.height))
+                        .unwrap_or_default();
+                    theme::spec_header(ui, "Target", &res_readout);
+                    let res_segs: Vec<theme::Segment<u32>> = offer
+                        .resolutions
+                        .iter()
+                        .map(|r| theme::Segment {
+                            value: r.short,
+                            label: short_name(r.short),
+                            enabled: Ok(()),
+                            hover: format!("{} × {} ({:.1}× source)", r.width, r.height, f64::from(r.short) / f64::from(offer.media.short_side())),
+                            recommended: r.short == rec.resolution,
+                        })
+                        .collect();
+                    changed |= theme::segmented(ui, &mut choices.resolution, &res_segs);
 
-                // CODEC
-                ui.add_space(6.0);
-                let codec_readout = format!("{}{}", codec_short(item.choices.codec), if item.choices.codec.ten_bit() { " 10-BIT" } else { " 8-BIT" });
-                theme::spec_header(ui, "Codec", &codec_readout);
-                let res = offer.resolution(item.choices.resolution).cloned();
-                let codec_segs: Vec<theme::Segment<Codec>> = [Codec::Av1, Codec::Hevc, Codec::H264]
-                    .into_iter()
-                    .map(|c| {
-                        let why = match &res {
-                            Some(r) => offer.why_not(c, r),
-                            None => Some("Pick a target resolution first."),
-                        };
-                        theme::Segment {
-                            value: c,
-                            label: codec_short(c).into(),
-                            enabled: why.map_or(Ok(()), |w| Err(w.to_string())),
-                            hover: c.blurb().into(),
-                            recommended: c == rec.codec,
-                        }
-                    })
-                    .collect();
-                changed |= theme::segmented(ui, &mut item.choices.codec, &codec_segs);
-
-                // QUALITY
-                ui.add_space(6.0);
-                theme::spec_header(ui, "Quality", &item.choices.quality.label().to_uppercase());
-                let q_segs: Vec<theme::Segment<Quality>> = [
-                    (Quality::Balanced, "BAL"),
-                    (Quality::High, "HIGH"),
-                    (Quality::Maximum, "MAX"),
-                ]
-                .into_iter()
-                .map(|(q, lbl)| theme::Segment { value: q, label: lbl.into(), enabled: Ok(()), hover: q.blurb().into(), recommended: q == rec.quality })
-                .collect();
-                changed |= theme::segmented(ui, &mut item.choices.quality, &q_segs);
-
-                // TRIM (inline right in inspector)
-                ui.add_space(6.0);
-                let start_id = egui::Id::unique(("trim-start", item.id));
-                let end_id = egui::Id::unique(("trim-end", item.id));
-                let mut start_text: String = ui.ctx().data(|d| {
-                    d.get_temp(start_id).unwrap_or_else(|| item.choices.trim_start.map(units::duration).unwrap_or_default())
-                });
-                let mut end_text: String = ui.ctx().data(|d| {
-                    d.get_temp(end_id).unwrap_or_else(|| item.choices.trim_end.map(units::duration).unwrap_or_default())
-                });
-                let parsed_start = if start_text.trim().is_empty() { Ok(None) } else { units::parse_timestamp(&start_text).map(Some) };
-                let parsed_end = if end_text.trim().is_empty() { Ok(None) } else { units::parse_timestamp(&end_text).map(Some) };
-                let trim_readout = if item.choices.trim_start.is_some() || item.choices.trim_end.is_some() {
-                    let s = item.choices.trim_start.unwrap_or(0.0);
-                    let e = match (offer.media.duration, item.choices.trim_end) {
-                        (Some(t), Some(end)) => Some(end.min(t)),
-                        (Some(t), None) => Some(t),
-                        (None, Some(end)) => Some(end),
-                        (None, None) => None,
-                    };
-                    e.map(|end| format!("{} CLIP", units::duration((end - s).max(0.0)))).unwrap_or_else(|| "CUSTOM".into())
-                } else {
-                    "FULL".into()
-                };
-                theme::spec_header(ui, "Trim (In / Out)", &trim_readout);
-                let preview_at = upscaler::preview::moment(&offer.media, f64::from(item.preview.at));
-                let mut trim_edited = false;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let r1 = ui.add(egui::TextEdit::singleline(&mut start_text).hint_text("0:00").font(egui::TextStyle::Monospace).desired_width(68.0));
-                    if theme::micro_btn(ui, "IN").on_hover_text(format!("Set In to preview ({})", units::duration(preview_at))).clicked() {
-                        start_text = units::duration(preview_at.floor());
-                        trim_edited = true;
-                    }
-                    let end_hint = offer.media.duration.map(units::duration).unwrap_or_else(|| "end".into());
-                    let r2 = ui.add(egui::TextEdit::singleline(&mut end_text).hint_text(end_hint).font(egui::TextStyle::Monospace).desired_width(68.0));
-                    if theme::micro_btn(ui, "OUT").on_hover_text(format!("Set Out to preview ({})", units::duration(preview_at))).clicked() {
-                        end_text = units::duration(preview_at.ceil());
-                        trim_edited = true;
-                    }
-                    if r1.changed() || r2.changed() {
-                        trim_edited = true;
-                    }
-                    if (!start_text.is_empty() || !end_text.is_empty()) && theme::micro_btn(ui, "×").on_hover_text("Clear trim").clicked() {
-                        start_text.clear();
-                        end_text.clear();
-                        trim_edited = true;
-                    }
-                });
-                if trim_edited {
-                    if let Ok(s) = parsed_start
-                        && item.choices.trim_start != s
-                    {
-                        item.choices.trim_start = s;
-                        changed = true;
-                    }
-                    if let Ok(e) = parsed_end
-                        && item.choices.trim_end != e
-                    {
-                        item.choices.trim_end = e;
-                        changed = true;
-                    }
-                }
-                let range_err = match (item.choices.trim_start, item.choices.trim_end) {
-                    (Some(s), Some(e)) if e <= s => Some("End must be after start.".to_string()),
-                    (None, Some(e)) if e <= 0.0 => Some("End must be after 0:00.".to_string()),
-                    _ => None,
-                };
-                if let Some(err) = parsed_start.as_ref().err().map(|e| format!("In: {e}")).or_else(|| parsed_end.as_ref().err().map(|e| format!("Out: {e}"))).or(range_err) {
-                    ui.label(theme::mono(err, 10.5, BAD));
-                }
-                ui.ctx().data_mut(|d| {
-                    d.insert_temp(start_id, start_text);
-                    d.insert_temp(end_id, end_text);
-                });
-
-                // MOTION
-                ui.add_space(6.0);
-                let fps = offer.media.video.fps * if item.choices.deinterlace { 2.0 } else { 1.0 };
-                theme::spec_header(ui, "Motion", &format!("{} FPS", units::fps(if item.choices.smooth { fps * 2.0 } else { fps })));
-                let motion = [
-                    theme::Segment { value: false, label: "AS IT IS".into(), enabled: Ok(()), hover: "Keeps the original's frame rate.".into(), recommended: true },
-                    theme::Segment { value: true, label: "SMOOTHER".into(), enabled: offer.can_smooth(), hover: "Twice the frames: your ComfyUI makes one between every two. Takes longer, and films lose some of their film look.".into(), recommended: false },
-                ];
-                changed |= theme::segmented(ui, &mut item.choices.smooth, &motion);
-
-                if item.own_file() {
+                    // ENGINE (unified 3-way: FAST | AI NAT | AI SHARP)
                     ui.add_space(6.0);
-                    if let Some(mark) = mark_row(ui, item.choices.clean, item.preview.view.marking, offer.can_clean()) {
-                        item.preview.view.marking = mark;
-                        if !mark {
-                            changed |= item.choices.clean.take().is_some();
+                    let fits = free_scratch.is_none_or(|f| upscaler::job::scratch_fits(scratch, f));
+                    let ai_enabled = match &offer.ai {
+                        Ok(()) if fits => Ok(()),
+                        Ok(()) => Err(format!("Needs {} free scratch; only {} free.", units::bytes(scratch), units::bytes(free_scratch.unwrap_or(0)))),
+                        Err(why) => Err(why.clone()),
+                    };
+                    let engine_readout = match (choices.method, choices.sharp && offer.sharp_ok) {
+                        (Method::Fast, _) => match offer.engine {
+                            Engine::Nvidia => "NVENC LANCZOS",
+                            Engine::Cpu => "CPU LANCZOS",
+                        },
+                        (Method::Ai, true) => "ESRGAN X4PLUS",
+                        (Method::Ai, false) => match offer.ai_engine {
+                            Some(AiEngine::Span(Provider::TensorRtRtx)) => "SPAN · TRT",
+                            Some(AiEngine::Span(Provider::DirectMl)) => "SPAN · DML",
+                            _ => "AI NEURAL",
+                        },
+                    };
+                    theme::spec_header(ui, "Engine", engine_readout);
+                    let mut eng = match (choices.method, choices.sharp && offer.sharp_ok) {
+                        (Method::Fast, _) => EngineChoice::Fast,
+                        (Method::Ai, false) => EngineChoice::AiNatural,
+                        (Method::Ai, true) => EngineChoice::AiSharp,
+                    };
+                    let mut eng_segs = vec![
+                        theme::Segment {
+                            value: EngineChoice::Fast,
+                            label: "FAST".into(),
+                            enabled: Ok(()),
+                            hover: "Lanczos GPU scaling + hardware encode. Multi-realtime speed.".into(),
+                            recommended: rec.method == Method::Fast,
+                        },
+                        theme::Segment {
+                            value: EngineChoice::AiNatural,
+                            label: if offer.sharp_ok { "AI NAT".into() } else { "AI".into() },
+                            enabled: ai_enabled.clone(),
+                            hover: "SPAN neural upscale: faithful detail without hallucinated texture (~40 fps 720p→4K on TRT).".into(),
+                            recommended: rec.method == Method::Ai && !rec.sharp,
+                        },
+                    ];
+                    if offer.sharp_ok {
+                        let sharp_ok = ai_enabled.and_then(|()| offer.sharp_model.clone());
+                        eng_segs.push(theme::Segment {
+                            value: EngineChoice::AiSharp,
+                            label: "AI SHARP".into(),
+                            enabled: sharp_ok,
+                            hover: "Real-ESRGAN x4plus: crisp edges for soft/compressed footage (~10× slower).".into(),
+                            recommended: rec.method == Method::Ai && rec.sharp,
+                        });
+                    }
+                    if theme::segmented(ui, &mut eng, &eng_segs) {
+                        match eng {
+                            EngineChoice::Fast => {
+                                choices.method = Method::Fast;
+                            }
+                            EngineChoice::AiNatural => {
+                                choices.method = Method::Ai;
+                                choices.sharp = false;
+                            }
+                            EngineChoice::AiSharp => {
+                                choices.method = Method::Ai;
+                                choices.sharp = true;
+                            }
                         }
+                        changed = true;
                     }
-                    if item.choices.clean.is_some() {
-                        ui.label(RichText::new("Best for small marks on a plain background; over detail it leaves a soft patch.").color(WEAK).size(11.0));
-                    }
-                }
 
-                // MORE (Container, Deinterlace, Smaller, Output Path)
-                ui.add_space(6.0);
-                let mut more_tags: Vec<&str> = Vec::new();
-                more_tags.push(if item.choices.container == Container::Mp4 { "MP4" } else { "MKV" });
-                if item.choices.deinterlace {
-                    more_tags.push("DEINT");
-                }
-                if item.choices.smaller {
-                    more_tags.push("UHQ");
-                }
-                if item.custom_output {
-                    more_tags.push("CUSTOM PATH");
-                }
-                egui::CollapsingHeader::new(theme::mono(format!("MORE · {}", more_tags.join(" · ")), 11.0, WEAK))
-                    .id_salt(("more", item.id))
-                    .show(ui, |ui| {
-                        let losses = offer.mp4_losses();
-                        let mp4_hover = if losses.is_empty() { "Widest device compatibility.".to_string() } else { losses.join(" ") };
-                        let cont_segs = [
-                            theme::Segment { value: Container::Mkv, label: "MKV".into(), enabled: Ok(()), hover: "Keeps every audio and subtitle track.".into(), recommended: true },
-                            theme::Segment { value: Container::Mp4, label: "MP4".into(), enabled: Ok(()), hover: mp4_hover, recommended: false },
-                        ];
-                        changed |= theme::segmented(ui, &mut item.choices.container, &cont_segs);
-                        if item.choices.container == Container::Mp4 && !losses.is_empty() {
-                            ui.label(RichText::new(losses.join(" ")).color(WARN).size(11.5));
+                    // CODEC
+                    ui.add_space(6.0);
+                    let codec_readout = format!("{}{}", codec_short(choices.codec), if choices.codec.ten_bit() { " 10-BIT" } else { " 8-BIT" });
+                    theme::spec_header(ui, "Codec", &codec_readout);
+                    let res = offer.resolution(choices.resolution).cloned();
+                    let codec_segs: Vec<theme::Segment<Codec>> = [Codec::Av1, Codec::Hevc, Codec::H264]
+                        .into_iter()
+                        .map(|c| {
+                            let why = match &res {
+                                Some(r) => offer.why_not(c, r),
+                                None => Some("Pick a target resolution first."),
+                            };
+                            theme::Segment {
+                                value: c,
+                                label: codec_short(c).into(),
+                                enabled: why.map_or(Ok(()), |w| Err(w.to_string())),
+                                hover: c.blurb().into(),
+                                recommended: c == rec.codec,
+                            }
+                        })
+                        .collect();
+                    changed |= theme::segmented(ui, &mut choices.codec, &codec_segs);
+
+                    // QUALITY
+                    ui.add_space(6.0);
+                    theme::spec_header(ui, "Quality", &choices.quality.label().to_uppercase());
+                    let q_segs: Vec<theme::Segment<Quality>> = [
+                        (Quality::Balanced, "BAL"),
+                        (Quality::High, "HIGH"),
+                        (Quality::Maximum, "MAX"),
+                    ]
+                    .into_iter()
+                    .map(|(q, lbl)| theme::Segment { value: q, label: lbl.into(), enabled: Ok(()), hover: q.blurb().into(), recommended: q == rec.quality })
+                    .collect();
+                    changed |= theme::segmented(ui, &mut choices.quality, &q_segs);
+
+                    // TRIM (inline right in inspector)
+                    ui.add_space(6.0);
+                    let start_id = egui::Id::unique(("trim-start", item_id));
+                    let end_id = egui::Id::unique(("trim-end", item_id));
+                    let mut start_text: String = ui.ctx().data(|d| {
+                        d.get_temp(start_id).unwrap_or_else(|| choices.trim_start.map(units::duration).unwrap_or_default())
+                    });
+                    let mut end_text: String = ui.ctx().data(|d| {
+                        d.get_temp(end_id).unwrap_or_else(|| choices.trim_end.map(units::duration).unwrap_or_default())
+                    });
+                    let parsed_start = if start_text.trim().is_empty() { Ok(None) } else { units::parse_timestamp(&start_text).map(Some) };
+                    let parsed_end = if end_text.trim().is_empty() { Ok(None) } else { units::parse_timestamp(&end_text).map(Some) };
+                    let trim_readout = if choices.trim_start.is_some() || choices.trim_end.is_some() {
+                        let s = choices.trim_start.unwrap_or(0.0);
+                        let e = match (offer.media.duration, choices.trim_end) {
+                            (Some(t), Some(end)) => Some(end.min(t)),
+                            (Some(t), None) => Some(t),
+                            (None, Some(end)) => Some(end),
+                            (None, None) => None,
+                        };
+                        e.map(|end| format!("{} CLIP", units::duration((end - s).max(0.0)))).unwrap_or_else(|| "CUSTOM".into())
+                    } else {
+                        "FULL".into()
+                    };
+                    theme::spec_header(ui, "Trim (In / Out)", &trim_readout);
+                    let preview_at = upscaler::preview::moment(&offer.media, f64::from(preview.at));
+                    let mut trim_edited = false;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let r1 = ui.add(egui::TextEdit::singleline(&mut start_text).hint_text("0:00").font(egui::TextStyle::Monospace).desired_width(68.0));
+                        if theme::micro_btn(ui, "IN").on_hover_text(format!("Set In to preview ({})", units::duration(preview_at))).clicked() {
+                            start_text = units::duration(preview_at.floor());
+                            trim_edited = true;
                         }
-                        if offer.media.video.interlaced || item.choices.deinterlace {
-                            changed |= ui.checkbox(&mut item.choices.deinterlace, "Deinterlace").changed();
+                        let end_hint = offer.media.duration.map(units::duration).unwrap_or_else(|| "end".into());
+                        let r2 = ui.add(egui::TextEdit::singleline(&mut end_text).hint_text(end_hint).font(egui::TextStyle::Monospace).desired_width(68.0));
+                        if theme::micro_btn(ui, "OUT").on_hover_text(format!("Set Out to preview ({})", units::duration(preview_at))).clicked() {
+                            end_text = units::duration(preview_at.ceil());
+                            trim_edited = true;
                         }
-                        if offer.smaller_ok && item.choices.codec == Codec::Av1 {
-                            changed |= ui.checkbox(&mut item.choices.smaller, "UHQ AV1 (smaller, ~3× slower)").changed();
+                        if r1.changed() || r2.changed() {
+                            trim_edited = true;
                         }
-                        ui.add_space(4.0);
-                        ui.add(egui::Label::new(theme::mono(item.output.display().to_string(), 10.5, WEAK)).truncate());
-                        ui.horizontal(|ui| {
-                            if theme::micro_btn(ui, "SAVE AS…").clicked() {
-                                let ext = item.choices.container.ext();
-                                let mut dialog = rfd::FileDialog::new().set_title("Save upscaled video as").add_filter(ext.to_uppercase(), &[ext]);
-                                if let Some(dir) = item.output.parent() {
-                                    dialog = dialog.set_directory(dir);
+                        if (!start_text.is_empty() || !end_text.is_empty()) && theme::micro_btn(ui, "×").on_hover_text("Clear trim").clicked() {
+                            start_text.clear();
+                            end_text.clear();
+                            trim_edited = true;
+                        }
+                    });
+                    if trim_edited {
+                        if let Ok(s) = parsed_start
+                            && choices.trim_start != s
+                        {
+                            choices.trim_start = s;
+                            changed = true;
+                        }
+                        if let Ok(e) = parsed_end
+                            && choices.trim_end != e
+                        {
+                            choices.trim_end = e;
+                            changed = true;
+                        }
+                    }
+                    let range_err = match (choices.trim_start, choices.trim_end) {
+                        (Some(s), Some(e)) if e <= s => Some("End must be after start.".to_string()),
+                        (None, Some(e)) if e <= 0.0 => Some("End must be after 0:00.".to_string()),
+                        _ => None,
+                    };
+                    if let Some(err) = parsed_start.as_ref().err().map(|e| format!("In: {e}")).or_else(|| parsed_end.as_ref().err().map(|e| format!("Out: {e}"))).or(range_err) {
+                        ui.label(theme::mono(err, 10.5, BAD));
+                    }
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(start_id, start_text);
+                        d.insert_temp(end_id, end_text);
+                    });
+
+                    // MOTION
+                    ui.add_space(6.0);
+                    let fps = offer.media.video.fps * if choices.deinterlace { 2.0 } else { 1.0 };
+                    theme::spec_header(ui, "Motion", &format!("{} FPS", units::fps(if choices.smooth { fps * 2.0 } else { fps })));
+                    let motion = [
+                        theme::Segment { value: false, label: "AS IT IS".into(), enabled: Ok(()), hover: "Keeps the original's frame rate.".into(), recommended: true },
+                        theme::Segment { value: true, label: "SMOOTHER".into(), enabled: offer.can_smooth(), hover: "Twice the frames: your ComfyUI makes one between every two. Takes longer, and films lose some of their film look.".into(), recommended: false },
+                    ];
+                    changed |= theme::segmented(ui, &mut choices.smooth, &motion);
+
+                    if own_file {
+                        ui.add_space(6.0);
+                        if let Some(mark) = mark_row(ui, choices.clean, preview.view.marking, offer.can_clean()) {
+                            preview.view.marking = mark;
+                            if !mark {
+                                changed |= choices.clean.take().is_some();
+                            }
+                        }
+                        if choices.clean.is_some() {
+                            ui.label(RichText::new("Best for small marks on a plain background; over detail it leaves a soft patch.").color(WEAK).size(11.0));
+                        }
+                    }
+
+                    // MORE (Container, Deinterlace, Smaller, Output Path)
+                    ui.add_space(6.0);
+                    let mut more_tags: Vec<&str> = Vec::new();
+                    more_tags.push(if choices.container == Container::Mp4 { "MP4" } else { "MKV" });
+                    if choices.deinterlace {
+                        more_tags.push("DEINT");
+                    }
+                    if choices.smaller {
+                        more_tags.push("UHQ");
+                    }
+                    if *custom_output {
+                        more_tags.push("CUSTOM PATH");
+                    }
+                    egui::CollapsingHeader::new(theme::mono(format!("MORE · {}", more_tags.join(" · ")), 11.0, WEAK))
+                        .id_salt(("more", item_id))
+                        .show(ui, |ui| {
+                            let losses = offer.mp4_losses();
+                            let mp4_hover = if losses.is_empty() { "Widest device compatibility.".to_string() } else { losses.join(" ") };
+                            let cont_segs = [
+                                theme::Segment { value: Container::Mkv, label: "MKV".into(), enabled: Ok(()), hover: "Keeps every audio and subtitle track.".into(), recommended: true },
+                                theme::Segment { value: Container::Mp4, label: "MP4".into(), enabled: Ok(()), hover: mp4_hover, recommended: false },
+                            ];
+                            changed |= theme::segmented(ui, &mut choices.container, &cont_segs);
+                            if choices.container == Container::Mp4 && !losses.is_empty() {
+                                ui.label(RichText::new(losses.join(" ")).color(WARN).size(11.5));
+                            }
+                            if offer.media.video.interlaced || choices.deinterlace {
+                                changed |= ui.checkbox(&mut choices.deinterlace, "Deinterlace").changed();
+                            }
+                            if offer.smaller_ok && choices.codec == Codec::Av1 {
+                                changed |= ui.checkbox(&mut choices.smaller, "UHQ AV1 (smaller, ~3× slower)").changed();
+                            }
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(theme::mono(output.display().to_string(), 10.5, WEAK)).truncate());
+                            ui.horizontal(|ui| {
+                                if theme::micro_btn(ui, "SAVE AS…").clicked() {
+                                    let ext = choices.container.ext();
+                                    let mut dialog = rfd::FileDialog::new().set_title("Save upscaled video as").add_filter(ext.to_uppercase(), &[ext]);
+                                    if let Some(dir) = output.parent() {
+                                        dialog = dialog.set_directory(dir);
+                                    }
+                                    if let Some(name) = output.file_name() {
+                                        dialog = dialog.set_file_name(name.to_string_lossy());
+                                    }
+                                    if let Some(path) = dialog.save_file() {
+                                        *output = path;
+                                        *custom_output = true;
+                                        changed = true;
+                                    }
                                 }
-                                if let Some(name) = item.output.file_name() {
-                                    dialog = dialog.set_file_name(name.to_string_lossy());
-                                }
-                                if let Some(path) = dialog.save_file() {
-                                    item.output = path;
-                                    item.custom_output = true;
+                                if *custom_output && theme::micro_btn(ui, "DEFAULT").clicked() {
+                                    *custom_output = false;
                                     changed = true;
                                 }
-                            }
-                            if item.custom_output && theme::micro_btn(ui, "DEFAULT").clicked() {
-                                item.custom_output = false;
-                                changed = true;
+                            });
+                            if !offer.notes.is_empty() {
+                                ui.add_space(4.0);
+                                for n in &offer.notes {
+                                    ui.label(RichText::new(format!("• {n}")).color(WEAK).size(11.0));
+                                }
                             }
                         });
-                        if !offer.notes.is_empty() {
-                            ui.add_space(4.0);
-                            for n in &offer.notes {
-                                ui.label(RichText::new(format!("• {n}")).color(WEAK).size(11.0));
-                            }
-                        }
-                    });
 
-                if editable && editable_items > 1 {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(theme::mono("APPLY TO ALL VIDEOS", 10.5, WEAK));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::micro_btn(ui, "SYNC").clicked() {
-                                actions.push(Action::ApplyToAll(item.id));
-                            }
+                    if editable && editable_items > 1 {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(theme::mono("APPLY TO ALL VIDEOS", 10.5, WEAK));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::micro_btn(ui, "SYNC").clicked() {
+                                    actions.push(Action::ApplyToAll(item_id));
+                                }
+                            });
                         });
-                    });
-                }
+                    }
+                });
             });
         });
-    });
+    }
 
     // Anchored Estimate Footer Strip
     estimate_footer(ui, item, config);
@@ -716,18 +728,19 @@ fn video_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable
 }
 
 fn picture_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable_items: usize, actions: &mut Vec<Action>) {
+    let editable = item.editable();
+    let has_blocker = item.blocker(config).is_some();
+    let footer_h = if has_blocker || item.output_exists { 66.0 } else { 42.0 };
+    let scroll_h = (ui.available_height() - footer_h).max(120.0);
+
     let Some(p) = &item.pic else { return };
-    let offer = p.offer.clone();
+    let offer = p.offer.as_ref();
     let (w0, h0) = (offer.media.video.width, offer.media.video.height);
     let rec = offer.recommended;
-    let editable = item.editable();
     let mut c = p.choices;
     let mut changed = false;
     let mut save_as = None;
     let mut default_name = false;
-
-    let footer_h = if item.blocker(config).is_some() || item.output.exists() { 66.0 } else { 42.0 };
-    let scroll_h = (ui.available_height() - footer_h).max(120.0);
 
     egui::ScrollArea::vertical().max_height(scroll_h).auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
@@ -907,7 +920,7 @@ fn estimate_footer(ui: &mut egui::Ui, item: &Item, config: &Config) {
             ui.label(theme::mono(why, 10.5, BAD));
         } else if item.free_output.is_some_and(|free| free < e.bytes) {
             ui.label(theme::mono(format!("LOW DISK: {} FREE", units::bytes(item.free_output.unwrap_or(0))), 10.5, WARN));
-        } else if item.output.exists() && !matches!(item.status, Status::Done(_)) {
+        } else if item.output_exists && !matches!(item.status, Status::Done(_)) {
             ui.label(theme::mono("OVERWRITES EXISTING FILE", 10.5, WARN));
         }
     });
@@ -988,25 +1001,9 @@ fn welcome(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             && tools.ai.is_none()
         {
             ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(theme::mono("AI ENGINE NOT FOUND", 11.0, WARN));
-                ui.hyperlink_to("Get Real-ESRGAN", upscaler::tools::REALESRGAN_DOWNLOAD);
-            });
+            ui.label(theme::mono("AI ENGINE NOT FOUND", 11.0, WARN));
         }
     });
-}
-
-/// Full-window drag-and-drop overlay.
-pub fn drop_overlay(ui: &mut egui::Ui) {
-    let ctx = ui.ctx().clone();
-    if ctx.input(|i| i.raw.hovered_files.is_empty()) {
-        return;
-    }
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-overlay")));
-    let rect = ctx.content_rect();
-    painter.rect_filled(rect, 0, Color32::from_rgba_unmultiplied(15, 16, 18, 210));
-    painter.rect_stroke(rect.shrink(10.0), RADIUS, Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "DROP TO QUEUE", egui::FontId::new(22.0, egui::FontFamily::Monospace), TEXT);
 }
 
 type SignIn = (Option<upscaler::fetch::SignIn>, Vec<Browser>);
@@ -1230,7 +1227,7 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
             ui.label(theme::mono(text, 11.5, GOOD));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if !d.original_gone && !d.deleting && d.output != item.path && d.output.is_file() && theme::micro_btn(ui, "TRASH ORIG").on_hover_text("Move original to Recycle Bin").clicked() {
+                if !d.original_gone && !d.deleting && d.output != item.path && d.output_is_file && theme::micro_btn(ui, "TRASH ORIG").on_hover_text("Move original to Recycle Bin").clicked() {
                     actions.push(Action::AskDeleteOriginal(item.id));
                 }
                 if !d.original_gone && !d.deleting && (item.offer.is_some() || item.pic.is_some()) && theme::micro_btn(ui, "REDO").clicked() {
@@ -1239,7 +1236,7 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
                 if theme::micro_btn(ui, "FOLDER").clicked() {
                     crate::reveal(&d.output);
                 }
-                if d.output.is_file() && item.copy.as_ref().is_none_or(|c| c.result.is_some()) {
+                if d.output_is_file && item.copy.as_ref().is_none_or(|c| c.result.is_some()) {
                     egui::containers::menu::MenuButton::from_button(theme::micro_button("SMALL COPY")).ui(ui, |ui| {
                         for p in share::Preset::ALL {
                             if ui.button(p.label()).clicked() {
@@ -1318,13 +1315,16 @@ fn mark_row(ui: &mut egui::Ui, area: Option<Area>, marking: bool, usable: Result
 }
 
 fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
-    let Some(offer) = item.offer.clone() else { return };
+    let wanted = item.preview_key();
+    let editable = item.editable();
+    let item_id = item.id;
+    let Some(offer) = item.offer.as_deref() else { return };
+    let preview = &mut item.preview;
+    let choices = &mut item.choices;
     let footer_h = 34.0;
     let canvas_h = (ui.available_height() - footer_h).max(200.0);
 
-    let wanted = item.preview_key();
-
-    match &item.preview.shown {
+    match &preview.shown {
         Some((key, before, after)) => {
             let aspect = before.size_vec2().x / before.size_vec2().y.max(1.0);
             let method = match (key.method, key.sharp && offer.sharp_ok) {
@@ -1335,17 +1335,17 @@ fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
             let after_label = format!("{method} · {}", short_name(key.resolution));
             let pair = compare::Pair { before: Some(before.id()), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("SRC", &after_label), overlay: None };
             let v = &offer.media.video;
-            item.preview.view.marking &= item.editable();
-            if let Some(area) = show_marking(ui, &mut item.preview.view, &pair, canvas_h, item.choices.clean, (v.width, v.height)) {
-                item.choices.clean = area;
-                actions.push(Action::Changed(item.id));
+            preview.view.marking &= editable;
+            if let Some(area) = show_marking(ui, &mut preview.view, &pair, canvas_h, choices.clean, (v.width, v.height)) {
+                choices.clean = area;
+                actions.push(Action::Changed(item_id));
             }
         }
         None => {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), canvas_h), egui::Sense::hover());
             ui.painter().rect_filled(rect, RADIUS, Color32::from_rgb(10, 11, 13));
             ui.painter().rect_stroke(rect, RADIUS, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
-            let msg = if item.preview.error.is_some() { "NO PREVIEW" } else { "RENDERING PREVIEW FRAME…" };
+            let msg = if preview.error.is_some() { "NO PREVIEW" } else { "RENDERING PREVIEW FRAME…" };
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::new(12.0, egui::FontFamily::Monospace), WEAK);
         }
     }
@@ -1353,7 +1353,7 @@ fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
     ui.add_space(6.0);
     // Scrubber & status bar
     ui.horizontal(|ui| {
-        let at = upscaler::preview::moment(&offer.media, f64::from(item.preview.at));
+        let at = upscaler::preview::moment(&offer.media, f64::from(preview.at));
         let total_s = offer.media.duration.filter(|&d| d > 0.0);
         let stamp = match total_s {
             Some(total) => format!("{} / {}", units::duration(at), units::duration(total)),
@@ -1364,32 +1364,32 @@ fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
         if let Some(total) = total_s {
             let step = (5.0 / total) as f32;
             if theme::micro_btn(ui, "-5s").clicked() {
-                item.preview.at = (item.preview.at - step).clamp(0.0, 1.0);
+                preview.at = (preview.at - step).clamp(0.0, 1.0);
                 nudged = true;
             }
             if theme::micro_btn(ui, "+5s").clicked() {
-                item.preview.at = (item.preview.at + step).clamp(0.0, 1.0);
+                preview.at = (preview.at + step).clamp(0.0, 1.0);
                 nudged = true;
             }
         }
-        let status_reserve = if item.preview.pending.is_some() { 110.0 } else { 10.0 };
+        let status_reserve = if preview.pending.is_some() { 110.0 } else { 10.0 };
         ui.spacing_mut().slider_width = (ui.available_width() - status_reserve).max(80.0);
-        let r = ui.add(egui::Slider::new(&mut item.preview.at, 0.0..=1.0).show_value(false));
+        let r = ui.add(egui::Slider::new(&mut preview.at, 0.0..=1.0).show_value(false));
         let dragging = r.dragged();
         if nudged || r.drag_stopped() || (r.changed() && !dragging) {
-            item.preview.debounce();
+            preview.debounce();
         }
-        if item.preview.pending.is_some() {
+        if preview.pending.is_some() {
             ui.spinner();
             ui.label(theme::mono("UPDATING", 10.5, WEAK));
         }
-        let settled = item.preview.debounce_until.is_none_or(|t| std::time::Instant::now() >= t);
-        let gpu_paused = item.choices.method == Method::Ai && upscaler::vram::is_busy();
-        if !dragging && settled && !gpu_paused && item.preview.pending.is_none() && item.preview.shown.as_ref().is_none_or(|(k, _, _)| *k != wanted) && item.preview.error.is_none() {
-            actions.push(Action::Preview(item.id));
+        let settled = preview.debounce_until.is_none_or(|t| std::time::Instant::now() >= t);
+        let gpu_paused = choices.method == Method::Ai && upscaler::vram::is_busy();
+        if !dragging && settled && !gpu_paused && preview.pending.is_none() && preview.shown.as_ref().is_none_or(|(k, _, _)| *k != wanted) && preview.error.is_none() {
+            actions.push(Action::Preview(item_id));
         }
     });
-    if let Some(e) = &item.preview.error {
+    if let Some(e) = &preview.error {
         ui.label(theme::mono(e, 10.5, BAD));
     }
 }

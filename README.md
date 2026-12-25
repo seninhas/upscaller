@@ -30,10 +30,9 @@ The app is built for this PC: an RTX 5070 Ti with 16 GB, a Ryzen 7 9800X3D and 3
 - **The CPU fills in where the card can't.** If NVDEC can't read a file (ProRes or odd
   formats), the 9800X3D decodes it and the card does the rest. The RTX 50 series decodes
   4:2:2 H.264 and HEVC itself, so those stay on the card (135 fps against 93 fps when the CPU
-  decoded them). The AI method gives PNG
-  reading and writing 8 threads each, which roughly triples Real-ESRGAN's default speed
-  (about 14 fps for 720p→4K), and extracts and encodes the next and previous chunks while
-  Real-ESRGAN works.
+  decoded them). For the AI method, SPAN (Natural) and Real-ESRGAN x4plus (Sharp) run in ONNX
+  Runtime on TensorRT-RTX (or DirectML), with FFmpeg decoding and encoding frames over pipes
+  in resumable one-minute chunks so no intermediate frame images are written to disk.
 - **The card is checked at start-up.** The app runs each NVENC encoder on a second of test
   video and offers only those that work. The header shows the card, its memory and the
   driver version. If NVENC fails (old driver, or an FFmpeg build without NVENC), the app
@@ -124,8 +123,6 @@ job at a new size spends a few seconds preparing TensorRT for it; after that it 
 The AI method works in one-minute chunks. Each chunk is encoded to a segment; at the end the
 segments are joined without re-encoding, and the audio and subtitles are added. If the app
 is closed or crashes, the next run of the same job carries on from the last finished chunk.
-With Real-ESRGAN (`ai_engine = "realesrgan"` in `upscaler.toml`), each chunk holds about 4 GB
-of PNG frames, so scratch space stays at about 10 GB however long the video is.
 
 ## Setup
 
@@ -145,9 +142,11 @@ programs aren't signed, so Windows may ask the first time: **More info**, then *
    `onnxruntime_ep_nv_tensorrt_rtx` folder into a `tensorrt-rtx` folder next to the app
    (about 220 MB). `upscaler check` shows which runtime the AI method
    will use.
-3. **The Sharp AI style** needs `realesrgan-x4plus.onnx` in the `models` folder next to the app.
-   The zip has it. If you build the app yourself, copy it from `assets\onnx` (or set `models` in
-   `upscaler.toml`); without it, Sharp is greyed out. The Natural style's model is built in.
+3. **AI models** live in the `models` folder next to the app (`span4x-tensorrt.onnx`,
+   `span4x-directml.onnx`, `span4x-rgb.onnx` for Natural, and `realesrgan-x4plus.onnx` for Sharp).
+   The release zip includes all of them. If you build the app yourself, copy them from
+   `assets\onnx` (or set `models` in `upscaler.toml`); without `realesrgan-x4plus.onnx`, Sharp
+   is greyed out.
 4. **Optional, for videos from web pages** (YouTube, Vimeo, …): put `yt-dlp.exe` from
    <https://github.com/yt-dlp/yt-dlp/releases/latest> next to the app. For YouTube, put
    `deno.exe` from <https://github.com/denoland/deno/releases/latest> there too. Direct links
@@ -341,9 +340,8 @@ The `android/` folder contains a native Kotlin + Jetpack Compose companion app (
 - **Share Sheet proxy:** Share links (YouTube, X, Vimeo, direct video/image URLs) or local phone photos/videos straight to **Send to Upscaler PC** in *Queue*, *Auto-upscale*, or *Download only* mode.
 - **Style and size:** With *Auto-upscale* you can also ask for *Natural* or *Sharp*, and for *2×* or *4K*. Left alone, the PC decides as before. What a video or picture can't have, it gets as the PC suggests. The phone remembers the choice.
 - **Lost connections:** Sending a file, saving to the gallery and sharing go on where they stopped. The PC keeps an unfinished file for 3 days. A file shows up in the gallery, or in the PC's download folder under its own name, only once it is whole.
-- **Floating bubble:** Turn it on in the app's PC sheet to keep a chat-style bubble over other apps. Copy a link anywhere, tap the bubble, check the link and mode, and send. A tick means the PC has it; a number means links are waiting for Wi-Fi. Drag it to either side, or onto the X to turn it off. It needs Android's "Display over other apps" permission, and after restarting the phone it returns once you open the app.
-- **Quick Settings tile:** Copy a link anywhere, swipe down and tap **Send link**: the same small panel opens with the link in it. Add the tile in the app's PC sheet.
-- **Check this phone:** In the app's PC sheet. Tests the network, pairing, permissions and battery settings, then rehearses the bubble from the home screen, and sends the result to the PC, where it opens in the phone window (kept in `%APPDATA%\Upscaler\phone-reports`). No links, copied text or pairing token are included.
+- **Quick Settings tile ("Send link") & Paste:** Copy a link anywhere, then either swipe down and tap the **Send link** Quick Settings tile (added from the app's PC sheet) to send it from a small translucent sheet over any app, or open the app and paste it straight from the clipboard—no overlay permission needed.
+- **Check this phone:** In the app's PC sheet. Tests the network, pairing, permissions, battery settings, queue health, and recent process exits, and sends the result to the PC, where it opens in the phone window (kept in `%APPDATA%\Upscaler\phone-reports`). No links, copied text or pairing token are included.
 - **Dual offline queue:** When you are away from home Wi-Fi or the PC is asleep, shared URLs and staged copies of local images/videos queue safely on-device in Room and flush automatically over Wi-Fi via `WorkManager` as soon as the PC (or its low-energy background `upscaler-daemon.exe`) is reachable. If the router gave the PC a new address, the phone finds it again by itself, and sends nothing until that PC has proved it knows the pairing token. Items the PC refuses, such as a file over its size limit, stay in the list with the reason and are sent again only when you tap SYNC.
 - **Background server:** `upscaler serve` and the daemon use the sign-in and preferred format and quality set in the window, and keep unfinished items in `%APPDATA%\Upscaler\server-queue.toml`, so they carry on after a restart.
 - **Live progress & Gallery round-trip:** Streams live progress over Server-Sent Events (SSE) and saves finished upscaled files straight into Android Gallery (`Pictures/Upscaler` or `Movies/Upscaler`).
@@ -353,7 +351,7 @@ The `android/` folder contains a native Kotlin + Jetpack Compose companion app (
 - **Gallery pages:** Send a link to a page with many pictures and tick the ones you want. It needs `gallery-dl` on the PC (see Setup).
 - **Create a picture:** Describe a picture, or choose a photo and say what should change, and the PC makes it with Cubiculum's models. It needs ComfyUI and the picture model on the PC ([docs/cubiculum.md](docs/cubiculum.md)); Cubiculum itself doesn't have to be open. The result is in the phone's Library and in Cubiculum's gallery. Requests wait on the phone while the PC is away. Requests for adult content from a phone are always refused, whatever Cubiculum's setting.
 - **Wake the PC:** A switch in the PC sheet, with a **Test** button (off by default). When you send something, tap SYNC or open the Library and the PC is asleep, the phone wakes it and waits up to 45 seconds. Automatic retries never wake it. It works from sleep, not after a shutdown, and the PC needs a wired connection and a network card that Windows allows to wake it. The PC then stays awake until your items are done, plus 5 minutes.
-- **Install:** Get `upscaler-companion-v….apk` from the [latest release](https://github.com/seninhas/upscaller/releases/latest) that has it and open it on the phone, which asks once whether to allow it. It is a different app from a test build you may have (`com.upscaler.companion.debug`), so pair it anew and remove the old one.
+- **Install:** `upscaler-companion-v….apk` is attached to each [GitHub release](https://github.com/seninhas/upscaller/releases/latest); download and open it on the phone, which asks once whether to allow it. It is a different app from a test build you may have (`com.upscaler.companion.debug`), so pair it anew and remove the old one.
 - **Build:** `cd android && .\gradlew.bat testDebugUnitTest lintDebug assembleDebug` (also built automatically by `.github/workflows/android.yml`).
 
 Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
@@ -369,12 +367,16 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/bin/upscaler-daemon.rs` | low-energy, windowless Windows background companion daemon |
 | `src/bin/upscaler-gui/views.rs` | the window's screens and panels |
 | `src/ui/compare.rs` | the before/after viewer (divider, zoom, pan) |
+| `src/ui/ffmpeg.rs` | the in-app **Download FFmpeg** button and progress widget |
+| `src/ui/news.rs` | the new-version banner and toggle shared by Upscaler and Cubiculum |
+| `src/ui/test_harness.rs` | shared headless `egui` test harness for window integration tests |
 | `src/ui/theme.rs` | colours, fonts and the shared widgets |
+| `src/config.rs` | reading and writing `upscaler.toml` settings |
 | `src/prefs.rs` | remembered choices and unfinished queue persistence, shared by the window and the background server |
 | `src/main.rs` | the command line (`check`, `info`, `run`, `serve`, `watch`, …) |
 | `src/queue.rs` | shared headless ingestion, download and upscaling queue |
 | `src/report.rs` | self-check reports sent by the phone |
-| `src/server.rs` | Wi-Fi LAN HTTP/1.1 + SSE + Range companion server, QR pairing, mDNS |
+| `src/server/` | Wi-Fi LAN HTTP/1.1 + SSE + Range companion server (`mod`, `auth`, `qr`, `routes`, `startup`), QR pairing, mDNS |
 | `src/client.rs` | how the window talks to the background server |
 | `src/chores.rs` | what goes on by itself: checking followed channels, the watched folder, yt-dlp updates |
 | `src/follow.rs` | followed channels and which of their videos are new |
@@ -397,6 +399,9 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/upload.rs` | uploads from the phone that go on after a lost connection |
 | `vendor/tiny_http/` | the web server library, with two fixes against crashes from the network |
 | `src/tools.rs` | finding FFmpeg, yt-dlp, and what runs the AI method |
+| `src/ffmpeg.rs` | downloading and verifying the pinned FFmpeg build (`curl` + `tar`) |
+| `src/shell.rs` | handing files to Windows: opening, revealing in Explorer, and the Recycle Bin |
+| `src/units.rs` | parsing and formatting human-readable timestamps, sizes, durations and frame rates |
 | `src/comfy.rs` | finding ComfyUI, starting it, its progress |
 | `src/handover.rs` | one window per app, and passing files to Cubiculum and back |
 | `src/fetch.rs` | downloading from a link (FFmpeg for direct links to videos and pictures, yt-dlp for web pages) |

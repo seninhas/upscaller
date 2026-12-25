@@ -2,6 +2,8 @@
 //! playlist, followed channels, the watched folder, and what to do when everything is done.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -15,7 +17,7 @@ use upscaler::fetch::{self, Playlist};
 use upscaler::follow::{Follows, Shown};
 use upscaler::options::Wish;
 use upscaler::power::{self, WhenDone};
-use upscaler::queue::{IngestMode, ItemSnapshot, ItemState};
+use upscaler::queue::{IngestMode, ItemSnapshot, ItemState, QueueEvent};
 use upscaler::{comfy, gallery_page, make, server, units};
 
 use crate::theme::{self, ACCENT_HI, BAD, DIVIDER, GOOD, RADIUS, TEXT, WARN, WEAK};
@@ -33,6 +35,8 @@ pub enum Auto {
     ServerStartAll,
     ServerPlay(u64),
     ServerReveal(u64),
+    /// Opens a background server item's local file in Upscaler Studio (removing it from the daemon if Ready).
+    ServerTake(u64),
     /// The first open playlist: only the video its link names, the ticked ones, or follow it.
     JustThis,
     AddTicked,
@@ -55,6 +59,7 @@ pub enum Auto {
 pub enum News {
     /// What the background server has; none: there is no background server.
     Server(Option<Seen>),
+    ServerTaken(PathBuf),
     Thumb(u64, Option<egui::ColorImage>),
     ServerFailed(String),
     Playlist(String, Result<Playlist, String>),
@@ -100,42 +105,106 @@ pub struct AutoState {
     close_anyway: bool,
 }
 
-/// Follows the background server from a thread for as long as the window is open.
+/// Follows the background server over `/api/v1/events` SSE when an external daemon is active,
+/// with quiet 5-second backoff when no external daemon is listening.
 pub fn watch_server(client: Arc<Mutex<Client>>, own_server: Arc<AtomicBool>, tx: Sender<Msg>, ctx: egui::Context) {
     let _ = std::thread::Builder::new().name("upscaler-server-view".into()).spawn(move || {
-        let mut last: Option<String> = None;
-        let mut missed = 0;
+        let mut was_connected = false;
         loop {
-            // The address leads to the window itself then.
-            let answer = if own_server.load(Ordering::Acquire) { None } else { client.lock().ok().and_then(|c| c.items().ok()) };
-            let wait = if answer.is_some() { 1 } else { 3 };
-            match answer {
-                Some(seen) => {
-                    missed = 0;
-                    let text = serde_json::to_string(&seen).ok();
-                    if text != last {
-                        last = text;
-                        if tx.send(Msg::Auto(News::Server(Some(seen)))).is_err() {
-                            return;
-                        }
-                        ctx.request_repaint();
+            if own_server.load(Ordering::Acquire) {
+                if was_connected {
+                    was_connected = false;
+                    if tx.send(Msg::Auto(News::Server(None))).is_err() {
+                        return;
                     }
+                    ctx.request_repaint();
                 }
-                None if last.is_some() => {
-                    missed += 1;
-                    if missed >= 2 {
-                        last = None;
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+            let Some(c) = client.lock().ok().map(|g| g.clone()) else { return };
+            if c.token.is_empty() {
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+            let connected = stream_server_events(&c, &own_server, &tx, &ctx, &mut was_connected);
+            match connected {
+                StreamOutcome::GuiClosed => return,
+                StreamOutcome::Disconnected => {
+                    if was_connected {
+                        was_connected = false;
                         if tx.send(Msg::Auto(News::Server(None))).is_err() {
                             return;
                         }
                         ctx.request_repaint();
                     }
+                    std::thread::sleep(Duration::from_secs(5));
                 }
-                None => {}
             }
-            std::thread::sleep(Duration::from_secs(wait));
         }
     });
+}
+
+enum StreamOutcome {
+    GuiClosed,
+    Disconnected,
+}
+
+fn stream_server_events(c: &Client, own_server: &AtomicBool, tx: &Sender<Msg>, ctx: &egui::Context, was_connected: &mut bool) -> StreamOutcome {
+    let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], c.port).into(), Duration::from_millis(400)) else {
+        return StreamOutcome::Disconnected;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let req = format!(
+        "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+        c.port, c.token
+    );
+    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+        return StreamOutcome::Disconnected;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    if reader.read_line(&mut status_line).is_err() || !status_line.contains(" 200 ") {
+        return StreamOutcome::Disconnected;
+    }
+    // Skip HTTP response headers until blank line.
+    loop {
+        let mut hdr = String::new();
+        match reader.read_line(&mut hdr) {
+            Ok(0) | Err(_) => return StreamOutcome::Disconnected,
+            Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+            Ok(_) => {}
+        }
+    }
+    let mut items: Vec<ItemSnapshot> = Vec::new();
+    let mut line = String::new();
+    while !own_server.load(Ordering::Acquire) {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return StreamOutcome::Disconnected,
+            Ok(_) => {
+                let Some(payload) = line.trim_end().strip_prefix("data:") else { continue };
+                let Ok(ev) = serde_json::from_str::<QueueEvent>(payload.trim()) else { continue };
+                match ev {
+                    QueueEvent::Snapshot { items: snap } => items = snap,
+                    QueueEvent::Updated { item } => {
+                        if let Some(slot) = items.iter_mut().find(|i| i.id == item.id) {
+                            *slot = *item;
+                        } else {
+                            items.push(*item);
+                        }
+                    }
+                    QueueEvent::Removed { id } => items.retain(|i| i.id != id),
+                }
+                *was_connected = true;
+                if tx.send(Msg::Auto(News::Server(Some(Seen { items: items.clone(), receiving: 0 })))).is_err() {
+                    return StreamOutcome::GuiClosed;
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+    StreamOutcome::Disconnected
 }
 
 fn mode_label(m: IngestMode) -> &'static str {
@@ -220,6 +289,13 @@ impl App {
                     self.companion.start(&self.config, &self.ctx);
                 }
             }
+            News::ServerTaken(path) => {
+                if let Some(id) = self.add(vec![path.clone()]) {
+                    self.selected = Some(id);
+                } else if let Some(id) = self.items.iter().rfind(|i| i.path == path).map(|i| i.id) {
+                    self.selected = Some(id);
+                }
+            }
             News::Thumb(id, image) => {
                 let tex = image.map(|i| self.ctx.load_texture(format!("server-thumb-{id}"), i, egui::TextureOptions::LINEAR));
                 self.auto.thumbs.insert(id, tex);
@@ -285,6 +361,20 @@ impl App {
                 crate::reveal(&c.output(id)?);
                 Ok(())
             }),
+            Auto::ServerTake(id) => {
+                self.auto.server_error = None;
+                let remove_from_daemon = self.auto.server.as_ref().is_some_and(|s| s.items.iter().any(|i| i.id == id && i.state == ItemState::Ready));
+                let client = self.client();
+                self.auto_spawn("upscaler-server-take", move || match client.output(id) {
+                    Ok(path) => {
+                        if remove_from_daemon {
+                            let _ = client.act(id, Do::Remove);
+                        }
+                        Some(News::ServerTaken(path))
+                    }
+                    Err(e) => Some(News::ServerFailed(format!("{e:#}"))),
+                });
+            }
             Auto::JustThis => {
                 if let Some(p) = self.auto.pickers.pop_front() {
                     self.add_link(p.url, None, Wish::default(), None);
@@ -352,6 +442,7 @@ impl App {
                 }
                 self.prefs.watch.on = on;
                 self.prefs.save();
+                self._chores.wake();
             }
             Auto::PickWatchFolder => {
                 if let Some(dir) = pick_folder("Folder to watch for new videos and pictures", self.prefs.watch.folder.as_ref()) {
@@ -361,6 +452,7 @@ impl App {
                     }
                     (w.folder, w.on) = (Some(dir), true);
                     self.prefs.save();
+                    self._chores.wake();
                 }
             }
             Auto::PickWatchOutput => {
@@ -518,6 +610,9 @@ pub fn server_section(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                             if theme::micro_btn(ui, "START").clicked() {
                                 act(Auto::Server(i.id, Do::Start));
                             }
+                            if theme::micro_btn(ui, "OPEN IN STUDIO").on_hover_text("Open in Upscaler Studio to inspect, preview, trim, or edit").clicked() {
+                                act(Auto::ServerTake(i.id));
+                            }
                         }
                         ItemState::Working | ItemState::Downloading | ItemState::Queued => {
                             if theme::micro_btn(ui, "STOP").clicked() {
@@ -530,6 +625,9 @@ pub fn server_section(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                             }
                         }
                         ItemState::Done if i.has_output => {
+                            if theme::micro_btn(ui, "OPEN IN STUDIO").on_hover_text("Open this file in Upscaler Studio").clicked() {
+                                act(Auto::ServerTake(i.id));
+                            }
                             if theme::micro_btn(ui, "PLAY").clicked() {
                                 act(Auto::ServerPlay(i.id));
                             }
@@ -749,15 +847,6 @@ fn playlist(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     }
 }
 
-fn ago(unix: u64) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    match now.saturating_sub(unix) / 60 {
-        0 => "just now".into(),
-        m @ 1..=59 => format!("{m} min ago"),
-        m => format!("{} h ago", m / 60),
-    }
-}
-
 /// Followed channels, the watched folder and yt-dlp's updates.
 fn panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
     let mut act = |a| actions.push(Action::Auto(a));
@@ -792,7 +881,7 @@ fn panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                         }
                     });
                     let added = if f.added > 0 { format!(" · {} new so far", f.added) } else { String::new() };
-                    ui.label(theme::mono(format!("LOOKED {}{added}", ago(f.checked)), 10.5, WEAK));
+                    ui.label(theme::mono(format!("LOOKED {}{added}", upscaler::ui::ago(f.checked)), 10.5, WEAK));
                     if let Some(e) = &f.error {
                         ui.add(egui::Label::new(RichText::new(e).size(11.0).color(WARN)).wrap());
                     }
@@ -863,92 +952,21 @@ pub fn anything_on(app: &App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use upscaler::ui::test_harness::Screen as SharedScreen;
 
-    /// The whole window without a screen: draws it, and clicks on what it says.
-    struct Screen {
-        app: App,
-        ctx: egui::Context,
-        texts: Vec<(String, egui::Rect)>,
-        commands: Vec<egui::ViewportCommand>,
-        at: Instant,
+    fn screen() -> SharedScreen<App> {
+        SharedScreen::new(Vec2::new(1280.0, 860.0), |ctx| {
+            App::new(ctx, upscaler::handover::Window::claim(&upscaler::prefs::data_dir().unwrap()).unwrap())
+        })
     }
 
-    impl Screen {
-        fn new() -> Self {
-            let ctx = egui::Context::default();
-            theme::install(&ctx);
-            let app = App::new(&ctx, upscaler::handover::Window::claim(&upscaler::prefs::data_dir().unwrap()).unwrap());
-            Self { app, ctx, texts: Vec::new(), commands: Vec::new(), at: Instant::now() }
-        }
-
-        fn frame(&mut self, events: Vec<egui::Event>, close: bool) {
-            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 860.0))), time: Some(self.at.elapsed().as_secs_f64()), max_texture_side: Some(16384), events, ..Default::default() };
-            if close {
-                input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
-            }
-            let app = &mut self.app;
-            let mut out = self.ctx.run_ui(input, |ui| {
-                let mut frame = eframe::Frame::_new_kittest();
-                eframe::App::logic(app, ui.ctx(), &mut frame);
-                eframe::App::ui(app, ui, &mut frame);
-            });
-            fn walk(s: &egui::Shape, clip: egui::Rect, texts: &mut Vec<(String, egui::Rect)>) {
-                match s {
-                    egui::Shape::Text(t) if clip.intersects(t.visual_bounding_rect()) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, texts)),
-                    _ => {}
-                }
-            }
-            out.textures_delta.clear();
-            self.texts.clear();
-            out.shapes.iter().for_each(|s| walk(&s.shape, s.clip_rect, &mut self.texts));
-            self.commands = out.viewport_output.into_values().flat_map(|v| v.commands).collect();
-        }
-
-        fn shows(&self, text: &str) -> bool {
-            self.texts.iter().any(|(t, _)| t.contains(text))
-        }
-
-        fn wait(&mut self, text: &str) {
-            let since = Instant::now();
-            while !self.shows(text) {
-                assert!(since.elapsed() < Duration::from_secs(25), "never showed {text:?}, but: {:?}", self.texts.iter().map(|t| &t.0).collect::<Vec<_>>());
-                std::thread::sleep(Duration::from_millis(30));
-                self.frame(Vec::new(), false);
-            }
-        }
-
-        /// Drags over the middle of the preview, from 40% to 60% of it each way.
-        fn drag_over_preview(&mut self) {
-            let find = |s: &Self, t: &str| s.texts.iter().find(|(x, _)| x == t).unwrap_or_else(|| panic!("no {t:?} on the preview")).1;
-            let (left, right) = (find(self, "SRC").left() - 14.0, find(self, "2×").right() + 24.0);
-            let (top, bottom) = (find(self, "SRC").top() - 11.0, find(self, "2×").bottom() + 14.0);
-            let at = |f: f32| egui::pos2(left + (right - left) * f, top + (bottom - top) * f);
-            let button = |f: f32, pressed: bool| egui::Event::PointerButton { pos: at(f), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-            self.frame(vec![egui::Event::PointerMoved(at(0.4))], false);
-            self.frame(vec![button(0.4, true)], false);
-            for f in [0.45, 0.5, 0.55, 0.6] {
-                self.frame(vec![egui::Event::PointerMoved(at(f))], false);
-            }
-            self.frame(vec![button(0.6, false)], false);
-            self.frame(Vec::new(), false);
-        }
-
-        /// Clicks the last (topmost) thing that says exactly `text`.
-        fn click(&mut self, text: &str) {
-            self.wait(text);
-            // A panel that just appeared moves to the middle first.
-            for _ in 0..4 {
-                self.frame(Vec::new(), false);
-            }
-            let pos = self.texts.iter().rfind(|(t, _)| t == text).unwrap_or_else(|| panic!("no {text:?} to click")).1.center();
-            self.frame(vec![egui::Event::PointerMoved(pos)], false);
-            for pressed in [true, false] {
-                self.frame(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }], false);
-            }
-            self.frame(Vec::new(), false);
-            self.frame(Vec::new(), false);
-        }
+    /// Drags over the middle of the preview, from 40% to 60% of it each way.
+    fn drag_over_preview(s: &mut SharedScreen<App>) {
+        let find = |s: &SharedScreen<App>, t: &str| s.texts.iter().find(|(x, _)| x == t).unwrap_or_else(|| panic!("no {t:?} on the preview")).1;
+        let (left, right) = (find(s, "SRC").left() - 14.0, find(s, "2×").right() + 24.0);
+        let (top, bottom) = (find(s, "SRC").top() - 11.0, find(s, "2×").bottom() + 14.0);
+        let at = |f: f32| egui::pos2(left + (right - left) * f, top + (bottom - top) * f);
+        s.press(at(0.4), at(0.6));
     }
 
     /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, yt-dlp and gallery-dl, the network,
@@ -958,7 +976,7 @@ mod tests {
     fn whole_window_gallery_page() {
         let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
         assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
-        let mut s = Screen::new();
+        let mut s = screen();
         s.frame(Vec::new(), false);
         while s.app.setup.is_none() {
             std::thread::sleep(Duration::from_millis(30));
@@ -1006,8 +1024,8 @@ mod tests {
             let off = |got: u32, want: u32| got.abs_diff(want) <= 12;
             assert!(off(a.x, 256) && off(a.y, 192) && off(a.w, 128) && off(a.h, 96), "{a:?}");
         };
-        let estimate_of = |i: &crate::Item| upscaler::estimate::estimate(&i.plan("").unwrap()).unwrap().time;
-        let mut s = Screen::new();
+        let estimate_of = |i: &crate::Item| upscaler::estimate::estimate(&i.plan().unwrap()).unwrap().time;
+        let mut s = screen();
         s.frame(Vec::new(), false);
         while s.app.setup.is_none() {
             std::thread::sleep(Duration::from_millis(30));
@@ -1022,7 +1040,7 @@ mod tests {
         s.wait("2×");
         s.click("DRAW A BOX");
         s.wait("DRAW A BOX · ESC TO STOP");
-        s.drag_over_preview();
+        drag_over_preview(&mut s);
         near(s.app.items[0].choices.clean);
         assert!(s.shows("DRAW AGAIN") && !s.app.items[0].preview.view.marking);
         let since = Instant::now();
@@ -1031,12 +1049,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(30));
             s.frame(Vec::new(), false);
         }
-        assert!(!s.app.items[0].plan("").unwrap().gpu_decode);
+        assert!(!s.app.items[0].plan().unwrap().gpu_decode);
 
         // Twice the frame rate, done first, together with the box.
         let before = estimate_of(&s.app.items[0]);
         s.click("SMOOTHER");
-        assert!(s.app.items[0].choices.smooth && s.app.items[0].plan("").unwrap().smoother.is_some());
+        assert!(s.app.items[0].choices.smooth && s.app.items[0].plan().unwrap().smoother.is_some());
         assert!(estimate_of(&s.app.items[0]) > before);
         s.click("AS IT IS");
         assert!(!s.app.items[0].choices.smooth);
@@ -1074,7 +1092,7 @@ mod tests {
     fn whole_window_sharp_strength_and_new_version() {
         let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
         assert!(var("APPDATA").contains("scratchpad"), "this would use your own settings");
-        let mut s = Screen::new();
+        let mut s = screen();
         s.app.news = upscaler::ui::news::Notice::of(serde_json::from_str(r#"{"latest":[99,0,0]}"#).unwrap());
         s.wait("Version 99.0.0 is out.");
         s.click("SEE WHAT'S NEW");
@@ -1123,7 +1141,7 @@ mod tests {
         assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
         var("UPSCALER_POWER_DRY_RUN");
         let (clip, list) = (var("UPSCALER_TEST_CLIP"), var("UPSCALER_TEST_LIST"));
-        let mut s = Screen::new();
+        let mut s = screen();
         s.frame(Vec::new(), false);
         while s.app.setup.is_none() {
             std::thread::sleep(Duration::from_millis(30));

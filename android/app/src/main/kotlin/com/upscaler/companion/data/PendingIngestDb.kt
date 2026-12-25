@@ -7,6 +7,7 @@ import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
@@ -16,6 +17,8 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -29,7 +32,10 @@ import java.util.UUID
  *   ACTION_SEND URI read permissions never expire before the phone reconnects to home Wi-Fi.
  * - [KIND_MAKE]: pictures to be made on the PC, some from a photo staged in the same way
  */
-@Entity(tableName = "pending_ingest")
+@Entity(
+    tableName = "pending_ingest",
+    indices = [Index(value = ["kind", "url"])],
+)
 data class PendingIngestEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val kind: String,
@@ -95,6 +101,12 @@ interface PendingIngestDao {
     @Query("SELECT * FROM pending_ingest ORDER BY createdAtMs ASC")
     suspend fun getAll(): List<PendingIngestEntity>
 
+    @Query("SELECT * FROM pending_ingest WHERE kind = :kind AND refused = 0 ORDER BY createdAtMs ASC")
+    suspend fun getPendingByKind(kind: String): List<PendingIngestEntity>
+
+    @Query("SELECT * FROM pending_ingest WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): PendingIngestEntity?
+
     @Query("SELECT COUNT(*) FROM pending_ingest")
     suspend fun count(): Int
 
@@ -121,7 +133,7 @@ interface PendingIngestDao {
     suspend fun deleteById(id: Long)
 }
 
-@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 5, exportSchema = false)
+@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 6, exportSchema = false)
 abstract class PendingIngestDb : RoomDatabase() {
     abstract fun dao(): PendingIngestDao
 
@@ -153,6 +165,12 @@ abstract class PendingIngestDb : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_pending_ingest_kind_url` ON `pending_ingest` (`kind`, `url`)")
+            }
+        }
+
         @Volatile
         private var instance: PendingIngestDb? = null
 
@@ -162,7 +180,9 @@ abstract class PendingIngestDb : RoomDatabase() {
                     context.applicationContext,
                     PendingIngestDb::class.java,
                     "pending_ingest.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .build()
+                    .also { instance = it }
             }
     }
 }
@@ -181,35 +201,40 @@ object MediaStager {
             val safeExt = originalName.substringAfterLast('.', "").take(10)
             val stagedFile = File(stagedDir, "${UUID.randomUUID()}${if (safeExt.isNotEmpty()) ".$safeExt" else ""}")
 
-            var totalBytes = 0L
-            cr.openInputStream(uri)?.use { input ->
-                FileOutputStream(stagedFile).use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        output.write(buf, 0, n)
-                        totalBytes += n
+            try {
+                var totalBytes = 0L
+                cr.openInputStream(uri)?.use { input ->
+                    FileOutputStream(stagedFile).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                            totalBytes += n
+                        }
+                        output.flush()
                     }
-                    output.flush()
+                } ?: error("Could not read selected file")
+
+                if (totalBytes <= 0L) {
+                    error("Selected file is empty")
                 }
-            } ?: error("Could not read selected file")
 
-            if (totalBytes <= 0L) {
-                stagedFile.delete()
-                error("Selected file is empty")
+                PendingIngestEntity(
+                    kind = PendingIngestEntity.KIND_MEDIA,
+                    stagedPath = stagedFile.absolutePath,
+                    displayName = originalName,
+                    mimeType = mime,
+                    sizeBytes = totalBytes,
+                    modeWire = mode.wire,
+                    wishStyle = wish.style?.wire,
+                    wishSize = wish.size?.wire,
+                )
+            } catch (t: Throwable) {
+                runCatching { stagedFile.delete() }
+                throw t
             }
-
-            PendingIngestEntity(
-                kind = PendingIngestEntity.KIND_MEDIA,
-                stagedPath = stagedFile.absolutePath,
-                displayName = originalName,
-                mimeType = mime,
-                sizeBytes = totalBytes,
-                modeWire = mode.wire,
-                wishStyle = wish.style?.wire,
-                wishSize = wish.size?.wire,
-            )
         }
 
     fun deleteStagedFile(item: PendingIngestEntity) {

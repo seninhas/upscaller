@@ -1,18 +1,15 @@
+use std::io::ErrorKind;
 use std::io::Result as IoResult;
 use std::io::{Read, Write};
-use std::io::ErrorKind;
 use std::net::{Shutdown, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::connection::Connection;
-#[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-use crate::ssl::SslStream;
 use crate::util::seats::Seat;
 
 pub(crate) enum Stream {
     Http(Connection),
-    #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-    Https(SslStream),
 }
 
 impl Stream {
@@ -20,8 +17,6 @@ impl Stream {
     fn second(&self) -> IoResult<Self> {
         Ok(match self {
             Stream::Http(tcp_stream) => Stream::Http(tcp_stream.try_clone()?),
-            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-            Stream::Https(ssl_stream) => Stream::Https(ssl_stream.clone()),
         })
     }
 }
@@ -34,26 +29,18 @@ impl From<Connection> for Stream {
 
 impl Stream {
     fn secure(&self) -> bool {
-        match self {
-            Stream::Http(_) => false,
-            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-            Stream::Https(_) => true,
-        }
+        false
     }
 
     fn peer_addr(&mut self) -> IoResult<Option<SocketAddr>> {
         match self {
             Stream::Http(tcp_stream) => tcp_stream.peer_addr(),
-            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-            Stream::Https(ssl_stream) => ssl_stream.peer_addr(),
         }
     }
 
     fn shutdown(&mut self, how: Shutdown) -> IoResult<()> {
         match self {
             Stream::Http(tcp_stream) => tcp_stream.shutdown(how),
-            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-            Stream::Https(ssl_stream) => ssl_stream.shutdown(how),
         }
     }
 }
@@ -62,8 +49,6 @@ impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
         match self {
             Stream::Http(tcp_stream) => tcp_stream.read(buf),
-            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-            Stream::Https(ssl_stream) => ssl_stream.read(buf),
         }
     }
 }
@@ -72,16 +57,12 @@ impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
         match self {
             Stream::Http(tcp_stream) => tcp_stream.write(buf),
-            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-            Stream::Https(ssl_stream) => ssl_stream.write(buf),
         }
     }
 
     fn flush(&mut self) -> IoResult<()> {
         match self {
             Stream::Http(tcp_stream) => tcp_stream.flush(),
-            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-            Stream::Https(ssl_stream) => ssl_stream.flush(),
         }
     }
 }
@@ -92,6 +73,8 @@ pub struct RefinedTcpStream {
     close_write: bool,
     /// Nothing came for too long: from here on it reads as closed.
     silent: bool,
+    /// Set by an early response carrying `Connection: close` to drop the connection without draining.
+    closed: Arc<AtomicBool>,
     _seat: Arc<Seat>,
 }
 
@@ -106,12 +89,14 @@ impl RefinedTcpStream {
         let stream: Stream = stream.into();
 
         let (read, write) = (stream.second()?, stream);
+        let closed = Arc::new(AtomicBool::new(false));
 
         let read = RefinedTcpStream {
             stream: read,
             close_read: true,
             close_write: false,
             silent: false,
+            closed: closed.clone(),
             _seat: seat.clone(),
         };
 
@@ -120,10 +105,16 @@ impl RefinedTcpStream {
             close_read: false,
             close_write: true,
             silent: false,
+            closed,
             _seat: seat,
         };
 
         Ok((read, write))
+    }
+
+    #[inline]
+    pub(crate) fn close_flag(&self) -> Arc<AtomicBool> {
+        self.closed.clone()
     }
 
     /// Returns true if this struct wraps around a secure connection.
@@ -153,7 +144,7 @@ impl Read for RefinedTcpStream {
     /// Changed from 0.12.0: a connection that says nothing for too long is taken for closed. A
     /// phone that left the network never closes it, and a request would wait for its end forever.
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-        if self.silent {
+        if self.silent || self.closed.load(Ordering::Acquire) {
             return Ok(0);
         }
         match self.stream.read(buf) {

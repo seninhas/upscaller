@@ -1,6 +1,6 @@
 //! Handing files to Windows: opening one, showing it in its folder, and the Recycle Bin.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::tools;
 
@@ -31,21 +31,30 @@ pub fn recycle(path: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        // The path goes in through the environment, so no character in it needs quoting.
-        let script = "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:UPSCALER_RECYCLE, 'OnlyErrorDialogs', 'SendToRecycleBin')";
-        let out = tools::command("powershell".as_ref())
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("UPSCALER_RECYCLE", path)
-            .output()
-            .map_err(|e| format!("Couldn't start PowerShell to delete it: {e}"))?;
-        if path.exists() {
-            let why = String::from_utf8_lossy(&out.stderr).lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-            return Err(format!("Couldn't move {} to the Recycle Bin. Is it open in a player? {why}", path.display()));
-        }
-        Ok(())
+        trash::delete(path).map_err(|e| format!("Couldn't move {} to the Recycle Bin. Is it open in a player? {e}", path.display()))
     }
     #[cfg(not(windows))]
     std::fs::remove_file(path).map_err(|e| format!("Couldn't delete {}: {e}", path.display()))
+}
+
+/// Sends multiple files to the Recycle Bin in a single shell operation.
+pub fn recycle_many(paths: &[PathBuf]) -> Result<(), String> {
+    let existing: Vec<&Path> = paths.iter().map(PathBuf::as_path).filter(|p| p.exists()).collect();
+    let count = existing.len();
+    if count == 0 {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        trash::delete_all(existing).map_err(|e| format!("Couldn't move {count} file(s) to the Recycle Bin: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        for path in existing {
+            std::fs::remove_file(path).map_err(|e| format!("Couldn't delete {}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
 }
 
 pub fn play(path: &Path) {

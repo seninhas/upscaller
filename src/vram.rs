@@ -34,7 +34,7 @@ pub enum Workload {
 
 static OWNER: Mutex<Workload> = Mutex::new(Workload::Idle);
 static UPSCALE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
-static EDIT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static EDIT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// Decisions made when switching from `current` to `next`. Pure so it can be unit-tested
 /// without a GPU or ComfyUI.
@@ -72,7 +72,12 @@ pub struct EditLease;
 
 impl Drop for EditLease {
     fn drop(&mut self) {
-        EDIT_ACTIVE.store(false, Ordering::Release);
+        if EDIT_ACTIVE.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Ok(mut owner) = OWNER.lock()
+            && *owner == Workload::Edit
+        {
+            *owner = Workload::Idle;
+        }
     }
 }
 
@@ -117,7 +122,7 @@ pub fn claim_edit() -> EditLease {
         *owner = Workload::Edit;
         t
     };
-    EDIT_ACTIVE.store(true, Ordering::Release);
+    EDIT_ACTIVE.fetch_add(1, Ordering::AcqRel);
     if t.release_onnx {
         crate::onnx::release_kept();
     }
@@ -127,7 +132,7 @@ pub fn claim_edit() -> EditLease {
 /// Whether a heavy video upscale or AI edit currently owns the GPU, here or in another of the
 /// app's programs (used to defer automatic background AI previews until the card is free).
 pub fn is_busy() -> bool {
-    UPSCALE_ACTIVE.load(Ordering::Acquire) > 0 || EDIT_ACTIVE.load(Ordering::Acquire) || card().is_some_and(Card::busy_elsewhere)
+    UPSCALE_ACTIVE.load(Ordering::Acquire) > 0 || EDIT_ACTIVE.load(Ordering::Acquire) > 0 || card().is_some_and(Card::busy_elsewhere)
 }
 
 /// Graphics memory that programs other than the app's have taken.

@@ -1,84 +1,35 @@
 use super::*;
-use egui::{Rect, Vec2};
+use egui::Vec2;
 use upscaler::studio::queue::State;
+use upscaler::ui::test_harness::Screen as SharedScreen;
 
-/// The window without a screen: frames are run by hand, and what they draw is read back.
-struct Screen {
-    app: App,
-    ctx: egui::Context,
-    texts: Vec<(String, Rect)>,
-    at: Instant,
-    /// What each step showed, drawn to files when UPSCALER_TEST_SHOTS is set. Not used by tests.
-    size: Vec2,
+/// Thin wrapper around the shared headless `Screen` adding Cubiculum-specific diagnostics.
+struct Screen(SharedScreen<App>);
+
+impl std::ops::Deref for Screen {
+    type Target = SharedScreen<App>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Screen {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl Screen {
     fn new() -> Self {
-        let ctx = egui::Context::default();
-        theme::install(&ctx);
-        let app = App::new(&ctx, None);
-        Self { app, ctx, texts: Vec::new(), at: Instant::now(), size: Vec2::new(1360.0, 880.0) }
+        Self(SharedScreen::new(Vec2::new(1360.0, 880.0), |ctx| App::new(ctx, None)))
     }
 
     fn frame(&mut self, events: Vec<egui::Event>) {
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)), time: Some(self.at.elapsed().as_secs_f64()), max_texture_side: Some(16384), events, ..Default::default() };
-        let app = &mut self.app;
-        let mut out = self.ctx.run_ui(input, |ui| {
-            let mut frame = eframe::Frame::_new_kittest();
-            eframe::App::logic(app, ui.ctx(), &mut frame);
-            eframe::App::ui(app, ui, &mut frame);
-        });
-        fn walk(s: &egui::Shape, clip: Rect, texts: &mut Vec<(String, Rect)>) {
-            match s {
-                egui::Shape::Text(t) if clip.intersects(t.visual_bounding_rect()) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, texts)),
-                _ => {}
-            }
-        }
-        out.textures_delta.clear();
-        self.texts.clear();
-        out.shapes.iter().for_each(|s| walk(&s.shape, s.clip_rect, &mut self.texts));
+        self.0.frame(events, false);
     }
 
-    fn shows(&self, text: &str) -> bool {
-        self.texts.iter().any(|(t, _)| t.contains(text))
-    }
-
-    fn until(&mut self, what: &str, seconds: u64, done: impl Fn(&Self) -> bool) {
-        let since = Instant::now();
-        while !done(self) {
-            assert!(since.elapsed() < Duration::from_secs(seconds), "no {what}; problem: {:?}; queue: {:?}; on screen: {:?}", self.app.problem, self.app.queue.jobs, self.texts.iter().map(|t| &t.0).collect::<Vec<_>>());
-            std::thread::sleep(Duration::from_millis(20));
-            self.frame(vec![]);
-        }
-    }
-
-    fn wait(&mut self, text: &str) {
-        self.until(text, 25, |s| s.shows(text));
-    }
-
-    /// Clicks the last (topmost) thing that says exactly `text`.
-    fn click(&mut self, text: &str) {
-        self.wait(text);
-        for _ in 0..4 {
-            self.frame(vec![]);
-        }
-        let pos = self.texts.iter().rfind(|(t, _)| t == text).unwrap_or_else(|| panic!("no {text:?} to click")).1.center();
-        self.press(pos, pos);
-    }
-
-    fn press(&mut self, from: egui::Pos2, to: egui::Pos2) {
-        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-        self.frame(vec![egui::Event::PointerMoved(from)]);
-        self.frame(vec![button(from, true)]);
-        if from != to {
-            for k in 1..=4 {
-                self.frame(vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
-            }
-        }
-        self.frame(vec![button(to, false)]);
-        self.frame(vec![]);
-        self.frame(vec![]);
+    fn until(&mut self, what: &str, seconds: u64, done: impl Fn(&SharedScreen<App>) -> bool) {
+        self.0.until(what, seconds, done, |s| format!("problem: {:?}; queue: {:?}", s.app.problem, s.app.queue.jobs));
     }
 
     fn idle(&mut self) {

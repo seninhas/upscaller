@@ -14,7 +14,7 @@ use crate::job::{Cancel, Cancelled};
 use crate::media::{Dynamic, Media};
 use crate::onnx;
 use crate::options::{AiEngine, Method, Plan, Provider};
-use crate::tools::{self, Tools};
+use crate::tools::Tools;
 
 /// An 8-bit RGBA picture, row by row.
 #[derive(Clone)]
@@ -44,11 +44,11 @@ fn to_screen(media: &Media, deinterlace: bool) -> String {
 }
 
 fn matrix(media: &Media) -> &'static str {
-    match media.video.color.space.as_deref() {
-        Some("bt470bg" | "smpte170m") => "bt601",
-        Some("bt2020nc" | "bt2020c") if media.dynamic() == Dynamic::Sdr => "bt2020",
-        _ if media.short_side() < 720 && media.video.color.space.is_none() => "bt601",
-        _ => "bt709",
+    // HDR frames have already been tone-mapped to BT.709 by `to_screen`.
+    if media.dynamic() != Dynamic::Sdr {
+        "bt709"
+    } else {
+        Plan::source_matrix_for(media)
     }
 }
 
@@ -130,18 +130,18 @@ fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider) -> Result
         return Ok(Picture { width: plan.width, height: plan.height, rgba: onnx::yuv444_to_rgba(&yuv, plan.width, plan.height) });
     }
     // Sharp gives 4x frames; resized to the output size as the job's encoder does.
-    resize_yuv(tools, &yuv, (mw, mh), (plan.width, plan.height))
+    resize_raw_to_rgba(tools, &yuv, "yuv444p", (mw, mh), (plan.width, plan.height), "flags=lanczos:in_color_matrix=bt709:out_range=full")
 }
 
-/// A yuv444p frame (BT.709, limited range) resized with Lanczos, as RGBA.
-fn resize_yuv(tools: &Tools, yuv: &[u8], (w, h): (u32, u32), (ow, oh): (u32, u32)) -> Result<Picture> {
+/// Resizes a raw video frame (`pix_fmt` at `w` × `h`) to `(ow, oh)` as RGBA via FFmpeg.
+fn resize_raw_to_rgba(tools: &Tools, raw: &[u8], pix_fmt: &str, (w, h): (u32, u32), (ow, oh): (u32, u32), scale_opts: &str) -> Result<Picture> {
     use std::io::Write;
     let mut cmd = tools.ffmpeg();
-    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv444p", "-s", &format!("{w}x{h}"), "-i", "pipe:0"]);
-    cmd.args(["-vf", &format!("scale={ow}:{oh}:flags=lanczos:in_color_matrix=bt709:out_range=full,format=rgba"), "-f", "rawvideo", "pipe:1"]);
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", pix_fmt, "-s", &format!("{w}x{h}"), "-i", "pipe:0"]);
+    cmd.args(["-vf", &format!("scale={ow}:{oh}:{scale_opts},format=rgba"), "-f", "rawvideo", "pipe:1"]);
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
     let mut stdin = child.stdin.take().context("FFmpeg's input")?;
-    let frame = yuv.to_vec();
+    let frame = raw.to_vec();
     let writer = std::thread::spawn(move || stdin.write_all(&frame));
     let out = child.wait_with_output().context("running FFmpeg")?;
     let _ = writer.join();
@@ -154,9 +154,8 @@ fn resize_yuv(tools: &Tools, yuv: &[u8], (w, h): (u32, u32), (ow, oh): (u32, u32
     Ok(Picture { width: ow, height: oh, rgba })
 }
 
-/// The same frame upscaled with `plan`'s method, at the output size. For the AI method,
-/// Real-ESRGAN runs on that one frame in a folder under `scratch`.
-pub fn after(tools: &Tools, plan: &Plan, at: f64, model: &str, scratch: &Path, cancel: &Cancel) -> Result<Picture> {
+/// The same frame upscaled with `plan`'s method, at the output size.
+pub fn after(tools: &Tools, plan: &Plan, at: f64, cancel: &Cancel) -> Result<Picture> {
     if cancel.is_cancelled() {
         return Err(Cancelled.into());
     }
@@ -169,45 +168,10 @@ pub fn after(tools: &Tools, plan: &Plan, at: f64, model: &str, scratch: &Path, c
         return grab(tools, &m.path, at, filter.trim_end_matches(','), &lanczos, w, h);
     }
     crate::vram::claim_picture_ai();
-    if let Some(AiEngine::Span(provider)) = plan.ai_engine {
-        return after_span(tools, plan, at, provider);
+    match plan.ai_engine {
+        Some(AiEngine::Span(provider)) => after_span(tools, plan, at, provider),
+        None => bail!("no AI runtime was found on this PC"),
     }
-    let esrgan = tools.realesrgan.as_ref().context("Real-ESRGAN is not installed")?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let dir = scratch.join(format!("video-upscaler-preview-{}-{stamp}", std::process::id()));
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let result = (|| {
-        let (src, big) = (dir.join("in.png"), dir.join("out.png"));
-        // The same RGB conversion as the job's (Plan::extract_chunk_args).
-        let mut cmd = tools.ffmpeg();
-        cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-ss", &format!("{at:.3}"), "-i"]);
-        cmd.arg(&m.path);
-        let deint = if plan.choices.deinterlace { "bwdif=mode=send_frame," } else { "" };
-        let vf = format!("{}{deint}scale=in_color_matrix={}:out_range=full,format=rgb24", plan.clean_filter(), plan.source_matrix());
-        cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", &vf]);
-        cmd.arg(&src);
-        let out = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
-        if !out.status.success() {
-            bail!("FFmpeg could not read a frame: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        let status = tools::command(esrgan)
-            .args(plan.esrgan_args(&src, &big, model))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .with_context(|| format!("starting {}", esrgan.display()))?;
-        if !status.success() || !big.exists() {
-            bail!("Real-ESRGAN could not upscale the frame ({status})");
-        }
-        // The upscaled PNG is full-range RGB already.
-        let mut cmd = tools.ffmpeg();
-        cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
-        cmd.arg(&big);
-        cmd.args(["-vf", &format!("scale={w}:{h}:flags=lanczos,format=rgba"), "-f", "rawvideo", "pipe:1"]);
-        run_raw(cmd, w, h)
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    result
 }
 
 /// The largest side a picture's before/after is shown at: bigger textures cost the window a
@@ -241,34 +205,10 @@ fn rgb_to_rgba(rgb: &crate::image::Rgb) -> Picture {
     Picture { width: rgb.width, height: rgb.height, rgba }
 }
 
-/// Resizes an in-memory rgb24 picture to `(ow, oh)` as RGBA via FFmpeg.
-fn resize_rgb_to_rgba(tools: &Tools, rgb: &crate::image::Rgb, (ow, oh): (u32, u32), flags: &str) -> Result<Picture> {
-    if (rgb.width, rgb.height) == (ow, oh) {
-        return Ok(rgb_to_rgba(rgb));
-    }
-    use std::io::Write;
-    let mut cmd = tools.ffmpeg();
-    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{}x{}", rgb.width, rgb.height), "-i", "pipe:0"]);
-    cmd.args(["-vf", &format!("scale={ow}:{oh}:flags={flags},format=rgba"), "-f", "rawvideo", "pipe:1"]);
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
-    let mut stdin = child.stdin.take().context("FFmpeg's input")?;
-    let frame = rgb.data.clone();
-    let writer = std::thread::spawn(move || stdin.write_all(&frame));
-    let out = child.wait_with_output().context("running FFmpeg")?;
-    let _ = writer.join();
-    let need = ow as usize * oh as usize * 4;
-    if !out.status.success() || out.stdout.len() < need {
-        bail!("FFmpeg could not resize the preview crop: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let mut rgba = out.stdout;
-    rgba.truncate(need);
-    Ok(Picture { width: ow, height: oh, rgba })
-}
-
 /// Fast 1:1 center-crop preview for a large picture: crops up to 768 × 768 source pixels from
 /// the centre (about a second even for a large picture with Sharp) and returns `(before, after)` at the
 /// chosen upscale ratio.
-pub fn picture_crop_pair(tools: &Tools, plan: &crate::picture::Plan, scratch: &Path, cancel: &Cancel) -> Result<(Picture, Picture)> {
+pub fn picture_crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Result<(Picture, Picture)> {
     if cancel.is_cancelled() {
         return Err(Cancelled.into());
     }
@@ -307,60 +247,32 @@ pub fn picture_crop_pair(tools: &Tools, plan: &crate::picture::Plan, scratch: &P
     match plan.ai_engine {
         Some(AiEngine::Span(provider)) => {
             crate::vram::claim_picture_ai();
-            let out = tools.ffmpeg().args(plan.decode_args()).stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+            let mut cmd = tools.ffmpeg();
+            cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
+            cmd.arg(&plan.input);
+            cmd.args(["-frames:v", "1", "-vf", &format!("crop={cw}:{ch}:{x0}:{y0}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
+            let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
             if cancel.is_cancelled() {
                 return Err(Cancelled.into());
             }
-            if !out.status.success() {
+            let need = cw as usize * ch as usize * 3;
+            if !out.status.success() || out.stdout.len() < need {
                 bail!("FFmpeg could not read the picture: {}", String::from_utf8_lossy(&out.stderr).trim());
             }
-            let rgb = crate::image::Rgb::new(sw, sh, out.stdout).context("FFmpeg read the picture at an unexpected size")?;
-            let (crop, _, _) = crate::image::crop_center(&rgb, SIDE);
-            drop(rgb);
+            let mut raw = out.stdout;
+            raw.truncate(need);
+            let crop = crate::image::Rgb::new(cw, ch, raw).context("FFmpeg read the picture crop at an unexpected size")?;
             let up = crate::job::picture_ai(provider, plan, onnx::Files::of(tools), &crop, true, cancel, &mut |_| {})?;
             if cancel.is_cancelled() {
                 return Err(Cancelled.into());
             }
-            let before = resize_rgb_to_rgba(tools, &crop, (ow, oh), "bicubic")?;
-            let after = resize_rgb_to_rgba(tools, &up, (ow, oh), "lanczos+accurate_rnd+full_chroma_int")?;
+            let before = rgb_to_rgba(&crop);
+            let after = if (up.width, up.height) == (ow, oh) {
+                rgb_to_rgba(&up)
+            } else {
+                resize_raw_to_rgba(tools, &up.data, "rgb24", (up.width, up.height), (ow, oh), "flags=lanczos+accurate_rnd+full_chroma_int")?
+            };
             Ok((before, after))
-        }
-        Some(AiEngine::RealEsrgan) => {
-            crate::vram::claim_picture_ai();
-            let esrgan = tools.realesrgan.as_ref().context("Real-ESRGAN is not installed")?;
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-            let dir = scratch.join(format!("upscaler-crop-preview-{}-{stamp}", std::process::id()));
-            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            let result = (|| {
-                let (src, big) = (dir.join("in.png"), dir.join("out.png"));
-                let mut cmd = tools.ffmpeg();
-                cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"]);
-                cmd.arg(&plan.input);
-                cmd.args(["-frames:v", "1", "-vf", &format!("crop={cw}:{ch}:{x0}:{y0}"), "-pix_fmt", "rgb24", "-f", "image2", "-update", "1"]);
-                cmd.arg(&src);
-                let out = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
-                if !out.status.success() {
-                    bail!("FFmpeg could not crop the picture: {}", String::from_utf8_lossy(&out.stderr).trim());
-                }
-                if cancel.is_cancelled() {
-                    return Err(Cancelled.into());
-                }
-                let status = tools::command(esrgan)
-                    .args(plan.esrgan_args(&src, &big))
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .with_context(|| format!("starting {}", esrgan.display()))?;
-                if !status.success() || !big.exists() {
-                    bail!("Real-ESRGAN could not upscale the crop ({status})");
-                }
-                if cancel.is_cancelled() {
-                    return Err(Cancelled.into());
-                }
-                picture_pair(tools, &src, &big, (ow, oh))
-            })();
-            let _ = std::fs::remove_dir_all(&dir);
-            result
         }
         None => bail!("no AI runtime was found on this PC"),
     }
@@ -393,6 +305,7 @@ pub fn frame(tools: &Tools, media: &Media, at: f64, longest: u32) -> Result<Pict
 
 /// Every frame of a short clip, at most `longest` pixels on its longer side.
 pub fn clip_frames(tools: &Tools, media: &Media, longest: u32) -> Result<Vec<Picture>> {
+    use std::io::Read;
     let (w, h) = shrunk(media, longest);
     let mut vf = to_screen(media, media.video.interlaced);
     if !vf.is_empty() {
@@ -401,12 +314,36 @@ pub fn clip_frames(tools: &Tools, media: &Media, longest: u32) -> Result<Vec<Pic
     vf.push_str(&format!("{},format=rgba", screen_scale(media, w, h)));
     let mut cmd = tools.ffmpeg();
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]).arg(&media.path);
-    let out = cmd.args(["-map", "0:v:0", "-vf", &vf, "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+    let mut child = cmd
+        .args(["-map", "0:v:0", "-vf", &vf, "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting FFmpeg")?;
+    let stderr = child.stderr.take().map(|e| std::thread::spawn(move || std::io::read_to_string(e).unwrap_or_default()));
     let size = w as usize * h as usize * 4;
-    if !out.status.success() || out.stdout.len() < size {
-        bail!("FFmpeg could not read the clip: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let mut frames = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        loop {
+            let mut rgba = vec![0u8; size];
+            match stdout.read_exact(&mut rgba) {
+                Ok(()) => frames.push(Picture { width: w, height: h, rgba }),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr.map(|t| t.join());
+                    return Err(e).context("reading clip frames from FFmpeg");
+                }
+            }
+        }
     }
-    Ok(out.stdout.chunks_exact(size).map(|f| Picture { width: w, height: h, rgba: f.to_vec() }).collect())
+    let status = child.wait().context("waiting for FFmpeg")?;
+    let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+    if !status.success() || frames.is_empty() {
+        bail!("FFmpeg could not read the clip: {}", err.trim());
+    }
+    Ok(frames)
 }
 
 fn shrunk(media: &Media, longest: u32) -> (u32, u32) {
@@ -463,10 +400,10 @@ mod tests {
             .with_sharp_model(tools.x4plus.is_some())
             .with_span2x_model(tools.span2x.is_some());
         let choices = crate::options::Choices { method: Method::Ai, sharp: true, ..offer.recommended };
-        let plan = offer.plan(&choices, std::env::temp_dir().join("o.mkv"), "").unwrap();
+        let plan = offer.plan(&choices, std::env::temp_dir().join("o.mkv")).unwrap();
         for k in 0..10 {
             let t = std::time::Instant::now();
-            after(&tools, &plan, moment(&media, 0.05 + 0.09 * f64::from(k)), "", &std::env::temp_dir(), &Cancel::default()).unwrap();
+            after(&tools, &plan, moment(&media, 0.05 + 0.09 * f64::from(k)), &Cancel::default()).unwrap();
             println!("preview {k}: {:.2} s", t.elapsed().as_secs_f64());
         }
     }

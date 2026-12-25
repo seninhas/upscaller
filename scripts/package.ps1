@@ -10,29 +10,44 @@ if (-not $crt) { throw "The Visual C++ runtime files were not found in $vs" }
 $runtime = "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll" | ForEach-Object { "$crt/$_" }
 
 $licences = Join-Path ([IO.Path]::GetTempPath()) "THIRD-PARTY-LICENCES.txt"
-python scripts/licences.py $licences
-if ($LASTEXITCODE) { throw "Collecting the licences failed" }
 
 function New-Package([string] $Name, [string[]] $Programs, [hashtable] $Files) {
     $stage = Join-Path ([IO.Path]::GetTempPath()) "stage-$Name-$([guid]::NewGuid().ToString('N'))"
-    New-Item -ItemType Directory $stage | Out-Null
-    foreach ($p in $Programs) { Copy-Item "$Build/$p" $stage }
-    Copy-Item (@("$Build/DirectML.dll") + $runtime + $licences + "upscaler.example.toml") $stage
-    Copy-Item "LICENSE" "$stage/LICENSE.txt"
-    foreach ($to in $Files.Keys) {
-        New-Item -ItemType Directory -Force (Split-Path "$stage/$to") | Out-Null
-        Copy-Item $Files[$to] "$stage/$to"
+    try {
+        New-Item -ItemType Directory $stage | Out-Null
+        foreach ($p in $Programs) { Copy-Item "$Build/$p" $stage }
+        # Every binary links the upscaler library (which includes ort/DirectML), so DirectML.dll ships with both packages.
+        Copy-Item (@("$Build/DirectML.dll") + $runtime + $licences + "upscaler.example.toml") $stage
+        Copy-Item "LICENSE" "$stage/LICENSE.txt"
+        foreach ($to in $Files.Keys) {
+            New-Item -ItemType Directory -Force (Split-Path "$stage/$to") | Out-Null
+            Copy-Item $Files[$to] "$stage/$to"
+        }
+        Compress-Archive -Path "$stage/*" -DestinationPath "$Out/$Name-$Tag-win64.zip" -Force
     }
-    Compress-Archive -Path "$stage/*" -DestinationPath "$Out/$Name-$Tag-win64.zip" -Force
+    finally {
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
+    }
 }
 
-New-Package "upscaler" @("upscaler-gui.exe", "upscaler.exe", "upscaler-daemon.exe") @{
-    "README.md"                      = "README.md"
-    "assets/onnx/README.md"          = "assets/onnx/README.md"
-    "models/realesrgan-x4plus.onnx"  = "assets/onnx/realesrgan-x4plus.onnx"
+try {
+    python scripts/licences.py $licences
+    if ($LASTEXITCODE) { throw "Collecting the licences failed" }
+
+    New-Package "upscaler" @("upscaler-gui.exe", "upscaler.exe", "upscaler-daemon.exe") @{
+        "README.md"                     = "README.md"
+        "assets/onnx/README.md"         = "assets/onnx/README.md"
+        "models/span4x-tensorrt.onnx"   = "assets/onnx/span4x-tensorrt.onnx"
+        "models/span4x-directml.onnx"   = "assets/onnx/span4x-directml.onnx"
+        "models/span4x-rgb.onnx"        = "assets/onnx/span4x-rgb.onnx"
+        "models/realesrgan-x4plus.onnx" = "assets/onnx/realesrgan-x4plus.onnx"
+    }
+    # On its own. Unpacked into Upscaler's folder, each finds the other.
+    New-Package "cubiculum" @("cubiculum.exe", "cubiculum-cli.exe") @{
+        "README-cubiculum.md"           = "docs/cubiculum.md"
+        "assets/onnx/README.md"         = "assets/onnx/README.md"
+    }
 }
-# On its own. Unpacked into Upscaler's folder, each finds the other.
-New-Package "cubiculum" @("cubiculum.exe", "cubiculum-cli.exe") @{
-    "README-cubiculum.md"            = "docs/cubiculum.md"
-    "assets/onnx/README.md"          = "assets/onnx/README.md"
+finally {
+    Remove-Item -Force -ErrorAction SilentlyContinue $licences
 }

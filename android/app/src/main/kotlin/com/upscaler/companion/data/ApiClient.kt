@@ -1,5 +1,6 @@
 package com.upscaler.companion.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -31,8 +32,51 @@ class ApiClient(
     /** Files are sent in pieces of this size. The PC has each one on disk when it says so. */
     private val pieceBytes: Long = 64L * 1024 * 1024,
 ) {
+    /** Shared base OkHttpClient (for Coil ImageLoader, Media3 ExoPlayer, etc.). */
+    val httpClient: OkHttpClient get() = client
+
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val binaryType = "application/octet-stream".toMediaType()
+
+    private val quickClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(2, TimeUnit.SECONDS)
+        .readTimeout(2, TimeUnit.SECONDS)
+        .build()
+
+    private val verifyClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(2, TimeUnit.SECONDS)
+        .readTimeout(2, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .build()
+
+    private val slow30sClient: OkHttpClient = client.newBuilder()
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val slow90sClient: OkHttpClient = client.newBuilder()
+        .readTimeout(90, TimeUnit.SECONDS)
+        .build()
+
+    private val slow1mClient: OkHttpClient = client.newBuilder()
+        .readTimeout(1, TimeUnit.MINUTES)
+        .build()
+
+    private val slow2mClient: OkHttpClient = client.newBuilder()
+        .readTimeout(2, TimeUnit.MINUTES)
+        .build()
+
+    private val slow10mClient: OkHttpClient = client.newBuilder()
+        .readTimeout(10, TimeUnit.MINUTES)
+        .build()
+
+    private val uploadClient: OkHttpClient = client.newBuilder()
+        .writeTimeout(10, TimeUnit.MINUTES)
+        .readTimeout(2, TimeUnit.MINUTES)
+        .build()
+
+    private val sseClient: OkHttpClient = client.newBuilder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
 
     private fun requireLan(cfg: ServerConfig) {
         if (!cfg.isPaired) throw IOException("Not paired with a Windows PC yet")
@@ -82,40 +126,36 @@ class ApiClient(
 
     suspend fun ping(cfg: ServerConfig): Boolean = withContext(Dispatchers.IO) {
         if (!cfg.isPaired || !LanGuard.isPrivateLanHost(cfg.host)) return@withContext false
-        val quick = client.newBuilder()
-            .connectTimeout(2, TimeUnit.SECONDS)
-            .readTimeout(2, TimeUnit.SECONDS)
-            .build()
-        runCatching {
+        try {
             val req = Request.Builder().url("${cfg.baseUrl}/api/v1/ping").get().build()
-            quick.newCall(req).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+            quickClient.answer(req) { it.isSuccessful }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /** Whether the server at [cfg]'s address knows [cfg]'s token. The token itself isn't sent. */
     suspend fun isPairedPc(cfg: ServerConfig): Boolean = withContext(Dispatchers.IO) {
         if (!cfg.isPaired || !LanGuard.isPrivateLanHost(cfg.host)) return@withContext false
-        val quick = client.newBuilder()
-            .connectTimeout(2, TimeUnit.SECONDS)
-            .readTimeout(2, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .build()
         val nonce = IdentityProof.nonce()
-        runCatching {
+        try {
             val req = Request.Builder().url("${cfg.baseUrl}/api/v1/verify?nonce=$nonce").get().build()
-            quick.newCall(req).execute().use { resp ->
+            verifyClient.answer(req) { resp ->
                 resp.isSuccessful &&
                     JSONObject(resp.body?.string().orEmpty()).optString("proof") == IdentityProof.of(cfg.token, nonce)
             }
-        }.getOrDefault(false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
     }
 
     suspend fun health(cfg: ServerConfig): PcHealth = withContext(Dispatchers.IO) {
         val req = authedRequest(cfg, "/api/v1/health").get().build()
-        client.newCall(req).execute().use { resp ->
-            val body = requireOkBody(resp)
-            parseHealth(JSONObject(body))
-        }
+        client.answer(req) { resp -> parseHealth(JSONObject(requireOkBody(resp))) }
     }
 
     suspend fun linkInfo(cfg: ServerConfig, url: String): LinkInfo = withContext(Dispatchers.IO) {
@@ -123,18 +163,13 @@ class ApiClient(
         val req = authedRequest(cfg, "/api/v1/info")
             .post(payload.toRequestBody(jsonType))
             .build()
-        val slow = client.newBuilder().readTimeout(30, TimeUnit.SECONDS).build()
-        slow.newCall(req).execute().use { resp ->
-            val body = requireOkBody(resp)
-            parseLinkInfo(JSONObject(body))
-        }
+        slow30sClient.answer(req) { resp -> parseLinkInfo(JSONObject(requireOkBody(resp))) }
     }
 
     suspend fun items(cfg: ServerConfig): List<PcQueueItem> = withContext(Dispatchers.IO) {
         val req = authedRequest(cfg, "/api/v1/items").get().build()
-        client.newCall(req).execute().use { resp ->
-            val body = requireOkBody(resp)
-            val arr = JSONObject(body).optJSONArray("items") ?: JSONArray()
+        client.answer(req) { resp ->
+            val arr = JSONObject(requireOkBody(resp)).optJSONArray("items") ?: JSONArray()
             parseItems(arr)
         }
     }
@@ -150,10 +185,7 @@ class ApiClient(
                 .apply { if (key.isNotEmpty()) header(KEY_HEADER, key) }
                 .post(payload.toRequestBody(jsonType))
                 .build()
-            client.newCall(req).execute().use { resp ->
-                val body = requireOkBody(resp)
-                parseItem(JSONObject(body))
-            }
+            client.answer(req) { resp -> parseItem(JSONObject(requireOkBody(resp))) }
         }
 
     /** Part of [file], streamed without loading it into memory. */
@@ -177,6 +209,41 @@ class ApiClient(
         }
     }
 
+    /** Shared resumable chunked upload loop used by both file uploads and Create photo uploads. */
+    private suspend fun <T> uploadInPieces(
+        file: File,
+        startOffset: Long,
+        buildRequest: (from: Long, length: Long, total: Long) -> Request,
+        onAccepted: (Response) -> T,
+    ): T {
+        val total = file.length()
+        var at = startOffset
+        var corrected = 0
+        var result: T? = null
+        var done = false
+        while (!done) {
+            // More than there is can't be this file.
+            if (at > total) at = 0
+            val req = buildRequest(at, minOf(pieceBytes, total - at), total)
+            uploadClient.answer(req) { resp ->
+                if (resp.code == 202) {
+                    result = onAccepted(resp)
+                    done = true
+                    return@answer
+                }
+                val text = resp.body?.string().orEmpty()
+                val next = runCatching { JSONObject(text).getLong("offset") }.getOrNull()
+                // The PC knows best where to go on, but it has to get somewhere.
+                if (next == null || !(resp.code == 200 && next > at) && !(resp.code == 409 && corrected++ < 3)) {
+                    throw refusal(resp.code, text)
+                }
+                at = next
+            }
+        }
+        @Suppress("UNCHECKED_CAST")
+        return result as T
+    }
+
     /**
      * Sends a staged file. With [resume], for a PC that has [AppPrefs.RESUME], it goes on where an
      * earlier try with the same [key] stopped.
@@ -192,10 +259,6 @@ class ApiClient(
         onProgress: (sentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): PcQueueItem = withContext(Dispatchers.IO) {
         val total = file.length()
-        val uploadClient = client.newBuilder()
-            .writeTimeout(10, TimeUnit.MINUTES)
-            .readTimeout(2, TimeUnit.MINUTES)
-            .build()
         fun request(path: String, from: Long, length: Long) = authedRequest(cfg, path)
             .header("X-Filename", filename)
             .apply { if (key.isNotEmpty()) header(KEY_HEADER, key) }
@@ -208,30 +271,22 @@ class ApiClient(
             .header("Expect", "100-continue")
             .post(FilePart(file, from, length) { onProgress(it, total) })
 
-        var at = (if (resume && key.isNotEmpty()) arrivedOnPc(cfg, key) else null)
-            ?: return@withContext uploadClient.answer(request("/api/v1/ingest/upload", 0, total).build()) { parseItem(JSONObject(requireOkBody(it))) }
-        var corrected = 0
-        var taken: PcQueueItem? = null
-        while (taken == null) {
-            // More than there is can't be this file.
-            if (at > total) at = 0
-            val req = request("/api/v1/ingest/piece", at, minOf(pieceBytes, total - at))
-                .header("X-Offset", "$at")
-                .header("X-File-Size", "$total")
-                .build()
-            uploadClient.answer(req) { resp ->
-                if (resp.code == 202) {
-                    taken = parseItem(JSONObject(requireOkBody(resp)))
-                    return@answer
-                }
-                val text = resp.body?.string().orEmpty()
-                val next = runCatching { JSONObject(text).getLong("offset") }.getOrNull()
-                // The PC knows best where to go on, but it has to get somewhere.
-                if (next == null || !(resp.code == 200 && next > at) && !(resp.code == 409 && corrected++ < 3)) throw refusal(resp.code, text)
-                at = next
+        val startAt = (if (resume && key.isNotEmpty()) arrivedOnPc(cfg, key) else null)
+            ?: return@withContext uploadClient.answer(request("/api/v1/ingest/upload", 0, total).build()) {
+                parseItem(JSONObject(requireOkBody(it)))
             }
-        }
-        taken!!
+
+        uploadInPieces(
+            file = file,
+            startOffset = startAt,
+            buildRequest = { from, len, tot ->
+                request("/api/v1/ingest/piece", from, len)
+                    .header("X-Offset", "$from")
+                    .header("X-File-Size", "$tot")
+                    .build()
+            },
+            onAccepted = { resp -> parseItem(JSONObject(requireOkBody(resp))) },
+        )
     }
 
     /** Asks for a picture. The [photo] it is made from is sent first, going on where an earlier try stopped. */
@@ -249,31 +304,22 @@ class ApiClient(
     }
 
     private suspend fun sendPhoto(cfg: ServerConfig, key: String, photo: File, filename: String, onProgress: (Long, Long) -> Unit) {
-        val total = photo.length()
-        val uploadClient = client.newBuilder().writeTimeout(10, TimeUnit.MINUTES).readTimeout(2, TimeUnit.MINUTES).build()
-        var at = arrivedOnPc(cfg, key) ?: 0
-        var corrected = 0
-        var there = false
-        while (!there) {
-            if (at > total) at = 0
-            val req = authedRequest(cfg, "/api/v1/make/photo")
-                .header("X-Filename", filename)
-                .header(KEY_HEADER, key)
-                .header("X-Offset", "$at")
-                .header("X-File-Size", "$total")
-                .header("Expect", "100-continue")
-                .post(FilePart(photo, at, minOf(pieceBytes, total - at)) { onProgress(it, total) })
-                .build()
-            uploadClient.answer(req) { resp ->
-                val text = resp.body?.string().orEmpty()
-                val next = runCatching { JSONObject(text).getLong("offset") }.getOrNull()
-                when {
-                    resp.code == 202 -> there = true
-                    next != null && (resp.code == 200 && next > at || resp.code == 409 && corrected++ < 3) -> at = next
-                    else -> throw refusal(resp.code, text)
-                }
-            }
-        }
+        val startAt = arrivedOnPc(cfg, key) ?: 0L
+        uploadInPieces(
+            file = photo,
+            startOffset = startAt,
+            buildRequest = { from, len, tot ->
+                authedRequest(cfg, "/api/v1/make/photo")
+                    .header("X-Filename", filename)
+                    .header(KEY_HEADER, key)
+                    .header("X-Offset", "$from")
+                    .header("X-File-Size", "$tot")
+                    .header("Expect", "100-continue")
+                    .post(FilePart(photo, from, len) { onProgress(it, tot) })
+                    .build()
+            },
+            onAccepted = { Unit },
+        )
     }
 
     /** How much of an item the PC has from an earlier try; null if it can't go on from there. */
@@ -296,7 +342,7 @@ class ApiClient(
 
     suspend fun sendReport(cfg: ServerConfig, json: String) = withContext(Dispatchers.IO) {
         val req = authedRequest(cfg, "/api/v1/diagnostics").post(json.toRequestBody(jsonType)).build()
-        client.newCall(req).execute().use { resp ->
+        client.answer(req) { resp ->
             if (resp.code == 404) throw PcTooOldException()
             requireOkBody(resp)
         }
@@ -324,17 +370,16 @@ class ApiClient(
 
     suspend fun removeItem(cfg: ServerConfig, id: Long) = withContext(Dispatchers.IO) {
         val req = authedRequest(cfg, "/api/v1/items/$id").delete().build()
-        client.newCall(req).execute().use { requireOkBody(it) }
+        client.answer(req) { requireOkBody(it) }
+        Unit
     }
 
     suspend fun updateYtdlp(cfg: ServerConfig): String = withContext(Dispatchers.IO) {
-        val slow = client.newBuilder().readTimeout(90, TimeUnit.SECONDS).build()
         val req = authedRequest(cfg, "/api/v1/ytdlp/update")
             .post("{}".toRequestBody(jsonType))
             .build()
-        slow.newCall(req).execute().use { resp ->
-            val body = requireOkBody(resp)
-            JSONObject(body).optString("message", "Updated")
+        slow90sClient.answer(req) { resp ->
+            JSONObject(requireOkBody(resp)).optString("message", "Updated")
         }
     }
 
@@ -346,7 +391,8 @@ class ApiClient(
     ) = download(cfg, "/api/v1/items/$id/output", to, onProgress)
 
     suspend fun library(cfg: ServerConfig): List<LibraryItem> = withContext(Dispatchers.IO) {
-        client.newCall(authedRequest(cfg, "/api/v1/library").get().build()).execute().use { resp ->
+        val req = authedRequest(cfg, "/api/v1/library").get().build()
+        client.answer(req) { resp ->
             val arr = JSONObject(requireOkBody(resp)).optJSONArray("items") ?: JSONArray()
             (0 until arr.length()).map { parseLibraryItem(arr.getJSONObject(it)) }
         }
@@ -355,22 +401,19 @@ class ApiClient(
     /** Whether it is a page with pictures to choose from. The PC looks only at the address. */
     suspend fun isGallery(cfg: ServerConfig, url: String): Boolean = withContext(Dispatchers.IO) {
         val body = JSONObject().put("url", url).toString().toRequestBody(jsonType)
-        patient(1).newCall(authedRequest(cfg, "/api/v1/gallery").post(body).build()).execute().use {
-            JSONObject(requireOkBody(it)).optBoolean("gallery")
-        }
+        val req = authedRequest(cfg, "/api/v1/gallery").post(body).build()
+        slow1mClient.answer(req) { JSONObject(requireOkBody(it)).optBoolean("gallery") }
     }
-
-    private fun patient(minutes: Long) = client.newBuilder().readTimeout(minutes, TimeUnit.MINUTES).build()
 
     suspend fun playlist(cfg: ServerConfig, url: String): Playlist = withContext(Dispatchers.IO) {
         val body = JSONObject().put("url", url).toString().toRequestBody(jsonType)
-        patient(2).newCall(authedRequest(cfg, "/api/v1/playlist").post(body).build()).execute().use { resp ->
-            parsePlaylist(JSONObject(requireOkBody(resp)))
-        }
+        val req = authedRequest(cfg, "/api/v1/playlist").post(body).build()
+        slow2mClient.answer(req) { resp -> parsePlaylist(JSONObject(requireOkBody(resp))) }
     }
 
     suspend fun follows(cfg: ServerConfig): List<Follow> = withContext(Dispatchers.IO) {
-        client.newCall(authedRequest(cfg, "/api/v1/follows").get().build()).execute().use { resp ->
+        val req = authedRequest(cfg, "/api/v1/follows").get().build()
+        client.answer(req) { resp ->
             val arr = JSONObject(requireOkBody(resp)).optJSONArray("follows") ?: JSONArray()
             (0 until arr.length()).map { parseFollow(arr.getJSONObject(it)) }
         }
@@ -379,33 +422,33 @@ class ApiClient(
     /** Follows it, or changes what is done with its new videos. */
     suspend fun follow(cfg: ServerConfig, url: String, mode: IngestMode, wish: Wish = Wish()): Follow = withContext(Dispatchers.IO) {
         val body = JSONObject().put("url", url).put("mode", mode.wire).put(wish).toString().toRequestBody(jsonType)
-        patient(2).newCall(authedRequest(cfg, "/api/v1/follows").post(body).build()).execute().use { resp ->
-            parseFollow(JSONObject(requireOkBody(resp)))
-        }
+        val req = authedRequest(cfg, "/api/v1/follows").post(body).build()
+        slow2mClient.answer(req) { resp -> parseFollow(JSONObject(requireOkBody(resp))) }
     }
 
     suspend fun unfollow(cfg: ServerConfig, id: String) = withContext(Dispatchers.IO) {
-        client.newCall(authedRequest(cfg, "/api/v1/follows/$id").delete().build()).execute().use { requireOkBody(it) }
+        val req = authedRequest(cfg, "/api/v1/follows/$id").delete().build()
+        client.answer(req) { requireOkBody(it) }
         Unit
     }
 
     /** Looks for new videos now. Returns how many were added. */
     suspend fun checkFollows(cfg: ServerConfig): Int = withContext(Dispatchers.IO) {
         val req = authedRequest(cfg, "/api/v1/follows/check").post("{}".toRequestBody(jsonType)).build()
-        patient(10).newCall(req).execute().use { JSONObject(requireOkBody(it)).optInt("added") }
+        slow10mClient.answer(req) { JSONObject(requireOkBody(it)).optInt("added") }
     }
 
     /** Asks for a small copy; it is there already if the answer says so. */
     suspend fun makeCopy(cfg: ServerConfig, key: String, preset: CopyPreset): LibraryItem = withContext(Dispatchers.IO) {
         val body = JSONObject().put("preset", preset.wire).toString().toRequestBody(jsonType)
-        client.newCall(authedRequest(cfg, "/api/v1/library/$key/copy").post(body).build()).execute().use { resp ->
-            parseLibraryItem(JSONObject(requireOkBody(resp)))
-        }
+        val req = authedRequest(cfg, "/api/v1/library/$key/copy").post(body).build()
+        client.answer(req) { resp -> parseLibraryItem(JSONObject(requireOkBody(resp))) }
     }
 
     /** Takes it off the list. The file stays on the PC. */
     suspend fun removeFromLibrary(cfg: ServerConfig, key: String) = withContext(Dispatchers.IO) {
-        client.newCall(authedRequest(cfg, "/api/v1/library/$key").delete().build()).execute().use { requireOkBody(it) }
+        val req = authedRequest(cfg, "/api/v1/library/$key").delete().build()
+        client.answer(req) { requireOkBody(it) }
         Unit
     }
 
@@ -423,11 +466,10 @@ class ApiClient(
         to: Arriving,
         onProgress: (done: Long, total: Long) -> Unit,
     ): Unit = withContext(Dispatchers.IO) {
-        val slow = patient(1)
         val here = to.arrived()?.takeIf { it.bytes > 0 }
         if (here != null) {
             val req = authedRequest(cfg, path).header("Range", "bytes=${here.bytes}-").header("If-Range", here.version).get().build()
-            val done = slow.answer(req) { resp ->
+            val done = slow1mClient.answer(req) { resp ->
                 val same = resp.header("ETag") == here.version
                 val range = resp.header("Content-Range").orEmpty()
                 when {
@@ -443,7 +485,7 @@ class ApiClient(
             }
             if (done) return@withContext
         }
-        slow.answer(authedRequest(cfg, path).get().build()) { resp ->
+        slow1mClient.answer(authedRequest(cfg, path).get().build()) { resp ->
             if (!resp.isSuccessful) requireOkBody(resp)
             receive(resp, to, 0, onProgress)
         }
@@ -489,9 +531,6 @@ class ApiClient(
         onStateChanged: (connected: Boolean) -> Unit,
     ): EventSource? {
         if (!cfg.isPaired || !LanGuard.isPrivateLanHost(cfg.host)) return null
-        val sseClient = client.newBuilder()
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .build()
         val req = authedRequest(cfg, "/api/v1/events")
             .header("Accept", "text/event-stream")
             .get()
@@ -527,7 +566,8 @@ class ApiClient(
         val req = authedRequest(cfg, path)
             .post("{}".toRequestBody(jsonType))
             .build()
-        client.newCall(req).execute().use { requireOkBody(it) }
+        client.answer(req) { requireOkBody(it) }
+        Unit
     }
 
     private fun requireOkBody(resp: Response): String {
@@ -542,7 +582,7 @@ class ApiClient(
     }
 
     companion object {
-        private const val PHONE_HEADER = "X-Phone-Id"
+        internal const val PHONE_HEADER = "X-Phone-Id"
         private const val KEY_HEADER = "X-Item-Key"
 
         /** Whether trying again may help: the connection was lost, or the PC had trouble of its own. */

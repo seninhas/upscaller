@@ -112,8 +112,14 @@ impl Mask {
             .stderr(Stdio::piped())
             .spawn()
             .context("starting FFmpeg")?;
-        let sent = child.stdin.take().map(|mut i| i.write_all(&self.amount));
-        let out = child.wait_with_output()?;
+        let stdin = child.stdin.take();
+        let (sent, out) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || stdin.map(|mut i| i.write_all(&self.amount)));
+            let out = child.wait_with_output();
+            let sent = writer.join().unwrap_or(None);
+            (sent, out)
+        });
+        let out = out?;
         if !out.status.success() || !matches!(sent, Some(Ok(()))) {
             bail!("FFmpeg could not save the painted area: {}", String::from_utf8_lossy(&out.stderr).trim());
         }

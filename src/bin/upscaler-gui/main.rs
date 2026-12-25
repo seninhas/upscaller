@@ -29,6 +29,8 @@ mod companion;
 mod views;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -95,7 +97,7 @@ fn main() -> eframe::Result {
 }
 
 pub enum Msg {
-    Setup(Box<Result<(Tools, Gpu), String>>),
+    Setup(Box<Result<(Tools, Gpu, bool), String>>),
     Analysed(u64, Result<(Analysis, Option<Picture>), String>),
     Progress(u64, Progress),
     Finished(u64, Result<PathBuf, String>),
@@ -197,6 +199,7 @@ pub struct Work {
 
 pub struct Done {
     pub output: PathBuf,
+    pub output_is_file: bool,
     pub took: Duration,
     pub bytes: u64,
     /// The original went to the Recycle Bin, so the video can't be done again.
@@ -250,6 +253,10 @@ pub struct Item {
     /// Set for a picture.
     pub pic: Option<PictureItem>,
     pub output: PathBuf,
+    /// Cached `output.exists()` updated on refresh/state changes to avoid per-frame UI syscalls.
+    pub output_exists: bool,
+    /// Cached `path.is_file()` updated on ingest/download/recycle to avoid per-frame UI syscalls.
+    pub path_exists: bool,
     /// The user named the output, so changing options keeps their name.
     pub custom_output: bool,
     pub status: Status,
@@ -294,8 +301,8 @@ impl Item {
         self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.path.display().to_string())
     }
 
-    pub fn plan(&self, model: &str) -> Option<Plan> {
-        self.offer.as_ref()?.plan(&self.choices, self.output.clone(), model).ok()
+    pub fn plan(&self) -> Option<Plan> {
+        self.offer.as_ref()?.plan(&self.choices, self.output.clone()).ok()
     }
 
     pub fn picture_plan(&self) -> Option<picture::Plan> {
@@ -347,6 +354,7 @@ impl Item {
                 self.output = placed(picture::default_output(&p.offer.media.path, w, h, p.choices.format), self.out_dir.as_deref());
             }
             self.estimate = self.picture_plan().map(|plan| estimate::picture(&plan));
+            self.output_exists = self.output.exists();
             self.free_output = self.output.parent().and_then(job::free_space);
             return;
         }
@@ -366,8 +374,9 @@ impl Item {
         } else {
             self.output = placed(options::default_output(&offer.media.path, res.width, res.height, self.choices.container), self.out_dir.as_deref());
         }
-        let plan = self.plan(&config.realesrgan_model);
+        let plan = self.plan();
         self.estimate = plan.as_ref().and_then(estimate::estimate);
+        self.output_exists = self.output.exists();
         self.free_scratch = self.ai_work(config).and_then(|(base, _)| job::free_space(&base));
         self.free_output = self.output.parent().and_then(job::free_space);
     }
@@ -376,7 +385,7 @@ impl Item {
     pub fn ai_work(&self, config: &Config) -> Option<(PathBuf, u64)> {
         let mut choices = self.choices;
         choices.method = Method::Ai;
-        let plan = self.offer.as_ref()?.plan(&choices, self.output.clone(), &config.realesrgan_model).ok()?;
+        let plan = self.offer.as_ref()?.plan(&choices, self.output.clone()).ok()?;
         let base = job::ai_work_base(&config.work_dir, &plan);
         let need = job::ai_space_needed(&base, &plan);
         Some((base, need))
@@ -414,7 +423,7 @@ impl Item {
         }
         // The AI's scratch space is a video matter: pictures need none.
         if let Some(offer) = &self.offer {
-            if let Err(e) = offer.plan(&self.choices, self.output.clone(), &config.realesrgan_model) {
+            if let Err(e) = offer.plan(&self.choices, self.output.clone()) {
                 return Some(format!("{e:#}"));
             }
             if self.choices.method == Method::Ai
@@ -487,7 +496,7 @@ pub struct App {
     pub selected: Option<u64>,
     /// Start was pressed and there may be more to do.
     pub running: bool,
-    next_id: u64,
+    next_id: Arc<AtomicU64>,
     /// What the last yt-dlp update said, or that one is running (`None` in the result).
     pub ytdlp_update: Option<Option<Result<String, String>>>,
     /// A delete waiting for the user's yes.
@@ -518,10 +527,10 @@ impl App {
             Config::default()
         });
         let scratch = job::scratch_dir(&config.work_dir);
-        let comfy = comfy::Comfy::find(&config.comfyui, &config.comfyui_models).is_ok();
         let _ = std::thread::Builder::new().name("upscaler-sweep".into()).spawn(move || sweep_previews(&scratch));
         let prefs = prefs::Prefs::load();
-        let companion = companion::CompanionState::new(&config, prefs.companion_enabled, tx.clone(), ctx);
+        let next_id = Arc::new(AtomicU64::new(1));
+        let companion = companion::CompanionState::new(&config, prefs.companion_enabled, Arc::clone(&next_id), tx.clone(), ctx);
         let mut app = Self {
             config,
             prefs,
@@ -531,12 +540,12 @@ impl App {
             items: Vec::new(),
             selected: None,
             running: false,
-            next_id: 1,
+            next_id,
             ytdlp_update: None,
             confirm: None,
             pending_links: Vec::new(),
             watcher: notify::Watcher::default(),
-            comfy,
+            comfy: false,
             window,
             looked_for_mail: Instant::now(),
             news: Default::default(),
@@ -635,7 +644,8 @@ impl App {
         self.spawn("upscaler-setup", move |tx| {
             let result = Tools::find(&config).map(|t| {
                 let g = gpu::detect(&t);
-                (t, g)
+                let comfy = comfy::Comfy::find(&config.comfyui, &config.comfyui_models).is_ok();
+                (t, g, comfy)
             });
             let _ = tx.send(Msg::Setup(Box::new(result.map_err(|e| format!("{e:#}")))));
         });
@@ -657,8 +667,12 @@ impl App {
     }
 
     /// Adds videos and pictures, and those directly inside folders, skipping ones already
-    /// waiting and unfinished outputs.
-    fn add(&mut self, paths: Vec<PathBuf>) {
+    /// waiting and unfinished outputs. Returns the first added item's ID, if any.
+    fn add(&mut self, paths: Vec<PathBuf>) -> Option<u64> {
+        self.add_with_reserved_id(paths, None)
+    }
+
+    fn add_with_reserved_id(&mut self, paths: Vec<PathBuf>, mut reserved_id: Option<u64>) -> Option<u64> {
         let mut files = Vec::new();
         for p in paths {
             if p.is_dir() {
@@ -670,8 +684,9 @@ impl App {
             }
         }
         if files.is_empty() {
-            return;
+            return None;
         }
+        let mut first_id = None;
         for path in files {
             let waiting = self.items.iter().any(|i| i.path == path && !matches!(i.status, Status::Done(_)));
             if waiting || path.to_string_lossy().contains(".partial.") {
@@ -680,8 +695,10 @@ impl App {
             if let Some(dir) = path.parent() {
                 self.prefs.last_dir = Some(dir.to_path_buf());
             }
-            let id = self.next_id;
-            self.next_id += 1;
+            let id = reserved_id.take().unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed));
+            if first_id.is_none() {
+                first_id = Some(id);
+            }
             self.items.push(Item {
                 id,
                 path,
@@ -704,6 +721,8 @@ impl App {
                 },
                 pic: None,
                 output: PathBuf::new(),
+                output_exists: false,
+                path_exists: true,
                 custom_output: false,
                 status: Status::Analysing,
                 estimate: None,
@@ -727,6 +746,7 @@ impl App {
         self.prefs.save();
         self.save_queue();
         self.analyse_waiting();
+        first_id
     }
 
     /// Reads every added video that hasn't been read, once the start-up check is done.
@@ -741,6 +761,7 @@ impl App {
         for (id, path) in jobs {
             let (tools, gpu) = (tools.clone(), gpu.clone());
             let (comfyui, models) = (self.config.comfyui.clone(), self.config.comfyui_models.clone());
+            let bridge = self.companion.bridge.clone();
             self.spawn("upscaler-probe", move |tx| {
                 let result = Media::probe(&tools, &path)
                     .and_then(|m| {
@@ -759,6 +780,11 @@ impl App {
                             Analysis::Picture(o) => &o.media,
                         };
                         let thumb = preview::thumbnail(&tools, media, 320, 180).map_err(|e| tracing::warn!("thumbnail: {e:#}")).ok();
+                        if let Some(p) = &thumb
+                            && let Some(png) = upscaler::ui::encode_png_rgba(p.width, p.height, &p.rgba)
+                        {
+                            bridge.set_thumb_png(id, png);
+                        }
                         (analysis, thumb)
                     });
                 let _ = tx.send(Msg::Analysed(id, result.map_err(|e| format!("{e:#}"))));
@@ -769,6 +795,10 @@ impl App {
     /// Adds a video from a web link: it is downloaded first, then read like a dropped file.
     /// `mode` and `wish` are what the phone asked for, if it came from there.
     fn add_link(&mut self, url: String, mode: Option<IngestMode>, wish: Wish, from: Option<Origin>) {
+        self.add_link_with_id(None, url, mode, wish, from);
+    }
+
+    fn add_link_with_id(&mut self, reserved_id: Option<u64>, url: String, mode: Option<IngestMode>, wish: Wish, from: Option<Origin>) {
         let url = url.trim().to_string();
         if let Some(item) = self.items.iter_mut().find(|i| i.link.as_deref() == Some(url.as_str()) && !matches!(i.status, Status::Done(_))) {
             if item.from.is_none() {
@@ -783,8 +813,7 @@ impl App {
             }
             return;
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = reserved_id.unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed));
         self.items.push(Item {
             id,
             path: PathBuf::new(),
@@ -807,6 +836,8 @@ impl App {
             },
             pic: None,
             output: PathBuf::new(),
+            output_exists: false,
+            path_exists: false,
             custom_output: false,
             status: Status::DownloadFailed(String::new()),
             estimate: None,
@@ -890,7 +921,11 @@ impl App {
     }
 
     fn original_recycled(&mut self, id: u64, result: Result<(), String>) {
-        let Some(Item { status: Status::Done(d), .. }) = self.item_mut(id) else { return };
+        let Some(item) = self.item_mut(id) else { return };
+        if result.is_ok() {
+            item.path_exists = false;
+        }
+        let Status::Done(d) = &mut item.status else { return };
         d.deleting = false;
         match result {
             Ok(()) => d.original_gone = true,
@@ -915,7 +950,13 @@ impl App {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Setup(result) => {
-                    self.setup = Some(*result);
+                    match *result {
+                        Ok((tools, gpu, comfy)) => {
+                            self.comfy = comfy;
+                            self.setup = Some(Ok((tools, gpu)));
+                        }
+                        Err(e) => self.setup = Some(Err(e)),
+                    }
                     self.analyse_waiting();
                     // Links that came in from the phone meanwhile.
                     let waiting: Vec<u64> = self.items.iter().filter(|i| matches!(i.status, Status::DownloadWaiting)).map(|i| i.id).collect();
@@ -930,6 +971,7 @@ impl App {
                     let Some(item) = self.item_mut(id) else { continue };
                     match result {
                         Ok(path) => {
+                            item.path_exists = path.is_file();
                             item.path = path;
                             item.status = Status::Analysing;
                             self.analyse_waiting();
@@ -1011,8 +1053,10 @@ impl App {
                         };
                         item.status = match result {
                             Ok(output) => {
+                                let output_is_file = output.is_file();
                                 let bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
-                                Status::Done(Box::new(Done { output, took, bytes, original_gone: false, deleting: false, delete_error: None }))
+                                item.output_exists = output_is_file;
+                                Status::Done(Box::new(Done { output, output_is_file, took, bytes, original_gone: false, deleting: false, delete_error: None }))
                             }
                             Err(m) if m == CANCELLED => Status::Ready,
                             Err(m) => Status::Failed(m),
@@ -1121,14 +1165,12 @@ impl App {
     fn handle_remote(&mut self, cmd: companion::RemoteCmd) {
         use companion::RemoteCmd;
         match cmd {
-            RemoteCmd::IngestLink(url, mode, wish, from) => {
-                self.add_link(url, Some(mode), wish, from);
+            RemoteCmd::IngestLink(id, url, mode, wish, from) => {
+                self.add_link_with_id(Some(id), url, Some(mode), wish, from);
             }
-            RemoteCmd::IngestFile(path, mode, wish, from) => {
-                let before = self.items.len();
-                self.add(vec![path]);
-                if self.items.len() > before
-                    && let Some(item) = self.items.last_mut()
+            RemoteCmd::IngestFile(id, path, mode, wish, from) => {
+                if let Some(added_id) = self.add_with_reserved_id(vec![path], Some(id))
+                    && let Some(item) = self.item_mut(added_id)
                 {
                     item.remote_mode = Some(mode);
                     (item.wish, item.from) = (wish, from);
@@ -1214,7 +1256,7 @@ impl App {
         if item.pic.is_some() {
             return self.start_picture();
         }
-        let plan = match item.offer.as_ref().map(|o| o.plan(&item.choices, item.output.clone(), &config.realesrgan_model)) {
+        let plan = match item.offer.as_ref().map(|o| o.plan(&item.choices, item.output.clone())) {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
                 item.status = Status::Failed(format!("{e:#}"));
@@ -1228,9 +1270,9 @@ impl App {
         let id = item.id;
         let cancel = Cancel::default();
         item.status = Status::Working(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: cancel.clone(), cancelling: false }));
-        let (model, work_dir) = (config.realesrgan_model.clone(), config.work_dir.clone());
+        let work_dir = config.work_dir.clone();
         self.spawn("upscaler-job", move |tx| {
-            let settings = Settings { tools: &tools, realesrgan_model: &model, work_dir: &work_dir };
+            let settings = Settings { tools: &tools, work_dir: &work_dir };
             let progress_tx = tx.clone();
             let result = job::run(&settings, &plan, &cancel, &mut |p| {
                 let _ = progress_tx.send(Msg::Progress(id, p));
@@ -1266,12 +1308,12 @@ impl App {
         });
         let cancel = Cancel::default();
         item.status = Status::Working(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: cancel.clone(), cancelling: false }));
-        let (model, work_dir) = (config.realesrgan_model.clone(), config.work_dir.clone());
+        let work_dir = config.work_dir.clone();
         self.spawn("upscaler-job", move |tx| {
             let result = match made {
                 Some(file) => save_made(&file, &plan.output),
                 None => {
-                    let settings = Settings { tools: &tools, realesrgan_model: &model, work_dir: &work_dir };
+                    let settings = Settings { tools: &tools, work_dir: &work_dir };
                     let progress_tx = tx.clone();
                     job::run_picture(&settings, &plan, &cancel, &mut |p| {
                         let _ = progress_tx.send(Msg::Progress(id, p));
@@ -1291,7 +1333,7 @@ impl App {
         if item.is_picture() {
             return Self::request_picture_preview(self, id, key, tools, config);
         }
-        let Some(plan) = item.plan(&config.realesrgan_model) else { return };
+        let Some(plan) = item.plan() else { return };
         if item.preview.pending == Some(key) {
             return;
         }
@@ -1302,10 +1344,9 @@ impl App {
         item.preview.debounce_until = None;
         item.preview.error = None;
         let at = key.at_ms as f64 / 1000.0;
-        let scratch = job::scratch_dir(&config.work_dir);
         self.spawn("upscaler-preview", move |tx| {
             let result = preview::before(&tools, &plan, at)
-                .and_then(|before| preview::after(&tools, &plan, at, &config.realesrgan_model, &scratch, &cancel).map(|after| PreviewDone { before, after, made: None }));
+                .and_then(|before| preview::after(&tools, &plan, at, &cancel).map(|after| PreviewDone { before, after, made: None }));
             let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
             let _ = tx.send(Msg::Preview(id, key, result));
         });
@@ -1327,9 +1368,8 @@ impl App {
         item.preview.debounce_until = None;
         item.preview.error = None;
         if key.quick_crop {
-            let scratch = job::scratch_dir(&config.work_dir);
             self.spawn("upscaler-preview", move |tx| {
-                let result = preview::picture_crop_pair(&tools, &plan, &scratch, &cancel)
+                let result = preview::picture_crop_pair(&tools, &plan, &cancel)
                     .map(|(before, after)| PreviewDone { before, after, made: None });
                 let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
                 let _ = tx.send(Msg::Preview(id, key, result));
@@ -1339,7 +1379,7 @@ impl App {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         plan.output = job::scratch_dir(&config.work_dir).join(format!("upscaler-preview-{}-{id}-{stamp}.{}", std::process::id(), choices.format.ext()));
         self.spawn("upscaler-preview", move |tx| {
-            let settings = Settings { tools: &tools, realesrgan_model: &config.realesrgan_model, work_dir: &config.work_dir };
+            let settings = Settings { tools: &tools, work_dir: &config.work_dir };
             let result = job::preview_picture(&settings, &plan, &cancel).and_then(|made| {
                 let pair = preview::picture_pair(&tools, &plan.input, &made, (plan.width, plan.height));
                 if pair.is_err() {
@@ -1360,10 +1400,8 @@ impl App {
         }
         self.looked_for_mail = Instant::now();
         if let Some(files) = self.window.as_ref().and_then(Window::take) {
-            let next = self.next_id;
-            self.add(files);
-            if self.item(next).is_some() {
-                self.selected = Some(next);
+            if let Some(first) = self.add(files) {
+                self.selected = Some(first);
             }
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1396,7 +1434,9 @@ impl App {
                     self.add(vec![dir]);
                 }
             }
-            Action::Add(paths) => self.add(paths),
+            Action::Add(paths) => {
+                self.add(paths);
+            }
             Action::Select(id) => self.selected = Some(id),
             Action::AddLink(url) => self.link_given(url),
             Action::Auto(a) => self.auto_do(a),
@@ -1771,7 +1811,7 @@ impl eframe::App for App {
         views::confirm_delete(ui, self, &mut actions);
         views::companion_modal(ui, self, &mut actions);
         auto::modals(ui, self, &mut actions);
-        views::drop_overlay(ui);
+        upscaler::ui::drop_overlay(ui, "DROP TO QUEUE");
 
         if !actions.is_empty() {
             for a in actions {
@@ -1798,7 +1838,7 @@ impl eframe::App for App {
         // ComfyUI is stopped, freeing the graphics card.
         comfy::stop_server();
         upscaler::onnx::release_kept();
-        // Stop the running job and downloads, so FFmpeg, Real-ESRGAN and yt-dlp don't carry on
+        // Stop the running job and downloads, so FFmpeg and yt-dlp don't carry on
         // without the app. yt-dlp keeps what it has and carries on from there next time.
         let mut waiting = 0;
         for i in &self.items {
@@ -1819,8 +1859,9 @@ impl eframe::App for App {
 
 /// A link of which only the original was wanted, once it is here.
 fn downloaded(path: &Path) -> Status {
+    let output_is_file = path.is_file();
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    Status::Done(Box::new(Done { output: path.to_path_buf(), took: Duration::ZERO, bytes, original_gone: false, deleting: false, delete_error: None }))
+    Status::Done(Box::new(Done { output: path.to_path_buf(), output_is_file, took: Duration::ZERO, bytes, original_gone: false, deleting: false, delete_error: None }))
 }
 
 #[cfg(test)]

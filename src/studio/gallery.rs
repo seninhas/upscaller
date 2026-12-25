@@ -2,8 +2,11 @@
 //!
 //! The list is `%APPDATA%\Cubiculum\gallery.json`; the files are in `Pictures\Cubiculum`.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -68,7 +71,25 @@ impl Work {
     }
 }
 
+/// Minimum file size cached by `(path, size, mtime)`. Small files hash in microseconds, and
+/// skipping the cache below this threshold avoids coarse filesystem timestamp collisions when
+/// tiny files are overwritten with identical byte lengths within the same clock tick.
+const FINGERPRINT_CACHE_MIN_BYTES: u64 = 64 * 1024;
+
+type FingerprintCache = HashMap<(PathBuf, u64, SystemTime), String>;
+
 pub fn fingerprint(file: &Path) -> Result<String> {
+    static CACHE: Mutex<Option<FingerprintCache>> = Mutex::new(None);
+    let key = std::fs::metadata(file)
+        .ok()
+        .filter(|m| m.len() >= FINGERPRINT_CACHE_MIN_BYTES)
+        .and_then(|m| Some((file.to_path_buf(), m.len(), m.modified().ok()?)));
+    if let Some(k) = &key
+        && let Ok(guard) = CACHE.lock()
+        && let Some(hit) = guard.as_ref().and_then(|m| m.get(k))
+    {
+        return Ok(hit.clone());
+    }
     let mut f = std::fs::File::open(file).with_context(|| format!("opening {}", file.display()))?;
     let (mut hash, mut buffer) = (Sha256::new(), vec![0u8; 1 << 20]);
     loop {
@@ -78,7 +99,17 @@ pub fn fingerprint(file: &Path) -> Result<String> {
         }
         hash.update(&buffer[..n]);
     }
-    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(k) = key
+        && let Ok(mut guard) = CACHE.lock()
+    {
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(k, digest.clone());
+    }
+    Ok(digest)
 }
 
 #[derive(Debug, Clone)]
@@ -208,5 +239,20 @@ pub(crate) mod tests {
         assert_eq!(file_name(d, "something private", "picture", true, "png", |_| false), d.join("picture.png"));
         assert_eq!(file_name(d, "con", "picture", false, "png", |_| false), d.join("con picture.png"));
         assert!(file_name(d, &"long ".repeat(50), "x", false, "png", |_| false).to_string_lossy().len() < 60);
+    }
+
+    #[test]
+    fn fingerprint_caches_large_files_and_invalidates_on_size_change() {
+        let dir = std::env::temp_dir().join(format!("cubiculum-fp-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.bin");
+        std::fs::write(&file, vec![0xABu8; 70 * 1024]).unwrap();
+        let h1 = fingerprint(&file).unwrap();
+        let h2 = fingerprint(&file).unwrap();
+        assert_eq!(h1, h2);
+        std::fs::write(&file, vec![0xABu8; 70 * 1024 + 1]).unwrap();
+        let h3 = fingerprint(&file).unwrap();
+        assert_ne!(h1, h3);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

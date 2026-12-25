@@ -6,27 +6,130 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Verify Cargo.toml version matches tag
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $tagVersion = ($env:TAG -replace '^v', '') -replace '-.*$', ''
+          $inPackage = $false
+          $cargoVersion = $null
+          foreach ($line in Get-Content Cargo.toml) {
+              if ($line -match '^\s*\[(.+)\]\s*$') {
+                  $inPackage = ($Matches[1].Trim() -eq 'package')
+                  continue
+              }
+              if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+                  $cargoVersion = $Matches[1]
+                  break
+              }
+          }
+          if (-not $cargoVersion) {
+              throw "Could not find [package].version in Cargo.toml"
+          }
+          if ($cargoVersion -ne $tagVersion) {
+              throw "Tag $env:TAG ($tagVersion) does not match Cargo.toml version ($cargoVersion)"
+          }
+          Write-Host "Verified tag $env:TAG matches Cargo.toml version $cargoVersion"
       # The version pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --locked
       - name: Build release binaries
         run: cargo build --release --locked
       - name: Package zip
         shell: pwsh
-        run: ./scripts/package.ps1 -Tag "${{ github.ref_name }}"
+        env:
+          TAG: ${{ github.ref_name }}
+        run: ./scripts/package.ps1 -Tag "$env:TAG"
+      - name: Upload Windows archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-zips
+          path: |
+            upscaler-${{ github.ref_name }}-win64.zip
+            cubiculum-${{ github.ref_name }}-win64.zip
+          if-no-files-found: error
+
+  android-release:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Unit tests & Build Release APK
+        run: ./gradlew testDebugUnitTest assembleRelease
+      - name: Sign or stage Release APK
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          OUT_APK="../upscaler-companion-${TAG}.apk"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            KEYSTORE="$(mktemp --suffix=.jks)"
+            ALIGNED_APK="$(mktemp --suffix=.apk)"
+            trap 'rm -f "$KEYSTORE" "$ALIGNED_APK"' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+            export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            BUILD_TOOLS="$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/* | sort -V | tail -n 1)"
+            "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$KEYSTORE" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+            "$BUILD_TOOLS/apksigner" verify "$OUT_APK"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not configured; staging unsigned release APK"
+            cp "$UNSIGNED_APK" "$OUT_APK"
+          fi
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: upscaler-companion-${{ github.ref_name }}.apk
+          if-no-files-found: error
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [release-windows, android-release]
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            upscaler-${{ github.ref_name }}-win64.zip
-            cubiculum-${{ github.ref_name }}-win64.zip
+            dist/upscaler-${{ github.ref_name }}-win64.zip
+            dist/cubiculum-${{ github.ref_name }}-win64.zip
+            dist/upscaler-companion-${{ github.ref_name }}.apk
           generate_release_notes: true
           # v0.2.0-test.1 is for trying out; v0.2.0 is a release.
           prerelease: ${{ contains(github.ref_name, '-') }}

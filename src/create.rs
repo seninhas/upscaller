@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::animate::{self, Length, Resolution, WanBackend};
 use crate::comfy::{Comfy, Lora, with_server};
-use crate::edit::{DIFFUSION_MODEL, Quality, TEXT_ENCODER, VAE};
+use crate::edit::{DIFFUSION_MODEL, Quality};
 use crate::job::{Cancel, Progress};
 use crate::video_edit::{self, V2vBackend};
 
@@ -49,10 +49,8 @@ impl Shape {
 
     /// About `side` × `side` pixels in this shape, in steps the picture model works in.
     pub fn picture_size(self, side: u32) -> (u32, u32) {
-        let (w, h) = self.ratio();
-        let ratio = f64::from(w) / f64::from(h);
-        let snap = |v: f64| ((v / 32.0).round().max(8.0) as u32) * 32;
-        (snap(f64::from(side) * ratio.sqrt()), snap(f64::from(side) / ratio.sqrt()))
+        let (w, h) = crate::edit::working_size(self.ratio(), side);
+        (w.max(256), h.max(256))
     }
 }
 
@@ -139,23 +137,8 @@ fn with_turbo(w: &mut Value) {
 
 pub fn picture_workflow(c: &PictureChoices, prefix: &str) -> Value {
     let (width, height) = c.shape.picture_size(c.side);
-    let mut w = json!({
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": DIFFUSION_MODEL, "weight_dtype": "default"}},
-        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": TEXT_ENCODER, "type": "qwen_image"}},
-        "3": {"class_type": "VAELoader", "inputs": {"vae_name": VAE}},
-        "5": {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": ["2", 0], "prompt": c.prompt, "negative_prompt": "", "vae": ["3", 0], "resolution": c.side}},
-        "4": {"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
-        "6": {"class_type": "KSampler", "inputs": {
-            "model": ["1", 0], "seed": c.seed, "steps": picture_steps(c.quality), "cfg": c.quality.cfg(),
-            "sampler_name": "euler", "scheduler": "simple",
-            "positive": ["5", 0], "negative": ["5", 1], "latent_image": ["4", 0], "denoise": 1.0}},
-        "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["3", 0]}},
-        "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": prefix}},
-    });
-    if let Some(lora) = &c.lora {
-        w["9"] = json!({"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": lora.name, "strength_model": lora.strength}});
-        w["6"]["inputs"]["model"] = json!(["9", 0]);
-    }
+    let mut w = crate::edit::base_workflow(&c.prompt, c.side, picture_steps(c.quality), c.quality.cfg(), c.seed, json!(["4", 0]), c.lora.as_ref(), prefix);
+    w["4"] = json!({"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}});
     w
 }
 
@@ -228,11 +211,11 @@ pub fn pick<'a>(models: &'a [ClipModel], id: Option<&str>) -> Option<&'a ClipMod
     models.iter().find(|m| Some(m.id()) == id).or(models.first())
 }
 
-/// The clip workflows of [`crate::video_edit`] and [`crate::animate`], without what they start
-/// from: those nodes then make their own empty start.
+/// The clip workflows of [`crate::video_edit`] and [`crate::animate`], without a starting
+/// picture or video: those nodes make their own empty start.
 pub fn clip_workflow(model: &ClipModel, c: &ClipChoices, prefix: &str) -> Value {
     let size = model.size(c);
-    let mut w = match model {
+    match model {
         ClipModel::Vace(b) => {
             let v = video_edit::Choices {
                 prompt: c.prompt.clone(),
@@ -243,7 +226,7 @@ pub fn clip_workflow(model: &ClipModel, c: &ClipChoices, prefix: &str) -> Value 
                 lora: c.lora.clone(),
                 ..Default::default()
             };
-            video_edit::workflow(b, ("", None, None), size, animate::frame_count(c.length.seconds(), b.fps()), &v, prefix)
+            video_edit::workflow(b, (None, None, None), size, animate::frame_count(c.length.seconds(), b.fps()), &v, prefix)
         }
         ClipModel::Wan5B(b) => {
             let a = animate::Choices {
@@ -256,19 +239,9 @@ pub fn clip_workflow(model: &ClipModel, c: &ClipChoices, prefix: &str) -> Value 
                 lora: c.lora.clone(),
                 ..Default::default()
             };
-            animate::workflow(b, "", None, size, &a, prefix)
-        }
-    };
-    if let Some(nodes) = w.as_object_mut() {
-        nodes.retain(|_, n| !["LoadVideo", "GetVideoComponents", "LoadImage"].iter().any(|k| n["class_type"] == *k));
-        for n in nodes.values_mut() {
-            if let Some(inputs) = n["inputs"].as_object_mut() {
-                inputs.remove("control_video");
-                inputs.remove("start_image");
-            }
+            animate::workflow(b, None, None, size, &a, prefix)
         }
     }
-    w
 }
 
 /// What was made, still in ComfyUI's output folder.
@@ -299,34 +272,28 @@ fn stamp() -> u128 {
 }
 
 pub fn picture(comfy: &Comfy, scratch: &Path, c: &PictureChoices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Made> {
-    let _gpu = crate::vram::claim_edit();
     check(comfy, &c.prompt, c.lora.as_ref())?;
     let missing = comfy.missing();
     if !missing.is_empty() {
         bail!("ComfyUI is missing Qwen-Image-2.1's files in {}: {}.", comfy.models.display(), missing.join(", "));
     }
-    // The same family as edits: the same model stays loaded.
     let mut w = picture_workflow(c, &format!("made-{}", stamp()));
     // LoRAs are made for the usual model, so they get it.
     let turbo = c.quality == Quality::Fast && c.lora.is_none() && comfy.has_turbo();
     if turbo {
         with_turbo(&mut w);
     }
-    let res = with_server(comfy, scratch, cancel, report, |server, report| server.submit_and_wait("qwen-edit", w, "Preparing the picture", "Making the picture", cancel, report))?;
+    let family = if turbo { TURBO } else { DIFFUSION_MODEL };
+    let res = with_server(comfy, scratch, cancel, report, |server, report| server.submit_and_wait(family, w, "Preparing the picture", "Making the picture", cancel, report))?;
     Ok(Made { path: res.path, model: if turbo { "Qwen-Image-2.1 Turbo" } else { "Qwen-Image-2.1" }.into(), warning: warning(c.lora.as_ref(), res.lora_misses) })
 }
 
 pub fn clip(comfy: &Comfy, scratch: &Path, c: &ClipChoices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Made> {
-    let _gpu = crate::vram::claim_edit();
     check(comfy, &c.prompt, c.lora.as_ref())?;
     let models = comfy.clip_models();
     let model = pick(&models, c.model.as_deref()).context("None of the video models in ComfyUI can make a clip from a description alone. Wan 2.2 Fun VACE or TI2V-5B can.")?;
     let w = clip_workflow(model, c, &format!("clip-{}", stamp()));
-    let family = match model {
-        ClipModel::Vace(_) => "wan-v2v",
-        ClipModel::Wan5B(_) => "wan-i2v",
-    };
-    let res = with_server(comfy, scratch, cancel, report, |server, report| server.submit_and_wait(family, w, "Loading the video model", "Making the clip", cancel, report))?;
+    let res = with_server(comfy, scratch, cancel, report, |server, report| server.submit_and_wait(model.id(), w, "Loading the video model", "Making the clip", cancel, report))?;
     Ok(Made { path: res.path, model: model.label().into(), warning: warning(c.lora.as_ref(), res.lora_misses) })
 }
 

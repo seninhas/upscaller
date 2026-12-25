@@ -2,8 +2,8 @@
 //! and renders the pairing QR texture.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,7 +16,6 @@ use upscaler::config::Config;
 use upscaler::fetch::{self, SignIn};
 use upscaler::job::{Cancel, Progress};
 use upscaler::library::Origin;
-use upscaler::media::Media;
 use upscaler::options::Wish;
 use upscaler::queue::{CompanionBackend, HealthSnapshot, IngestMode, ItemSnapshot, ItemState, QueueEvent};
 use upscaler::report::{self, PhoneReport};
@@ -27,8 +26,8 @@ use crate::{Item, Msg, Status};
 
 /// Commands arriving from the Android companion app into the live GUI queue.
 pub enum RemoteCmd {
-    IngestLink(String, IngestMode, Wish, Option<Origin>),
-    IngestFile(PathBuf, IngestMode, Wish, Option<Origin>),
+    IngestLink(u64, String, IngestMode, Wish, Option<Origin>),
+    IngestFile(u64, PathBuf, IngestMode, Wish, Option<Origin>),
     /// From the watched folder, and where the result goes.
     IngestWatched(PathBuf, PathBuf),
     Start(u64),
@@ -47,22 +46,27 @@ struct SharedState {
     listeners: Vec<Sender<QueueEvent>>,
     tools: Option<Tools>,
     sign_in: Option<SignIn>,
+    free_checked: Instant,
 }
 
 /// Implements [`CompanionBackend`] backed by snapshots synced from the GUI's `App`.
 pub struct GuiBridge {
     config: Config,
+    dl_dir: PathBuf,
+    next_id: Arc<AtomicU64>,
     tx: Sender<Msg>,
     ctx: egui::Context,
     shared: Mutex<SharedState>,
 }
 
 impl GuiBridge {
-    pub fn new(config: Config, tx: Sender<Msg>, ctx: egui::Context) -> Arc<Self> {
-        let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Upscaler PC".into());
+    pub fn new(config: Config, next_id: Arc<AtomicU64>, tx: Sender<Msg>, ctx: egui::Context) -> Arc<Self> {
+        let host = upscaler::queue::host_name();
         let dl_dir = fetch::download_dir(&config);
         Arc::new(Self {
             config: config.clone(),
+            dl_dir: dl_dir.clone(),
+            next_id,
             tx,
             ctx,
             shared: Mutex::new(SharedState {
@@ -87,6 +91,7 @@ impl GuiBridge {
                 listeners: Vec::new(),
                 tools: None,
                 sign_in: None,
+                free_checked: Instant::now(),
             }),
         })
     }
@@ -96,10 +101,10 @@ impl GuiBridge {
         let mut outputs = HashMap::new();
         for item in items {
             if let Status::Done(d) = &item.status
-                && d.output.is_file()
+                && d.output_is_file
             {
                 outputs.insert(item.id, d.output.clone());
-            } else if !item.path.as_os_str().is_empty() && item.path.is_file() {
+            } else if item.path_exists {
                 outputs.insert(item.id, item.path.clone());
             }
         }
@@ -110,6 +115,7 @@ impl GuiBridge {
                 .iter()
                 .zip(&snaps)
                 .any(|(a, b)| a.id != b.id || a.state != b.state || a.stage != b.stage || a.fraction != b.fraction || a.error != b.error);
+        let refresh_free = changed || st.free_checked.elapsed() >= Duration::from_secs(10);
         st.tools = tools.cloned();
         st.sign_in = sign_in;
         if let Some((summary, has_nvenc)) = gpu_summary {
@@ -126,10 +132,18 @@ impl GuiBridge {
         st.health.active_upscale = snaps.iter().any(|i| i.state == ItemState::Working);
         st.health.queued_count = snaps.iter().filter(|i| matches!(i.state, ItemState::Queued | ItemState::Ready | ItemState::DownloadWaiting)).count();
         st.outputs = outputs;
+        st.thumbs.retain(|id, _| items.iter().any(|i| i.id == *id));
         if changed {
             st.items = snaps.clone();
             let ev = QueueEvent::Snapshot { items: snaps };
             st.listeners.retain(|tx| tx.send(ev.clone()).is_ok());
+        }
+        drop(st);
+        if refresh_free {
+            let free = upscaler::job::free_space(&self.dl_dir);
+            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.health.free_download_bytes = free;
+            st.free_checked = Instant::now();
         }
     }
 
@@ -178,25 +192,7 @@ impl CompanionBackend for GuiBridge {
         let Some(tools) = tools else {
             bail!("Upscaler is still starting up");
         };
-        let url = url.trim();
-        if let Some(why) = fetch::why_not(&tools, url) {
-            bail!("{why}");
-        }
-        if fetch::is_direct(url) {
-            let m = Media::probe(&tools, Path::new(fetch::plain_link(url)))?;
-            return Ok(fetch::LinkInfo {
-                site: "Direct link".into(),
-                title: fetch::direct_name(url),
-                seconds: m.duration,
-                width: Some(m.video.width),
-                height: Some(m.video.height),
-                fps: (!m.is_image()).then_some(m.video.fps),
-                video_codec: Some(m.video.codec),
-                audio_codec: m.audio.first().map(|a| a.codec.clone()),
-                size: (m.file_size > 0).then_some(m.file_size),
-            });
-        }
-        fetch::link_info(&tools, url, sign_in.as_ref())
+        upscaler::queue::link_info(&tools, url, sign_in.as_ref())
     }
 
     fn items(&self) -> Vec<ItemSnapshot> {
@@ -208,16 +204,22 @@ impl CompanionBackend for GuiBridge {
         if !fetch::is_link(&url) {
             bail!("That is not a web link.");
         }
-        // In the queue already, perhaps from another phone: then it keeps the name it has.
-        let there = self.items().into_iter().find(|i| i.link.as_deref() == Some(&url) && i.state != ItemState::Done && i.key.is_some());
-        self.send_cmd(RemoteCmd::IngestLink(url.clone(), mode, wish, from.clone()));
-        Ok(there.unwrap_or_else(|| placeholder(url, mode, from.as_ref())))
+        // In the queue already, perhaps from another phone: then it keeps the id and name it has.
+        if let Some(there) = self.items().into_iter().find(|i| i.link.as_deref() == Some(&url) && i.state != ItemState::Done) {
+            self.send_cmd(RemoteCmd::IngestLink(there.id, url, mode, wish, from));
+            return Ok(there);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let snap = placeholder(id, url.clone(), mode, from.as_ref());
+        self.send_cmd(RemoteCmd::IngestLink(id, url, mode, wish, from));
+        Ok(snap)
     }
 
     fn ingest_file(&self, path: PathBuf, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let snap = placeholder(name, mode, from.as_ref());
-        self.send_cmd(RemoteCmd::IngestFile(path, mode, wish, from));
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let snap = placeholder(id, name, mode, from.as_ref());
+        self.send_cmd(RemoteCmd::IngestFile(id, path, mode, wish, from));
         Ok(snap)
     }
 
@@ -277,10 +279,14 @@ impl CompanionBackend for GuiBridge {
 
     fn subscribe(&self) -> Receiver<QueueEvent> {
         let (tx, rx) = mpsc::channel();
+        self.subscribe_into(tx);
+        rx
+    }
+
+    fn subscribe_into(&self, tx: Sender<QueueEvent>) {
         let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let _ = tx.send(QueueEvent::Snapshot { items: st.items.clone() });
         st.listeners.push(tx);
-        rx
     }
 
     fn download_dir(&self) -> PathBuf {
@@ -296,9 +302,9 @@ impl CompanionBackend for GuiBridge {
     }
 }
 
-/// The answer for an item the window hasn't taken up yet.
-fn placeholder(name: String, mode: IngestMode, from: Option<&Origin>) -> ItemSnapshot {
-    ItemSnapshot { key: from.map(|f| f.key.clone()), phone: from.map(Origin::tag), ..ItemSnapshot::placeholder(0, name, mode) }
+/// The answer for an item the window hasn't taken up yet, using its real pre-reserved ID.
+fn placeholder(id: u64, name: String, mode: IngestMode, from: Option<&Origin>) -> ItemSnapshot {
+    ItemSnapshot { key: from.map(|f| f.key.clone()), phone: from.map(Origin::tag), ..ItemSnapshot::placeholder(id, name, mode) }
 }
 
 pub fn state_of(status: &Status) -> ItemState {
@@ -341,7 +347,7 @@ fn snapshot_of(item: &Item) -> ItemSnapshot {
             None,
             None,
             Some(d.bytes),
-            d.output.is_file(),
+            d.output_is_file,
             d.output.file_name().map(|n| n.to_string_lossy().into_owned()),
         ),
         Status::Failed(e) => (ItemState::Failed, "Failed".into(), None, None, None, None, Some(e.clone()), None, false, None),
@@ -399,12 +405,15 @@ pub struct CompanionState {
 }
 
 impl CompanionState {
-    pub fn new(config: &Config, enabled: bool, tx: Sender<Msg>, ctx: &egui::Context) -> Self {
-        let bridge = GuiBridge::new(config.clone(), tx.clone(), ctx.clone());
-        let token = server::resolve_token(&config.companion).unwrap_or_default();
+    pub fn new(config: &Config, enabled: bool, next_id: Arc<AtomicU64>, tx: Sender<Msg>, ctx: &egui::Context) -> Self {
+        let bridge = GuiBridge::new(config.clone(), next_id, tx.clone(), ctx.clone());
+        let (token, token_err) = match server::resolve_token(&config.companion) {
+            Ok(t) => (t, None),
+            Err(e) => (String::new(), Some(format!("{e:#}"))),
+        };
         let client = Client { port: config.companion.port, token: token.clone() };
         let host_ip = server::local_lan_ip();
-        let host_name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Upscaler PC".into());
+        let host_name = upscaler::queue::host_name();
         let port = config.companion.port;
         let mut st = Self {
             open: false,
@@ -418,16 +427,18 @@ impl CompanionState {
             host_name,
             port,
             qr: None,
-            error: None,
+            error: token_err,
             startup_note: None,
             report: None,
         };
-        if server::probe_local(port, &st.token).is_some() {
+        if !st.token.is_empty() && server::probe_local(port, &st.token).is_some() {
             st.external_daemon = true;
-        } else if enabled || config.companion.enabled {
+        } else if st.error.is_none() && (enabled || config.companion.enabled) {
             st.start(config, ctx);
         }
-        st.rebuild_qr(ctx);
+        if !st.token.is_empty() {
+            st.rebuild_qr(ctx);
+        }
         crate::auto::watch_server(st.client.clone(), st.own.clone(), tx, ctx.clone());
         st
     }
@@ -449,6 +460,20 @@ impl CompanionState {
         self.error = None;
         if self.server.is_some() {
             return;
+        }
+        if self.token.len() < server::MIN_TOKEN_LEN {
+            match server::resolve_token(&config.companion) {
+                Ok(t) => {
+                    self.token = t;
+                    if let Ok(mut c) = self.client.lock() {
+                        c.token = self.token.clone();
+                    }
+                }
+                Err(e) => {
+                    self.error = Some(format!("{e:#}"));
+                    return;
+                }
+            }
         }
         if server::probe_local(self.port, &self.token).is_some() {
             self.external_daemon = true;
@@ -501,5 +526,52 @@ impl CompanionState {
             let img = egui::ColorImage::from_rgba_unmultiplied([size as usize, size as usize], &rgba);
             self.qr = Some(ctx.load_texture("companion-qr", img, egui::TextureOptions::NEAREST));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_bridge_reserves_real_ids_and_serves_thumbnails() {
+        let (tx, rx) = mpsc::channel();
+        let next_id = Arc::new(AtomicU64::new(1));
+        let bridge = GuiBridge::new(Config::default(), next_id, tx, egui::Context::default());
+
+        let snap1 = bridge
+            .ingest_link("https://example.com/clip.mp4".into(), IngestMode::Queue, Wish::default(), None)
+            .unwrap();
+        let snap2 = bridge
+            .ingest_file(PathBuf::from("photo.png"), IngestMode::Upscale, Wish::default(), None)
+            .unwrap();
+        assert_eq!(snap1.id, 1);
+        assert_eq!(snap2.id, 2);
+
+        match rx.try_recv().unwrap() {
+            Msg::Remote(RemoteCmd::IngestLink(id, url, mode, _, _)) => {
+                assert_eq!(id, 1);
+                assert_eq!(url, "https://example.com/clip.mp4");
+                assert_eq!(mode, IngestMode::Queue);
+            }
+            _ => panic!("expected RemoteCmd::IngestLink"),
+        }
+        match rx.try_recv().unwrap() {
+            Msg::Remote(RemoteCmd::IngestFile(id, path, mode, _, _)) => {
+                assert_eq!(id, 2);
+                assert_eq!(path, PathBuf::from("photo.png"));
+                assert_eq!(mode, IngestMode::Upscale);
+            }
+            _ => panic!("expected RemoteCmd::IngestFile"),
+        }
+
+        let png = upscaler::ui::encode_png_rgba(2, 2, &[255; 16]).unwrap();
+        bridge.set_thumb_png(1, png.clone());
+        assert_eq!(bridge.thumbnail_png(1), Some(png));
+        assert_eq!(bridge.thumbnail_png(2), None);
+
+        // Pruning drops thumbnails for items no longer present.
+        bridge.sync_from_app(&[], None, None, false, None);
+        assert_eq!(bridge.thumbnail_png(1), None);
     }
 }

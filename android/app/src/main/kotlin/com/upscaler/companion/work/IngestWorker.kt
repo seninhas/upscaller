@@ -58,9 +58,9 @@ class IngestWorker(
 ) : CoroutineWorker(appContext, params) {
 
     enum class Kind(val entityKind: String, val workName: String, val notifId: Int) {
-        LINKS(PendingIngestEntity.KIND_LINK, "upscaler_wifi_link_sync", 4102),
-        FILES(PendingIngestEntity.KIND_MEDIA, "upscaler_wifi_ingest_sync", 4101),
-        MAKE(PendingIngestEntity.KIND_MAKE, "upscaler_wifi_make_sync", 4104),
+        LINKS(PendingIngestEntity.KIND_LINK, "upscaler_wifi_link_sync", UpscalerApp.NOTIF_SYNC_DONE),
+        FILES(PendingIngestEntity.KIND_MEDIA, "upscaler_wifi_ingest_sync", UpscalerApp.NOTIF_SYNC),
+        MAKE(PendingIngestEntity.KIND_MAKE, "upscaler_wifi_make_sync", UpscalerApp.NOTIF_SYNC_MAKE),
     }
 
     /** Files, for a job queued by a version of the app that had one job for everything. */
@@ -69,7 +69,9 @@ class IngestWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as UpscalerApp
         val dao = app.db.dao()
-        val pending = dao.getAll().filter { it.kind == kind.entityKind && !it.refused }
+        if (kind == Kind.FILES) sweepOrphanedStaged(app, dao)
+
+        val pending = dao.getPendingByKind(kind.entityKind)
         if (pending.isEmpty()) return Result.success()
 
         if (!app.vault.current().isPaired) return Result.success()
@@ -183,6 +185,21 @@ class IngestWorker(
         }
 
         return if (hadTransientFailure) Result.retry() else Result.success()
+    }
+
+    /** Deletes orphaned files left in `filesDir/staged/` after crashes without touching active staging. */
+    private suspend fun sweepOrphanedStaged(app: UpscalerApp, dao: PendingIngestDao) {
+        runCatching {
+            val stagedDir = File(app.filesDir, "staged")
+            val files = stagedDir.listFiles() ?: return
+            val referenced = dao.getAll().mapNotNull { it.stagedPath }.toHashSet()
+            val cutoff = System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(5)
+            for (file in files) {
+                if (file.isFile && file.absolutePath !in referenced && file.lastModified() < cutoff) {
+                    file.delete()
+                }
+            }
+        }
     }
 
     /** What [send] returns, or null if the item was taken off the list meanwhile: then it stops at once. */

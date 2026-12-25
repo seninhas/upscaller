@@ -58,7 +58,7 @@ speeds and sizes go into the README.
 
 Issue: #2
 
-**Status: done.** `src/preview.rs` and `src/bin/upscaler-gui/compare.rs`. The frame is taken a third of the way in by default (movable with a slider); the Fast preview is a CPU Lanczos frame, since the card's Lanczos gives the same picture. The viewer has a draggable divider, scroll zoom around the pointer, drag to pan, and double-click for 1:1.
+**Status: done.** `src/preview.rs` and `src/ui/compare.rs`. The frame is taken a third of the way in by default (movable with a slider); the Fast preview is a CPU Lanczos frame, since the card's Lanczos gives the same picture. The viewer has a draggable divider, scroll zoom around the pointer, drag to pan, and double-click for 1:1.
 
 **Why.** It's the most useful thing the app could show before a long job: whether Fast is
 enough, whether AI is worth hours, and which quality level is needed. It also makes the app
@@ -198,7 +198,7 @@ results.
 
 Issue: #6
 
-**Status: done.** Remembered choices in `%APPDATA%\Upscaler\settings.toml` (`Video Upscaler` before the rename) (`src/bin/upscaler-gui/prefs.rs`); the queue, folders and "Use these settings for every video" in the window. The window title shows progress and the taskbar button flashes when the queue ends; a taskbar progress bar would need COM calls, so `unsafe`.
+**Status: done.** Remembered choices in `%APPDATA%\Upscaler\settings.toml` (`Video Upscaler` before the rename) (`src/prefs.rs`); the queue, folders and "Use these settings for every video" in the window. The window title shows progress and the taskbar button flashes when the queue ends; a taskbar progress bar would need COM calls, so `unsafe`.
 
 **Why.** You usually upscale several files the same way, and the app forgets everything
 between launches.
@@ -323,8 +323,9 @@ Paste a link (button or Ctrl+V) or give one to `upscaler run`. Direct links to v
 and streams are copied by FFmpeg; web pages go through yt-dlp (with Deno for YouTube). The
 download joins the queue like any other video.
 
-**Still open.** Playlists (one queue item per video); videos that need a sign-in; shipping
-yt-dlp and Deno with releases (item 6), which would also need yt-dlp kept up to date.
+**Since then.** Playlists and followed channels (`src/follow.rs`), signed-in downloads (from a browser or `cookies.txt`), and automatic `yt-dlp` self-updates (`src/chores.rs`, `upscaler update-ytdlp`).
+
+**Still open.** Shipping yt-dlp and Deno with releases (item 6).
 
 ## 11. A Sharp AI style for soft video
 
@@ -339,8 +340,9 @@ run on TensorRT-RTX at 4.2 fps for 480p (2.6x Real-ESRGAN's own ncnn program, at
 about 2 fps on DirectML. The model outputs 4x frames and FFmpeg's `scale_cuda` resizes them,
 so one file serves both runtimes. Sharp is offered up to 720p and suggested up to 576p.
 
-**Still open.** A lighter sharp model (x4plus is about 15 TFLOP a frame at 480p); a strength
-setting that blends Natural and Sharp.
+**Since then.** A **Strength** slider (0–100) blending Natural and Sharp for pictures (`--strength`).
+
+**Still open.** A lighter sharp model (x4plus is about 15 TFLOP a frame at 480p), which would also make strength blending practical for video.
 
 ## 12. Pictures
 
@@ -362,8 +364,10 @@ Direct links to pictures, `upscaler run photo.jpg`, `info` and `watch` work too.
 
 **Results.** A 12 MP photo to 2×: Fast 0.4 s, Natural 3.4 s, Sharp 13 s on TensorRT-RTX.
 
-**Still open.** Gallery pages (`gallery-dl`); a quick crop preview for very large pictures;
-more picture models; HEIC and JPEG XR, which FFmpeg can't read.
+**Since then.** Gallery pages through `gallery-dl` (`src/gallery_page.rs`).
+
+**Still open.** A quick crop preview for very large pictures; more picture models; HEIC and
+JPEG XR, which FFmpeg can't read.
 
 ## 13. AI editing of pictures by text prompt
 
@@ -405,14 +409,13 @@ no history, and no way to start from nothing.
 reference pictures, takes side by side, a queue that survives a restart, and a gallery that
 remembers how everything was made. Upscaler no longer has these; the two hand files to each other.
 
-**Since then.** **Write it out**: Qwen's own prompt rewriter as a button, after measuring where it helps.
+**Since then.** **Write it out** (Qwen's own prompt rewriter as a button, after measuring where it helps), **follow it** (a painted place that tracks the subject in video via SAM 3.1, `src/track.rs`), and the **Turbo** picture model (`qwen_image_2.1_turbo_int8_convrot`).
 
-**Still open.** Clips that follow the description more closely;
-a painted place that moves with the subject; the Turbo picture model.
+**Still open.** Clips that follow the description more closely.
 
 ## 15. The phone app: transfers, zoom and wishes
 
-**Status: built** (phone app 0.6.0). `src/upload.rs`, `android/`.
+**Status: built** (phone app 0.8.0). `src/upload.rs`, `android/`.
 
 **What was built.** Uploads and downloads that go on after a lost connection: uploads in pieces at
 an offset the PC decides, downloads with Range and an ETag. A live connection only while the main
