@@ -743,4 +743,41 @@ mod tests {
         assert_eq!(plain_sb.label(), "storyboard");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// Three shots and one more, from start to end with the stand-in for ComfyUI
+    /// (`scripts/fake_comfyui.py`): `UPSCALER_RELEASE=<folder with ffmpeg.exe>
+    /// UPSCALER_FAKE_COMFY=<folder> cargo test --lib chained_shots -- --ignored`
+    #[test]
+    #[ignore]
+    fn chained_shots_go_on_exactly_where_the_last_one_ended() {
+        let folder = |n: &str| PathBuf::from(std::env::var_os(n).unwrap_or_else(|| panic!("{n} isn't set")));
+        let (release, fake) = (folder("UPSCALER_RELEASE"), folder("UPSCALER_FAKE_COMFY"));
+        let config = crate::config::Config { ffmpeg: release.join("ffmpeg.exe"), ffprobe: release.join("ffprobe.exe"), ..Default::default() };
+        let tools = Tools::find(&config).unwrap();
+        let comfy = Comfy::find(&fake.join("ComfyUI"), &fake.join("models")).unwrap();
+        let dir = std::env::temp_dir().join(format!("cubiculum-chain-{}", std::process::id()));
+        let gallery = Gallery::at(dir.join("gallery.json"));
+        let s = Studio { tools: &tools, comfy: Ok(&comfy), scratch: &dir.join("scratch"), gallery: &gallery, folder: &dir, adult: false };
+        let make = |prompts: &[&str], prepend_clip| {
+            let shots = prompts.iter().map(|p| storyboard::Shot { prompt: (*p).into(), length: crate::animate::Length::S2, end_frame: None }).collect();
+            let task = Task::Storyboard(storyboard::StoryboardChoices { shots, prepend_clip, ..Default::default() });
+            run(&s, &Request { task, source: None, group: None, finish: Default::default() }, &Cancel::default(), &mut |_| {}).unwrap()
+        };
+        // Every frame of the stand-in's is a little brighter than the one before.
+        let greys = |file: &Path| -> Vec<u8> {
+            let out = tools.ffmpeg().args(["-v", "error", "-i"]).arg(file).args(["-vf", "crop=2:2:100:100,extractplanes=y", "-f", "rawvideo", "-"]).output().unwrap();
+            out.stdout.chunks(4).map(|c| c[0]).collect()
+        };
+        let smooth = |g: &[u8]| g.windows(2).all(|w| (0..=2).contains(&(i32::from(w[1]) - i32::from(w[0])))) && !g.windows(4).any(|w| w[0] == w[3]);
+
+        let board = make(&["a lighthouse at dusk", "waves roll in", "the lamp turns on"], None);
+        let g = greys(&board.file);
+        assert!(g.len() == 33 + 32 + 32 && smooth(&g), "{g:?}");
+        let longer = make(&["a ship passes"], Some(board.file.clone()));
+        let g = greys(&longer.file);
+        assert!(g.len() == 97 + 32 && smooth(&g), "{g:?}");
+        assert_eq!((longer.parents, longer.imported), (vec![board.id], false));
+        crate::comfy::stop_server();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
