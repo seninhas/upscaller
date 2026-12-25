@@ -266,6 +266,7 @@ pub fn run(
                 end_frame: shot.end_frame.clone(),
                 lora: choices.lora.clone(),
                 backend_id: choices.backend_id.clone(),
+                from: None,
             };
             let made = animate::run(tools, comfy, scratch, start_img, &anim, cancel, &mut shot_report)?;
             model_label = made.backend_label;

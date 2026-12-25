@@ -229,6 +229,11 @@ fn menu(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
         }
         app.set_stage(Stage::Side(vec![other, w.id.clone()]));
     }
+    if let Some(name) = app.room.open.as_ref().map(|f| f.name.clone())
+        && item(ui, &format!("Put it in the film \"{name}\""))
+    {
+        app.put_in_film(w);
+    }
     ui.separator();
     if w.task.seed().is_some() {
         if item(ui, "Another take") {
@@ -288,7 +293,7 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
             && source.is_file()
             && theme::micro_btn(ui, "PUT BACK INTO THE VIDEO").on_hover_text("Makes a new video with this piece in place. The original isn't changed.").clicked()
         {
-            app.add(vec![Request { task: Task::Splice { clip: w.file.clone(), start, duration, mask: w.changed_in().map(Into::into) }, source: Some(source.clone()), group: None, finish: Default::default() }], None);
+            app.add(vec![Request { task: Task::Splice { clip: w.file.clone(), start, duration, mask: w.changed_in().map(Into::into) }, source: Some(source.clone()), group: None, finish: Default::default(), film: None }], None);
         }
         if w.task.seed().is_some() {
             if theme::micro_btn(ui, "ANOTHER TAKE").on_hover_text("The same again with another seed").clicked() {
@@ -389,6 +394,12 @@ fn settings_of(w: &Work) -> Vec<(&'static str, String)> {
                 ("Seed", c.seed.to_string()),
             ]);
             out.extend(lora(&c.lora));
+        }
+        Task::Film(c) => {
+            out.push(("Shots", c.pieces.len().to_string()));
+            if c.look.preset != upscaler::look::Preset::None {
+                out.push(("Look", format!("{} at {:.2}", c.look.preset.label(), c.look.strength)));
+            }
         }
     }
     if !w.model.is_empty() {

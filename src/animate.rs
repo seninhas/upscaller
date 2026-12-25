@@ -124,6 +124,9 @@ pub struct Choices {
     pub lora: Option<Lora>,
     /// Selected detected backend id (when multiple Wan 2.2 variants are installed).
     pub backend_id: Option<String>,
+    /// Starting from a clip instead of a picture: where in it, in seconds. None is its last frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<f64>,
 }
 
 impl Default for Choices {
@@ -138,6 +141,7 @@ impl Default for Choices {
             end_frame: None,
             lora: None,
             backend_id: None,
+            from: None,
         }
     }
 }

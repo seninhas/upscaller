@@ -30,6 +30,7 @@ pub mod handover;
 pub mod image;
 pub mod job;
 pub mod library;
+pub mod look;
 pub mod make;
 pub mod media;
 pub mod news;

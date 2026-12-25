@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use upscaler::comfy::{Comfy, Lora, LoraFile};
 use upscaler::config::Config;
 use upscaler::job::{self, Cancel};
+use upscaler::studio::film::{Fit, Start};
 use upscaler::studio::finish::{Finish, FinishScale};
 use upscaler::studio::storyboard::{self, Shot, StoryboardChoices};
 use upscaler::studio::{self, Request, Studio, Task, gallery::Gallery, settings::Settings};
@@ -224,10 +225,150 @@ enum Cmd {
         #[command(flatten)]
         common: Common,
     },
+    /// The films planned in Cubiculum's FILM tab: list them, make what is missing, export them.
+    Film {
+        #[command(subcommand)]
+        command: FilmCmd,
+    },
     /// Show what was found: ComfyUI and its models.
     Check,
     /// List the LoRAs in ComfyUI's loras folder, and whether each fits the picture model.
     Loras,
+}
+
+#[derive(Subcommand)]
+enum FilmCmd {
+    /// List the films, and how far each shot is.
+    List,
+    /// Make the pictures that are missing, then the clips of approved pictures and of shots that
+    /// carry on. Nothing that is there is made again, unless asked for with --shot or --again.
+    Make {
+        /// Its name or id.
+        film: String,
+        /// Say yes to all pictures as they are.
+        #[arg(long)]
+        approve: bool,
+        /// Only the pictures.
+        #[arg(long, conflicts_with = "approve")]
+        pictures: bool,
+        /// Also remake clips that no longer fit the shot before them.
+        #[arg(long)]
+        again: bool,
+        /// Another take of this shot (1 is the first): of its clip, or with --pictures of its picture.
+        #[arg(long, value_name = "N", conflicts_with = "again")]
+        shot: Option<usize>,
+    },
+    /// Cut the film together. It goes into the gallery, like everything made.
+    Export {
+        /// Its name or id.
+        film: String,
+        /// Also copy it here.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Upscale it: off, hd (1080p), or 4k.
+        #[arg(long, default_value = "off", value_name = "SCALE")]
+        finish: String,
+        /// Double its frame rate.
+        #[arg(long)]
+        smooth: bool,
+        /// Only a small, quick version at --output, to look at the cut. Pictures stand in for clips
+        /// that aren't made yet.
+        #[arg(long, requires = "output", conflicts_with_all = ["finish", "smooth"])]
+        draft: bool,
+    },
+}
+
+fn film(s: &Studio, command: FilmCmd) -> Result<()> {
+    let films = s.films();
+    match command {
+        FilmCmd::List => {
+            let works = s.gallery.all()?;
+            let (all, broken) = films.all();
+            for f in &all {
+                // Turned off, there is no trace of private ones.
+                if !s.adult && f.is_adult(&works) {
+                    continue;
+                }
+                let seconds: f64 = (0..f.shots.len()).map(|n| f.seconds(n, &works)).sum();
+                println!("{}  ({} shots, {})  {}", f.name, f.shots.len(), units::duration(seconds), f.id);
+                for (n, shot) in f.shots.iter().enumerate() {
+                    let state = match (f.clip_fit(n, &works), f.start(n)) {
+                        (Fit::Good, _) => "clip ready",
+                        (Fit::Changed, _) => "clip made with other words or settings",
+                        (Fit::OutOfDate, _) => "clip no longer fits the shot before or its picture",
+                        (Fit::Missing, Start::Own) => "your clip is missing",
+                        (Fit::Missing, Start::Picture) if f.is_approved(n, &works) => "picture approved, no clip yet",
+                        (Fit::Missing, Start::Picture) if f.still(n, &works).is_some() => "picture ready to approve",
+                        (Fit::Missing, _) => "nothing yet",
+                    };
+                    let own = shot.own.as_deref().filter(|_| f.start(n) == Start::Own).and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+                    let what = own.unwrap_or_else(|| if shot.motion.is_empty() { &shot.picture } else { &shot.motion }.clone());
+                    println!("  {}. {what} - {state}", n + 1);
+                }
+            }
+            if all.is_empty() {
+                println!("No films yet. Plan one under FILM in Cubiculum.");
+            }
+            for why in broken {
+                eprintln!("warning: {why}");
+            }
+        }
+        FilmCmd::Make { film, approve, pictures, again, shot } => {
+            let mut f = films.find(&film)?;
+            let works = s.gallery.all()?;
+            if let Some(n) = shot {
+                let n = n.checked_sub(1).filter(|n| *n < f.shots.len()).with_context(|| format!("{} has {} shots", f.name, f.shots.len()))?;
+                let request = if pictures { f.ask_still(n, &works)? } else { f.ask_clip(n, &works)? };
+                one(s, &request)?;
+                // The new take is the one on show, as in the window.
+                let picked = if pictures { &mut f.shots[n].still } else { &mut f.shots[n].clip };
+                if picked.take().is_some() {
+                    films.save(&f)?;
+                }
+                return Ok(());
+            }
+            for n in f.stills_to_make(&works) {
+                one(s, &f.ask_still(n, &works)?)?;
+            }
+            if pictures {
+                return Ok(());
+            }
+            let works = s.gallery.all()?;
+            if approve {
+                for n in 0..f.shots.len() {
+                    f.shots[n].approved = f.still(n, &works).map(|w| w.id.clone());
+                }
+                films.save(&f)?;
+            }
+            for n in f.clips_to_make(&works, again) {
+                let works = s.gallery.all()?;
+                one(s, &f.ask_clip(n, &works)?)?;
+            }
+            let works = s.gallery.all()?;
+            let waiting = (0..f.shots.len()).filter(|&n| f.start(n) == Start::Picture && f.still(n, &works).is_some() && !f.is_approved(n, &works)).count();
+            if waiting > 0 {
+                eprintln!("{waiting} pictures wait for your yes: look at them in Cubiculum, or run this again with --approve");
+            }
+        }
+        FilmCmd::Export { film, output, finish, smooth, draft } => {
+            let f = films.find(&film)?;
+            let works = s.gallery.all()?;
+            if let Some(to) = output.as_ref().filter(|_| draft) {
+                let made = studio::draft(s, &f.cut(&works, true)?, &Cancel::default(), &mut |_| {})?;
+                let copied = std::fs::copy(&made.path, to).with_context(|| format!("copying to {}", to.display()));
+                let _ = std::fs::remove_file(&made.path);
+                copied?;
+                println!("{}", to.display());
+                return Ok(());
+            }
+            let scale = FinishScale::parse(&finish).with_context(|| format!("invalid --finish {finish:?} (expected off, hd, or 4k)"))?;
+            let made = one(s, &f.ask_film(&works, Finish { scale, smooth, faces: None })?)?;
+            if let Some(to) = output {
+                std::fs::copy(&made.file, &to).with_context(|| format!("copying to {}", to.display()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -266,6 +407,12 @@ fn run(cli: Cli) -> Result<()> {
     let mut splice = false;
     let mut rewrite = false;
     let (mut task, source, is_clip, common) = match cli.command {
+        Cmd::Film { command } => {
+            let (settings, tools) = (Settings::load()?, Tools::find(&config)?);
+            let gallery = Gallery::open().context("APPDATA isn't set")?;
+            let (scratch, folder) = (job::scratch_dir(&config.work_dir), settings.folder());
+            return film(&Studio { tools: &tools, comfy: Ok(&comfy), scratch: &scratch, gallery: &gallery, folder: &folder, adult: settings.adult }, command);
+        }
         Cmd::Check => {
             println!("Pictures:   {}", comfy.describe());
             println!("Clips:      {}", comfy.describe_wan());
@@ -313,7 +460,7 @@ fn run(cli: Cli) -> Result<()> {
             rewrite = write_out;
             let inv = comfy.wan_inventory();
             let lora = pick_lora(|| inv.backends.first().map(|b| comfy.wan_loras(b)).unwrap_or_default(), &common, false)?;
-            let c = animate::Choices { prompt, negative_prompt: negative, length: duration, resolution: size, quality, seed: common.seed, end_frame, lora, backend_id: None };
+            let c = animate::Choices { prompt, negative_prompt: negative, length: duration, resolution: size, quality, seed: common.seed, end_frame, lora, backend_id: None, from: None };
             (Task::Animate(c), Some(input), true, common)
         }
         Cmd::EditVideo { input, prompt, negative, start, duration, size, quality, strength, ref_image, mask, follow, splice: back, common } => {
@@ -374,7 +521,7 @@ fn run(cli: Cli) -> Result<()> {
 
     if rewrite {
         let mut last = String::new();
-        let request = Request { task: task.clone(), source: source.clone(), group: None, finish: Default::default() };
+        let request = Request { task: task.clone(), source: source.clone(), group: None, finish: Default::default(), film: None };
         let text = studio::write_out(&s, &request, &Cancel::default(), &mut |p| {
             if p.stage != last {
                 eprintln!("{}", p.stage);
@@ -389,10 +536,10 @@ fn run(cli: Cli) -> Result<()> {
         let mut task = task.clone();
         task.set_seed(common.seed.wrapping_add(take.into()));
         let first_finish = if splice { Default::default() } else { finish };
-        let mut made = one(&s, &Request { task, source: source.clone(), group: group.clone(), finish: first_finish })?;
+        let mut made = one(&s, &Request { task, source: source.clone(), group: group.clone(), finish: first_finish, film: None })?;
         if let (true, Some((start, duration))) = (splice, made.span) {
             let mask = made.changed_in().map(PathBuf::from);
-            made = one(&s, &Request { task: Task::Splice { clip: made.file, start, duration, mask }, source: source.clone(), group: None, finish })?;
+            made = one(&s, &Request { task: Task::Splice { clip: made.file, start, duration, mask }, source: source.clone(), group: None, finish, film: None })?;
         }
         if let Some(to) = &common.output {
             let to = if take == 0 { to.clone() } else { numbered(to, take + 1) };
@@ -411,7 +558,7 @@ fn numbered(path: &Path, n: u8) -> PathBuf {
 }
 
 fn one(s: &Studio, request: &Request) -> Result<studio::gallery::Work> {
-    if !matches!(request.task, Task::Frame { .. } | Task::Splice { .. })
+    if !matches!(request.task, Task::Frame { .. } | Task::Splice { .. } | Task::Film(_))
         && let Some(text) = upscaler::vram::crowd().and_then(|c| c.warning(upscaler::vram::CREATE_NEEDS_MB))
     {
         eprintln!("{text}");

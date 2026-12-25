@@ -232,7 +232,7 @@ fn storyboard_extend_and_finish_requests_work() {
         model: "Wan 2.2 + RIFE 2× + SPAN 1080p".into(),
         warning: None,
         span: None,
-        place: None, finish: None,
+        place: None, finish: None, film: None,
     };
     app.extend_work(&work);
     assert_eq!(app.mode, Mode::Create);
@@ -321,5 +321,149 @@ fn follows_what_is_painted_and_says_when_it_is_lost() {
     s.app.run_panel();
     s.until("the refusal", 60, |s| s.app.queue.jobs.iter().any(|j| matches!(&j.state, State::Failed(why) if why.contains("loses sight"))));
     assert_eq!(s.app.works.len(), works);
+    upscaler::comfy::stop_server();
+}
+
+/// A film from the plan to the finished file. Needs a throwaway APPDATA, UPSCALER_CONFIG with
+/// FFmpeg and the stand-in for ComfyUI (`scripts/fake_comfyui.py`), and a clip in UPSCALER_TEST_CLIP.
+#[test]
+#[ignore]
+fn a_film_is_planned_made_redone_and_exported() {
+    use upscaler::look::Preset;
+    use upscaler::studio::film::{Fit, Start};
+    assert!(var("APPDATA").contains("scratchpad"), "this would use your own films");
+    let mut s = Screen::new();
+    s.app.s.folder = Some(PathBuf::from(var("APPDATA")).join("made"));
+    s.click("FILM");
+    s.wait("Name of a new film");
+    s.app.room.start(upscaler::studio::film::Film::new("The lighthouse"));
+    s.until("the models", 25, |s| s.app.models.is_some() && s.app.tools.is_some());
+    fn film(s: &mut Screen) -> &mut upscaler::studio::film::Film {
+        s.app.room.open.as_mut().unwrap()
+    }
+
+    // Plan: a picture, one that goes on, another picture, and a clip of one's own.
+    s.click("+ SHOT");
+    s.click("SHOT BEFORE");
+    s.click("+ SHOT");
+    s.click("+ SHOT");
+    s.frame(vec![]);
+    let f = film(&mut s);
+    assert_eq!((f.shots.len(), f.start(1), f.start(2)), (4, Start::CarryOn, Start::Picture));
+    for (n, (picture, motion)) in [("a lighthouse at dusk", "waves roll in"), ("", "the lamp turns on"), ("a keeper on the stairs", "the keeper climbs")].into_iter().enumerate() {
+        (f.shots[n].picture, f.shots[n].motion, f.shots[n].length) = (picture.into(), motion.into(), upscaler::animate::Length::S2);
+    }
+    s.click("EXPORT");
+    assert!(s.app.queue.jobs.is_empty(), "nothing to export yet");
+    assert_eq!(s.app.room.shot, 3);
+    s.app.open(vec![var("UPSCALER_TEST_CLIP").into()]);
+    s.until("a fifth shot", 25, |s| s.app.room.open.as_ref().unwrap().shots.get(4).is_some_and(|s| s.own_seconds.is_some()));
+    film(&mut s).shots.remove(3);
+
+    // Pictures first. Nothing slow before they are approved.
+    s.click("MAKE 2 PICTURES");
+    s.until("the pictures", 60, |s| s.app.works.len() == 2 && s.app.queue.jobs.is_empty());
+    s.wait("MAKE CLIPS");
+    for n in [0, 2] {
+        s.app.room.shot = n;
+        s.click("APPROVE");
+    }
+    s.click("MAKE 3 CLIPS");
+    s.until("the clips", 90, |s| (s.app.works.len() == 5 && s.app.queue.jobs.is_empty()) || s.app.problem.is_some());
+    assert_eq!(s.app.problem, None);
+    s.wait("READY");
+    let works = s.app.works.clone();
+    assert!((0..4).all(|n| s.app.room.open.as_ref().unwrap().clip_fit(n, &works) == Fit::Good));
+    // The second goes on from the last frame of the first.
+    let clip = |s: &Screen, n: usize| s.app.room.open.as_ref().unwrap().clip(n, &s.app.works).unwrap().clone();
+    let greys = |s: &Screen, file: &Path| -> Vec<u8> {
+        let tools = s.app.tools.clone().unwrap().unwrap();
+        let out = tools.ffmpeg().args(["-v", "error", "-i"]).arg(file).args(["-vf", "crop=2:2:100:100,extractplanes=y", "-f", "rawvideo", "-"]).output().unwrap();
+        out.stdout.chunks(4).map(|c| c[0]).collect()
+    };
+    let (first, second) = (greys(&s, &clip(&s, 0).file), greys(&s, &clip(&s, 1).file));
+    assert!(first.last().unwrap().abs_diff(second[0]) <= 1, "{first:?} {second:?}");
+
+    // Trimmed at the end by hand, the shot after no longer fits, and is remade alone.
+    s.frame(vec![]);
+    let tile = |s: &Screen, n: usize| s.texts.iter().filter(|(t, _)| *t == format!("{n}") || *t == format!("↳{n}")).max_by(|a, b| a.1.top().total_cmp(&b.1.top())).unwrap().1;
+    let next = tile(&s, 2);
+    // A tile begins 9 points left of its number, and the one before ends 5 further left.
+    let edge = egui::pos2(next.left() - 9.0 - 5.0 - 3.0, next.top() + 40.0);
+    s.press(edge, edge - Vec2::new(17.0, 0.0));
+    let off = film(&mut s).shots[0].off_end;
+    // It starts to count once it is clear that this is a drag and not a click.
+    assert!((0.3..0.55).contains(&off), "trimmed by {off}");
+    // Asked for at once, before the film was saved by itself.
+    s.click("REMAKE 1 OUT OF DATE");
+    s.until("the second again", 60, |s| s.app.works.len() == 6 && s.app.queue.jobs.is_empty());
+    let works = s.app.works.clone();
+    assert!((0..4).all(|n| s.app.room.open.as_ref().unwrap().clip_fit(n, &works) == Fit::Good));
+
+    // Moved by hand: the third in front of the first, and back.
+    let ids = |s: &Screen| s.app.room.open.as_ref().unwrap().shots.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+    let before = ids(&s);
+    s.frame(vec![]);
+    let (from, to) = (tile(&s, 3).center() + Vec2::new(25.0, 30.0), tile(&s, 1).center() + Vec2::new(5.0, 30.0));
+    s.press(from, to);
+    assert_eq!(ids(&s), [&before[2], &before[0], &before[1], &before[3]].map(Clone::clone));
+    film(&mut s).shots.rotate_left(1);
+    film(&mut s).shots.swap(1, 2);
+    film(&mut s).shots.swap(0, 1);
+    let mut now = film(&mut s).shots.clone();
+    now.sort_by_key(|x| before.iter().position(|b| *b == x.id));
+    film(&mut s).shots = now;
+
+    // One picture changed under EDIT comes back as another take, which has to be approved again.
+    s.app.room.shot = 2;
+    s.app.room.show_clip = false;
+    s.click("CHANGE IT");
+    s.wait("FOR SHOT 3 OF The lighthouse");
+    s.app.s.edit.prompt = "a lantern in the hand".into();
+    s.until("the picture", 25, |s| s.app.source().is_some_and(|p| p.media.is_some()));
+    s.app.run_panel();
+    s.until("the change", 60, |s| s.app.works.len() == 7 && s.app.queue.jobs.is_empty());
+    s.click("◀ FILM");
+    let works = s.app.works.clone();
+    let f = film(&mut s);
+    assert_eq!((f.takes(2, false, &works).len(), f.is_approved(2, &works), f.clip_fit(2, &works)), (2, false, Fit::OutOfDate));
+    f.shots[2].still = Some(f.takes(2, false, &works)[0].id.clone());
+
+    // A look, a quick version, and the film.
+    s.click("WHOLE FILM");
+    film(&mut s).look.preset = Preset::Mono;
+    s.click("PLAY");
+    s.until("the quick version", 60, |s| s.app.room.draft.is_none());
+    assert_eq!(s.app.problem, None);
+    s.click("EXPORT");
+    s.until("the film", 90, |s| s.app.works.len() == 8 && s.app.queue.jobs.is_empty() || s.app.problem.is_some());
+    assert_eq!(s.app.problem, None);
+    let made = s.app.works.last().unwrap().clone();
+    let own = film(&mut s).shots[3].own_seconds.unwrap();
+    let (trimmed, third) = (33 - (off * 16.0).round() as usize, 33);
+    let frames = greys(&s, &made.file);
+    // A shot that goes on leaves out the frame it shares.
+    let whole = trimmed + 32 + third + (own * 16.0).round() as usize;
+    assert!(frames.len().abs_diff(whole) <= 1, "{} frames instead of {whole}", frames.len());
+    let joined = &frames[..trimmed + 32];
+    assert!(joined.windows(2).all(|w| (-1..=2).contains(&(i32::from(w[1]) - i32::from(w[0])))) && !joined.windows(4).any(|w| w[0] == w[3]), "{joined:?}");
+    assert!(made.imported && made.parents.len() == 3, "{:?}", made.parents);
+    s.wait("BACK TO THE SHOTS");
+
+    // Closed and opened again, everything is as it was.
+    let plan = film(&mut s).clone();
+    s.click("◀ BACK TO THE SHOTS");
+    s.click("◀ FILMS");
+    drop(s);
+    let mut s = Screen::new();
+    s.click("FILM");
+    s.wait("4 shots, 4 with a clip");
+    s.click("OPEN");
+    s.frame(vec![]);
+    assert_eq!(film(&mut s), &plan);
+    s.click("◀ FILMS");
+    s.click("DELETE");
+    s.wait("Move the plan and the cut of");
+    s.click("CANCEL");
     upscaler::comfy::stop_server();
 }

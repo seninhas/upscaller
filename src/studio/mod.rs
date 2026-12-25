@@ -3,6 +3,8 @@
 
 pub mod brush;
 pub mod content;
+pub mod cut;
+pub mod film;
 pub mod finish;
 pub mod gallery;
 pub mod queue;
@@ -58,9 +60,16 @@ pub enum Task {
     },
     /// Seamless clip extension or multi-shot storyboard chained on Wan 2.2.
     Storyboard(storyboard::StoryboardChoices),
+    /// The shots of a film cut together.
+    Film(cut::Cut),
 }
 
 impl Task {
+    /// Whether a clip comes out of it, and not a picture.
+    pub fn makes_clip(&self) -> bool {
+        !matches!(self, Task::Picture(_) | Task::Edit(_) | Task::Frame { .. })
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Task::Picture(_) => "picture",
@@ -71,6 +80,7 @@ impl Task {
             Task::Frame { .. } => "frame",
             Task::Splice { .. } => "joined video",
             Task::Storyboard(c) => if c.prepend_clip.is_some() { "extended clip" } else { "storyboard" },
+            Task::Film(_) => "film",
         }
     }
 
@@ -82,6 +92,7 @@ impl Task {
             Task::Animate(c) => &c.prompt,
             Task::EditVideo(c) => &c.prompt,
             Task::Storyboard(c) => c.shots.first().map_or("", |s| s.prompt.as_str()),
+            Task::Film(c) => &c.name,
             Task::Frame { .. } | Task::Splice { .. } => "",
         }
     }
@@ -90,6 +101,7 @@ impl Task {
     pub fn all_prompts(&self) -> String {
         match self {
             Task::Storyboard(c) => c.joined_prompts(),
+            Task::Film(c) => format!("{} · {}", c.name, c.words),
             _ => self.prompt().to_string(),
         }
     }
@@ -106,7 +118,7 @@ impl Task {
                     first.prompt = prompt;
                 }
             }
-            Task::Frame { .. } | Task::Splice { .. } => {}
+            Task::Frame { .. } | Task::Splice { .. } | Task::Film(_) => {}
         }
     }
 
@@ -128,7 +140,7 @@ impl Task {
             Task::Animate(c) => c.lora.as_ref(),
             Task::EditVideo(c) => c.lora.as_ref(),
             Task::Storyboard(c) => c.lora.as_ref(),
-            Task::Frame { .. } | Task::Splice { .. } => None,
+            Task::Frame { .. } | Task::Splice { .. } | Task::Film(_) => None,
         }
     }
 
@@ -140,7 +152,7 @@ impl Task {
             Task::Animate(c) => Some(c.seed),
             Task::EditVideo(c) => Some(c.seed),
             Task::Storyboard(c) => Some(c.seed),
-            Task::Frame { .. } | Task::Splice { .. } => None,
+            Task::Frame { .. } | Task::Splice { .. } | Task::Film(_) => None,
         }
     }
 
@@ -152,7 +164,7 @@ impl Task {
             Task::Animate(c) => c.seed = seed,
             Task::EditVideo(c) => c.seed = seed,
             Task::Storyboard(c) => c.seed = seed,
-            Task::Frame { .. } | Task::Splice { .. } => {}
+            Task::Frame { .. } | Task::Splice { .. } | Task::Film(_) => {}
         }
     }
 
@@ -162,7 +174,7 @@ impl Task {
             Task::Picture(_) | Task::Edit(_) => Some("picture"),
             Task::Animate(_) | Task::Storyboard(_) => Some("animate"),
             Task::Clip(_) | Task::EditVideo(_) => Some("video"),
-            Task::Frame { .. } | Task::Splice { .. } => None,
+            Task::Frame { .. } | Task::Splice { .. } | Task::Film(_) => None,
         }
     }
 
@@ -183,6 +195,7 @@ impl Task {
             Task::EditVideo(c) => c.ref_image.as_deref().into_iter().collect(),
             Task::Splice { clip, .. } => vec![clip],
             Task::Storyboard(c) => c.prepend_clip.as_deref().into_iter().chain(c.shots.iter().filter_map(|s| s.end_frame.as_deref())).collect(),
+            Task::Film(c) => c.pieces.iter().map(|p| p.file.as_path()).collect(),
             Task::Picture(_) | Task::Clip(_) | Task::Frame { .. } => vec![],
         }
     }
@@ -199,6 +212,9 @@ pub struct Request {
     /// Optional post-generation AI finishing (upscale / motion smoothing / face restore).
     #[serde(default)]
     pub finish: finish::Finish,
+    /// The film and the shot it is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film: Option<film::Spot>,
 }
 
 /// What came before a request: which works it builds on, and what follows from them.
@@ -261,6 +277,13 @@ pub struct Studio<'a> {
     pub adult: bool,
 }
 
+impl Studio<'_> {
+    /// The films are kept next to the gallery's list.
+    pub fn films(&self) -> film::Films {
+        film::Films::at(self.gallery.folder().join("films"))
+    }
+}
+
 pub(crate) struct Raw {
     pub(crate) path: PathBuf,
     pub(crate) model: String,
@@ -288,6 +311,13 @@ pub fn write_out(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dy
     Ok(text)
 }
 
+/// Makes a small, quick version of a film to look at. It stays in the scratch folder.
+pub fn draft(s: &Studio, cut: &cut::Cut, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<cut::Made> {
+    let request = Request { task: Task::Film(cut.clone()), source: None, group: None, finish: Default::default(), film: None };
+    allowed(&request, &lineage(&request, &s.gallery.all()?), s.comfy.ok(), s.adult)?;
+    cut::run(s.tools, s.scratch, cut, true, cancel, report)
+}
+
 /// Follows what is painted on the first frame of a video edit's piece. What was followed before
 /// is only read again. The first is the mask that moves.
 pub fn follow(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<(PathBuf, track::Followed)> {
@@ -304,20 +334,21 @@ pub fn follow(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn F
 
 /// Does one request and puts the result into the gallery.
 pub fn run(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Work> {
-    let request = request.clone();
+    let mut request = request.clone();
+    let works = s.gallery.all()?;
+    if let (Task::Animate(_), None, Some(spot)) = (&request.task, &request.source, &request.film) {
+        s.films().load(&spot.film)?.resolve(&mut request, &works)?;
+    }
     for p in request.source.iter().map(PathBuf::as_path).chain(request.task.inputs()) {
         if !p.is_file() {
             bail!("{} isn't there any more.", p.display());
         }
     }
-    let lineage = lineage(&request, &s.gallery.all()?);
+    let lineage = lineage(&request, &works);
     let adult = allowed(&request, &lineage, s.comfy.ok(), s.adult)?;
 
     let mut made = make(s, &request, cancel, report)?;
-    let is_clip = matches!(
-        request.task,
-        Task::Clip(_) | Task::Animate(_) | Task::EditVideo(_) | Task::Storyboard(_) | Task::Splice { .. }
-    );
+    let is_clip = request.task.makes_clip();
     if request.finish.is_active()
         && let Err(e) = finish::apply(s, &mut made, is_clip, request.finish, cancel, report)
     {
@@ -351,6 +382,7 @@ pub fn run(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMu
         span: made.span,
         place: made.place,
         finish: Some(request.finish),
+        film: request.film,
         task: request.task,
         file,
     };
@@ -403,7 +435,23 @@ fn make(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(P
         }
         Task::Animate(c) => {
             let c = &animate::Choices { seed: noise(c.seed)?, ..c.clone() };
-            let m = animate::run(s.tools, comfy()?, s.scratch, source()?, c, cancel, report)?;
+            let (comfy, source) = (comfy()?, source()?);
+            let mut taken = crate::comfy::TempFiles::new();
+            let start = match Media::probe(s.tools, source)? {
+                m if m.is_image() => source.to_path_buf(),
+                m => {
+                    let frame = scratch_file(s.scratch, "png")?;
+                    taken.push(frame.clone());
+                    match c.from {
+                        // The last frame that is shown before that moment, taken a little before
+                        // its time, as FFmpeg gives the first one from there on.
+                        Some(at) => video_edit::extract_frame(s.tools, source, ((at * m.video.fps).round() - 1.25).max(0.0) / m.video.fps.max(1.0), &frame)?,
+                        None => video_edit::extract_last_frame(s.tools, source, &frame)?,
+                    }
+                    frame
+                }
+            };
+            let m = animate::run(s.tools, comfy, s.scratch, &start, c, cancel, report)?;
             raw(m.path, m.backend_label, m.warning)
         }
         Task::EditVideo(c) => {
@@ -438,6 +486,10 @@ fn make(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(P
             }
             let m = storyboard::run(s.tools, comfy()?, s.scratch, request.source.as_deref(), &c, cancel, report)?;
             raw(m.path, m.model, m.warning)
+        }
+        Task::Film(c) => {
+            let m = cut::run(s.tools, s.scratch, c, false, cancel, report)?;
+            raw(m.path, String::new(), m.warning)
         }
     })
 }
@@ -554,7 +606,7 @@ mod tests {
         let (photo, from_photo, created, private) = (file("photo"), file("from photo"), file("created"), file("private"));
         let kept = |id: &str, p: &Path, imported, adult| Work { file: p.to_path_buf(), sha256: gallery::fingerprint(p).unwrap(), bytes: std::fs::metadata(p).unwrap().len(), ..work(id, imported, adult) };
         let all = [kept("a", &from_photo, true, false), kept("b", &created, false, false), kept("c", &private, false, true)];
-        let edit = |source: &Path, prompt: &str, refs: Vec<PathBuf>| Request { task: Task::Edit(edit::Choices { prompt: prompt.into(), refs, ..Default::default() }), source: Some(source.into()), group: None, finish: Default::default() };
+        let edit = |source: &Path, prompt: &str, refs: Vec<PathBuf>| Request { task: Task::Edit(edit::Choices { prompt: prompt.into(), refs, ..Default::default() }), source: Some(source.into()), group: None, finish: Default::default(), film: None };
         let ok = |r: &Request| allowed(r, &lineage(r, &all), None, true);
 
         assert!(lineage(&edit(&photo, "", vec![]), &all).imported);
@@ -566,7 +618,7 @@ mod tests {
         assert!(ok(&edit(&private, "give her this face", vec![photo.clone()])).is_err());
         assert!(ok(&edit(&private, "make it evening", vec![])).unwrap());
         assert!(!ok(&edit(&photo, "make it evening", vec![])).unwrap());
-        let r = Request { task: Task::Animate(animate::Choices { prompt: "nude".into(), end_frame: Some(photo), ..Default::default() }), source: Some(created), group: None, finish: Default::default() };
+        let r = Request { task: Task::Animate(animate::Choices { prompt: "nude".into(), end_frame: Some(photo), ..Default::default() }), source: Some(created), group: None, finish: Default::default(), film: None };
         assert!(ok(&r).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -648,6 +700,7 @@ mod tests {
             source: None,
             group: None,
             finish: Default::default(),
+            film: None,
         };
         let imported = Lineage { imported: true, ..Default::default() };
         assert!(allowed(&req, &imported, Some(&comfy), true).is_err(), "nude tag in LoRA metadata must block imported photo");
@@ -691,6 +744,7 @@ mod tests {
             source: None,
             group: None,
             finish: finish::Finish { scale: finish::FinishScale::Uhd4k, smooth: true, faces: None },
+            film: None,
         };
         assert_eq!(req.task.label(), "extended clip");
         assert_eq!(req.task.model_family(), Some("animate"));
@@ -716,6 +770,7 @@ mod tests {
             source: None,
             group: None,
             finish: Default::default(),
+            film: None,
         };
         let lin_imp = lineage(&ext_imported, &all);
         assert!(lin_imp.imported);
@@ -731,10 +786,26 @@ mod tests {
             source: None,
             group: None,
             finish: Default::default(),
+            film: None,
         };
         let lin_priv = lineage(&ext_private, &all);
         assert_eq!(lin_priv, Lineage { parents: vec!["p1".into()], imported: true, adult: true });
         assert!(allowed(&ext_private, &lin_priv, None, true).is_err(), "mixing imported end_frame with adult prepend_clip must be blocked");
+
+        // A film is checked as a whole: one private shot and one from outside can't be cut together.
+        let piece = |file: &Path| cut::Piece { file: file.into(), ..Default::default() };
+        let film = |files: [&Path; 2]| {
+            let cut = cut::Cut { name: "Mixed".into(), pieces: files.map(piece).into(), ..Default::default() };
+            Request { task: Task::Film(cut), source: None, group: None, finish: Default::default(), film: None }
+        };
+        let private = all.iter().find(|w| w.adult).unwrap().file.clone();
+        let outside = dir.join("from-outside.mp4");
+        std::fs::write(&outside, b"outside").unwrap();
+        for files in [[&*private, &*outside], [&*outside, &*private]] {
+            assert!(allowed(&film(files), &lineage(&film(files), &all), None, true).is_err());
+        }
+        let alone = film([&private, &private]);
+        assert!(allowed(&alone, &lineage(&alone, &all), None, true).unwrap() && allowed(&alone, &lineage(&alone, &all), None, false).is_err());
 
         let plain_sb = Task::Storyboard(storyboard::StoryboardChoices {
             shots: vec![storyboard::Shot { prompt: "dawn".into(), ..Default::default() }],
@@ -761,7 +832,7 @@ mod tests {
         let make = |prompts: &[&str], prepend_clip| {
             let shots = prompts.iter().map(|p| storyboard::Shot { prompt: (*p).into(), length: crate::animate::Length::S2, end_frame: None }).collect();
             let task = Task::Storyboard(storyboard::StoryboardChoices { shots, prepend_clip, ..Default::default() });
-            run(&s, &Request { task, source: None, group: None, finish: Default::default() }, &Cancel::default(), &mut |_| {}).unwrap()
+            run(&s, &Request { task, source: None, group: None, finish: Default::default(), film: None }, &Cancel::default(), &mut |_| {}).unwrap()
         };
         // Every frame of the stand-in's is a little brighter than the one before.
         let greys = |file: &Path| -> Vec<u8> {

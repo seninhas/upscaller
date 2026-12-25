@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::Task;
+use super::film::Spot;
 use super::finish::Finish;
 use super::store::Store;
 
@@ -57,6 +58,15 @@ pub struct Work {
     /// The finishing that was asked for. None in works from before 0.6.1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish: Option<Finish>,
+    /// The film and the shot it was made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film: Option<Spot>,
+}
+
+impl AsRef<Work> for Work {
+    fn as_ref(&self) -> &Work {
+        self
+    }
 }
 
 impl Work {
@@ -131,6 +141,11 @@ impl Gallery {
         Self { store: Store::at(path) }
     }
 
+    /// Where its list is.
+    pub fn folder(&self) -> &Path {
+        self.store.path().parent().unwrap_or(Path::new(""))
+    }
+
     pub fn open() -> Option<Self> {
         super::data_dir().map(|d| Self::at(d.join("gallery.json")))
     }
@@ -203,7 +218,7 @@ pub(crate) mod tests {
     pub(crate) fn work(id: &str, imported: bool, adult: bool) -> Work {
         Work {
             id: id.into(), file: format!("{id}.png").into(), sha256: String::new(), made_unix: 1, task: Task::Edit(crate::edit::Choices { prompt: "Stormy sky".into(), ..Default::default() }), source: None, group: None, parents: vec![], imported, adult,
-            favourite: false, width: 64, height: 64, seconds: None, bytes: 0, model: String::new(), warning: None, span: None, place: None, finish: None,
+            favourite: false, width: 64, height: 64, seconds: None, bytes: 0, model: String::new(), warning: None, span: None, place: None, finish: None, film: None,
         }
     }
 

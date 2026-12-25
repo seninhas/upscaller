@@ -43,7 +43,7 @@ fn to_screen(media: &Media, deinterlace: bool) -> String {
     f.join(",")
 }
 
-fn matrix(media: &Media) -> &'static str {
+pub(crate) fn matrix(media: &Media) -> &'static str {
     // HDR frames have already been tone-mapped to BT.709 by `to_screen`.
     if media.dynamic() != Dynamic::Sdr {
         "bt709"

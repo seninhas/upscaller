@@ -124,7 +124,7 @@ impl Wanted {
             smooth: self.finish_smooth && is_clip,
             faces: self.finish_faces.then_some(crate::face::DEFAULT_STRENGTH),
         };
-        let request = Request { task, source, group: None, finish };
+        let request = Request { task, source, group: None, finish, film: None };
         // The same check comes again before it is made. This one answers the phone at once.
         // Remote phone creation is always non-adult (adult_on = false), whatever Cubiculum's setting.
         studio::allowed(&request, &Lineage { imported: request.source.is_some(), ..Default::default() }, None, false)?;

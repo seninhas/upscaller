@@ -7,7 +7,6 @@ use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 use upscaler::animate::{self, Length, Resolution};
 use upscaler::comfy::{LORA_STRENGTH, Lora, LoraFile};
 use upscaler::create::{self, Shape};
-use upscaler::studio::Task;
 use upscaler::studio::finish::FinishScale;
 use upscaler::studio::queue::State;
 use upscaler::studio::storyboard::{self, Shot};
@@ -100,11 +99,7 @@ fn queue(ui: &mut egui::Ui, app: &mut App) {
                 ui.horizontal(|ui| {
                     ui.label(theme::mono(j.request.task.label().to_uppercase(), 10.5, WEAK));
                     if j.request.finish.is_active() {
-                        let is_clip = matches!(
-                            j.request.task,
-                            Task::Clip(_) | Task::Animate(_) | Task::EditVideo(_) | Task::Storyboard(_) | Task::Splice { .. }
-                        );
-                        let sum = j.request.finish.summary(is_clip);
+                        let sum = j.request.finish.summary(j.request.task.makes_clip());
                         if !sum.is_empty() {
                             ui.add(egui::Label::new(theme::mono(sum.to_uppercase(), 9.5, ACCENT_HI)).truncate());
                         }
@@ -188,6 +183,7 @@ pub fn ready(app: &App) -> Result<(), String> {
         (Mode::Create, CreateKind::Picture) | (Mode::Edit, _) => m.picture.clone(),
         (Mode::Animate, _) => missing(m.wan.is_ready(), &m.wan.missing),
         (Mode::EditVideo, _) => missing(m.v2v.is_ready(), &m.v2v.missing),
+        (Mode::Film, _) => m.picture.clone().and_then(|()| missing(m.wan.is_ready(), &m.wan.missing)),
         (Mode::Gallery, _) => Ok(()),
     }
 }
@@ -221,7 +217,7 @@ pub fn right(ui: &mut egui::Ui, app: &mut App) {
                     Mode::Edit => edit_panel(ui, app),
                     Mode::Animate => animate_panel(ui, app),
                     Mode::EditVideo => edit_video_panel(ui, app),
-                    Mode::Gallery => {}
+                    Mode::Gallery | Mode::Film => {}
                 }
                 if app.mode != Mode::Gallery {
                     finish_section(ui, app);
@@ -244,7 +240,7 @@ fn run_row(ui: &mut egui::Ui, app: &mut App, ready: &Result<(), String>) {
             (Mode::Create, CreateKind::Picture) => &mut app.s.picture.seed,
             (Mode::Animate, _) => &mut app.s.animate.seed,
             (Mode::EditVideo, _) => &mut app.s.edit_video.seed,
-            (Mode::Edit | Mode::Gallery, _) => &mut app.s.edit.seed,
+            (Mode::Edit | Mode::Gallery | Mode::Film, _) => &mut app.s.edit.seed,
         };
         ui.add(egui::DragValue::new(seed).speed(1.0)).on_hover_text("The same seed with the same settings gives the same result");
         ui.checkbox(&mut app.keep_seed, RichText::new("keep").size(12.0)).on_hover_text("Otherwise each run uses the next seed, for something new");
@@ -275,7 +271,7 @@ fn run_row(ui: &mut egui::Ui, app: &mut App, ready: &Result<(), String>) {
     });
 }
 
-fn gap(ui: &mut egui::Ui) {
+pub fn gap(ui: &mut egui::Ui) {
     ui.add_space(6.0);
 }
 
@@ -285,7 +281,7 @@ fn prompt(ui: &mut egui::Ui, title: &str, hint: &str, text: &mut String) {
     ui.add(egui::TextEdit::multiline(text).id_salt(title).hint_text(hint).desired_rows(4).desired_width(f32::INFINITY));
 }
 
-fn negative(ui: &mut egui::Ui, text: &mut String) {
+pub fn negative(ui: &mut egui::Ui, text: &mut String) {
     egui::CollapsingHeader::new(theme::mono("WHAT TO AVOID", 10.5, WEAK)).id_salt("negative").show(ui, |ui| {
         ui.add(egui::TextEdit::multiline(text).desired_rows(2).desired_width(f32::INFINITY));
     });
@@ -298,7 +294,7 @@ fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, title: &str, now: &str, value:
     theme::segmented(ui, value, &segments);
 }
 
-fn shape(ui: &mut egui::Ui, value: &mut Shape, now: &str) {
+pub fn shape(ui: &mut egui::Ui, value: &mut Shape, now: &str) {
     let names = |s: Shape| match s {
         Shape::Square => "Square",
         Shape::Portrait => "Portrait",
@@ -309,29 +305,29 @@ fn shape(ui: &mut egui::Ui, value: &mut Shape, now: &str) {
     choice(ui, "Shape", now, value, Shape::ALL.map(|s| (s, s.label().to_string(), names(s).to_string())), Shape::Square);
 }
 
-fn picture_quality(ui: &mut egui::Ui, value: &mut edit::Quality, from_text: bool, turbo: bool) {
+pub fn picture_quality(ui: &mut egui::Ui, title: &str, value: &mut edit::Quality, from_text: bool, turbo: bool) {
     let blurb = |q: edit::Quality| match q {
         edit::Quality::Fast if turbo => "The Turbo model, 8 steps: about 4 seconds.",
         edit::Quality::Fast if from_text => "25 steps: about 10 seconds.",
         q => q.blurb(),
     };
-    choice(ui, "Quality", "", value, [edit::Quality::Fast, edit::Quality::Best].map(|q| (q, q.label().to_uppercase(), blurb(q).to_string())), edit::Quality::Fast);
+    choice(ui, title, "", value, [edit::Quality::Fast, edit::Quality::Best].map(|q| (q, q.label().to_uppercase(), blurb(q).to_string())), edit::Quality::Fast);
 }
 
 fn picture_side(ui: &mut egui::Ui, value: &mut u32, now: &str) {
     choice(ui, "Size", now, value, edit::SIZES.map(|s| (s, format!("{:.1}MP", f64::from(s) * f64::from(s) / 1e6), format!("About {s} × {s} pixels. Upscaler can make it larger afterwards."))), 1024);
 }
 
-fn clip_quality(ui: &mut egui::Ui, value: &mut animate::Quality, quick: bool) {
+pub fn clip_quality(ui: &mut egui::Ui, title: &str, value: &mut animate::Quality, quick: bool) {
     let now = if *value == animate::Quality::Fast && quick { "4 STEPS" } else { "" };
-    choice(ui, "Quality", now, value, [animate::Quality::Fast, animate::Quality::Best].map(|q| (q, q.label().to_uppercase(), q.blurb().to_string())), animate::Quality::Fast);
+    choice(ui, title, now, value, [animate::Quality::Fast, animate::Quality::Best].map(|q| (q, q.label().to_uppercase(), q.blurb().to_string())), animate::Quality::Fast);
 }
 
-fn clip_side(ui: &mut egui::Ui, value: &mut Resolution, now: &str) {
+pub fn clip_side(ui: &mut egui::Ui, value: &mut Resolution, now: &str) {
     choice(ui, "Size", now, value, Resolution::ALL.map(|r| (r, r.label().to_string(), "Upscaler can make it larger afterwards.".to_string())), Resolution::P480);
 }
 
-fn clip_length(ui: &mut egui::Ui, value: &mut Length, fps: f32) {
+pub fn clip_length(ui: &mut egui::Ui, value: &mut Length, fps: f32) {
     let now = format!("{} FRAMES", animate::frame_count(value.seconds(), fps));
     choice(ui, "Length", &now, value, Length::ALL.map(|l| (l, l.label().to_string(), format!("{} seconds", l.seconds()))), Length::S3);
 }
@@ -355,7 +351,7 @@ fn model(ui: &mut egui::Ui, value: &mut Option<String>, all: &[(&str, &str)]) {
     });
 }
 
-fn lora(ui: &mut egui::Ui, value: &mut Option<Lora>, all: &[LoraFile], model: &str) {
+pub fn lora(ui: &mut egui::Ui, value: &mut Option<Lora>, all: &[LoraFile], model: &str) {
     gap(ui);
     theme::spec_header(ui, "LoRA", "");
     if all.is_empty() && value.is_none() {
@@ -470,7 +466,7 @@ fn create_panel(ui: &mut egui::Ui, app: &mut App) {
             clip_length(ui, &mut c.length, picked.map_or(16.0, create::ClipModel::fps));
             let now = picked.map(|m| m.size(c)).map(|(w, h)| format!("{w}×{h}")).unwrap_or_default();
             clip_side(ui, &mut c.resolution, &now);
-            clip_quality(ui, &mut c.quality, picked.is_some_and(create::ClipModel::has_fast_accel));
+            clip_quality(ui, "Quality", &mut c.quality, picked.is_some_and(create::ClipModel::has_fast_accel));
             model(ui, &mut c.model, &models.iter().map(|m| (m.id(), m.label())).collect::<Vec<_>>());
             lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.clip_loras), "Wan 2.2");
         }
@@ -480,8 +476,9 @@ fn create_panel(ui: &mut egui::Ui, app: &mut App) {
             shape(ui, &mut c.shape, "");
             let now = crate::picture_size(c);
             picture_side(ui, &mut c.side, &now);
-            let turbo = c.lora.is_none() && app.models.as_ref().and_then(|m| m.comfy.as_ref().ok()).is_some_and(upscaler::comfy::Comfy::has_turbo);
-            picture_quality(ui, &mut c.quality, true, turbo);
+            let turbo = app.has_turbo() && app.s.picture.lora.is_none();
+            let c = &mut app.s.picture;
+            picture_quality(ui, "Quality", &mut c.quality, true, turbo);
             lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.picture_loras), "Qwen-Image-2.1");
         }
         CreateKind::Storyboard => storyboard_panel(ui, app),
@@ -613,9 +610,9 @@ fn storyboard_panel(ui: &mut egui::Ui, app: &mut App) {
         {
             app.s.storyboard.shots.push(Shot::default());
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(theme::mono(&readout, 10.0, WEAK));
-        });
+        if theme::micro_btn(ui, "OPEN AS A FILM").on_hover_text("Each shot on its own under FILM: a picture first, any of them redone alone, then cut together").clicked() {
+            app.storyboard_to_film();
+        }
     });
 
     let c = &mut app.s.storyboard;
@@ -625,14 +622,14 @@ fn storyboard_panel(ui: &mut egui::Ui, app: &mut App) {
     let wan = app.models.as_ref().map(|m| &m.wan);
     let picked = wan.and_then(|m| m.pick(c.backend_id.as_deref()));
     clip_side(ui, &mut c.resolution, "");
-    clip_quality(ui, &mut c.quality, picked.is_some_and(animate::WanBackend::has_fast_accel));
+    clip_quality(ui, "Quality", &mut c.quality, picked.is_some_and(animate::WanBackend::has_fast_accel));
     model(ui, &mut c.backend_id, &wan.map(|m| m.backends.iter().map(|b| (b.id(), b.label())).collect::<Vec<_>>()).unwrap_or_default());
     let none = Vec::new();
     lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.wan_loras), "Wan 2.2");
     negative(ui, &mut c.negative_prompt);
 }
 
-fn finish_section(ui: &mut egui::Ui, app: &mut App) {
+pub fn finish_section(ui: &mut egui::Ui, app: &mut App) {
     let is_clip = app.current_is_clip();
     let summary = app.active_finish(is_clip).summary(is_clip).to_uppercase();
     gap(ui);
@@ -679,6 +676,15 @@ fn finish_section(ui: &mut egui::Ui, app: &mut App) {
 }
 
 fn edit_panel(ui: &mut egui::Ui, app: &mut App) {
+    if let Some((_, name)) = app.room.for_shot.clone() {
+        gap(ui);
+        ui.horizontal(|ui| {
+            if theme::micro_btn(ui, "◀ FILM").on_hover_text("Back to the film").clicked() {
+                app.mode = Mode::Film;
+            }
+            ui.add(egui::Label::new(theme::mono(format!("FOR {name}"), 10.5, ACCENT_HI)).truncate()).on_hover_text("What you make here is another take of that shot's picture");
+        });
+    }
     source_row(ui, app);
     let c = &mut app.s.edit;
     let hint = if c.refs.is_empty() { "What to change (\"make the sky stormy\", \"remove the car\")" } else { "Name the pictures by number (\"put on the hat from picture 2\")" };
@@ -707,7 +713,7 @@ fn edit_panel(ui: &mut egui::Ui, app: &mut App) {
         c.refs.truncate(edit::MAX_REFS);
     }
     picture_side(ui, &mut c.side, "");
-    picture_quality(ui, &mut c.quality, false, false);
+    picture_quality(ui, "Quality", &mut c.quality, false, false);
     let none = Vec::new();
     lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.picture_loras), "Qwen-Image-2.1");
 }
@@ -888,7 +894,7 @@ fn animate_panel(ui: &mut egui::Ui, app: &mut App) {
     let step = picked.map_or(16, animate::WanBackend::spatial_step);
     let now = src.map(|(w, h)| animate::target_size(w, h, c.resolution.short_side(), step)).map(|(w, h)| format!("{w}×{h}")).unwrap_or_default();
     clip_side(ui, &mut c.resolution, &now);
-    clip_quality(ui, &mut c.quality, picked.is_some_and(animate::WanBackend::has_fast_accel));
+    clip_quality(ui, "Quality", &mut c.quality, picked.is_some_and(animate::WanBackend::has_fast_accel));
     if picked.is_none_or(animate::WanBackend::supports_end_frame) {
         gap(ui);
         theme::spec_header(ui, "End on", if c.end_frame.is_some() { "THIS PICTURE" } else { "" });
@@ -937,7 +943,7 @@ fn edit_video_panel(ui: &mut egui::Ui, app: &mut App) {
     let step = picked.as_ref().map_or(16, video_edit::V2vBackend::spatial_step);
     let now = media.map(|m| animate::target_size(m.video.width, m.video.height, c.resolution.short_side(), step)).map(|(w, h)| format!("{w}×{h}")).unwrap_or_default();
     clip_side(ui, &mut c.resolution, &now);
-    clip_quality(ui, &mut c.quality, picked.as_ref().is_some_and(video_edit::V2vBackend::has_fast_accel));
+    clip_quality(ui, "Quality", &mut c.quality, picked.as_ref().is_some_and(video_edit::V2vBackend::has_fast_accel));
     let models: Option<&Models> = app.models.as_ref();
     model(ui, &mut c.backend_id, &models.map(|m| m.v2v.backends.iter().map(|b| (b.id(), b.label())).collect::<Vec<_>>()).unwrap_or_default());
     let none = Vec::new();
@@ -969,6 +975,7 @@ pub fn modals(ui: &mut egui::Ui, app: &mut App) {
                 ui.horizontal(|ui| {
                     if theme::primary(ui, "I'm 18 or older, turn it on", true).clicked() {
                         app.s.adult = true;
+                        app.room.look_again();
                         app.save_settings();
                         next = Some(Some(Ask::Settings));
                     }
@@ -989,6 +996,21 @@ pub fn modals(ui: &mut egui::Ui, app: &mut App) {
                 ui.horizontal(|ui| {
                     if theme::danger(ui, "Delete").clicked() {
                         app.delete(ids.clone());
+                        next = Some(None);
+                    }
+                    if theme::secondary(ui, "Cancel").clicked() {
+                        next = Some(None);
+                    }
+                });
+            }
+            Ask::DeleteFilm(id, name) => {
+                ui.label(theme::mono("DELETE", 13.0, ACCENT_HI));
+                gap(ui);
+                ui.label(format!("Move the plan and the cut of \"{name}\" to the Recycle Bin? The pictures and clips made for it stay in the gallery."));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::danger(ui, "Delete").clicked() {
+                        app.problem = app.room.forget(id).err();
                         next = Some(None);
                     }
                     if theme::secondary(ui, "Cancel").clicked() {
@@ -1036,6 +1058,7 @@ fn settings(ui: &mut egui::Ui, app: &mut App, next: &mut Option<Option<Ask>>) {
     if app.s.adult {
         if theme::micro_btn(ui, "TURN OFF").clicked() {
             app.s.adult = false;
+            app.problem = app.room.close();
             app.revealed.clear();
             app.save_settings();
         }
