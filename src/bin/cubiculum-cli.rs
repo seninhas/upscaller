@@ -10,6 +10,8 @@ use clap::{Parser, Subcommand};
 use upscaler::comfy::{Comfy, Lora, LoraFile};
 use upscaler::config::Config;
 use upscaler::job::{self, Cancel};
+use upscaler::studio::finish::{Finish, FinishScale};
+use upscaler::studio::storyboard::{self, Shot, StoryboardChoices};
 use upscaler::studio::{self, Request, Studio, Task, gallery::Gallery, settings::Settings};
 use upscaler::tools::Tools;
 use upscaler::{animate, create, edit, options, units, video_edit};
@@ -42,6 +44,28 @@ struct Common {
     /// How strongly the LoRA applies: 1 as trained, 0 to 2.
     #[arg(long, default_value_t = 1.0)]
     lora_strength: f32,
+    /// Optional post-generation AI upscale pass: off, hd (2x / 1080p), or 4k.
+    #[arg(long, default_value = "off", value_name = "SCALE")]
+    finish: String,
+    /// Double clip frame rate with ComfyUI RIFE before upscaling.
+    #[arg(long)]
+    smooth: bool,
+    /// Restore faces using ONNX face restoration (optional strength 0.1..=1.0, default 0.65).
+    #[arg(long, num_args = 0..=1, default_missing_value = "0.65", value_name = "STRENGTH")]
+    faces: Option<f32>,
+}
+
+impl Common {
+    fn finish(&self, is_clip: bool) -> Result<Finish> {
+        let scale = FinishScale::parse(&self.finish)
+            .with_context(|| format!("invalid --finish {:?} (expected off, hd, or 4k)", self.finish))?;
+        if let Some(strength) = self.faces
+            && (!strength.is_finite() || !(0.1..=1.0).contains(&strength))
+        {
+            bail!("--faces strength must be between 0.1 and 1.0");
+        }
+        Ok(Finish { scale, smooth: is_clip && self.smooth, faces: self.faces })
+    }
 }
 
 #[derive(Subcommand)]
@@ -162,6 +186,44 @@ enum Cmd {
         #[command(flatten)]
         common: Common,
     },
+    /// Chain 1 to 8 shots into one seamless multi-shot clip on Wan 2.2.
+    Storyboard {
+        /// Prompt for one shot. Repeat `-s`/`--shot` for each shot (1 to 8 shots).
+        #[arg(short = 's', long = "shot", value_name = "PROMPT", required = true)]
+        shots: Vec<String>,
+        #[arg(long, value_enum, default_value_t = animate::Length::S3)]
+        duration: animate::Length,
+        /// Optional starting picture for Shot 1.
+        #[arg(long, value_name = "FILE")]
+        start_image: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = create::Shape::Landscape)]
+        shape: create::Shape,
+        #[arg(long, value_enum, default_value_t = animate::Resolution::P480)]
+        size: animate::Resolution,
+        #[arg(long, value_enum, default_value_t = animate::Quality::Fast)]
+        quality: animate::Quality,
+        #[arg(long, default_value = animate::DEFAULT_NEGATIVE)]
+        negative: String,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Seamlessly continue an existing clip with Wan 2.2 and join the result.
+    Extend {
+        /// Existing video clip to extend.
+        input: PathBuf,
+        /// What happens next after the clip.
+        prompt: String,
+        #[arg(long, value_enum, default_value_t = animate::Length::S3)]
+        duration: animate::Length,
+        #[arg(long, value_enum, default_value_t = animate::Resolution::P480)]
+        size: animate::Resolution,
+        #[arg(long, value_enum, default_value_t = animate::Quality::Fast)]
+        quality: animate::Quality,
+        #[arg(long, default_value = animate::DEFAULT_NEGATIVE)]
+        negative: String,
+        #[command(flatten)]
+        common: Common,
+    },
     /// Show what was found: ComfyUI and its models.
     Check,
     /// List the LoRAs in ComfyUI's loras folder, and whether each fits the picture model.
@@ -203,12 +265,18 @@ fn run(cli: Cli) -> Result<()> {
     let side = |s: u32| if edit::SIZES.contains(&s) { Ok(s) } else { Err(anyhow::anyhow!("--size must be one of {:?}", edit::SIZES)) };
     let mut splice = false;
     let mut rewrite = false;
-    let (mut task, source, common) = match cli.command {
+    let (mut task, source, is_clip, common) = match cli.command {
         Cmd::Check => {
             println!("Pictures:   {}", comfy.describe());
             println!("Clips:      {}", comfy.describe_wan());
             println!("Edit video: {}", comfy.describe_v2v());
             println!("From text:  {}", comfy.clip_models().first().map_or("needs one of the video models".into(), |m| format!("pictures and clips ({})", m.label())));
+            if let Ok(tools) = Tools::find(&config) {
+                let ai = tools.ai.map_or("not available".into(), |e| e.label());
+                let face = tools.face.as_ref().map_or("not installed".into(), |f| f.kind.label().to_string());
+                let smooth = upscaler::smooth::find(&comfy.root, &comfy.models).map_or_else(|e| e, |_| "RIFE ready".into());
+                println!("Finish AI:  {ai} · faces: {face} · smooth: {smooth}");
+            }
             return Ok(());
         }
         Cmd::Loras => {
@@ -224,14 +292,14 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Create { prompt, shape, size, quality, common } => {
             let lora = pick_lora(|| comfy.loras(), &common, true)?;
-            (Task::Picture(create::PictureChoices { prompt, shape, side: side(size)?, quality, seed: common.seed, lora }), None, common)
+            (Task::Picture(create::PictureChoices { prompt, shape, side: side(size)?, quality, seed: common.seed, lora }), None, false, common)
         }
         Cmd::CreateClip { prompt, negative, shape, duration, size, quality, write_out, common } => {
             rewrite = write_out;
             let models = comfy.clip_models();
             let lora = pick_lora(|| models.first().map(|m| comfy.loras_for(m.diffusion_model())).unwrap_or_default(), &common, false)?;
             let c = create::ClipChoices { prompt, negative_prompt: negative, shape, length: duration, resolution: size, quality, seed: common.seed, lora, model: None };
-            (Task::Clip(c), None, common)
+            (Task::Clip(c), None, true, common)
         }
         Cmd::Edit { input, prompt, quality, size, mask, area, refs, write_out, common } => {
             rewrite = write_out;
@@ -239,14 +307,14 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("at most {} --ref pictures", edit::MAX_REFS);
             }
             let lora = pick_lora(|| comfy.loras(), &common, true)?;
-            (Task::Edit(edit::Choices { prompt, quality, side: side(size)?, seed: common.seed, lora, mask, area, refs }), Some(input), common)
+            (Task::Edit(edit::Choices { prompt, quality, side: side(size)?, seed: common.seed, lora, mask, area, refs }), Some(input), false, common)
         }
         Cmd::Animate { input, prompt, negative, duration, size, quality, end_frame, write_out, common } => {
             rewrite = write_out;
             let inv = comfy.wan_inventory();
             let lora = pick_lora(|| inv.backends.first().map(|b| comfy.wan_loras(b)).unwrap_or_default(), &common, false)?;
             let c = animate::Choices { prompt, negative_prompt: negative, length: duration, resolution: size, quality, seed: common.seed, end_frame, lora, backend_id: None };
-            (Task::Animate(c), Some(input), common)
+            (Task::Animate(c), Some(input), true, common)
         }
         Cmd::EditVideo { input, prompt, negative, start, duration, size, quality, strength, ref_image, mask, follow, splice: back, common } => {
             splice = back;
@@ -254,9 +322,48 @@ fn run(cli: Cli) -> Result<()> {
             let inv = comfy.v2v_inventory();
             let lora = pick_lora(|| inv.backends.first().map(|b| comfy.v2v_loras(b)).unwrap_or_default(), &common, false)?;
             let c = video_edit::Choices { prompt, negative_prompt: negative, start, duration, resolution: size, quality, strength, ref_image, mask, follow, lora, seed: common.seed, backend_id: None };
-            (Task::EditVideo(c), Some(input), common)
+            (Task::EditVideo(c), Some(input), true, common)
+        }
+        Cmd::Storyboard { shots, duration, start_image, shape, size, quality, negative, common } => {
+            if shots.is_empty() || shots.len() > storyboard::MAX_SHOTS {
+                bail!("storyboard requires between 1 and {} --shot prompts", storyboard::MAX_SHOTS);
+            }
+            let inv = comfy.wan_inventory();
+            let lora = pick_lora(|| inv.backends.first().map(|b| comfy.wan_loras(b)).unwrap_or_default(), &common, false)?;
+            let c = StoryboardChoices {
+                shots: shots.into_iter().map(|prompt| Shot { prompt, length: duration, end_frame: None }).collect(),
+                negative_prompt: negative,
+                shape,
+                resolution: size,
+                quality,
+                seed: common.seed,
+                lora,
+                backend_id: None,
+                prepend_clip: None,
+            };
+            c.validate()?;
+            (Task::Storyboard(c), start_image, true, common)
+        }
+        Cmd::Extend { input, prompt, duration, size, quality, negative, common } => {
+            let input = std::path::absolute(&input).unwrap_or(input);
+            let inv = comfy.wan_inventory();
+            let lora = pick_lora(|| inv.backends.first().map(|b| comfy.wan_loras(b)).unwrap_or_default(), &common, false)?;
+            let c = StoryboardChoices {
+                shots: vec![Shot { prompt, length: duration, end_frame: None }],
+                negative_prompt: negative,
+                resolution: size,
+                quality,
+                seed: common.seed,
+                lora,
+                backend_id: None,
+                prepend_clip: Some(input),
+                ..Default::default()
+            };
+            c.validate()?;
+            (Task::Storyboard(c), None, true, common)
         }
     };
+    let finish = common.finish(is_clip)?;
     // The gallery remembers where things came from, also when this folder isn't the current one.
     let source = source.map(|s| std::path::absolute(&s).unwrap_or(s));
     let settings = Settings::load()?;
@@ -267,7 +374,7 @@ fn run(cli: Cli) -> Result<()> {
 
     if rewrite {
         let mut last = String::new();
-        let request = Request { task: task.clone(), source: source.clone(), group: None };
+        let request = Request { task: task.clone(), source: source.clone(), group: None, finish: Default::default() };
         let text = studio::write_out(&s, &request, &Cancel::default(), &mut |p| {
             if p.stage != last {
                 eprintln!("{}", p.stage);
@@ -281,10 +388,11 @@ fn run(cli: Cli) -> Result<()> {
     for take in 0..common.takes {
         let mut task = task.clone();
         task.set_seed(common.seed.wrapping_add(take.into()));
-        let mut made = one(&s, &Request { task, source: source.clone(), group: group.clone() })?;
+        let first_finish = if splice { Default::default() } else { finish };
+        let mut made = one(&s, &Request { task, source: source.clone(), group: group.clone(), finish: first_finish })?;
         if let (true, Some((start, duration))) = (splice, made.span) {
             let mask = made.changed_in().map(PathBuf::from);
-            made = one(&s, &Request { task: Task::Splice { clip: made.file, start, duration, mask }, source: source.clone(), group: None })?;
+            made = one(&s, &Request { task: Task::Splice { clip: made.file, start, duration, mask }, source: source.clone(), group: None, finish })?;
         }
         if let Some(to) = &common.output {
             let to = if take == 0 { to.clone() } else { numbered(to, take + 1) };
@@ -320,4 +428,82 @@ fn one(s: &Studio, request: &Request) -> Result<studio::gallery::Work> {
     }
     println!("{}", made.file.display());
     Ok(made)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_storyboard_extend_and_finish_flags() {
+        let cli = Cli::try_parse_from([
+            "cubiculum-cli",
+            "storyboard",
+            "-s",
+            "waves crash",
+            "--shot",
+            "camera rises into clouds",
+            "--duration",
+            "5",
+            "--shape",
+            "wide",
+            "--size",
+            "720",
+            "--quality",
+            "best",
+            "--finish",
+            "4k",
+            "--smooth",
+            "--faces",
+        ])
+        .unwrap();
+        match cli.command {
+            Cmd::Storyboard { shots, duration, shape, size, quality, common, .. } => {
+                assert_eq!(shots, vec!["waves crash", "camera rises into clouds"]);
+                assert_eq!(duration, animate::Length::S5);
+                assert_eq!(shape, create::Shape::Wide);
+                assert_eq!(size, animate::Resolution::P720);
+                assert_eq!(quality, animate::Quality::Best);
+                assert_eq!(
+                    common.finish(true).unwrap(),
+                    Finish { scale: FinishScale::Uhd4k, smooth: true, faces: Some(0.65) }
+                );
+                assert_eq!(
+                    common.finish(false).unwrap(),
+                    Finish { scale: FinishScale::Uhd4k, smooth: false, faces: Some(0.65) }
+                );
+            }
+            _ => panic!("expected Storyboard"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "cubiculum-cli",
+            "extend",
+            "clip.mp4",
+            "the door opens slowly",
+            "--finish",
+            "hd",
+            "--faces",
+            "0.8",
+        ])
+        .unwrap();
+        match cli.command {
+            Cmd::Extend { input, prompt, common, .. } => {
+                assert_eq!(input, PathBuf::from("clip.mp4"));
+                assert_eq!(prompt, "the door opens slowly");
+                assert_eq!(common.finish(true).unwrap(), Finish { scale: FinishScale::Hd, smooth: false, faces: Some(0.8) });
+            }
+            _ => panic!("expected Extend"),
+        }
+
+        // Invalid finish scale and out-of-range face strength fail cleanly.
+        let bad_scale = Cli::try_parse_from(["cubiculum-cli", "create", "sky", "--finish", "8k"]).unwrap();
+        if let Cmd::Create { common, .. } = bad_scale.command {
+            assert!(common.finish(false).is_err());
+        }
+        let bad_faces = Cli::try_parse_from(["cubiculum-cli", "create", "sky", "--faces", "1.5"]).unwrap();
+        if let Cmd::Create { common, .. } = bad_faces.command {
+            assert!(common.finish(false).is_err());
+        }
+    }
 }

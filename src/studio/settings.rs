@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use super::finish::Finish;
 use super::store::Store;
+use super::storyboard::StoryboardChoices;
 use crate::{animate, create, edit, video_edit};
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -19,9 +21,11 @@ pub struct Settings {
     /// The choices made last, without the words and files.
     pub picture: create::PictureChoices,
     pub clip: create::ClipChoices,
+    pub storyboard: StoryboardChoices,
     pub edit: edit::Choices,
     pub animate: animate::Choices,
     pub edit_video: video_edit::Choices,
+    pub finish: Finish,
 }
 
 impl Settings {
@@ -45,6 +49,7 @@ impl Settings {
     pub fn without_content(mut self) -> Self {
         self.picture.prompt.clear();
         self.clip.prompt.clear();
+        self.storyboard = StoryboardChoices { shots: Vec::new(), prepend_clip: None, ..self.storyboard };
         self.edit = edit::Choices { prompt: String::new(), mask: None, area: None, refs: Vec::new(), ..self.edit };
         self.animate = animate::Choices { prompt: String::new(), end_frame: None, ..self.animate };
         self.edit_video = video_edit::Choices { prompt: String::new(), ref_image: None, mask: None, start: 0.0, ..self.edit_video };

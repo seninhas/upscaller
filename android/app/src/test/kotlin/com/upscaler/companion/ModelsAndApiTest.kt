@@ -299,4 +299,112 @@ class ModelsAndApiTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun cubiculumGalleryRoutingFavouritesAndPrivateHeader() = runTest {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val cfg = ServerConfig("127.0.0.1", server.port, "0123456789abcdef")
+            var unlocked = false
+            val api = ApiClient(phoneId = "phone-cub-test", isPrivateUnlocked = { unlocked })
+
+            // Unified URL routing for cub: vs phone library keys
+            assertEquals("http://127.0.0.1:${server.port}/api/v1/cubiculum/works/w42/file", api.libraryFileUrl(cfg, "cub:w42"))
+            assertEquals("http://127.0.0.1:${server.port}/api/v1/cubiculum/works/w42/thumbnail", api.libraryThumbUrl(cfg, "cub:w42"))
+            assertEquals("http://127.0.0.1:${server.port}/api/v1/library/k9/file", api.libraryFileUrl(cfg, "k9"))
+            assertEquals("http://127.0.0.1:${server.port}/api/v1/library/k9/thumbnail", api.libraryThumbUrl(cfg, "k9"))
+
+            // Locked: no X-Cubiculum-Private header
+            assertNull(api.headers(cfg)["X-Cubiculum-Private"])
+            server.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "items":[
+                            {
+                                "key":"cub:w42",
+                                "name":"Lighthouse at dusk.png",
+                                "prompt":"A red lighthouse at dusk",
+                                "task":"picture",
+                                "state":"ready",
+                                "kind":"image",
+                                "width":1024,
+                                "height":1024,
+                                "seconds":null,
+                                "bytes":123456,
+                                "finished_unix_ms":1735000000000,
+                                "favourite":false,
+                                "adult":false,
+                                "model":"Qwen-Image-2.1"
+                            }
+                        ],
+                        "private_locked_count":3
+                    }"""
+                )
+            )
+            val lockedResp = api.cubiculumWorks(cfg, includePrivate = false)
+            assertEquals(3, lockedResp.privateLockedCount)
+            assertEquals(1, lockedResp.items.size)
+            val work = lockedResp.items.single()
+            assertEquals("cub:w42", work.key)
+            assertTrue(work.isCubiculum)
+            assertEquals("w42", work.cubiculumWorkId)
+            assertEquals("A red lighthouse at dusk", work.prompt)
+            assertEquals("picture", work.task)
+            assertEquals("Qwen-Image-2.1", work.model)
+            assertFalse(work.favourite)
+            assertFalse(work.adult)
+            val reqLocked = server.takeRequest()
+            assertEquals("/api/v1/cubiculum/works", reqLocked.path)
+            assertNull(reqLocked.getHeader("X-Cubiculum-Private"))
+
+            // Unlocked: X-Cubiculum-Private: 1 header attached
+            unlocked = true
+            assertEquals("1", api.headers(cfg)["X-Cubiculum-Private"])
+            server.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "items":[
+                            {"key":"cub:p1","name":"Private.png","prompt":"secret","task":"picture","state":"ready","kind":"image","favourite":true,"adult":true,"model":"Flux"}
+                        ],
+                        "private_locked_count":0
+                    }"""
+                )
+            )
+            val unlockedResp = api.cubiculumWorks(cfg, includePrivate = true)
+            assertEquals(0, unlockedResp.privateLockedCount)
+            assertTrue(unlockedResp.items.single().adult)
+            assertTrue(unlockedResp.items.single().favourite)
+            val reqUnlocked = server.takeRequest()
+            assertEquals("1", reqUnlocked.getHeader("X-Cubiculum-Private"))
+
+            // Toggle favourite (accepts either "cub:w42" or "w42")
+            server.enqueue(MockResponse().setBody("""{"favourite":true}"""))
+            assertTrue(api.toggleCubiculumFavourite(cfg, "cub:w42", includePrivate = true))
+            val favReq = server.takeRequest()
+            assertEquals("POST", favReq.method)
+            assertEquals("/api/v1/cubiculum/works/w42/favourite", favReq.path)
+            assertEquals("1", favReq.getHeader("X-Cubiculum-Private"))
+
+            // downloadFromLibrary transparently routes cub: and honors private flag
+            server.enqueue(MockResponse().setBody("cubiculum-png-bytes"))
+            val cubOut = File.createTempFile("upscaler-cub-", ".png").apply { deleteOnExit() }
+            api.downloadFromLibrary(cfg, "cub:p1", PartFile(cubOut), includePrivate = true)
+            assertEquals("cubiculum-png-bytes", cubOut.readText())
+            val dlCubReq = server.takeRequest()
+            assertEquals("/api/v1/cubiculum/works/p1/file", dlCubReq.path)
+            assertEquals("1", dlCubReq.getHeader("X-Cubiculum-Private"))
+
+            // Regular library download never sends X-Cubiculum-Private even when unlocked
+            server.enqueue(MockResponse().setBody("phone-bytes"))
+            val libOut = File.createTempFile("upscaler-lib-", ".mp4").apply { deleteOnExit() }
+            api.downloadFromLibrary(cfg, "k9", PartFile(libOut), includePrivate = true)
+            assertEquals("phone-bytes", libOut.readText())
+            val dlLibReq = server.takeRequest()
+            assertEquals("/api/v1/library/k9/file", dlLibReq.path)
+            assertNull(dlLibReq.getHeader("X-Cubiculum-Private"))
+        } finally {
+            server.shutdown()
+        }
+    }
 }

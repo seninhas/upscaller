@@ -133,11 +133,11 @@ mod tests {
     use crate::studio::Task;
 
     fn edit() -> Request {
-        Request { task: Task::Edit(Default::default()), source: Some("a.png".into()), group: None }
+        Request { task: Task::Edit(Default::default()), source: Some("a.png".into()), group: None, finish: Default::default() }
     }
 
     fn animate() -> Request {
-        Request { task: Task::Animate(Default::default()), source: Some("a.png".into()), group: None }
+        Request { task: Task::Animate(Default::default()), source: Some("a.png".into()), group: None, finish: Default::default() }
     }
 
     #[test]

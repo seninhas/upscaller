@@ -51,6 +51,7 @@ import androidx.media3.ui.PlayerView
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.CopyPreset
+import com.upscaler.companion.data.LibraryItem
 import com.upscaler.companion.data.fetchFinished
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -70,7 +71,13 @@ class PlayerActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContent {
             UpscalerTheme {
-                Viewer(application as UpscalerApp, key, intent.getStringExtra(NAME).orEmpty(), intent.getStringExtra(KIND) == "image")
+                Viewer(
+                    app = application as UpscalerApp,
+                    firstKey = key,
+                    name = intent.getStringExtra(NAME).orEmpty(),
+                    image = intent.getStringExtra(KIND) == "image",
+                    includePrivate = intent.getBooleanExtra(PRIVATE, false),
+                )
             }
         }
     }
@@ -79,9 +86,19 @@ class PlayerActivity : ComponentActivity() {
         private const val KEY = "key"
         private const val NAME = "name"
         private const val KIND = "kind"
+        private const val PRIVATE = "private"
 
-        fun intent(context: Context, key: String, name: String, kind: String?): Intent =
-            Intent(context, PlayerActivity::class.java).putExtra(KEY, key).putExtra(NAME, name).putExtra(KIND, kind)
+        fun intent(
+            context: Context,
+            key: String,
+            name: String,
+            kind: String?,
+            includePrivate: Boolean = false,
+        ): Intent = Intent(context, PlayerActivity::class.java)
+            .putExtra(KEY, key)
+            .putExtra(NAME, name)
+            .putExtra(KIND, kind)
+            .putExtra(PRIVATE, includePrivate)
     }
 }
 
@@ -89,8 +106,9 @@ class PlayerActivity : ComponentActivity() {
 private enum class Trouble { NO_ANSWER, FORMAT, GONE, NO_ROOM }
 
 @Composable
-private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Boolean) {
+private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Boolean, includePrivate: Boolean) {
     val scope = rememberCoroutineScope()
+    val isCubiculum = firstKey.startsWith(LibraryItem.CUBICULUM_KEY_PREFIX)
     // A copy may take the original's place.
     var key by rememberSaveable { mutableStateOf(firstKey) }
     var attempt by remember { mutableIntStateOf(0) }
@@ -137,7 +155,11 @@ private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Bool
             ) {
                 Text(
                     when (trouble) {
-                        Trouble.FORMAT -> "This phone can't play this format. Your PC can make a small copy that it can."
+                        Trouble.FORMAT -> if (isCubiculum) {
+                            "This phone can't play this format directly."
+                        } else {
+                            "This phone can't play this format. Your PC can make a small copy that it can."
+                        }
                         Trouble.GONE -> "This file isn't on your PC any more."
                         Trouble.NO_ROOM -> "This phone can't store the picture. Is there enough free space?"
                         else -> "Your PC doesn't answer. Is it on, with Upscaler running?"
@@ -145,7 +167,7 @@ private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Bool
                     color = UpscalerColors.Text, fontSize = 15.sp, textAlign = TextAlign.Center,
                 )
                 note?.let { Text(it, color = UpscalerColors.Bad, fontSize = 13.sp, textAlign = TextAlign.Center) }
-                if (trouble != Trouble.GONE) {
+                if (trouble != Trouble.GONE && !(trouble == Trouble.FORMAT && isCubiculum)) {
                     Button(
                         shape = UpscalerRadii.Sharp,
                         colors = ButtonDefaults.buttonColors(containerColor = UpscalerColors.Accent, contentColor = UpscalerColors.OnAccent),
@@ -153,20 +175,25 @@ private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Bool
                     ) { Text(if (trouble == Trouble.FORMAT) "Make a small copy" else "Try again") }
                 }
             }
-            ready && image -> Picture(app, key, name) { trouble = if (it == Trouble.FORMAT && key != firstKey) Trouble.GONE else it }
-            ready -> Video(app, key) { trouble = it }
+            ready && image -> Picture(app, key, name, includePrivate) { trouble = if (it == Trouble.FORMAT && key != firstKey) Trouble.GONE else it }
+            ready -> Video(app, key, includePrivate) { trouble = it }
         }
     }
 }
 
 /** Gets the picture onto this phone first: only a file can be read in parts. */
 @Composable
-private fun Picture(app: UpscalerApp, key: String, name: String, onTrouble: (Trouble) -> Unit) {
+private fun Picture(app: UpscalerApp, key: String, name: String, includePrivate: Boolean, onTrouble: (Trouble) -> Unit) {
     var file by remember(key) { mutableStateOf<File?>(null) }
     var percent by remember(key) { mutableStateOf<Int?>(null) }
     LaunchedEffect(key) {
         try {
-            file = fetchFinished(app, key, name) { done, total -> if (total > 0) percent = (done * 100 / total).toInt() }
+            file = fetchFinished(
+                app = app,
+                key = key,
+                name = name,
+                includePrivate = includePrivate || app.privateGalleryUnlocked.get(),
+            ) { done, total -> if (total > 0) percent = (done * 100 / total).toInt() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -196,18 +223,19 @@ private fun Working(text: String) {
 
 @OptIn(UnstableApi::class)
 @Composable
-private fun Video(app: UpscalerApp, key: String, onTrouble: (Trouble) -> Unit) {
+private fun Video(app: UpscalerApp, key: String, includePrivate: Boolean, onTrouble: (Trouble) -> Unit) {
     val context = LocalContext.current
     var position by rememberSaveable(key) { mutableStateOf(0L) }
     val player = remember(key) {
         val cfg = app.vault.current()
-        val source = OkHttpDataSource.Factory(app.api.httpClient).setDefaultRequestProperties(app.api.headers(cfg))
+        val source = OkHttpDataSource.Factory(app.api.httpClient)
+            .setDefaultRequestProperties(app.api.headers(cfg, includePrivate = includePrivate || app.privateGalleryUnlocked.get()))
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(source))
             .setHandleAudioBecomingNoisy(true)
             .build()
             .apply {
-                setMediaItem(MediaItem.fromUri(app.api.libraryUrl(cfg, key, "file")))
+                setMediaItem(MediaItem.fromUri(app.api.libraryFileUrl(cfg, key)))
                 seekTo(position)
                 playWhenReady = true
                 prepare()

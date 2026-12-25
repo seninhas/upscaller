@@ -32,4 +32,15 @@ class LibraryViewTest {
         assertEquals(listOf("beac", "a ho"), names(LibraryView(query = " HOLIDAY beach")))
         assertEquals(emptyList<String>(), names(LibraryView(query = "holiday", kind = LibraryKind.VIDEOS, sort = LibrarySort.NAME).copy(query = "dog")))
     }
+
+    @Test
+    fun cubiculumSearchMatchesPromptModelAndFavouritesFilter() {
+        val cub = listOf(
+            LibraryItem("cub:1", "work1.png", "ready", "image", 1024, 1024, null, 100, 2, null, null, null, null, prompt = "red lighthouse at dusk", favourite = true, model = "Qwen-Image-2.1"),
+            LibraryItem("cub:2", "work2.mp4", "ready", "video", 1280, 720, 3.0, 200, 1, null, null, null, null, prompt = "misty pine forest", favourite = false, model = "Wan-2.2"),
+        )
+        assertEquals(listOf("cub:1"), LibraryView(query = "lighthouse").of(cub).map { it.key })
+        assertEquals(listOf("cub:2"), LibraryView(query = "wan-2.2").of(cub).map { it.key })
+        assertEquals(listOf("cub:1"), LibraryView(favouritesOnly = true).of(cub).map { it.key })
+    }
 }

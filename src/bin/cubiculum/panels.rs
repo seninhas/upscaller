@@ -7,12 +7,15 @@ use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 use upscaler::animate::{self, Length, Resolution};
 use upscaler::comfy::{LORA_STRENGTH, Lora, LoraFile};
 use upscaler::create::{self, Shape};
+use upscaler::studio::Task;
+use upscaler::studio::finish::FinishScale;
 use upscaler::studio::queue::State;
-use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, DIVIDER, GOOD, RADIUS, RAISED, SIDEBAR, TEXT, WARN, WEAK, Segment};
+use upscaler::studio::storyboard::{self, Shot};
+use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, ACCENT_SOFT, BAD, BORDER, DIVIDER, GOOD, RADIUS, RAISED, SIDEBAR, TEXT, WARN, WEAK, Segment};
 use upscaler::video_edit::{self, MAX_CLIP_SECONDS, MIN_CLIP_SECONDS, STRENGTH_RANGE};
-use upscaler::{edit, units};
+use upscaler::{edit, face, units};
 
-use crate::{App, Ask, Field, Mode, Models, Stage, name_of};
+use crate::{App, Ask, CreateKind, Field, Mode, Models, Stage, name_of};
 
 pub fn left(ui: &mut egui::Ui, app: &mut App) {
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, DIVIDER));
@@ -96,6 +99,16 @@ fn queue(ui: &mut egui::Ui, app: &mut App) {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(theme::mono(j.request.task.label().to_uppercase(), 10.5, WEAK));
+                    if j.request.finish.is_active() {
+                        let is_clip = matches!(
+                            j.request.task,
+                            Task::Clip(_) | Task::Animate(_) | Task::EditVideo(_) | Task::Storyboard(_) | Task::Splice { .. }
+                        );
+                        let sum = j.request.finish.summary(is_clip);
+                        if !sum.is_empty() {
+                            ui.add(egui::Label::new(theme::mono(sum.to_uppercase(), 9.5, ACCENT_HI)).truncate());
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         let text = if running.is_some() { "CANCEL" } else { "×" };
@@ -159,12 +172,23 @@ pub fn ready(app: &App) -> Result<(), String> {
         return Err(why.clone());
     }
     let missing = |ok: bool, list: &[String]| if ok { Ok(()) } else { Err(format!("ComfyUI has no video model for this. Any of these would do:\n• {}", list.join("\n• "))) };
-    match app.mode {
-        Mode::Create if app.make_clip => missing(!m.clip.is_empty(), &m.v2v.missing),
-        Mode::Create | Mode::Edit => m.picture.clone(),
-        Mode::Animate => missing(m.wan.is_ready(), &m.wan.missing),
-        Mode::EditVideo => missing(m.v2v.is_ready(), &m.v2v.missing),
-        Mode::Gallery => Ok(()),
+    match (app.mode, app.create_kind) {
+        (Mode::Create, CreateKind::Clip) => missing(!m.clip.is_empty(), &m.v2v.missing),
+        (Mode::Create, CreateKind::Storyboard) => {
+            let starts_from_t2v = app.s.storyboard.prepend_clip.is_none() && app.storyboard_source.is_none();
+            let needs_i2v = !starts_from_t2v || app.s.storyboard.shots.len() > 1;
+            if starts_from_t2v && m.clip.is_empty() {
+                missing(false, &m.v2v.missing)
+            } else if needs_i2v && !m.wan.is_ready() {
+                missing(false, &m.wan.missing)
+            } else {
+                Ok(())
+            }
+        }
+        (Mode::Create, CreateKind::Picture) | (Mode::Edit, _) => m.picture.clone(),
+        (Mode::Animate, _) => missing(m.wan.is_ready(), &m.wan.missing),
+        (Mode::EditVideo, _) => missing(m.v2v.is_ready(), &m.v2v.missing),
+        (Mode::Gallery, _) => Ok(()),
     }
 }
 
@@ -199,6 +223,9 @@ pub fn right(ui: &mut egui::Ui, app: &mut App) {
                     Mode::EditVideo => edit_video_panel(ui, app),
                     Mode::Gallery => {}
                 }
+                if app.mode != Mode::Gallery {
+                    finish_section(ui, app);
+                }
             });
         });
     });
@@ -211,12 +238,13 @@ fn run_row(ui: &mut egui::Ui, app: &mut App, ready: &Result<(), String>) {
     theme::segmented(ui, &mut app.takes, &takes);
     ui.horizontal(|ui| {
         ui.label(theme::mono("SEED", 10.5, WEAK));
-        let seed = match app.mode {
-            Mode::Create if app.make_clip => &mut app.s.clip.seed,
-            Mode::Create => &mut app.s.picture.seed,
-            Mode::Animate => &mut app.s.animate.seed,
-            Mode::EditVideo => &mut app.s.edit_video.seed,
-            Mode::Edit | Mode::Gallery => &mut app.s.edit.seed,
+        let seed = match (app.mode, app.create_kind) {
+            (Mode::Create, CreateKind::Clip) => &mut app.s.clip.seed,
+            (Mode::Create, CreateKind::Storyboard) => &mut app.s.storyboard.seed,
+            (Mode::Create, CreateKind::Picture) => &mut app.s.picture.seed,
+            (Mode::Animate, _) => &mut app.s.animate.seed,
+            (Mode::EditVideo, _) => &mut app.s.edit_video.seed,
+            (Mode::Edit | Mode::Gallery, _) => &mut app.s.edit.seed,
         };
         ui.add(egui::DragValue::new(seed).speed(1.0)).on_hover_text("The same seed with the same settings gives the same result");
         ui.checkbox(&mut app.keep_seed, RichText::new("keep").size(12.0)).on_hover_text("Otherwise each run uses the next seed, for something new");
@@ -227,11 +255,12 @@ fn run_row(ui: &mut egui::Ui, app: &mut App, ready: &Result<(), String>) {
     if ready.is_ok() && app.running.is_none() {
         upscaler::ui::crowded(ui, upscaler::vram::CREATE_NEEDS_MB);
     }
-    let label = match (app.running.is_some() || app.queue.waiting() > 0, app.mode) {
-        (true, _) => "ADD TO QUEUE",
-        (false, Mode::Create) => "CREATE",
-        (false, Mode::Animate) => "ANIMATE",
-        (false, _) => "EDIT",
+    let label = match (app.running.is_some() || app.queue.waiting() > 0, app.mode, app.create_kind) {
+        (true, _, _) => "ADD TO QUEUE",
+        (false, Mode::Create, CreateKind::Storyboard) if app.s.storyboard.prepend_clip.is_some() => "EXTEND",
+        (false, Mode::Create, _) => "CREATE",
+        (false, Mode::Animate, _) => "ANIMATE",
+        (false, _, _) => "EDIT",
     };
     let on = ready.is_ok();
     let b = egui::Button::new(theme::mono(label, 12.0, if on { Color32::WHITE } else { WEAK }))
@@ -415,32 +444,237 @@ fn source_row(ui: &mut egui::Ui, app: &mut App) {
 }
 
 fn create_panel(ui: &mut egui::Ui, app: &mut App) {
-    choice(ui, "Make", "", &mut app.make_clip, [(false, "PICTURE".to_string(), "A picture, in seconds".to_string()), (true, "CLIP".into(), "A clip of 2 to 5 seconds, in a minute or more".into())], false);
+    choice(
+        ui,
+        "Make",
+        "",
+        &mut app.create_kind,
+        [
+            (CreateKind::Picture, "PICTURE".to_string(), "A picture, in seconds".to_string()),
+            (CreateKind::Clip, "CLIP".to_string(), "A clip of 2 to 5 seconds, in a minute or more".to_string()),
+            (CreateKind::Storyboard, "STORYBOARD".to_string(), "Chain up to 8 shots seamlessly, or extend an existing clip".to_string()),
+        ],
+        CreateKind::Picture,
+    );
     let none = Vec::new();
-    if app.make_clip {
-        let c = &mut app.s.clip;
-        ui.add_enabled_ui(app.writing.is_none(), |ui| prompt(ui, "Describe it", "What is there, what happens, and how the camera moves", &mut c.prompt));
-        write_out_row(ui, app);
-        let c = &mut app.s.clip;
-        negative(ui, &mut c.negative_prompt);
-        let models = app.models.as_ref().map(|m| m.clip.as_slice()).unwrap_or_default();
-        let picked = create::pick(models, c.model.as_deref());
-        shape(ui, &mut c.shape, "");
-        clip_length(ui, &mut c.length, picked.map_or(16.0, create::ClipModel::fps));
-        let now = picked.map(|m| m.size(c)).map(|(w, h)| format!("{w}×{h}")).unwrap_or_default();
-        clip_side(ui, &mut c.resolution, &now);
-        clip_quality(ui, &mut c.quality, picked.is_some_and(create::ClipModel::has_fast_accel));
-        model(ui, &mut c.model, &models.iter().map(|m| (m.id(), m.label())).collect::<Vec<_>>());
-        lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.clip_loras), "Wan 2.2");
+    match app.create_kind {
+        CreateKind::Clip => {
+            let c = &mut app.s.clip;
+            ui.add_enabled_ui(app.writing.is_none(), |ui| prompt(ui, "Describe it", "What is there, what happens, and how the camera moves", &mut c.prompt));
+            write_out_row(ui, app);
+            let c = &mut app.s.clip;
+            negative(ui, &mut c.negative_prompt);
+            let models = app.models.as_ref().map(|m| m.clip.as_slice()).unwrap_or_default();
+            let picked = create::pick(models, c.model.as_deref());
+            shape(ui, &mut c.shape, "");
+            clip_length(ui, &mut c.length, picked.map_or(16.0, create::ClipModel::fps));
+            let now = picked.map(|m| m.size(c)).map(|(w, h)| format!("{w}×{h}")).unwrap_or_default();
+            clip_side(ui, &mut c.resolution, &now);
+            clip_quality(ui, &mut c.quality, picked.is_some_and(create::ClipModel::has_fast_accel));
+            model(ui, &mut c.model, &models.iter().map(|m| (m.id(), m.label())).collect::<Vec<_>>());
+            lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.clip_loras), "Wan 2.2");
+        }
+        CreateKind::Picture => {
+            let c = &mut app.s.picture;
+            prompt(ui, "Describe it", "What is there, in what light, and in what style", &mut c.prompt);
+            shape(ui, &mut c.shape, "");
+            let now = crate::picture_size(c);
+            picture_side(ui, &mut c.side, &now);
+            let turbo = c.lora.is_none() && app.models.as_ref().and_then(|m| m.comfy.as_ref().ok()).is_some_and(upscaler::comfy::Comfy::has_turbo);
+            picture_quality(ui, &mut c.quality, true, turbo);
+            lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.picture_loras), "Qwen-Image-2.1");
+        }
+        CreateKind::Storyboard => storyboard_panel(ui, app),
+    }
+}
+
+fn storyboard_panel(ui: &mut egui::Ui, app: &mut App) {
+    if app.s.storyboard.shots.is_empty() {
+        app.s.storyboard.shots = vec![Shot::default(), Shot::default()];
+    }
+    let extending = app.s.storyboard.prepend_clip.is_some();
+
+    gap(ui);
+    if let Some(clip) = app.s.storyboard.prepend_clip.clone() {
+        let mut clear = false;
+        egui::Frame::new()
+            .fill(ACCENT_SOFT)
+            .stroke(Stroke::new(1.0, ACCENT))
+            .corner_radius(RADIUS)
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(theme::mono(format!("EXTENDING: {}", name_of(&clip)), 10.5, ACCENT_HI)).truncate())
+                        .on_hover_text(clip.display().to_string());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::micro_btn(ui, "×").on_hover_text("Stop extending this clip").clicked() {
+                            clear = true;
+                        }
+                    });
+                });
+            });
+        if clear {
+            app.s.storyboard.prepend_clip = None;
+        }
     } else {
-        let c = &mut app.s.picture;
-        prompt(ui, "Describe it", "What is there, in what light, and in what style", &mut c.prompt);
+        theme::spec_header(ui, "Start from", if app.storyboard_source.is_some() { "THIS PICTURE" } else { "OPTIONAL" });
+        file(
+            ui,
+            "Optional starting picture",
+            "Leave empty to start Shot 1 from text, or pick a picture to animate first",
+            &mut app.storyboard_source,
+        );
+    }
+
+    let shot_count = app.s.storyboard.shots.len();
+    let total_seconds = app.s.storyboard.total_seconds();
+    let readout = if extending {
+        format!("EXTEND + {shot_count} SHOT{} · +{total_seconds}S", if shot_count == 1 { "" } else { "S" })
+    } else {
+        format!("{shot_count} SHOT{} · {total_seconds}S", if shot_count == 1 { "" } else { "S" })
+    };
+    gap(ui);
+    theme::spec_header(ui, "Shots", &readout);
+
+    let mut move_up = None;
+    let mut move_down = None;
+    let mut remove_idx = None;
+    let focus_target = app.focus_shot_prompt.take();
+
+    for (idx, shot) in app.s.storyboard.shots.iter_mut().enumerate() {
+        egui::Frame::new()
+            .fill(RAISED)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(RADIUS)
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(theme::mono(format!("SHOT {}", idx + 1), 10.5, ACCENT_HI));
+                    for len in Length::ALL {
+                        let on = shot.length == len;
+                        let btn = egui::Button::new(theme::mono(format!("{}S", len.seconds()), 10.0, if on { Color32::WHITE } else { WEAK }))
+                            .fill(if on { ACCENT } else { theme::BG })
+                            .stroke(Stroke::new(1.0, if on { ACCENT_HI } else { BORDER }))
+                            .corner_radius(RADIUS)
+                            .min_size(Vec2::new(26.0, 20.0));
+                        if ui.add(btn).on_hover_text(format!("{} seconds", len.seconds())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            shot.length = len;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if ui.add_enabled(shot_count > 1, theme::micro_button("×")).on_hover_text("Remove shot").clicked() {
+                            remove_idx = Some(idx);
+                        }
+                        if ui.add_enabled(idx + 1 < shot_count, theme::micro_button("↓")).on_hover_text("Move shot later").clicked() {
+                            move_down = Some(idx);
+                        }
+                        if ui.add_enabled(idx > 0, theme::micro_button("↑")).on_hover_text("Move shot earlier").clicked() {
+                            move_up = Some(idx);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let hint = if extending && idx == 0 {
+                    "What happens next after the clip…"
+                } else {
+                    "What happens in this shot, and how the camera moves"
+                };
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut shot.prompt)
+                        .id_salt(("sb_shot_prompt", idx))
+                        .hint_text(hint)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
+                if focus_target == Some(idx) {
+                    resp.request_focus();
+                }
+            });
+    }
+
+    if let Some(i) = move_up.filter(|&i| i > 0) {
+        app.s.storyboard.shots.swap(i - 1, i);
+    } else if let Some(i) = move_down.filter(|&i| i + 1 < app.s.storyboard.shots.len()) {
+        app.s.storyboard.shots.swap(i, i + 1);
+    } else if let Some(i) = remove_idx.filter(|_| app.s.storyboard.shots.len() > 1) {
+        app.s.storyboard.shots.remove(i);
+    }
+
+    ui.horizontal(|ui| {
+        let can_add = app.s.storyboard.shots.len() < storyboard::MAX_SHOTS;
+        if ui
+            .add_enabled(can_add, theme::micro_button("+ ADD SHOT"))
+            .on_hover_text(format!("Add another chained shot (up to {})", storyboard::MAX_SHOTS))
+            .clicked()
+        {
+            app.s.storyboard.shots.push(Shot::default());
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(theme::mono(&readout, 10.0, WEAK));
+        });
+    });
+
+    let c = &mut app.s.storyboard;
+    if c.prepend_clip.is_none() && app.storyboard_source.is_none() {
         shape(ui, &mut c.shape, "");
-        let now = crate::picture_size(c);
-        picture_side(ui, &mut c.side, &now);
-        let turbo = c.lora.is_none() && app.models.as_ref().and_then(|m| m.comfy.as_ref().ok()).is_some_and(upscaler::comfy::Comfy::has_turbo);
-        picture_quality(ui, &mut c.quality, true, turbo);
-        lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.picture_loras), "Qwen-Image-2.1");
+    }
+    let wan = app.models.as_ref().map(|m| &m.wan);
+    let picked = wan.and_then(|m| m.pick(c.backend_id.as_deref()));
+    clip_side(ui, &mut c.resolution, "");
+    clip_quality(ui, &mut c.quality, picked.is_some_and(animate::WanBackend::has_fast_accel));
+    model(ui, &mut c.backend_id, &wan.map(|m| m.backends.iter().map(|b| (b.id(), b.label())).collect::<Vec<_>>()).unwrap_or_default());
+    let none = Vec::new();
+    lora(ui, &mut c.lora, app.models.as_ref().map_or(&none, |m| &m.wan_loras), "Wan 2.2");
+    negative(ui, &mut c.negative_prompt);
+}
+
+fn finish_section(ui: &mut egui::Ui, app: &mut App) {
+    let is_clip = app.current_is_clip();
+    let summary = app.active_finish(is_clip).summary(is_clip).to_uppercase();
+    gap(ui);
+    theme::spec_header(ui, "Finish", &summary);
+    let segments: Vec<Segment<FinishScale>> = FinishScale::ALL
+        .into_iter()
+        .map(|s| {
+            let hover = match (s, is_clip) {
+                (FinishScale::Off, _) => "Save the generated output as-is".to_string(),
+                (FinishScale::Hd, true) => "Upscale to 1080p with SPAN AI after generation".to_string(),
+                (FinishScale::Hd, false) => "Upscale 2× with SPAN AI after generation".to_string(),
+                (FinishScale::Uhd4k, true) => "Upscale to 4K (2160p) with SPAN AI after generation".to_string(),
+                (FinishScale::Uhd4k, false) => "Upscale to 4K long side with SPAN AI after generation".to_string(),
+            };
+            Segment {
+                value: s,
+                label: s.label(is_clip).to_uppercase(),
+                enabled: Ok(()),
+                hover,
+                recommended: false,
+            }
+        })
+        .collect();
+    theme::segmented(ui, &mut app.finish.scale, &segments);
+
+    if is_clip {
+        ui.checkbox(&mut app.finish.smooth, RichText::new("Smooth 2× fps").size(12.0))
+            .on_hover_text("Double frame rate with ComfyUI RIFE before upscaling");
+    }
+
+    let has_face = app.tools.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|t| t.face.is_some());
+    let mut faces_on = app.finish.faces.is_some();
+    let r = ui.add_enabled(has_face || faces_on, egui::Checkbox::new(&mut faces_on, RichText::new("Restore faces").size(12.0)));
+    r.on_hover_text("Restore faces with ONNX face models (GFPGAN / CodeFormer) after generation")
+        .on_disabled_hover_text("Install face restoration models first (`upscaler install-face-models`)");
+    if faces_on && app.finish.faces.is_none() {
+        app.finish.faces = Some(face::DEFAULT_STRENGTH);
+    } else if !faces_on {
+        app.finish.faces = None;
+    }
+    if let Some(strength) = &mut app.finish.faces {
+        ui.add(egui::Slider::new(strength, 0.1..=1.0).step_by(0.05).fixed_decimals(2).text("strength"));
     }
 }
 

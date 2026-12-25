@@ -37,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -62,6 +63,9 @@ class UpscalerApp : Application(), ImageLoaderFactory {
     /** True while MainActivity's command deck holds an active foreground SSE connection. */
     val foregroundDeckActive = AtomicBoolean(false)
 
+    /** True only while the user has explicitly unlocked Cubiculum's private gallery on this screen. */
+    val privateGalleryUnlocked = AtomicBoolean(false)
+
     /** Fires each time the PC accepts a link. */
     val linkSent = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
 
@@ -74,7 +78,7 @@ class UpscalerApp : Application(), ImageLoaderFactory {
         vault = TokenVault(this)
         db = PendingIngestDb.get(this)
         prefs = AppPrefs(this)
-        api = ApiClient(phoneId = prefs.phoneId)
+        api = ApiClient(phoneId = prefs.phoneId, isPrivateUnlocked = { privateGalleryUnlocked.get() })
         waker = PcWaker(api, diag)
         discovery = LanDiscovery(this)
         finder = PcFinder(vault, api, discovery, diag)
@@ -91,6 +95,11 @@ class UpscalerApp : Application(), ImageLoaderFactory {
                     orig.newBuilder()
                         .header("Authorization", "Bearer ${cfg.token}")
                         .header(ApiClient.PHONE_HEADER, prefs.phoneId)
+                        .apply {
+                            if (privateGalleryUnlocked.get()) {
+                                header(ApiClient.PRIVATE_HEADER, "1")
+                            }
+                        }
                         .build()
                 } else {
                     orig
@@ -171,16 +180,18 @@ class UpscalerApp : Application(), ImageLoaderFactory {
         }
     }
 
-    /** Queues a picture for the PC to make, if from a photo then from its [staged] copy. */
-    suspend fun queueMake(request: MakeRequest, staged: PendingIngestEntity?) {
+    /** Queues a creation for the PC, with optional staged photo and staged inpainting mask PNG. */
+    suspend fun queueMake(request: MakeRequest, staged: PendingIngestEntity?, maskFile: File? = null) {
         val from = staged ?: PendingIngestEntity(kind = PendingIngestEntity.KIND_MAKE, displayName = "")
+        val hasMask = maskFile != null
         db.dao().insert(
             from.copy(
                 kind = PendingIngestEntity.KIND_MAKE,
                 // The photo's own name says what the PC gets; this is what the user reads.
                 url = staged?.displayName,
+                maskPath = maskFile?.absolutePath,
                 displayName = request.prompt.replace(Regex("\\s+"), " ").take(80),
-                request = request.copy(photo = staged != null).toJson(),
+                request = request.copy(photo = staged != null, mask = hasMask).toJson(),
             )
         )
         IngestWorker.enqueue(this, IngestWorker.Kind.MAKE, byUser = true)

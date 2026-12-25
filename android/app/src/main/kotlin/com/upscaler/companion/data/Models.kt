@@ -110,7 +110,7 @@ data class PcQueueItem(
     val phone: String? = null,
 )
 
-/** A finished item this phone sent, or a small copy of one. */
+/** A finished item this phone sent, a small copy of one, or a Cubiculum gallery work. */
 data class LibraryItem(
     val key: String,
     val name: String,
@@ -126,10 +126,27 @@ data class LibraryItem(
     val error: String?,
     val copyOf: String?,
     val preset: String?,
+    val prompt: String = "",
+    val task: String = "",
+    val favourite: Boolean = false,
+    val adult: Boolean = false,
+    val model: String = "",
 ) {
     val isReady: Boolean get() = state == "ready"
     val isImage: Boolean get() = kind == "image"
+    val isCubiculum: Boolean get() = key.startsWith(CUBICULUM_KEY_PREFIX)
+    val cubiculumWorkId: String? get() = if (isCubiculum) key.removePrefix(CUBICULUM_KEY_PREFIX) else null
+
+    companion object {
+        const val CUBICULUM_KEY_PREFIX = "cub:"
+    }
 }
+
+/** Works returned by the PC's Cubiculum gallery endpoint. */
+data class CubiculumGalleryResponse(
+    val items: List<LibraryItem>,
+    val privateLockedCount: Int,
+)
 
 /** The small copies the PC can make. */
 enum class CopyPreset(val wire: String, val label: String) {
@@ -138,7 +155,7 @@ enum class CopyPreset(val wire: String, val label: String) {
     MB10("10mb", "Under 10 MB"),
 }
 
-/** The shapes a picture from a description can have. */
+/** The shapes a picture or clip from a description can have. */
 enum class PictureShape(val wire: String, val label: String) {
     SQUARE("square", "Square"),
     PORTRAIT("portrait", "Portrait"),
@@ -147,19 +164,85 @@ enum class PictureShape(val wire: String, val label: String) {
     WIDE("wide", "Wide"),
 }
 
-/** A picture the PC is to make: from a description, or from a photo that is sent before. */
+/** What Cubiculum is asked to create on the PC. */
+enum class MakeKind(val wire: String, val label: String) {
+    PICTURE("picture", "Picture"),
+    EDIT("edit", "Edit"),
+    ANIMATE("animate", "Animate"),
+    CLIP("clip", "Clip");
+
+    val needsPhoto: Boolean get() = this == EDIT || this == ANIMATE
+    val isVideo: Boolean get() = this == ANIMATE || this == CLIP
+
+    companion object {
+        fun fromWire(value: String?): MakeKind =
+            entries.firstOrNull { it.wire.equals(value?.trim(), ignoreCase = true) } ?: PICTURE
+    }
+}
+
+/** Optional AI upscale finishing pass applied after creation. */
+enum class FinishScale(val wire: String) {
+    OFF("off"),
+    HD("hd"),
+    UHD4K("uhd4k");
+
+    companion object {
+        fun fromWire(value: String?): FinishScale =
+            entries.firstOrNull { it.wire.equals(value?.trim(), ignoreCase = true) } ?: OFF
+    }
+}
+
+/** A creation request for the PC: picture, photo edit, animated photo, or text-to-video clip. */
 data class MakeRequest(
     val prompt: String,
     val shape: PictureShape = PictureShape.SQUARE,
     val best: Boolean = false,
     val photo: Boolean = false,
+    val kind: MakeKind = if (photo) MakeKind.EDIT else MakeKind.PICTURE,
+    val duration: Int = 3,
+    val mask: Boolean = false,
+    val finishScale: FinishScale = FinishScale.OFF,
+    val finishSmooth: Boolean = false,
+    val finishFaces: Boolean = false,
 ) {
     fun toJson(): String = JSONObject()
+        .put("kind", kind.wire)
         .put("prompt", prompt)
         .put("shape", shape.wire)
         .put("quality", if (best) "best" else "fast")
+        .put("duration", duration)
         .put("photo", photo)
+        .put("mask", mask)
+        .put("finish_scale", finishScale.wire)
+        .put("finish_smooth", finishSmooth)
+        .put("finish_faces", finishFaces)
         .toString()
+
+    companion object {
+        fun fromJson(raw: String): MakeRequest {
+            val o = JSONObject(raw)
+            val photo = o.optBoolean("photo", false)
+            val kindWire = o.optString("kind", "").takeIf { it.isNotBlank() }
+            val kind = if (kindWire != null) MakeKind.fromWire(kindWire) else if (photo) MakeKind.EDIT else MakeKind.PICTURE
+            val shapeWire = o.optString("shape", PictureShape.SQUARE.wire)
+            val shape = PictureShape.entries.firstOrNull { it.wire.equals(shapeWire, ignoreCase = true) } ?: PictureShape.SQUARE
+            val duration = o.optInt("duration", 3).takeIf { it in VALID_DURATIONS } ?: 3
+            return MakeRequest(
+                prompt = o.optString("prompt", ""),
+                shape = shape,
+                best = o.optString("quality", "fast").equals("best", ignoreCase = true),
+                photo = photo,
+                kind = kind,
+                duration = duration,
+                mask = o.optBoolean("mask", false),
+                finishScale = FinishScale.fromWire(o.optString("finish_scale", FinishScale.OFF.wire)),
+                finishSmooth = o.optBoolean("finish_smooth", false),
+                finishFaces = o.optBoolean("finish_faces", false),
+            )
+        }
+
+        private val VALID_DURATIONS = setOf(2, 3, 5)
+    }
 }
 
 /** The videos of a playlist or channel, or the pictures of a page. */

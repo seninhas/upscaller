@@ -196,7 +196,7 @@ pub fn fit(width: u32, height: u32, short: u32) -> (u32, u32) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Choices {
     /// Short side of the output.
     pub resolution: u32,
@@ -218,6 +218,9 @@ pub struct Choices {
     pub clean: Option<Area>,
     /// Twice the frame rate, with frames made in between (see [`crate::smooth`]).
     pub smooth: bool,
+    /// Optional ONNX face restoration strength (`0.1..=1.0`, `None` = off).
+    #[serde(default)]
+    pub faces: Option<f32>,
 }
 
 /// A box in the source's pixels.
@@ -386,6 +389,9 @@ pub struct Offer {
     /// Whether the optional native 2× SPAN model for the active provider was found (see
     /// [`Offer::with_span2x_model`]).
     pub span2x_model: bool,
+    /// Whether the ONNX face restoration models (YuNet + GFPGAN/CodeFormer) were found (see
+    /// [`Offer::with_face_models`]).
+    pub face_models: bool,
     /// What makes smoother motion, or `Err(reason)` (see [`Offer::with_smoother`]).
     pub smoother: Result<Smoother, String>,
     pub recommended: Choices,
@@ -489,6 +495,7 @@ impl Offer {
             sharp_ok,
             sharp_model: Ok(()),
             span2x_model: false,
+            face_models: false,
             smoother: Err("Smoother motion needs ComfyUI.".into()),
             recommended: Choices {
                 resolution,
@@ -503,6 +510,7 @@ impl Offer {
                 trim_end: None,
                 clean: None,
                 smooth: false,
+                faces: None,
             },
             notes,
         })
@@ -523,6 +531,21 @@ impl Offer {
     pub fn with_span2x_model(mut self, found: bool) -> Self {
         self.span2x_model = found;
         self
+    }
+
+    /// Says whether the ONNX face restoration models were found ([`crate::tools::Tools::face`]).
+    pub fn with_face_models(mut self, found: bool) -> Self {
+        self.face_models = found;
+        self
+    }
+
+    /// Whether ONNX face restoration can run on this video (requires SDR + AI method + models).
+    pub fn can_faces(&self) -> Result<(), String> {
+        self.ai.as_ref().map_err(Clone::clone)?;
+        if !self.face_models {
+            return Err("Face restoration models are not installed.".into());
+        }
+        Ok(())
     }
 
     /// The recommendation, with each preferred choice swapped in where this file allows it.
@@ -685,6 +708,17 @@ impl Offer {
             && let Err(why) = self.can_smooth()
         {
             bail!("{why}");
+        }
+        if let Some(strength) = choices.faces {
+            if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+                bail!("face restoration strength must be between 0.0 and 1.0");
+            }
+            if choices.method != Method::Ai {
+                bail!("Face restoration on video requires the AI method.");
+            }
+            if let Err(why) = self.can_faces() {
+                bail!("{why}");
+            }
         }
         Ok(Plan {
             input: self.media.path.clone(),

@@ -1,7 +1,9 @@
 package com.upscaler.companion
 
 import com.upscaler.companion.data.ApiClient
+import com.upscaler.companion.data.FinishScale
 import com.upscaler.companion.data.LinkRules
+import com.upscaler.companion.data.MakeKind
 import com.upscaler.companion.data.MakeRequest
 import com.upscaler.companion.data.PictureShape
 import com.upscaler.companion.data.ServerConfig
@@ -98,5 +100,133 @@ class MakeTest {
         // The same link as in fetch.rs.
         assertEquals("Ba\u00eda: 50% off.JPG", LinkRules.label("https://e.org/f/12?token=1#upscaler-name=Ba%C3%ADa%3A%2050%25%20off.JPG&on=https%3A%2F%2Fexample.org%2Falbum%2F1"))
         assertEquals("https://e.org/v#t=5", LinkRules.label("https://e.org/v#t=5"))
+    }
+
+    @Test
+    fun makeRequestRoundTripsNewModesAndLegacyJson() {
+        val animate = MakeRequest(
+            prompt = "gentle ocean waves",
+            shape = PictureShape.WIDE,
+            best = true,
+            photo = true,
+            kind = MakeKind.ANIMATE,
+            duration = 5,
+            mask = false,
+            finishScale = FinishScale.UHD4K,
+            finishSmooth = true,
+            finishFaces = true,
+        )
+        val animateJson = JSONObject(animate.toJson())
+        assertEquals("animate", animateJson.getString("kind"))
+        assertEquals("gentle ocean waves", animateJson.getString("prompt"))
+        assertEquals("wide", animateJson.getString("shape"))
+        assertEquals("best", animateJson.getString("quality"))
+        assertEquals(5, animateJson.getInt("duration"))
+        assertTrue(animateJson.getBoolean("photo"))
+        assertFalse(animateJson.getBoolean("mask"))
+        assertEquals("uhd4k", animateJson.getString("finish_scale"))
+        assertTrue(animateJson.getBoolean("finish_smooth"))
+        assertTrue(animateJson.getBoolean("finish_faces"))
+        assertEquals(animate, MakeRequest.fromJson(animate.toJson()))
+
+        val clip = MakeRequest(
+            prompt = "drone over misty forest",
+            shape = PictureShape.LANDSCAPE,
+            best = false,
+            photo = false,
+            kind = MakeKind.CLIP,
+            duration = 2,
+            finishScale = FinishScale.HD,
+            finishSmooth = true,
+        )
+        assertEquals(clip, MakeRequest.fromJson(clip.toJson()))
+
+        val maskedEdit = MakeRequest(
+            prompt = "replace sky with aurora",
+            photo = true,
+            kind = MakeKind.EDIT,
+            mask = true,
+            finishScale = FinishScale.HD,
+            finishFaces = true,
+        )
+        val maskedJson = JSONObject(maskedEdit.toJson())
+        assertEquals("edit", maskedJson.getString("kind"))
+        assertTrue(maskedJson.getBoolean("photo"))
+        assertTrue(maskedJson.getBoolean("mask"))
+        assertEquals("hd", maskedJson.getString("finish_scale"))
+        assertFalse(maskedJson.getBoolean("finish_smooth"))
+        assertTrue(maskedJson.getBoolean("finish_faces"))
+        assertEquals(maskedEdit, MakeRequest.fromJson(maskedEdit.toJson()))
+
+        // Backwards compatibility with older persisted rows that omitted the new fields.
+        val legacyPic = MakeRequest.fromJson("""{"prompt":"lighthouse","shape":"tall","quality":"best","photo":false}""")
+        assertEquals(
+            MakeRequest(
+                prompt = "lighthouse",
+                shape = PictureShape.TALL,
+                best = true,
+                photo = false,
+                kind = MakeKind.PICTURE,
+                duration = 3,
+                mask = false,
+                finishScale = FinishScale.OFF,
+                finishSmooth = false,
+                finishFaces = false,
+            ),
+            legacyPic,
+        )
+        val legacyEdit = MakeRequest.fromJson("""{"prompt":"snow","shape":"square","quality":"fast","photo":true}""")
+        assertEquals(MakeKind.EDIT, legacyEdit.kind)
+        assertTrue(legacyEdit.photo)
+        assertFalse(legacyEdit.mask)
+        assertEquals(FinishScale.OFF, legacyEdit.finishScale)
+    }
+
+    @Test
+    fun maskUploadsAfterPhotoAndBeforeMake() = runBlocking {
+        val photoBytes = byteArrayOf(1, 2, 3)
+        val maskBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val photoFile = folder.newFile("photo.jpg").apply { writeBytes(photoBytes) }
+        val maskFile = folder.newFile("mask.png").apply { writeBytes(maskBytes) }
+
+        // Direct sendMask check
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+        api.sendMask(cfg, "mask-key-1", maskFile)
+        val directMaskReq = server.takeRequest()
+        assertEquals("POST", directMaskReq.method)
+        assertEquals("/api/v1/make/mask", directMaskReq.path)
+        assertEquals("phone-aaaaaaaaaaaa", directMaskReq.getHeader("X-Phone-Id"))
+        assertEquals("mask-key-1", directMaskReq.getHeader("X-Item-Key"))
+        assertEquals("mask.png", directMaskReq.getHeader("X-File-Name"))
+        assertTrue(directMaskReq.getHeader("Content-Type").orEmpty().startsWith("image/png"))
+        assertArrayEquals(maskBytes, directMaskReq.body.readByteArray())
+
+        // Full make flow: GET piece offset -> POST photo -> POST mask -> POST make
+        say(200, """{"offset": 0}""")
+        say(202, """{"offset": 3}""")
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+        say(202, taken)
+
+        val reqJson = MakeRequest(
+            prompt = "change jacket to red",
+            photo = true,
+            kind = MakeKind.EDIT,
+            mask = true,
+        ).toJson()
+        val item = api.make(cfg, "edit-key", reqJson, photoFile, "photo.jpg", mask = maskFile)
+        assertEquals(1L shl 40, item.id)
+
+        assertEquals("GET /api/v1/ingest/piece", server.takeRequest().let { "${it.method} ${it.path}" })
+        val photoReq = server.takeRequest()
+        assertEquals("POST /api/v1/make/photo", "${photoReq.method} ${photoReq.path}")
+        assertArrayEquals(photoBytes, photoReq.body.readByteArray())
+        val maskReq = server.takeRequest()
+        assertEquals("POST /api/v1/make/mask", "${maskReq.method} ${maskReq.path}")
+        assertEquals("edit-key", maskReq.getHeader("X-Item-Key"))
+        assertEquals("mask.png", maskReq.getHeader("X-File-Name"))
+        assertArrayEquals(maskBytes, maskReq.body.readByteArray())
+        val makeReq = server.takeRequest()
+        assertEquals("POST /api/v1/make", "${makeReq.method} ${makeReq.path}")
+        assertTrue(JSONObject(makeReq.body.readUtf8()).getBoolean("mask"))
     }
 }

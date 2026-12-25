@@ -15,6 +15,7 @@ mod startup;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::UdpSocket;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
@@ -197,11 +198,11 @@ impl Drop for RunningServer {
 
 /// Starts the companion server bound to `bind:port` (pass `port = 0` for an ephemeral port in tests).
 pub fn start(backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: String, default_mode: IngestMode, max_upload_bytes: u64, advertise_mdns: bool) -> Result<RunningServer> {
-    start_within(Limits::default(), backend, bind, port, token, default_mode, max_upload_bytes, advertise_mdns)
+    start_within(Limits::default(), backend, bind, port, token, default_mode, max_upload_bytes, advertise_mdns, None)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_within(limits: Limits, backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: String, default_mode: IngestMode, max_upload_bytes: u64, advertise_mdns: bool) -> Result<RunningServer> {
+fn start_within(limits: Limits, backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: String, default_mode: IngestMode, max_upload_bytes: u64, advertise_mdns: bool, cubiculum_dir: Option<PathBuf>) -> Result<RunningServer> {
     let addr = format!("{bind}:{port}");
     let http = Arc::new(HttpServer::http_within(&addr, limits).map_err(|e| anyhow::anyhow!("binding companion server on {addr}: {e}"))?);
     let actual_port = http.server_addr().to_ip().map(|a| a.port()).unwrap_or(port);
@@ -222,6 +223,7 @@ fn start_within(limits: Limits, backend: Arc<dyn CompanionBackend>, bind: &str, 
         stop: Arc::clone(&stop),
         copies: Arc::default(),
         uploads: Uploads::default(),
+        cubiculum_dir,
         last_request: Mutex::new(None),
         wake: Mutex::new(None),
         sse_wakers: Mutex::new(Vec::new()),
@@ -338,6 +340,8 @@ pub(crate) struct ServerCtx {
     pub(crate) stop: Arc<AtomicBool>,
     pub(crate) copies: Arc<Copies>,
     pub(crate) uploads: Uploads,
+    /// Optional override for Cubiculum's data directory in tests; `None` uses `studio::data_dir()`.
+    pub(crate) cubiculum_dir: Option<PathBuf>,
     /// When a paired phone last asked for something.
     pub(crate) last_request: Mutex<Option<Instant>>,
     pub(crate) wake: Mutex<Option<wake::Target>>,
@@ -401,18 +405,29 @@ mod tests {
         items: Mutex<Vec<ItemSnapshot>>,
         uploaded: Mutex<Vec<PathBuf>>,
         wishes: Mutex<Vec<Wish>>,
+        requests: Mutex<Vec<crate::studio::Request>>,
+        tools: Mutex<Option<crate::tools::Tools>>,
         listeners: Mutex<Vec<std::sync::mpsc::Sender<QueueEvent>>>,
     }
 
     impl DummyBackend {
         fn new(dir: &Path) -> Arc<Self> {
-            Arc::new(Self { dir: dir.into(), items: Mutex::default(), uploaded: Mutex::default(), wishes: Mutex::default(), listeners: Mutex::default() })
+            Arc::new(Self {
+                dir: dir.into(),
+                items: Mutex::default(),
+                uploaded: Mutex::default(),
+                wishes: Mutex::default(),
+                requests: Mutex::default(),
+                tools: Mutex::default(),
+                listeners: Mutex::default(),
+            })
         }
     }
 
     impl CompanionBackend for DummyBackend {
         /// Writes down what was asked. "slow" goes on until it is cancelled, once.
         fn make_picture(&self, request: &crate::studio::Request, cancel: &crate::job::Cancel, report: &mut dyn FnMut(crate::job::Progress)) -> Result<PathBuf> {
+            self.requests.lock().unwrap().push(request.clone());
             let (prompt, once) = (request.task.prompt(), self.dir.join("was-slow"));
             report(crate::job::Progress { stage: "Making the picture".into(), fraction: Some(0.5), ..Default::default() });
             if prompt.contains("slow") && !once.exists() {
@@ -422,9 +437,19 @@ mod tests {
                 std::fs::write(once, "")?;
                 return Err(crate::job::Cancelled.into());
             }
-            let file = self.dir.join(format!("{prompt}.png"));
+            let ext = if matches!(request.task, crate::studio::Task::Animate(_) | crate::studio::Task::Clip(_) | crate::studio::Task::Storyboard(_)) {
+                "mp4"
+            } else {
+                "png"
+            };
+            let file = self.dir.join(format!("{prompt}.{ext}"));
             let source = request.source.as_ref().map(|p| std::fs::read_to_string(p).unwrap()).unwrap_or_default();
-            std::fs::write(&file, format!("{prompt}|{source}"))?;
+            let mask_len = request.task.mask().map(|p| std::fs::metadata(p).unwrap().len());
+            let payload = match mask_len {
+                Some(len) => format!("{prompt}|{source}|mask={len}"),
+                None => format!("{prompt}|{source}"),
+            };
+            std::fs::write(&file, payload)?;
             Ok(file)
         }
         fn why_no_pictures(&self) -> Option<String> {
@@ -588,8 +613,24 @@ mod tests {
             Some(Library::at(self.dir.join("library.toml")))
         }
         fn tools(&self) -> Option<crate::tools::Tools> {
-            None
+            self.tools.lock().unwrap().clone()
         }
+    }
+
+    fn raw_http_bytes(port: u16, req: &[u8]) -> (u16, String, Vec<u8>) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(req).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n");
+        let (head_bytes, body) = match split {
+            Some(i) => (&out[..i], out[i + 4..].to_vec()),
+            None => (&out[..], Vec::new()),
+        };
+        let head = String::from_utf8_lossy(head_bytes).into_owned();
+        let status = head.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        (status, head, body)
     }
 
     fn raw_http_full(port: u16, req: &str) -> (u16, String, String) {
@@ -915,7 +956,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let backend = DummyBackend::new(&dir);
         let limits = Limits { silence: Duration::from_millis(300), ..Limits::default() };
-        let srv = start_within(limits, backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false).unwrap();
+        let srv = start_within(limits, backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false, None).unwrap();
         let connect = |request: &str| {
             let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -957,7 +998,7 @@ mod tests {
     fn one_device_cant_take_all_connections() {
         let dir = std::env::temp_dir().join(format!("upscaler-many-{}", std::process::id()));
         let limits = Limits { silence: Duration::from_secs(20), per_address: 5, in_all: 100 };
-        let srv = start_within(limits, DummyBackend::new(&dir), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false).unwrap();
+        let srv = start_within(limits, DummyBackend::new(&dir), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false, None).unwrap();
         let ping = || raw_http(srv.port, "GET /api/v1/ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").0;
         let idle: Vec<TcpStream> = (0..5).map(|_| TcpStream::connect(("127.0.0.1", srv.port)).unwrap()).collect();
         assert!((0..50).any(|_| { std::thread::sleep(Duration::from_millis(20)); ping() == 0 }), "a sixth was let in");
@@ -1284,5 +1325,382 @@ mod tests {
         assert!(body.contains(r#""size":"4k""#) && body.contains(r#""style":null"#), "{body}");
         drop(srv);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn health_advertises_new_features_and_faces_when_models_exist() {
+        let dir = std::env::temp_dir().join(format!("upscaler-health-features-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = DummyBackend::new(&dir);
+        let srv = start(backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1 << 20, false).unwrap();
+
+        let get_features = || -> Vec<String> {
+            let (code, body) = raw_http(srv.port, "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nConnection: close\r\n\r\n");
+            assert_eq!(code, 200, "{body}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            v["features"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect()
+        };
+
+        let f = get_features();
+        for required in ["make", "make_clip", "make_mask", "finish", "cubiculum_gallery"] {
+            assert!(f.iter().any(|x| x == required), "missing feature {required} in {f:?}");
+        }
+        assert!(!f.iter().any(|x| x == "faces"), "faces should be absent without face models: {f:?}");
+
+        let mut tools = crate::tools::Tools::none();
+        tools.face = Some(crate::face::FaceModels {
+            detector: PathBuf::from("yunet.onnx"),
+            restorer: PathBuf::from("gfpgan_1.4.onnx"),
+            kind: crate::face::RestorerKind::Gfpgan14,
+        });
+        *backend.tools.lock().unwrap() = Some(tools);
+        let f2 = get_features();
+        assert!(f2.iter().any(|x| x == "faces"), "faces should be advertised when models exist: {f2:?}");
+
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn make_mask_animate_clip_and_finish_work_over_loopback() {
+        let dir = std::env::temp_dir().join(format!("upscaler-make-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = DummyBackend::new(&dir);
+        let srv = start(backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1 << 20, false).unwrap();
+
+        let png_bytes: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+        let post_mask = |key: &str, name: &str, data: &[u8]| -> (u16, String) {
+            let hdr = head("POST /api/v1/make/mask", key, &format!("X-File-Name: {name}\r\nContent-Type: image/png\r\nContent-Length: {}\r\n", data.len()));
+            let mut req = hdr.into_bytes();
+            req.extend_from_slice(data);
+            let (code, _, body) = raw_http_bytes(srv.port, &req);
+            (code, String::from_utf8_lossy(&body).into_owned())
+        };
+        let post_photo = |key: &str, name: &str, data: &str| {
+            raw_http(srv.port, &(head("POST /api/v1/make/photo", key, &format!("X-Filename: {name}\r\nX-Offset: 0\r\nX-File-Size: {}\r\nContent-Length: {}\r\n", data.len(), data.len())) + data))
+        };
+        let ask = |key: &str, body: &str| {
+            let (code, text) = raw_http(srv.port, &(head("POST /api/v1/make", key, &format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len())) + body));
+            (code, serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default())
+        };
+        let item = |key: &str| {
+            let all: serde_json::Value = serde_json::from_str(&raw_http(srv.port, &head("GET /api/v1/items", key, "")).1).unwrap();
+            all["items"].as_array().unwrap().iter().find(|i| i["key"] == key).cloned().unwrap_or_default()
+        };
+        let until = |key: &str, state: &str| {
+            let since = Instant::now();
+            loop {
+                let i = item(key);
+                if i["state"] == state {
+                    return i;
+                }
+                assert!(since.elapsed() < Duration::from_secs(5), "{key} is {i}, not {state}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // Mask validation: empty and non-PNG rejected.
+        let k_edit = "mask-1111111111111111";
+        assert_eq!(post_mask(k_edit, "mask.png", b"").0, 400);
+        assert_eq!(post_mask(k_edit, "mask.png", b"not a png file!").0, 400);
+
+        // Stage photo + mask (uploading mask twice displaces the first file), then edit with finish.
+        assert_eq!(post_photo(k_edit, "portrait.jpg", "photo-bytes").0, 202);
+        assert_eq!(post_mask(k_edit, "first_mask.png", &png_bytes).0, 200);
+        assert!(dir.join("first_mask.png").is_file());
+        let (code, body) = post_mask(k_edit, "second_mask.png", &png_bytes);
+        assert_eq!((code, body.as_str()), (200, r#"{"ok":true}"#));
+        assert!(!dir.join("first_mask.png").exists(), "displaced mask should be deleted");
+        assert!(dir.join("second_mask.png").is_file());
+
+        let (code, snap) = ask(
+            k_edit,
+            r#"{"kind":"edit","prompt":"red scarf","photo":true,"mask":true,"finish_scale":"4k","finish_faces":true,"finish_smooth":true}"#,
+        );
+        assert_eq!(code, 202, "{snap}");
+        assert_eq!(snap["kind"].as_str(), Some("image"));
+        assert_eq!(snap["summary"].as_str(), Some("Changed photo · 4K AI · Faces"));
+        let done = until(k_edit, "done");
+        assert_eq!(done["output_name"].as_str(), Some("red scarf.png"));
+        assert_eq!(std::fs::read_to_string(dir.join("red scarf.png")).unwrap(), format!("red scarf|photo-bytes|mask={}", png_bytes.len()));
+        assert!(!dir.join("portrait.jpg").exists(), "photo cleaned up after finish");
+        assert!(!dir.join("second_mask.png").exists(), "mask cleaned up after finish");
+
+        // Cancelled / deleted staging cleans up staged mask too.
+        let k_drop = "mask-2222222222222222";
+        assert_eq!(post_mask(k_drop, "drop_mask.png", &png_bytes).0, 200);
+        assert!(dir.join("drop_mask.png").is_file());
+        assert_eq!(raw_http(srv.port, &head("DELETE /api/v1/ingest/piece", k_drop, "")).0, 200);
+        assert!(!dir.join("drop_mask.png").exists(), "dropped mask should be deleted");
+
+        // Animate photo -> kind = "video", summary includes 1080p AI + 2× FPS + Faces.
+        let k_anim = "anim-3333333333333333";
+        assert_eq!(post_photo(k_anim, "still.jpg", "still-bytes").0, 202);
+        let (code, snap) = ask(
+            k_anim,
+            r#"{"kind":"animate","prompt":"gentle breeze","duration":5,"photo":true,"finish_scale":"hd","finish_smooth":true,"finish_faces":true}"#,
+        );
+        assert_eq!(code, 202, "{snap}");
+        assert_eq!(snap["kind"].as_str(), Some("video"));
+        assert_eq!(snap["summary"].as_str(), Some("Animated photo · 1080p AI · 2× FPS · Faces"));
+        let done = until(k_anim, "done");
+        assert_eq!(done["output_name"].as_str(), Some("gentle breeze.mp4"));
+        assert!(!dir.join("still.jpg").exists());
+
+        // Text-to-video clip -> kind = "video", summary = "Clip from text · 4K AI · 2× FPS".
+        let k_clip = "clip-4444444444444444";
+        let (code, snap) = ask(
+            k_clip,
+            r#"{"kind":"clip","prompt":"ocean waves","shape":"wide","duration":2,"finish_scale":"uhd4k","finish_smooth":true}"#,
+        );
+        assert_eq!(code, 202, "{snap}");
+        assert_eq!(snap["kind"].as_str(), Some("video"));
+        assert_eq!(snap["summary"].as_str(), Some("Clip from text · 4K AI · 2× FPS"));
+        let done = until(k_clip, "done");
+        assert_eq!(done["output_name"].as_str(), Some("ocean waves.mp4"));
+
+        // Verify the backend actually received the expected typed Requests.
+        let reqs = backend.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(matches!(&reqs[0].task, crate::studio::Task::Edit(c) if c.mask.is_some()));
+        assert!(matches!(&reqs[1].task, crate::studio::Task::Animate(c) if c.length == crate::animate::Length::S5));
+        assert!(matches!(&reqs[2].task, crate::studio::Task::Clip(c) if c.length == crate::animate::Length::S2 && c.shape == crate::create::Shape::Wide));
+
+        drop(reqs);
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cubiculum_gallery_endpoints_enforce_private_vault_gating_and_no_traversal() {
+        let dir = std::env::temp_dir().join(format!("upscaler-cub-gallery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cub_dir = dir.join("cubiculum-data");
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&cub_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+
+        let backend = DummyBackend::new(&dir);
+        let srv = start_within(
+            Limits::default(),
+            backend,
+            "127.0.0.1",
+            0,
+            "secret-token-value".into(),
+            IngestMode::Queue,
+            1 << 20,
+            false,
+            Some(cub_dir.clone()),
+        )
+        .unwrap();
+
+        let call = |method: &str, path: &str, extra: &str| {
+            let req = format!("{method} /api/v1/cubiculum/{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\n{extra}Connection: close\r\n\r\n");
+            raw_http_bytes(srv.port, req.as_bytes())
+        };
+
+        // Empty gallery returns clean empty list.
+        let (code, _, body) = call("GET", "works", "");
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v, serde_json::json!({ "items": [], "private_locked_count": 0 }));
+
+        // Populate gallery with 1 older public image, 1 newer public clip, 1 private image, and 1 missing-file entry.
+        let png_bytes: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+        let pub_img = media_dir.join("lighthouse.png");
+        let pub_clip = media_dir.join("waves.mp4");
+        let priv_img = media_dir.join("private_art.png");
+        std::fs::write(&pub_img, &png_bytes).unwrap();
+        std::fs::write(&pub_clip, b"0123456789abcdef").unwrap();
+        std::fs::write(&priv_img, &png_bytes).unwrap();
+
+        let gallery = crate::studio::gallery::Gallery::at(cub_dir.join("gallery.json"));
+        gallery
+            .add(crate::studio::gallery::Work {
+                id: "workpubimg000001".into(),
+                file: pub_img.clone(),
+                sha256: "aaa".into(),
+                made_unix: 1_700_000_100,
+                task: crate::studio::Task::Picture(crate::create::PictureChoices { prompt: "a lighthouse".into(), ..Default::default() }),
+                source: None,
+                group: None,
+                parents: vec![],
+                imported: false,
+                adult: false,
+                favourite: false,
+                width: 1024,
+                height: 1024,
+                seconds: None,
+                bytes: png_bytes.len() as u64,
+                model: "Qwen-Image-2.1".into(),
+                warning: None,
+                span: None,
+                place: None,
+            })
+            .unwrap();
+        gallery
+            .add(crate::studio::gallery::Work {
+                id: "workpubclip00002".into(),
+                file: pub_clip.clone(),
+                sha256: "bbb".into(),
+                made_unix: 1_700_000_200,
+                task: crate::studio::Task::Clip(crate::create::ClipChoices { prompt: "ocean waves".into(), ..Default::default() }),
+                source: None,
+                group: None,
+                parents: vec![],
+                imported: false,
+                adult: false,
+                favourite: true,
+                width: 832,
+                height: 480,
+                seconds: Some(3.1),
+                bytes: 16,
+                model: "Wan 2.2".into(),
+                warning: None,
+                span: None,
+                place: None,
+            })
+            .unwrap();
+        gallery
+            .add(crate::studio::gallery::Work {
+                id: "workprivimg00003".into(),
+                file: priv_img.clone(),
+                sha256: "ccc".into(),
+                made_unix: 1_700_000_300,
+                task: crate::studio::Task::Picture(crate::create::PictureChoices { prompt: "private study".into(), ..Default::default() }),
+                source: None,
+                group: None,
+                parents: vec![],
+                imported: false,
+                adult: true,
+                favourite: false,
+                width: 1024,
+                height: 1024,
+                seconds: None,
+                bytes: png_bytes.len() as u64,
+                model: "Qwen-Image-2.1".into(),
+                warning: None,
+                span: None,
+                place: None,
+            })
+            .unwrap();
+        gallery
+            .add(crate::studio::gallery::Work {
+                id: "workdeleted00004".into(),
+                file: media_dir.join("deleted.png"),
+                sha256: "ddd".into(),
+                made_unix: 1_700_000_400,
+                task: crate::studio::Task::Picture(crate::create::PictureChoices { prompt: "gone".into(), ..Default::default() }),
+                source: None,
+                group: None,
+                parents: vec![],
+                imported: false,
+                adult: false,
+                favourite: false,
+                width: 512,
+                height: 512,
+                seconds: None,
+                bytes: 10,
+                model: String::new(),
+                warning: None,
+                span: None,
+                place: None,
+            })
+            .unwrap();
+
+        let set_pc_adult = |on: bool| {
+            let store = crate::studio::store::Store::at(cub_dir.join("settings.json"));
+            store.change(|s: &mut crate::studio::settings::Settings| s.adult = on).unwrap();
+        };
+
+        // 1) PC adult == false: adult works omitted AND private_locked_count == 0 even with header; 403 on direct access.
+        set_pc_adult(false);
+        for hdr in ["", "X-Cubiculum-Private: 1\r\n"] {
+            let (code, _, body) = call("GET", "works", hdr);
+            assert_eq!(code, 200);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["private_locked_count"], 0);
+            let items = v["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2, "deleted and adult works omitted: {items:?}");
+            // Newest first!
+            assert_eq!(items[0]["key"], "cub:workpubclip00002");
+            assert_eq!(items[0]["kind"], "video");
+            assert_eq!(items[0]["seconds"], 3.1);
+            assert_eq!(items[0]["favourite"], true);
+            assert_eq!(items[0]["task"], "clip");
+            assert_eq!(items[0]["prompt"], "ocean waves");
+            assert_eq!(items[0]["finished_unix_ms"], 1_700_000_200_000u64);
+            assert_eq!(items[1]["key"], "cub:workpubimg000001");
+            assert_eq!(items[1]["kind"], "image");
+            assert!(items[1]["seconds"].is_null());
+            assert_eq!(items[1]["model"], "Qwen-Image-2.1");
+
+            // Private work returns 403 on thumbnail, file, and favourite.
+            assert_eq!(call("GET", "works/workprivimg00003/thumbnail", hdr).0, 403);
+            assert_eq!(call("GET", "works/workprivimg00003/file", hdr).0, 403);
+            assert_eq!(call("POST", "works/workprivimg00003/favourite", &format!("{hdr}Content-Length: 0\r\n")).0, 403);
+        }
+
+        // 2) PC adult == true, header absent: adult works omitted, private_locked_count == 1, direct access returns 403.
+        set_pc_adult(true);
+        let (code, _, body) = call("GET", "works", "");
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["private_locked_count"], 1);
+        assert_eq!(v["items"].as_array().unwrap().len(), 2);
+        assert_eq!(call("GET", "works/workprivimg00003/thumbnail", "").0, 403);
+        assert_eq!(call("GET", "works/workprivimg00003/file", "").0, 403);
+        assert_eq!(call("POST", "works/workprivimg00003/favourite", "Content-Length: 0\r\n").0, 403);
+
+        // 3) PC adult == true AND X-Cubiculum-Private: 1: adult work visible and accessible!
+        let priv_hdr = "X-Cubiculum-Private: 1\r\n";
+        let (code, _, body) = call("GET", "works", priv_hdr);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["private_locked_count"], 0);
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["key"], "cub:workprivimg00003");
+        assert_eq!(items[0]["adult"], true);
+
+        let (code, head, thumb) = call("GET", "works/workprivimg00003/thumbnail", priv_hdr);
+        assert_eq!(code, 200);
+        assert!(head.to_ascii_lowercase().contains("content-type: image/png"), "{head}");
+        assert!(head.to_ascii_lowercase().contains("cache-control: private, max-age=300"), "{head}");
+        assert_eq!(thumb, png_bytes);
+        assert!(cub_dir.join("thumbs").join("workprivimg00003.png").is_file(), "thumbnail cached on disk");
+
+        let (code, _, file_bytes) = call("GET", "works/workprivimg00003/file", priv_hdr);
+        assert_eq!((code, file_bytes), (200, png_bytes.clone()));
+
+        // Range download on public clip file.
+        let (code, _, part) = call("GET", "works/workpubclip00002/file", "Range: bytes=4-9\r\n");
+        assert_eq!((code, part), (206, b"456789".to_vec()));
+
+        // Toggle favourite on private work (with unlock) and public work.
+        let (code, _, body) = call("POST", "works/workprivimg00003/favourite", &format!("{priv_hdr}Content-Length: 0\r\n"));
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), serde_json::json!({ "favourite": true }));
+        let (code, _, body) = call("POST", "works/workprivimg00003/favourite", &format!("{priv_hdr}Content-Length: 0\r\n"));
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), serde_json::json!({ "favourite": false }));
+
+        // Path traversal and unknown IDs are always 404.
+        for bad in [
+            "works/../../etc/passwd/file",
+            "works/..%2F..%2Fsettings.json/file",
+            "works/nonexistent/file",
+            "works/nonexistent/thumbnail",
+            "works/nonexistent/favourite",
+        ] {
+            let method = if bad.ends_with("favourite") { "POST" } else { "GET" };
+            let extra = if method == "POST" { "Content-Length: 0\r\n" } else { "" };
+            assert_eq!(call(method, bad, extra).0, 404, "expected 404 for {bad}");
+        }
+
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

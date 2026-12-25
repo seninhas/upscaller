@@ -14,11 +14,21 @@ enum class LibrarySort(val label: String) {
 }
 
 /** What of the library is shown, and in which order. */
-data class LibraryView(val query: String = "", val kind: LibraryKind = LibraryKind.ALL, val sort: LibrarySort = LibrarySort.NEWEST) {
+data class LibraryView(
+    val query: String = "",
+    val kind: LibraryKind = LibraryKind.ALL,
+    val sort: LibrarySort = LibrarySort.NEWEST,
+    val favouritesOnly: Boolean = false,
+) {
     fun of(items: List<LibraryItem>): List<LibraryItem> {
         val words = query.split(' ').filter { it.isNotBlank() }
         val shown = items.filter { item ->
-            words.all { item.name.contains(it, ignoreCase = true) } && when (kind) {
+            (!favouritesOnly || item.favourite) &&
+                words.all { word ->
+                    item.name.contains(word, ignoreCase = true) ||
+                        item.prompt.contains(word, ignoreCase = true) ||
+                        item.model.contains(word, ignoreCase = true)
+                } && when (kind) {
                 LibraryKind.ALL -> true
                 // Only videos can be copied, and a copy being made doesn't say what it is.
                 LibraryKind.VIDEOS -> !item.isImage

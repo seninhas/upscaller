@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -27,6 +27,10 @@ use crate::upload::Begun;
 
 /// The most videos listed from one playlist.
 pub const MAX_LISTED: usize = 200;
+/// Maximum upload size for an inpainting mask PNG (20 MB).
+const MAX_MASK_BYTES: u64 = 20 * 1024 * 1024;
+/// Standard 8-byte PNG magic header.
+const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
 /// Files being uploaded to this program right now.
 static RECEIVING: AtomicUsize = AtomicUsize::new(0);
@@ -165,9 +169,26 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
             let mut health = serde_json::to_value(ctx.backend.health()).unwrap_or_default();
             health["wake"] = serde_json::to_value(ctx.wake.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
             // What an app can count on here, as it may be newer than this program.
-            let mut features = vec!["library", "copy", "playlist", "follow", "resume", "wishes", "make"];
-            if ctx.backend.tools().is_some_and(|t| t.gallery_dl.is_some()) {
-                features.push("gallery");
+            let mut features = vec![
+                "library",
+                "copy",
+                "playlist",
+                "follow",
+                "resume",
+                "wishes",
+                "make",
+                "make_clip",
+                "make_mask",
+                "finish",
+                "cubiculum_gallery",
+            ];
+            if let Some(tools) = ctx.backend.tools() {
+                if tools.gallery_dl.is_some() {
+                    features.push("gallery");
+                }
+                if tools.face.is_some() {
+                    features.push("faces");
+                }
             }
             health["features"] = serde_json::json!(features);
             let _ = req.respond(json_response(200, &health));
@@ -295,14 +316,17 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 Some(from) => {
                     ctx.uploads.forget(&ctx.backend.download_dir(), &from);
                     ctx.makes.forget_photo(&from);
+                    ctx.makes.forget_mask(&from);
                     req.respond(json_response(200, &serde_json::json!({ "ok": true })))
                 }
                 None => req.respond(error_response(400, "Expected X-Phone-Id and X-Item-Key")),
             };
         }
         (Method::Post, "/api/v1/ingest/piece") => handle_piece(req, ctx, false),
-        // A photo to change, in pieces too. It waits here for its request.
+        // A photo to change or animate, in pieces too. It waits here for its request.
         (Method::Post, "/api/v1/make/photo") => handle_piece(req, ctx, true),
+        // Optional grayscale PNG mask for a photo edit.
+        (Method::Post, "/api/v1/make/mask") => handle_make_mask(req, ctx),
         (Method::Post, "/api/v1/make") => {
             let (Some(from), Some(wanted)) = (origin(&req), read_json::<Wanted>(&mut req)) else {
                 let _ = req.respond(error_response(400, "Expected X-Phone-Id, X-Item-Key and { \"prompt\": \"...\" }"));
@@ -331,6 +355,10 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
         (method, path) if path == "/api/v1/library" || path.starts_with("/api/v1/library/") => {
             let rest = path["/api/v1/library".len()..].trim_start_matches('/').to_string();
             handle_library(req, method, &rest, ctx);
+        }
+        (method, path) if path == "/api/v1/cubiculum/works" || path.starts_with("/api/v1/cubiculum/works/") => {
+            let rest = path["/api/v1/cubiculum/works".len()..].trim_start_matches('/').to_string();
+            handle_cubiculum_works(req, method, &rest, ctx);
         }
         (method, path) if path.starts_with("/api/v1/items/") => handle_item_route(req, method, &path["/api/v1/items/".len()..], ctx),
         _ => {
@@ -585,6 +613,76 @@ fn handle_upload(mut req: Request, ctx: &ServerCtx) {
             let _ = req.respond(error_response(422, format!("{e:#}")));
         }
     }
+}
+
+/// Receives a single-shot grayscale PNG mask for a pending `/api/v1/make` edit request.
+fn handle_make_mask(mut req: Request, ctx: &ServerCtx) {
+    let _receiving = Receiving::begin();
+    let Some(from) = origin(&req) else {
+        let _ = req.respond(error_response(400, "Expected X-Phone-Id and X-Item-Key"));
+        return;
+    };
+    let limit = ctx.max_upload_bytes.min(MAX_MASK_BYTES);
+    let expected = req.body_length().map(|len| len as u64);
+    if expected.is_some_and(|len| len > limit) {
+        let _ = req.respond(error_response(413, format!("Mask upload exceeds limit of {limit} bytes")));
+        return;
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = req.as_reader().take(limit + 1).read_to_end(&mut bytes) {
+        req.skip_body_drain();
+        let _ = req.respond(error_response(500, format!("mask upload failed: {e}")));
+        return;
+    }
+    if bytes.is_empty() {
+        let _ = req.respond(error_response(400, "upload failed: the mask is empty"));
+        return;
+    }
+    if bytes.len() as u64 > limit {
+        req.skip_body_drain();
+        let _ = req.respond(error_response(413, format!("Mask upload exceeds limit of {limit} bytes")));
+        return;
+    }
+    if let Some(expected) = expected.filter(|&len| len != bytes.len() as u64) {
+        let _ = req.respond(error_response(500, format!("upload failed: the connection dropped after {} of {expected} bytes", bytes.len())));
+        return;
+    }
+    if !bytes.starts_with(&PNG_SIG) {
+        let _ = req.respond(error_response(400, "Invalid mask: expected a PNG image"));
+        return;
+    }
+    let raw_name = header_val(&req, "X-File-Name").or_else(|| header_val(&req, "X-Filename")).unwrap_or("mask.png");
+    let dir = ctx.backend.download_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        let _ = req.respond(error_response(500, format!("creating download dir: {e}")));
+        return;
+    }
+    let (target, partial, mut file) = {
+        let _guard = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+        let target = unique_path(&dir, raw_name);
+        let partial = partial_path(&target);
+        match File::create_new(&partial) {
+            Ok(file) => (target, partial, file),
+            Err(e) => {
+                let _ = req.respond(error_response(500, format!("creating partial mask: {e}")));
+                return;
+            }
+        }
+    };
+    let written = file.write_all(&bytes).and_then(|()| file.flush());
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&partial);
+        let _ = req.respond(error_response(500, format!("writing mask: {e}")));
+        return;
+    }
+    if let Err(e) = std::fs::rename(&partial, &target) {
+        let _ = std::fs::remove_file(&partial);
+        let _ = req.respond(error_response(500, format!("finalizing mask: {e}")));
+        return;
+    }
+    ctx.makes.stage_mask(from, target);
+    let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true })));
 }
 
 /// The same as for an item of the queue, for one that is made for a phone.
@@ -851,6 +949,189 @@ fn library_thumbnail(ctx: &ServerCtx, lib: &Library, r: &Record) -> Result<Vec<u
         && std::fs::create_dir_all(dir).is_ok()
     {
         let _ = std::fs::write(&path, &png);
+    }
+    Ok(png)
+}
+
+fn cubiculum_dir(ctx: &ServerCtx) -> Option<PathBuf> {
+    ctx.cubiculum_dir.clone().or_else(crate::studio::data_dir)
+}
+
+fn cubiculum_adult_enabled(ctx: &ServerCtx) -> bool {
+    match &ctx.cubiculum_dir {
+        Some(dir) => crate::studio::store::Store::at(dir.join("settings.json"))
+            .read::<crate::studio::settings::Settings>()
+            .map(|s| s.adult)
+            .unwrap_or(false),
+        None => crate::studio::settings::Settings::load().map(|s| s.adult).unwrap_or(false),
+    }
+}
+
+/// Browses the PC's Cubiculum gallery over LAN with strict `Private/` vault gating and
+/// exact `Work.id` validation (never joining untrusted route params into filesystem paths).
+fn handle_cubiculum_works(req: Request, method: Method, rest: &str, ctx: &ServerCtx) {
+    let pc_adult_on = cubiculum_adult_enabled(ctx);
+    let unlock_hdr = header_val(&req, "X-Cubiculum-Private").is_some_and(|v| v.trim() == "1");
+    let allow_private = pc_adult_on && unlock_hdr;
+
+    let Some(data_dir) = cubiculum_dir(ctx) else {
+        if rest.is_empty() && method == Method::Get {
+            let _ = req.respond(json_response(200, &serde_json::json!({ "items": [], "private_locked_count": 0 })));
+        } else {
+            let _ = req.respond(error_response(404, "Cubiculum gallery not available"));
+        }
+        return;
+    };
+    let gallery = crate::studio::gallery::Gallery::at(data_dir.join("gallery.json"));
+
+    if rest.is_empty() {
+        if method != Method::Get {
+            let _ = req.respond(error_response(404, "Not found"));
+            return;
+        }
+        let mut works = match gallery.all() {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = req.respond(error_response(500, format!("{e:#}")));
+                return;
+            }
+        };
+        // Gallery is stored oldest-first; reverse so ties keep newest-added first, then sort by timestamp desc.
+        works.reverse();
+        works.sort_by_key(|w| std::cmp::Reverse(w.made_unix));
+
+        let mut items = Vec::new();
+        let mut private_locked_count: usize = 0;
+        for w in works {
+            if !w.file.is_file() {
+                continue;
+            }
+            if w.adult && !allow_private {
+                if pc_adult_on {
+                    private_locked_count += 1;
+                }
+                continue;
+            }
+            let name = w.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| w.id.clone());
+            let bytes = if w.bytes > 0 { w.bytes } else { std::fs::metadata(&w.file).map_or(0, |m| m.len()) };
+            items.push(serde_json::json!({
+                "key": format!("cub:{}", w.id),
+                "name": name,
+                "prompt": w.task.all_prompts(),
+                "task": w.task.label(),
+                "state": "ready",
+                "kind": if w.is_clip() { "video" } else { "image" },
+                "width": w.width,
+                "height": w.height,
+                "seconds": w.seconds,
+                "bytes": bytes,
+                "finished_unix_ms": w.made_unix.saturating_mul(1000),
+                "favourite": w.favourite,
+                "adult": w.adult,
+                "model": w.model,
+            }));
+        }
+        let _ = req.respond(json_response(200, &serde_json::json!({ "items": items, "private_locked_count": private_locked_count })));
+        return;
+    }
+
+    let Some((id, action)) = rest.split_once('/') else {
+        let _ = req.respond(error_response(404, "Not found"));
+        return;
+    };
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+        let _ = req.respond(error_response(404, "Not found"));
+        return;
+    }
+    let valid_route = matches!((&method, action), (Method::Get, "thumbnail" | "file") | (Method::Post, "favourite"));
+    if !valid_route {
+        let _ = req.respond(error_response(404, "Not found"));
+        return;
+    }
+
+    let works = match gallery.all() {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = req.respond(error_response(500, format!("{e:#}")));
+            return;
+        }
+    };
+    let Some(work) = works.into_iter().find(|w| w.id == id) else {
+        let _ = req.respond(error_response(404, "Work not found"));
+        return;
+    };
+    if work.adult && !allow_private {
+        let _ = req.respond(error_response(403, "Private Cubiculum works are locked"));
+        return;
+    }
+
+    match (method, action) {
+        (Method::Get, "thumbnail") => {
+            if !work.file.is_file() {
+                let _ = req.respond(error_response(404, "File no longer exists"));
+                return;
+            }
+            let thumbs_dir = data_dir.join("thumbs");
+            let _ = match cubiculum_thumbnail(ctx, &thumbs_dir, &work) {
+                Ok(png) => {
+                    let mut resp = Response::from_data(png);
+                    if let Ok(h) = Header::from_bytes("Content-Type", "image/png") {
+                        resp = resp.with_header(h);
+                    }
+                    if let Ok(h) = Header::from_bytes("Cache-Control", "private, max-age=300") {
+                        resp = resp.with_header(h);
+                    }
+                    req.respond(resp)
+                }
+                Err(e) => req.respond(error_response(404, format!("{e:#}"))),
+            };
+        }
+        (Method::Get, "file") => send_file(req, &work.file),
+        (Method::Post, "favourite") => {
+            let mut next_fav = None;
+            let res = gallery.update(&work.id, |w| {
+                w.favourite = !w.favourite;
+                next_fav = Some(w.favourite);
+            });
+            let _ = match (res, next_fav) {
+                (Ok(()), Some(favourite)) => req.respond(json_response(200, &serde_json::json!({ "favourite": favourite }))),
+                (Ok(()), None) => req.respond(error_response(404, "Work not found")),
+                (Err(e), _) => req.respond(error_response(500, format!("{e:#}"))),
+            };
+        }
+        _ => {
+            let _ = req.respond(error_response(404, "Not found"));
+        }
+    }
+}
+
+/// Returns a cached 320×180 PNG thumbnail for a Cubiculum work, generating it if missing or stale.
+fn cubiculum_thumbnail(ctx: &ServerCtx, thumbs_dir: &Path, work: &crate::studio::gallery::Work) -> Result<Vec<u8>> {
+    let cache_path = library::is_id(&work.id).then(|| thumbs_dir.join(format!("{}.png", work.id)));
+    let src_mtime = std::fs::metadata(&work.file).and_then(|m| m.modified()).ok();
+    if let Some(path) = &cache_path
+        && let Ok(meta) = std::fs::metadata(path)
+        && src_mtime.is_none_or(|src_t| meta.modified().is_ok_and(|t| t >= src_t))
+        && let Ok(png) = std::fs::read(path)
+    {
+        return Ok(png);
+    }
+    let png = if let Some(tools) = ctx.backend.tools() {
+        crate::queue::make_thumbnail_png(&tools, &Media::probe(&tools, &work.file)?)?
+    } else if !work.is_clip()
+        && let Ok(raw) = std::fs::read(&work.file)
+        && raw.len() <= 512 * 1024
+        && raw.starts_with(&PNG_SIG)
+    {
+        raw
+    } else {
+        bail!("Upscaler is still starting up");
+    };
+    if let Some(path) = &cache_path
+        && let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+    {
+        let _ = std::fs::write(path, &png);
     }
     Ok(png)
 }

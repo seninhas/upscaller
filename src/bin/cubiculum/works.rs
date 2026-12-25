@@ -11,7 +11,7 @@ use upscaler::studio::{Request, Task};
 use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, BORDER, DIVIDER, RADIUS, SIDEBAR, TEXT, WEAK};
 use upscaler::units;
 
-use crate::{App, Ask, Mode, Stage, Want, canvas, name_of};
+use crate::{App, Ask, CreateKind, Mode, Stage, Want, canvas, name_of};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Filter {
@@ -84,7 +84,7 @@ fn shown(app: &mut App) -> Vec<Arc<Work>> {
             if terms.is_empty() {
                 return true;
             }
-            let text = format!("{} {} {}", w.task.prompt(), w.task.label(), w.file.file_name().unwrap_or_default().to_string_lossy()).to_lowercase();
+            let text = format!("{} {} {}", w.task.all_prompts(), w.task.label(), w.file.file_name().unwrap_or_default().to_string_lossy()).to_lowercase();
             terms.iter().all(|term| text.contains(term))
         })
         .cloned()
@@ -188,6 +188,9 @@ fn menu(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
         hit
     };
     if w.is_clip() {
+        if item(ui, "Extend this clip…") {
+            app.extend_work(w);
+        }
         if item(ui, "Edit this clip") {
             go(app, Mode::EditVideo, w);
         }
@@ -199,6 +202,10 @@ fn menu(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
             go(app, Mode::Animate, w);
         }
         ui.separator();
+        if app.mode == Mode::Create && app.create_kind == CreateKind::Storyboard && item(ui, "Start storyboard from this") {
+            app.storyboard_source = Some(w.file.clone());
+            app.s.storyboard.prepend_clip = None;
+        }
         if app.mode == Mode::Edit && app.s.edit.refs.len() < edit::MAX_REFS && item(ui, "Take something from this") {
             app.s.edit.refs.push(w.file.clone());
         }
@@ -263,6 +270,9 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
             if theme::micro_btn(ui, "PLAY").on_hover_text("Open in your video player, with sound").clicked() {
                 shell::play(&w.file);
             }
+            if theme::micro_btn(ui, "EXTEND").on_hover_text("Continue this clip seamlessly with Wan 2.2").clicked() {
+                app.extend_work(w);
+            }
             if theme::micro_btn(ui, "EDIT THIS").on_hover_text("Go on from this version").clicked() {
                 go(app, Mode::EditVideo, w);
             }
@@ -278,7 +288,7 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
             && source.is_file()
             && theme::micro_btn(ui, "PUT BACK INTO THE VIDEO").on_hover_text("Makes a new video with this piece in place. The original isn't changed.").clicked()
         {
-            app.add(vec![Request { task: Task::Splice { clip: w.file.clone(), start, duration, mask: w.changed_in().map(Into::into) }, source: Some(source.clone()), group: None }], None);
+            app.add(vec![Request { task: Task::Splice { clip: w.file.clone(), start, duration, mask: w.changed_in().map(Into::into) }, source: Some(source.clone()), group: None, finish: Default::default() }], None);
         }
         if w.task.seed().is_some() {
             if theme::micro_btn(ui, "ANOTHER TAKE").on_hover_text("The same again with another seed").clicked() {
@@ -369,6 +379,17 @@ fn settings_of(w: &Work) -> Vec<(&'static str, String)> {
         }
         Task::Frame { at } => out.push(("From", units::duration(*at))),
         Task::Splice { start, .. } => out.push(("Put at", units::duration(*start))),
+        Task::Storyboard(c) => {
+            if let Some(clip) = &c.prepend_clip {
+                out.push(("Extended", name_of(clip)));
+            }
+            out.extend([
+                ("Shots", format!("{} ({} s)", c.shots.len(), c.total_seconds())),
+                ("Quality", c.quality.label().into()),
+                ("Seed", c.seed.to_string()),
+            ]);
+            out.extend(lora(&c.lora));
+        }
     }
     if !w.model.is_empty() {
         out.push(("Model", w.model.clone()));
@@ -389,9 +410,10 @@ pub fn details(ui: &mut egui::Ui, app: &mut App) {
             }
             actions(ui, app, &w);
             ui.add_space(8.0);
-            if !w.task.prompt().is_empty() {
+            let asked = w.task.all_prompts();
+            if !asked.is_empty() {
                 theme::spec_header(ui, "Asked for", "");
-                ui.add(egui::Label::new(w.task.prompt()).selectable(true).wrap());
+                ui.add(egui::Label::new(asked).selectable(true).wrap());
                 ui.add_space(6.0);
             }
             if let Some(why) = &w.warning {

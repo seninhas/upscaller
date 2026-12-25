@@ -750,6 +750,56 @@ pub fn extract_frame(tools: &Tools, video: &Path, at_secs: f64, output: &Path) -
     std::fs::rename(&partial, output).with_context(|| format!("renaming {} into place", partial.display()))
 }
 
+/// FFmpeg arguments to decode and save the exact final frame of `video` to `dst`.
+///
+/// When `duration` is known and longer than 0.2 s, seeks to `(duration - 0.12).max(0.0)` so
+/// FFmpeg decodes the final few frames and `-update 1` leaves the exact last frame on disk.
+/// When `duration` is unknown, seeks via `-sseof -0.15`; for ultra-short clips (`<= 0.2` s),
+/// starts at `0.0` so seeking never lands past EOF.
+pub fn extract_last_frame_args(video: &Path, duration: Option<f64>, dst: &Path) -> Vec<String> {
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y"].map(String::from).into();
+    match duration {
+        Some(d) if d > 0.2 => args.extend(["-ss".into(), format!("{:.3}", (d - 0.12).max(0.0))]),
+        Some(_) => args.extend(["-ss".into(), "0.000".into()]),
+        None => args.extend(["-sseof".into(), "-0.15".into()]),
+    }
+    args.extend(["-i".into(), video.display().to_string(), "-vsync".into(), "0".into(), "-update".into(), "1".into(), dst.display().to_string()]);
+    args
+}
+
+/// Extracts the exact final decoded frame of `video` as a full-resolution PNG at `output`.
+///
+/// Used by seamless clip extension and multi-shot storyboards. Falls back to `-sseof -0.15`
+/// and finally frame `0.0` if seeking near EOF fails on a very short clip (`< 0.2` s).
+pub fn extract_last_frame(tools: &Tools, video: &Path, output: &Path) -> Result<()> {
+    if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let duration = crate::media::Media::probe(tools, video).ok().and_then(|m| m.duration);
+    let partial = crate::job::partial_path(output);
+    let try_extract = |dur: Option<f64>| -> Result<bool> {
+        let _ = std::fs::remove_file(&partial);
+        let out = tools
+            .ffmpeg()
+            .args(extract_last_frame_args(video, dur, &partial))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .context("starting FFmpeg")?;
+        Ok(out.status.success() && partial.is_file())
+    };
+    let ok = try_extract(duration)? || (duration.is_some() && try_extract(None)?);
+    if ok {
+        if let Err(e) = std::fs::rename(&partial, output) {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e).with_context(|| format!("renaming {} into place", partial.display()));
+        }
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&partial);
+    extract_frame(tools, video, 0.0, output)
+}
+
 /// Finished AI video edit clip.
 #[derive(Debug, Clone)]
 pub struct EditedVideo {
@@ -904,7 +954,7 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, video: &Path, choices: 
     Ok(edited)
 }
 
-fn has_h264_nvenc(tools: &Tools) -> bool {
+pub(crate) fn has_h264_nvenc(tools: &Tools) -> bool {
     static NVENC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *NVENC.get_or_init(|| {
         tools
@@ -1092,6 +1142,19 @@ mod tests {
 
         let nvenc = splice_args_with_encoder(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((1920, 1080), 30.0, 25.0), None, None, SpliceEncoder::Nvenc, true, Path::new("sp.mp4")).join(" ");
         assert!(nvenc.contains("-progress pipe:1") && nvenc.contains("-c:v h264_nvenc"), "{nvenc}");
+    }
+
+    #[test]
+    fn extract_last_frame_args_handles_normal_short_and_unknown_durations() {
+        let normal = extract_last_frame_args(Path::new("clip.mp4"), Some(3.06), Path::new("last.png")).join(" ");
+        assert!(normal.contains("-ss 2.940 -i clip.mp4 -vsync 0 -update 1 last.png"), "{normal}");
+
+        let short = extract_last_frame_args(Path::new("tiny.mp4"), Some(0.15), Path::new("last.png")).join(" ");
+        assert!(short.contains("-ss 0.000 -i tiny.mp4 -vsync 0 -update 1 last.png"), "{short}");
+        assert!(!short.contains("-sseof"), "{short}");
+
+        let unknown = extract_last_frame_args(Path::new("stream.mp4"), None, Path::new("last.png")).join(" ");
+        assert!(unknown.contains("-sseof -0.15 -i stream.mp4 -vsync 0 -update 1 last.png"), "{unknown}");
     }
 
     /// Splices generated clips for real: `UPSCALER_RELEASE=<folder with ffmpeg.exe> cargo test

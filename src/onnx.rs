@@ -111,7 +111,7 @@ pub fn cache_dir() -> PathBuf {
 
 /// One ONNX Runtime environment for the process. The TensorRT-RTX plugin can be registered
 /// only once in it, so that is remembered too.
-fn environment() -> Result<Environment> {
+pub(crate) fn environment() -> Result<Environment> {
     static ENV: OnceLock<Environment> = OnceLock::new();
     if let Some(env) = ENV.get() {
         return Ok(env.clone());
@@ -120,7 +120,7 @@ fn environment() -> Result<Environment> {
     Ok(ENV.get_or_init(|| env).clone())
 }
 
-fn register_tensorrt(env: &Environment, dir: &Path) -> Result<()> {
+pub(crate) fn register_tensorrt(env: &Environment, dir: &Path) -> Result<()> {
     static DONE: Mutex<Option<PathBuf>> = Mutex::new(None);
     let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
     if done.as_deref() == Some(dir) {
@@ -155,7 +155,7 @@ impl Output {
 }
 
 /// The model files outside the program: TensorRT-RTX's folder, the Sharp model, SPAN 4× models,
-/// and optional 2× SPAN.
+/// optional 2× SPAN, and optional face restoration models.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Files<'a> {
     pub tensorrt_rtx: Option<&'a Path>,
@@ -163,6 +163,7 @@ pub struct Files<'a> {
     pub span4x: Option<&'a Path>,
     pub span4x_rgb: Option<&'a Path>,
     pub span2x: Option<&'a Path>,
+    pub face: Option<&'a crate::face::FaceModels>,
 }
 
 impl<'a> Files<'a> {
@@ -173,6 +174,7 @@ impl<'a> Files<'a> {
             span4x: tools.span4x.as_deref(),
             span4x_rgb: tools.span4x_rgb.as_deref(),
             span2x: tools.span2x.as_deref(),
+            face: tools.face.as_ref(),
         }
     }
 }
@@ -382,6 +384,7 @@ pub fn keeps_any() -> bool {
 /// graphics memory, and when the app closes).
 pub fn release_kept() {
     crate::job::forget_seen();
+    crate::face::release_kept();
     KEPT.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *PREVIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -494,7 +497,7 @@ mod tests {
                     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/onnx");
                     let x4plus = dir.join(X4PLUS_FILE);
                     let span4x_rgb = dir.join(SPAN4X_RGB_FILE);
-                    let files = Files { tensorrt_rtx: trt.as_deref(), x4plus: Some(&x4plus), span4x: None, span4x_rgb: Some(&span4x_rgb), span2x: None };
+                    let files = Files { tensorrt_rtx: trt.as_deref(), x4plus: Some(&x4plus), span4x: None, span4x_rgb: Some(&span4x_rgb), span2x: None, face: None };
                     let mut m = Tiles::open(provider, sharp, files, tile).unwrap();
                     m.run(vec![0; (tile * tile * 3) as usize]).unwrap(); // warm up
                     let t = std::time::Instant::now();

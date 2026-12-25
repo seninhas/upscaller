@@ -13,6 +13,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.sse.EventSource
@@ -31,12 +32,15 @@ class ApiClient(
     private val phoneId: String = "",
     /** Files are sent in pieces of this size. The PC has each one on disk when it says so. */
     private val pieceBytes: Long = 64L * 1024 * 1024,
+    /** Whether the phone currently has Cubiculum's private gallery unlocked. */
+    private val isPrivateUnlocked: () -> Boolean = { false },
 ) {
     /** Shared base OkHttpClient (for Coil ImageLoader, Media3 ExoPlayer, etc.). */
     val httpClient: OkHttpClient get() = client
 
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val binaryType = "application/octet-stream".toMediaType()
+    private val pngType = "image/png".toMediaType()
 
     private val quickClient: OkHttpClient = client.newBuilder()
         .connectTimeout(2, TimeUnit.SECONDS)
@@ -85,18 +89,25 @@ class ApiClient(
         }
     }
 
-    private fun authedRequest(cfg: ServerConfig, path: String): Request.Builder {
+    private fun authedRequest(cfg: ServerConfig, path: String, includePrivate: Boolean = false): Request.Builder {
         requireLan(cfg)
         return Request.Builder()
             .url("${cfg.baseUrl}$path")
             .header("Authorization", "Bearer ${cfg.token}")
-            .apply { if (phoneId.isNotEmpty()) header(PHONE_HEADER, phoneId) }
+            .apply {
+                if (phoneId.isNotEmpty()) header(PHONE_HEADER, phoneId)
+                if (includePrivate) header(PRIVATE_HEADER, "1")
+            }
     }
 
     /** For players and picture loaders, which make their own requests. */
-    fun headers(cfg: ServerConfig): Map<String, String> {
+    fun headers(cfg: ServerConfig, includePrivate: Boolean = isPrivateUnlocked()): Map<String, String> {
         requireLan(cfg)
-        return mapOf("Authorization" to "Bearer ${cfg.token}", PHONE_HEADER to phoneId)
+        return buildMap {
+            put("Authorization", "Bearer ${cfg.token}")
+            put(PHONE_HEADER, phoneId)
+            if (includePrivate) put(PRIVATE_HEADER, "1")
+        }
     }
 
     /**
@@ -122,7 +133,18 @@ class ApiClient(
         }
     }
 
-    fun libraryUrl(cfg: ServerConfig, key: String, part: String) = "${cfg.baseUrl}/api/v1/library/$key/$part"
+    private fun libraryPath(key: String, part: String): String =
+        if (key.startsWith(LibraryItem.CUBICULUM_KEY_PREFIX)) {
+            "/api/v1/cubiculum/works/${key.removePrefix(LibraryItem.CUBICULUM_KEY_PREFIX)}/$part"
+        } else {
+            "/api/v1/library/$key/$part"
+        }
+
+    fun libraryUrl(cfg: ServerConfig, key: String, part: String): String = "${cfg.baseUrl}${libraryPath(key, part)}"
+
+    fun libraryFileUrl(cfg: ServerConfig, key: String): String = libraryUrl(cfg, key, "file")
+
+    fun libraryThumbUrl(cfg: ServerConfig, key: String): String = libraryUrl(cfg, key, "thumbnail")
 
     suspend fun ping(cfg: ServerConfig): Boolean = withContext(Dispatchers.IO) {
         if (!cfg.isPaired || !LanGuard.isPrivateLanHost(cfg.host)) return@withContext false
@@ -289,7 +311,7 @@ class ApiClient(
         )
     }
 
-    /** Asks for a picture. The [photo] it is made from is sent first, going on where an earlier try stopped. */
+    /** Asks for a creation. Any [photo] is sent first (resumable), followed by an optional [mask] PNG. */
     suspend fun make(
         cfg: ServerConfig,
         key: String,
@@ -297,10 +319,28 @@ class ApiClient(
         photo: File? = null,
         filename: String = "",
         onProgress: (sentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        mask: File? = null,
     ): PcQueueItem = withContext(Dispatchers.IO) {
         if (photo != null) sendPhoto(cfg, key, photo, filename, onProgress)
+        if (mask != null) sendMask(cfg, key, mask)
         val req = authedRequest(cfg, "/api/v1/make").header(KEY_HEADER, key).post(request.toRequestBody(jsonType)).build()
         client.answer(req) { parseItem(JSONObject(requireOkBody(it))) }
+    }
+
+    /** Uploads an inpainting mask PNG for a pending [make] edit request. */
+    suspend fun sendMask(
+        cfg: ServerConfig,
+        phoneKey: String,
+        maskFile: File,
+    ) = withContext(Dispatchers.IO) {
+        val req = authedRequest(cfg, "/api/v1/make/mask")
+            .header(KEY_HEADER, phoneKey)
+            .header("X-File-Name", "mask.png")
+            .header("X-Filename", "mask.png")
+            .post(maskFile.asRequestBody(pngType))
+            .build()
+        uploadClient.answer(req) { requireOkBody(it) }
+        Unit
     }
 
     private suspend fun sendPhoto(cfg: ServerConfig, key: String, photo: File, filename: String, onProgress: (Long, Long) -> Unit) {
@@ -398,6 +438,37 @@ class ApiClient(
         }
     }
 
+    /** Lists Cubiculum works on the PC; includes private works only when [includePrivate] is true. */
+    suspend fun cubiculumWorks(
+        cfg: ServerConfig,
+        includePrivate: Boolean = isPrivateUnlocked(),
+    ): CubiculumGalleryResponse = withContext(Dispatchers.IO) {
+        val req = authedRequest(cfg, "/api/v1/cubiculum/works", includePrivate = includePrivate).get().build()
+        client.answer(req) { resp ->
+            val o = JSONObject(requireOkBody(resp))
+            val arr = o.optJSONArray("items") ?: JSONArray()
+            CubiculumGalleryResponse(
+                items = (0 until arr.length()).map { parseLibraryItem(arr.getJSONObject(it)) },
+                privateLockedCount = o.optInt("private_locked_count", 0),
+            )
+        }
+    }
+
+    /** Toggles favourite status on a Cubiculum work and returns the new favourite state. */
+    suspend fun toggleCubiculumFavourite(
+        cfg: ServerConfig,
+        workId: String,
+        includePrivate: Boolean = isPrivateUnlocked(),
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanId = workId.removePrefix(LibraryItem.CUBICULUM_KEY_PREFIX)
+        val req = authedRequest(cfg, "/api/v1/cubiculum/works/$cleanId/favourite", includePrivate = includePrivate)
+            .post("{}".toRequestBody(jsonType))
+            .build()
+        client.answer(req) { resp ->
+            JSONObject(requireOkBody(resp)).optBoolean("favourite", false)
+        }
+    }
+
     /** Whether it is a page with pictures to choose from. The PC looks only at the address. */
     suspend fun isGallery(cfg: ServerConfig, url: String): Boolean = withContext(Dispatchers.IO) {
         val body = JSONObject().put("url", url).toString().toRequestBody(jsonType)
@@ -457,7 +528,14 @@ class ApiClient(
         key: String,
         to: Arriving,
         onProgress: (done: Long, total: Long) -> Unit = { _, _ -> },
-    ) = download(cfg, "/api/v1/library/$key/file", to, onProgress)
+        includePrivate: Boolean = isPrivateUnlocked(),
+    ) = download(
+        cfg = cfg,
+        path = libraryPath(key, "file"),
+        to = to,
+        onProgress = onProgress,
+        includePrivate = includePrivate && key.startsWith(LibraryItem.CUBICULUM_KEY_PREFIX),
+    )
 
     /** Gets a file, or only what is missing of it if it is still the same one on the PC. */
     private suspend fun download(
@@ -465,10 +543,15 @@ class ApiClient(
         path: String,
         to: Arriving,
         onProgress: (done: Long, total: Long) -> Unit,
+        includePrivate: Boolean = false,
     ): Unit = withContext(Dispatchers.IO) {
         val here = to.arrived()?.takeIf { it.bytes > 0 }
         if (here != null) {
-            val req = authedRequest(cfg, path).header("Range", "bytes=${here.bytes}-").header("If-Range", here.version).get().build()
+            val req = authedRequest(cfg, path, includePrivate = includePrivate)
+                .header("Range", "bytes=${here.bytes}-")
+                .header("If-Range", here.version)
+                .get()
+                .build()
             val done = slow1mClient.answer(req) { resp ->
                 val same = resp.header("ETag") == here.version
                 val range = resp.header("Content-Range").orEmpty()
@@ -485,7 +568,7 @@ class ApiClient(
             }
             if (done) return@withContext
         }
-        slow1mClient.answer(authedRequest(cfg, path).get().build()) { resp ->
+        slow1mClient.answer(authedRequest(cfg, path, includePrivate = includePrivate).get().build()) { resp ->
             if (!resp.isSuccessful) requireOkBody(resp)
             receive(resp, to, 0, onProgress)
         }
@@ -583,6 +666,7 @@ class ApiClient(
 
     companion object {
         internal const val PHONE_HEADER = "X-Phone-Id"
+        internal const val PRIVATE_HEADER = "X-Cubiculum-Private"
         private const val KEY_HEADER = "X-Item-Key"
 
         /** Whether trying again may help: the connection was lost, or the PC had trouble of its own. */
@@ -634,6 +718,11 @@ class ApiClient(
             error = o.text("error"),
             copyOf = o.text("copy_of"),
             preset = o.text("preset"),
+            prompt = o.text("prompt").orEmpty(),
+            task = o.text("task").orEmpty(),
+            favourite = o.optBoolean("favourite", false),
+            adult = o.optBoolean("adult", false),
+            model = o.text("model").orEmpty(),
         )
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()

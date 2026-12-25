@@ -29,9 +29,11 @@ use upscaler::job::{self, Cancel, Cancelled, Progress};
 use upscaler::media::Media;
 use upscaler::preview::{self, Picture};
 use upscaler::studio::brush::Mask;
+use upscaler::studio::finish::Finish;
 use upscaler::studio::gallery::{Gallery, Work};
 use upscaler::studio::queue::Queue;
 use upscaler::studio::settings::Settings;
+use upscaler::studio::storyboard::Shot;
 use upscaler::studio::{self, Request, Studio, Task};
 use upscaler::tools::Tools;
 use upscaler::track::Followed;
@@ -81,6 +83,14 @@ fn main() -> eframe::Result {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CreateKind {
+    #[default]
+    Picture,
+    Clip,
+    Storyboard,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mode {
     Create,
@@ -105,7 +115,7 @@ impl Mode {
 
     pub fn blurb(self) -> &'static str {
         match self {
-            Mode::Create => "Make a picture or clip from a description",
+            Mode::Create => "Make a picture, clip, or multi-shot storyboard",
             Mode::Edit => "Change a picture by saying what to change",
             Mode::Animate => "Turn a picture into a clip",
             Mode::EditVideo => "Change a few seconds of a video",
@@ -116,7 +126,7 @@ impl Mode {
     /// Where a finished task is shown.
     fn of(task: &Task) -> Mode {
         match task {
-            Task::Picture(_) | Task::Clip(_) => Mode::Create,
+            Task::Picture(_) | Task::Clip(_) | Task::Storyboard(_) => Mode::Create,
             Task::Edit(_) => Mode::Edit,
             Task::Animate(_) => Mode::Animate,
             Task::EditVideo(_) | Task::Frame { .. } | Task::Splice { .. } => Mode::EditVideo,
@@ -336,7 +346,13 @@ pub struct App {
     unseen: (usize, usize),
 
     pub mode: Mode,
-    pub make_clip: bool,
+    pub create_kind: CreateKind,
+    /// Optional starting picture for Storyboard mode (when not extending an existing clip).
+    pub storyboard_source: Option<PathBuf>,
+    /// Post-generation AI finishing options applied before saving into the gallery.
+    pub finish: Finish,
+    /// Shot index whose prompt field should take keyboard focus on the next frame (set by EXTEND).
+    pub focus_shot_prompt: Option<usize>,
     pub picture: Option<Source>,
     pub video: Option<Source>,
     stages: HashMap<Mode, Stage>,
@@ -369,10 +385,14 @@ impl App {
             noted(e);
             Config::default()
         });
-        let s = Settings::load().unwrap_or_else(|e| {
+        let mut s = Settings::load().unwrap_or_else(|e| {
             noted(e);
             Settings::default()
         });
+        if s.storyboard.shots.is_empty() {
+            s.storyboard.shots = vec![Shot::default(), Shot::default()];
+        }
+        let finish = s.finish;
         let queue = Queue::load().unwrap_or_else(|e| {
             noted(e);
             Queue::default()
@@ -402,7 +422,10 @@ impl App {
             found: None,
             unseen: (0, 0),
             mode: Mode::Create,
-            make_clip: false,
+            create_kind: CreateKind::Picture,
+            storyboard_source: None,
+            finish,
+            focus_shot_prompt: None,
             picture: None,
             video: None,
             stages: HashMap::new(),
@@ -503,6 +526,20 @@ impl App {
         let mut files = files.into_iter().filter(|p| upscaler::media::is_media_file(p));
         let Some(first) = files.next() else { return };
         let is_picture = is_picture(&first);
+        if self.mode == Mode::Create && self.create_kind == CreateKind::Storyboard {
+            if is_picture {
+                self.storyboard_source = Some(first);
+                self.s.storyboard.prepend_clip = None;
+            } else {
+                self.s.storyboard.prepend_clip = Some(first);
+                self.storyboard_source = None;
+                if self.s.storyboard.shots.is_empty() {
+                    self.s.storyboard.shots.push(Shot::default());
+                }
+            }
+            self.problem = None;
+            return;
+        }
         if !is_picture {
             self.mode = Mode::EditVideo;
         } else if !matches!(self.mode, Mode::Edit | Mode::Animate) {
@@ -543,31 +580,76 @@ impl App {
         });
     }
 
+    /// Whether the active panel produces a video clip rather than a still picture.
+    pub fn current_is_clip(&self) -> bool {
+        matches!(
+            (self.mode, self.create_kind),
+            (Mode::Create, CreateKind::Clip | CreateKind::Storyboard) | (Mode::Animate | Mode::EditVideo, _)
+        )
+    }
+
+    /// Finish options normalized for the target media kind (strips `smooth` for pictures).
+    pub fn active_finish(&self, is_clip: bool) -> Finish {
+        self.finish.for_kind(is_clip)
+    }
+
+    /// One-click clip extension: switches to Create -> Storyboard with `w` prepended and 1 fresh shot.
+    pub fn extend_work(&mut self, w: &Work) {
+        self.mode = Mode::Create;
+        self.create_kind = CreateKind::Storyboard;
+        if w.adult {
+            self.revealed.insert(w.id.clone());
+        }
+        self.storyboard_source = None;
+        let (resolution, quality, seed) = match &w.task {
+            Task::Clip(c) => (c.resolution, c.quality, c.seed.wrapping_add(1)),
+            Task::Animate(c) => (c.resolution, c.quality, c.seed.wrapping_add(1)),
+            Task::EditVideo(c) => (c.resolution, c.quality, c.seed.wrapping_add(1)),
+            Task::Storyboard(c) => (c.resolution, c.quality, c.seed.wrapping_add(c.shots.len().max(1) as u64)),
+            _ => (self.s.storyboard.resolution, self.s.storyboard.quality, self.s.storyboard.seed.wrapping_add(1)),
+        };
+        self.s.storyboard.prepend_clip = Some(w.file.clone());
+        self.s.storyboard.shots = vec![Shot { prompt: String::new(), length: upscaler::animate::Length::S3, end_frame: None }];
+        self.s.storyboard.resolution = resolution;
+        self.s.storyboard.quality = quality;
+        self.s.storyboard.seed = seed;
+        self.focus_shot_prompt = Some(0);
+        self.brush.on = false;
+        self.problem = None;
+        self.set_stage(Stage::Work(w.id.clone()));
+    }
+
     /// What the panel asks for, once per take. The painted mask goes with it.
     pub fn requests(&self) -> Result<Vec<Request>, String> {
-        let source = self.source().map(|s| s.path.clone());
-        let task = match self.mode {
-            Mode::Create if self.make_clip => Task::Clip(self.s.clip.clone()),
-            Mode::Create => Task::Picture(self.s.picture.clone()),
-            Mode::Edit => Task::Edit(self.s.edit.clone()),
-            Mode::Animate => Task::Animate(self.s.animate.clone()),
-            Mode::EditVideo => Task::EditVideo(self.s.edit_video.clone()),
-            Mode::Gallery => return Err(String::new()),
+        let mut source = self.source().map(|s| s.path.clone());
+        let (task, is_clip) = match (self.mode, self.create_kind) {
+            (Mode::Create, CreateKind::Picture) => (Task::Picture(self.s.picture.clone()), false),
+            (Mode::Create, CreateKind::Clip) => (Task::Clip(self.s.clip.clone()), true),
+            (Mode::Create, CreateKind::Storyboard) => {
+                self.s.storyboard.validate().map_err(|e| format!("{e:#}"))?;
+                source = if self.s.storyboard.prepend_clip.is_some() { None } else { self.storyboard_source.clone() };
+                (Task::Storyboard(self.s.storyboard.clone()), true)
+            }
+            (Mode::Edit, _) => (Task::Edit(self.s.edit.clone()), false),
+            (Mode::Animate, _) => (Task::Animate(self.s.animate.clone()), true),
+            (Mode::EditVideo, _) => (Task::EditVideo(self.s.edit_video.clone()), true),
+            (Mode::Gallery, _) => return Err(String::new()),
         };
         if self.mode != Mode::Create && source.is_none() {
             return Err(if self.mode == Mode::EditVideo { "Open a video first." } else { "Open a picture first." }.into());
         }
         let filling = matches!(&task, Task::Edit(c) if c.area.is_some());
-        if task.prompt().trim().is_empty() && !filling {
+        if !matches!(&task, Task::Storyboard(_)) && task.prompt().trim().is_empty() && !filling {
             return Err("Say what you want first.".into());
         }
         let group = (self.takes > 1).then(library::new_key);
         let seed = task.seed().unwrap_or(0);
+        let finish = self.active_finish(is_clip);
         Ok((0..self.takes)
             .map(|n| {
                 let mut task = task.clone();
                 task.set_seed(seed.wrapping_add(n.into()));
-                Request { task, source: source.clone(), group: group.clone() }
+                Request { task, source: source.clone(), group: group.clone(), finish }
             })
             .collect())
     }
@@ -583,13 +665,14 @@ impl App {
         let mask = self.source().and_then(|s| s.mask.as_ref()).map(|p| p.mask.clone()).filter(|m| !m.is_empty());
         if !self.keep_seed {
             let n = u64::from(self.takes);
-            match self.mode {
-                Mode::Create if self.make_clip => self.s.clip.seed = self.s.clip.seed.wrapping_add(n),
-                Mode::Create => self.s.picture.seed = self.s.picture.seed.wrapping_add(n),
-                Mode::Edit => self.s.edit.seed = self.s.edit.seed.wrapping_add(n),
-                Mode::Animate => self.s.animate.seed = self.s.animate.seed.wrapping_add(n),
-                Mode::EditVideo => self.s.edit_video.seed = self.s.edit_video.seed.wrapping_add(n),
-                Mode::Gallery => {}
+            match (self.mode, self.create_kind) {
+                (Mode::Create, CreateKind::Picture) => self.s.picture.seed = self.s.picture.seed.wrapping_add(n),
+                (Mode::Create, CreateKind::Clip) => self.s.clip.seed = self.s.clip.seed.wrapping_add(n),
+                (Mode::Create, CreateKind::Storyboard) => self.s.storyboard.seed = self.s.storyboard.seed.wrapping_add(n),
+                (Mode::Edit, _) => self.s.edit.seed = self.s.edit.seed.wrapping_add(n),
+                (Mode::Animate, _) => self.s.animate.seed = self.s.animate.seed.wrapping_add(n),
+                (Mode::EditVideo, _) => self.s.edit_video.seed = self.s.edit_video.seed.wrapping_add(n),
+                (Mode::Gallery, _) => {}
             }
         }
         self.brush.on = false;
@@ -631,6 +714,7 @@ impl App {
     }
 
     pub fn save_settings(&mut self) {
+        self.s.finish = self.finish;
         let s = self.s.clone().without_content();
         if let Err(e) = Settings::change(|now| *now = s) {
             self.problem = Some(format!("{e:#}"));
@@ -675,7 +759,7 @@ impl App {
         match self.mode {
             Mode::Edit => Some(Field::Edit),
             Mode::Animate => Some(Field::Animate),
-            Mode::Create if self.make_clip => Some(Field::Clip),
+            Mode::Create if self.create_kind == CreateKind::Clip => Some(Field::Clip),
             _ => None,
         }
     }
@@ -763,7 +847,7 @@ impl App {
                     c.mask = Some(to.clone());
                     drawn = Some(to);
                 }
-                let request = Request { task: Task::EditVideo(c), source: Some(source), group: None };
+                let request = Request { task: Task::EditVideo(c), source: Some(source), group: None, finish: Default::default() };
                 let found = studio::follow(&s, &request, &cancel, &mut |p| {
                     let _ = tx.send(Msg::Following(p));
                     ctx.request_repaint();
@@ -969,16 +1053,30 @@ impl App {
     pub fn use_settings(&mut self, w: &Work) {
         let source = w.source.clone().filter(|p| p.is_file());
         match &w.task {
-            Task::Picture(c) => (self.mode, self.make_clip, self.s.picture) = (Mode::Create, false, c.clone()),
-            Task::Clip(c) => (self.mode, self.make_clip, self.s.clip) = (Mode::Create, true, c.clone()),
+            Task::Picture(c) => (self.mode, self.create_kind, self.s.picture) = (Mode::Create, CreateKind::Picture, c.clone()),
+            Task::Clip(c) => (self.mode, self.create_kind, self.s.clip) = (Mode::Create, CreateKind::Clip, c.clone()),
+            Task::Storyboard(c) => {
+                self.mode = Mode::Create;
+                self.create_kind = CreateKind::Storyboard;
+                self.s.storyboard = c.clone();
+                if self.s.storyboard.shots.is_empty() {
+                    self.s.storyboard.shots.push(Shot::default());
+                }
+                self.storyboard_source = if c.prepend_clip.is_some() { None } else { source.clone() };
+            }
             Task::Edit(_) => self.mode = Mode::Edit,
             Task::Animate(_) => self.mode = Mode::Animate,
             Task::EditVideo(_) => self.mode = Mode::EditVideo,
             Task::Frame { .. } | Task::Splice { .. } => return,
         }
-        match source {
-            Some(p) => self.work_on(p),
-            None => self.set_stage(Stage::Source),
+        self.finish = Finish::from_model_label(&w.model);
+        if self.mode == Mode::Create {
+            self.set_stage(Stage::Source);
+        } else {
+            match source {
+                Some(p) => self.work_on(p),
+                None => self.set_stage(Stage::Source),
+            }
         }
         match &w.task {
             Task::Edit(c) => self.s.edit = c.clone(),
@@ -999,7 +1097,8 @@ impl App {
         });
         let next = used.filter_map(|o| o.task.seed()).max().unwrap_or(0).wrapping_add(1);
         task.set_seed(next);
-        self.add(vec![Request { task, source: w.source.clone(), group: None }], None);
+        let finish = Finish::from_model_label(&w.model).for_kind(w.is_clip());
+        self.add(vec![Request { task, source: w.source.clone(), group: None, finish }], None);
     }
 
     /// A picture or frame to show. Asks for it the first time, and gives None until it is here.

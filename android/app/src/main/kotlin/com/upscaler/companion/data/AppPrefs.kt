@@ -94,6 +94,21 @@ class AppPrefs(context: Context) {
         /** Pictures from a description, or a photo with a request. */
         const val MAKE = "make"
 
+        /** Video clips and animated photos via Cubiculum. */
+        const val MAKE_CLIP = "make_clip"
+
+        /** Inpainting mask brush for photo edits. */
+        const val MAKE_MASK = "make_mask"
+
+        /** Post-generation AI upscaling / frame smoothing finish pass. */
+        const val FINISH = "finish"
+
+        /** Browsing Cubiculum's full local gallery from the phone. */
+        const val CUBICULUM_GALLERY = "cubiculum_gallery"
+
+        /** Post-generation face restoration pass. */
+        const val FACES = "faces"
+
         /** Pages with pictures to choose from. */
         const val GALLERY = "gallery"
 

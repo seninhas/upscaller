@@ -132,7 +132,8 @@ fn summary(item: &Item) -> String {
             (Method::Ai, true) => &sharp_name(p.choices.strength),
             (Method::Ai, false) => "AI",
         };
-        return format!("→ {} · {method} · {}", p.choices.size.label(), p.choices.format.label());
+        let faces = if p.choices.faces.is_some() { " · FACES" } else { "" };
+        return format!("→ {} · {method} · {}{faces}", p.choices.size.label(), p.choices.format.label());
     }
     let Some(offer) = &item.offer else { return String::new() };
     let to = offer.resolution(item.choices.resolution).map(|r| short_name(r.short)).unwrap_or_default();
@@ -142,7 +143,8 @@ fn summary(item: &Item) -> String {
         (Method::Ai, false) => "AI",
     };
     let smooth = if item.choices.smooth { " · SMOOTH" } else { "" };
-    format!("→ {to} · {method} · {}{smooth}", codec_short(item.choices.codec))
+    let faces = if item.choices.faces.is_some() { " · FACES" } else { "" };
+    format!("→ {to} · {method} · {}{smooth}{faces}", codec_short(item.choices.codec))
 }
 
 /// The Sharp style for a picture, with its strength when that isn't all of it.
@@ -371,21 +373,74 @@ pub fn inspector_panel(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Actio
     if app.items[index].offer.is_none() && app.items[index].pic.is_none() {
         return;
     }
+    let face_label = app.tools().and_then(|t| t.face.as_ref()).map(|f| f.kind.label());
     let item_count = app.items.iter().filter(|i| i.editable()).count();
     let config = app.config.clone();
     let item = &mut app.items[index];
+    let get_face = &mut app.get_face;
 
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(0)).stroke(Stroke::new(1.0, BORDER));
     egui::Panel::right("inspector").frame(frame).resizable(false).exact_size(336.0).show(ui, |ui| {
         if item.is_picture() {
-            picture_inspector(ui, item, &config, item_count, actions);
+            picture_inspector(ui, item, &config, item_count, face_label, get_face, actions);
         } else {
-            video_inspector(ui, item, &config, item_count, actions);
+            video_inspector(ui, item, &config, item_count, face_label, get_face, actions);
         }
     });
 }
 
-fn video_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable_items: usize, actions: &mut Vec<Action>) {
+/// Shared "Restore Faces" inspector control (toggle + strength slider when models are ready,
+/// or 1-click download button when models aren't installed yet).
+fn faces_control(
+    ui: &mut egui::Ui,
+    faces: &mut Option<f32>,
+    face_label: Option<&str>,
+    can_faces: Result<(), String>,
+    config: &Config,
+    get_face: &mut upscaler::ui::face::GetFaceModels,
+    actions: &mut Vec<Action>,
+) -> bool {
+    let mut changed = false;
+    let readout = match (face_label, *faces) {
+        (Some(lbl), Some(s)) => format!("{:.0}% · {}", s * 100.0, lbl.to_uppercase()),
+        (Some(_), None) => "OFF".into(),
+        (None, _) => "NOT INSTALLED".into(),
+    };
+    theme::spec_header(ui, "Restore Faces", &readout);
+    if face_label.is_some() {
+        let mut on = faces.is_some();
+        let enabled = can_faces.is_ok();
+        let hover = can_faces.err().unwrap_or_else(|| "Detects faces with YuNet and restores crisp facial detail with ONNX.".into());
+        let resp = ui.add_enabled(enabled, egui::Checkbox::new(&mut on, "Restore faces")).on_hover_text(&hover).on_disabled_hover_text(&hover);
+        if resp.changed() {
+            *faces = on.then_some(upscaler::face::DEFAULT_STRENGTH);
+            changed = true;
+        }
+        if let Some(strength) = faces.as_mut() {
+            ui.horizontal(|ui| {
+                ui.label(theme::mono("STRENGTH", 10.5, WEAK));
+                ui.spacing_mut().slider_width = (ui.available_width() - 56.0).max(60.0);
+                let r = ui
+                    .add(egui::Slider::new(strength, 0.2..=1.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)))
+                    .on_hover_text("Blend between the upscaled face and the restored face (20%–100%).");
+                changed |= r.drag_stopped() || (r.changed() && !r.dragged());
+            });
+        }
+    } else if get_face.show_for(ui, &config.models) {
+        actions.push(Action::RetrySetup);
+    }
+    changed
+}
+
+fn video_inspector(
+    ui: &mut egui::Ui,
+    item: &mut Item,
+    config: &Config,
+    editable_items: usize,
+    face_label: Option<&str>,
+    get_face: &mut upscaler::ui::face::GetFaceModels,
+    actions: &mut Vec<Action>,
+) {
     if item.offer.is_none() {
         return;
     }
@@ -492,6 +547,7 @@ fn video_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable
                         match eng {
                             EngineChoice::Fast => {
                                 choices.method = Method::Fast;
+                                choices.faces = None;
                             }
                             EngineChoice::AiNatural => {
                                 choices.method = Method::Ai;
@@ -504,6 +560,15 @@ fn video_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable
                         }
                         changed = true;
                     }
+
+                    // FACES
+                    ui.add_space(6.0);
+                    let video_can_faces = if choices.method != Method::Ai {
+                        Err("Switch Engine to AI NAT or AI SHARP to restore faces on video.".into())
+                    } else {
+                        offer.can_faces()
+                    };
+                    changed |= faces_control(ui, &mut choices.faces, face_label, video_can_faces, config, get_face, actions);
 
                     // CODEC
                     ui.add_space(6.0);
@@ -727,7 +792,15 @@ fn video_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable
     }
 }
 
-fn picture_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editable_items: usize, actions: &mut Vec<Action>) {
+fn picture_inspector(
+    ui: &mut egui::Ui,
+    item: &mut Item,
+    config: &Config,
+    editable_items: usize,
+    face_label: Option<&str>,
+    get_face: &mut upscaler::ui::face::GetFaceModels,
+    actions: &mut Vec<Action>,
+) {
     let editable = item.editable();
     let has_blocker = item.blocker(config).is_some();
     let footer_h = if has_blocker || item.output_exists { 66.0 } else { 42.0 };
@@ -821,6 +894,10 @@ fn picture_inspector(ui: &mut egui::Ui, item: &mut Item, config: &Config, editab
                         changed |= r.drag_stopped() || (r.changed() && !r.dragged());
                     });
                 }
+
+                // FACES
+                ui.add_space(6.0);
+                changed |= faces_control(ui, &mut c.faces, face_label, offer.can_faces(), config, get_face, actions);
 
                 // FORMAT
                 ui.add_space(6.0);
