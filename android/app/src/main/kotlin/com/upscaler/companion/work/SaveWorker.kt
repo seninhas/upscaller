@@ -60,13 +60,15 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
             return Result.failure()
         }
 
-        val playIntent = if (key != null) {
+        val fallbackIntent = if (includePrivate) {
+            MainActivity.intent(applicationContext, Route.Library)
+        } else if (key != null) {
             PlayerActivity.intent(applicationContext, key, name, kind)
         } else {
             MainActivity.intent(applicationContext, Route.Deck)
         }
-        val play = PendingIntent.getActivity(
-            applicationContext, "play$workKey".hashCode(), playIntent,
+        val fallbackPending = PendingIntent.getActivity(
+            applicationContext, "play$workKey".hashCode(), fallbackIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         runCatching { setForeground(foregroundInfo(workKey, progress(name, -1))) }
@@ -75,8 +77,8 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
             if (!app.reachPc(wake = byUser && runAttemptCount == 0)) throw IOException("Your PC doesn't answer")
             var lastPct = -1
             var lastUpdateMs = 0L
-            turns.withPermit {
-                GallerySaver.save(applicationContext, workKey, name, kind) { to ->
+            val saved = turns.withPermit {
+                GallerySaver.saveWithUri(applicationContext, workKey, name, kind) { to ->
                     val onProgress: (Long, Long) -> Unit = { done, total ->
                         val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else -1
                         val now = SystemClock.elapsedRealtime()
@@ -99,7 +101,18 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
                     }
                 }
             }
-            tell(workKey, "Saved to your gallery", name, play)
+            val donePending = if (includePrivate && saved.uri != null) {
+                val viewIntent = Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(saved.uri, saved.mime)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                PendingIntent.getActivity(
+                    applicationContext, "saved$workKey".hashCode(), viewIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            } else {
+                fallbackPending
+            }
+            tell(workKey, "Saved to your gallery", name, donePending)
             Result.success()
         } catch (e: CancellationException) {
             throw e
@@ -107,7 +120,7 @@ class SaveWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
             app.diag.add("Saving failed: ${e.javaClass.simpleName} ${e.message.orEmpty()}")
             val lost = ApiClient.isLost(e)
             if (lost && runAttemptCount + 1 < TRIES) return Result.retry()
-            tell(workKey, "Not saved", if (lost) "The connection to your PC was lost. Save it again to go on where it stopped." else e.message ?: "The file didn't arrive", play)
+            tell(workKey, "Not saved", if (lost) "The connection to your PC was lost. Save it again to go on where it stopped." else e.message ?: "The file didn't arrive", fallbackPending)
             Result.failure()
         }
     }

@@ -9,10 +9,12 @@ use clap::{Parser, Subcommand};
 
 use upscaler::config::Config;
 use upscaler::job::{self, Cancel, Settings};
+use upscaler::look::{Cube, Grade};
 use upscaler::media::Media;
-use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, UPSCALED_MARK};
+use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, Saved, UPSCALED_MARK};
 use upscaler::picture;
 use upscaler::prefs::Prefs;
+use upscaler::preset::{self, Preset, Presets};
 use upscaler::queue::{IngestMode, Queue};
 use upscaler::tools::Tools;
 use upscaler::{fetch, gpu, server, share, smooth, units, watch};
@@ -29,6 +31,10 @@ struct Cli {
 
 #[derive(clap::Args)]
 struct Picks {
+    /// Start from a preset saved in the window (`upscaler presets` lists them); the options here
+    /// go on top.
+    #[arg(long, value_name = "NAME")]
+    preset: Option<String>,
     /// Short side of the output: 1080, 1440 or 2160 (4K). Default: the recommendation.
     #[arg(long)]
     resolution: Option<u32>,
@@ -71,9 +77,63 @@ struct Picks {
     /// Pictures: the output format. Default: the original's (PNG for BMP, TIFF and GIF).
     #[arg(long, value_enum)]
     format: Option<picture::Format>,
-    /// Restore faces using ONNX face restoration (optional strength 0.1..=1.0, default 0.65).
-    #[arg(long, num_args = 0..=1, default_missing_value = "0.65", value_name = "STRENGTH")]
+    /// Restore faces using ONNX face restoration (optional strength 0.1..=1.0, default 0.65; pass as `--faces=0.8`).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "0.65", value_name = "STRENGTH", value_parser = parse_face_strength)]
     faces: Option<f32>,
+    #[command(flatten)]
+    colours: Colours,
+}
+
+fn parse_face_strength(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|_| format!("invalid face strength {s:?}; expected a number from 0.1 to 1.0"))?;
+    if !v.is_finite() || !(0.1..=1.0).contains(&v) {
+        return Err("face strength must be between 0.1 and 1.0".into());
+    }
+    Ok(v)
+}
+
+/// Colour correction, for SDR videos and pictures.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct Colours {
+    /// Lighter (up to 100) or darker (down to -100); black and white stay.
+    #[arg(long, value_name = "-100..100", allow_hyphen_values = true, value_parser = clap::value_parser!(i8).range(-100..=100))]
+    brightness: Option<i8>,
+    /// More or less difference between light and dark.
+    #[arg(long, value_name = "-100..100", allow_hyphen_values = true, value_parser = clap::value_parser!(i8).range(-100..=100))]
+    contrast: Option<i8>,
+    /// Stronger or weaker colours; -100 is black and white.
+    #[arg(long, value_name = "-100..100", allow_hyphen_values = true, value_parser = clap::value_parser!(i8).range(-100..=100))]
+    saturation: Option<i8>,
+    /// Warmer (up to 100) or cooler (down to -100).
+    #[arg(long, value_name = "-100..100", allow_hyphen_values = true, value_parser = clap::value_parser!(i8).range(-100..=100))]
+    temperature: Option<i8>,
+    /// A colour table of your own (.cube). It goes before the others.
+    #[arg(long, value_name = "FILE")]
+    cube: Option<PathBuf>,
+}
+
+impl Colours {
+    fn any_set(&self) -> bool {
+        self.brightness.is_some() || self.contrast.is_some() || self.saturation.is_some() || self.temperature.is_some() || self.cube.is_some()
+    }
+
+    /// These on top of what a preset set.
+    fn over(&self, was: Grade) -> Result<Grade> {
+        let cube = match &self.cube {
+            Some(p) => Some(Cube::at(&std::path::absolute(p).with_context(|| format!("finding {}", p.display()))?)),
+            None => was.cube,
+        };
+        let grade = Grade {
+            brightness: self.brightness.unwrap_or(was.brightness),
+            contrast: self.contrast.unwrap_or(was.contrast),
+            saturation: self.saturation.unwrap_or(was.saturation),
+            temperature: self.temperature.unwrap_or(was.temperature),
+            cube,
+        };
+        // A table that can't be used is told now, not after a download or a wait.
+        grade.table()?;
+        Ok(grade)
+    }
 }
 
 #[derive(Subcommand)]
@@ -130,7 +190,12 @@ enum Cmd {
         input: Option<PathBuf>,
         #[arg(long)]
         output: Option<PathBuf>,
+        /// A preset saved in the window, instead of the settings from [watch].
+        #[arg(long, value_name = "NAME")]
+        preset: Option<String>,
     },
+    /// List the presets saved in the window, for `--preset`.
+    Presets,
     /// Write upscaler.toml with every setting at its default.
     InitConfig {
         #[arg(default_value = "upscaler.toml")]
@@ -281,15 +346,26 @@ fn run(cli: Cli) -> Result<()> {
             // FFmpeg reads direct links to files itself.
             let media = Media::probe(&tools, &input)?;
             if media.is_image() {
-                describe_picture(&picture::Offer::new(&media, tools.ai)?.with_sharp_model(tools.x4plus.is_some()).with_face_models(tools.face.is_some()));
+                describe_picture(&tools.picture_offer(&media)?);
                 return Ok(());
             }
-            let offer = Offer::new(&media, &gpu::detect(&tools), tools.ai)?
-                .with_sharp_model(tools.x4plus.is_some())
-                .with_span2x_model(tools.span2x.is_some())
-                .with_face_models(tools.face.is_some())
-                .with_smoother(smooth::find(&config.comfyui, &config.comfyui_models));
-            describe(&offer);
+            describe(&tools.video_offer(&media, &gpu::detect(&tools), smooth::find(&config.comfyui, &config.comfyui_models))?);
+            Ok(())
+        }
+        Cmd::Presets => {
+            let all = Presets::open().context("there is no settings folder")?.list()?;
+            if all.is_empty() {
+                println!("There are none yet. Save one in the window: PRESET, at the top of a file's settings.");
+            }
+            for p in all {
+                println!("{}", p.name);
+                if let Some(v) = &p.video {
+                    println!("  videos:   {}", v.describe());
+                }
+                if let Some(v) = &p.picture {
+                    println!("  pictures: {}", v.describe());
+                }
+            }
             Ok(())
         }
         Cmd::Download { url, playlist } => {
@@ -358,6 +434,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Run { input, output, start, end, playlist, picks } => {
             let trim_start = start.as_deref().map(units::parse_timestamp).transpose().context("invalid --start time")?;
             let trim_end = end.as_deref().map(units::parse_timestamp).transpose().context("invalid --end time")?;
+            let preset = picks.preset.as_deref().map(find_preset).transpose()?;
             let tools = Tools::find(&config)?;
             let raw = input.to_string_lossy().into_owned();
             if picks.clean.is_some() && fetch::is_link(&raw) {
@@ -381,7 +458,7 @@ fn run(cli: Cli) -> Result<()> {
                 for (i, entry_url) in urls.iter().enumerate() {
                     eprintln!("[{}/{}] {}", i + 1, urls.len(), fetch::link_label(entry_url));
                     let step = download(&config, &tools, entry_url)
-                        .and_then(|file| kept_if_largest(&file, run_one_file(&config, &tools, &g, file.clone(), None, trim_start, trim_end, &picks)));
+                        .and_then(|file| kept_if_largest(&file, run_one_file(&config, &tools, &g, file.clone(), None, trim_start, trim_end, &picks, preset.as_ref())));
                     if let Err(e) = step {
                         eprintln!("error ({}/{}): {e:#}", i + 1, urls.len());
                         failures += 1;
@@ -394,10 +471,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             let input = if fetch::is_link(&raw) { download(&config, &tools, &raw)? } else { input };
             let g = gpu::detect(&tools);
-            let done = run_one_file(&config, &tools, &g, input.clone(), output, trim_start, trim_end, &picks);
+            let done = run_one_file(&config, &tools, &g, input.clone(), output, trim_start, trim_end, &picks, preset.as_ref());
             if fetch::is_link(&raw) { kept_if_largest(&input, done) } else { done }
         }
-        Cmd::Watch { input, output } => {
+        Cmd::Watch { input, output, preset } => {
+            let preset = preset.as_deref().map(find_preset).transpose()?;
             let input = input.unwrap_or_else(|| config.watch.input.clone());
             let output = output.unwrap_or_else(|| config.watch.output.clone());
             if input.as_os_str().is_empty() || output.as_os_str().is_empty() {
@@ -407,9 +485,52 @@ fn run(cli: Cli) -> Result<()> {
             if input.canonicalize().ok() == output.canonicalize().ok() {
                 bail!("the watched folder and the output folder must differ");
             }
-            watch_loop(&config, &input, &output)
+            watch_loop(&config, &input, &output, preset.as_ref())
         }
     }
+}
+
+fn find_preset(name: &str) -> Result<Preset> {
+    let all = Presets::open().context("there is no settings folder")?.list()?;
+    preset::named(&all, name).cloned().with_context(|| format!("there is no preset called {name:?}; see `upscaler presets`"))
+}
+
+/// Says what of a preset a file can't have.
+fn tell_missed(missed: &[&str]) {
+    if !missed.is_empty() {
+        eprintln!("note: this file can't have everything in the preset; left out: {}", missed.join(", "));
+    }
+}
+
+fn filter_video_missed<'a>(missed: Vec<&'a str>, picks: &Picks) -> Vec<&'a str> {
+    missed
+        .into_iter()
+        .filter(|&what| match what {
+            "the size" => picks.resolution.is_none(),
+            "the format" => picks.codec.is_none(),
+            "AI detail" => picks.method.is_none(),
+            "the Sharp style" => !(picks.sharp || picks.natural || picks.method == Some(Method::Fast)),
+            "smoother motion" => !picks.smooth,
+            "restored faces" => picks.faces.is_none(),
+            "the colours" => !picks.colours.any_set(),
+            _ => true,
+        })
+        .collect()
+}
+
+fn filter_picture_missed<'a>(missed: Vec<&'a str>, picks: &Picks) -> Vec<&'a str> {
+    missed
+        .into_iter()
+        .filter(|&what| match what {
+            "the size" => picks.scale.is_none() && picks.long.is_none(),
+            "the format" => picks.format.is_none(),
+            "AI detail" => picks.method.is_none(),
+            "the Sharp style" => !(picks.sharp || picks.natural || picks.strength.is_some() || picks.method == Some(Method::Fast)),
+            "restored faces" => picks.faces.is_none(),
+            "the colours" => !picks.colours.any_set(),
+            _ => true,
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -422,6 +543,7 @@ fn run_one_file(
     trim_start: Option<f64>,
     trim_end: Option<f64>,
     picks: &Picks,
+    preset: Option<&Preset>,
 ) -> Result<()> {
     let media = Media::probe(tools, &input)?;
     if media.is_image() {
@@ -431,29 +553,47 @@ fn run_one_file(
         if picks.clean.is_some() {
             bail!("--clean is for videos; for a picture use `cubiculum-cli edit --area`");
         }
-        return run_picture(config, tools, &media, output, picks);
+        return run_picture(config, tools, &media, output, picks, preset);
     }
     if picks.scale.is_some() || picks.long.is_some() || picks.format.is_some() {
         bail!("--scale, --long and --format are for pictures; this is a video");
     }
-    let offer = Offer::new(&media, g, tools.ai)?
-        .with_sharp_model(tools.x4plus.is_some())
-        .with_span2x_model(tools.span2x.is_some())
-        .with_face_models(tools.face.is_some())
-        .with_smoother(if picks.smooth { smooth::find(&config.comfyui, &config.comfyui_models) } else { Err(String::new()) });
+    if let Some(p) = preset
+        && p.video.is_none()
+    {
+        eprintln!("warning: preset {:?} has no video settings; using recommended settings", p.name);
+    }
+    let saved = preset.and_then(|p| p.video);
+    let smoother = if picks.smooth || saved.is_some_and(|s| s.smooth) { smooth::find(&config.comfyui, &config.comfyui_models) } else { Err(String::new()) };
+    let offer = tools.video_offer(&media, g, smoother)?;
     let mut c = offer.recommended;
+    let mut missed = Vec::new();
+    if let Some(saved) = &saved {
+        c = offer.choices_saved(saved);
+        missed = filter_video_missed(saved.missed(&c), picks);
+    }
     c.resolution = picks.resolution.unwrap_or(c.resolution);
     c.method = picks.method.unwrap_or(c.method);
     c.codec = picks.codec.unwrap_or(c.codec);
     c.quality = picks.quality.unwrap_or(c.quality);
     c.container = picks.container.unwrap_or(c.container);
+    if c.codec.for_editing() {
+        if picks.quality.is_some() || picks.container.is_some() {
+            bail!("{} has one quality and always goes in a .mov file; leave out --quality and --container", c.codec.label());
+        }
+        if output.as_ref().is_some_and(|o| !o.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"))) {
+            bail!("{} goes in a .mov file; give the output that ending", c.codec.label());
+        }
+    }
     if picks.smaller && (!offer.smaller_ok || c.codec != options::Codec::Av1) {
         bail!("--smaller needs AV1 on an RTX 50 series card (av1_nvenc with -tune uhq)");
     }
-    c.smaller = picks.smaller;
+    c.smaller |= picks.smaller;
     c.clean = picks.clean;
-    c.smooth = picks.smooth;
-    c.faces = picks.faces;
+    c.colours = picks.colours.over(c.colours)?;
+    c.smooth |= picks.smooth;
+    // Faces need the AI method: the preset's go if that was turned off here.
+    c.faces = picks.faces.or(c.faces.filter(|_| c.method == Method::Ai));
     if c.faces.is_some() && picks.method.is_none() && c.method == Method::Fast && offer.ai.is_ok() {
         c.method = Method::Ai;
     }
@@ -474,8 +614,9 @@ fn run_one_file(
     c.trim_start = trim_start;
     c.trim_end = trim_end;
     let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
-    let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container));
+    let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container()));
     let plan = offer.plan(&c, output)?;
+    tell_missed(&missed);
     upscale(config, tools, &plan)
 }
 
@@ -517,12 +658,22 @@ fn describe_picture(o: &picture::Offer) {
     }
 }
 
-fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<PathBuf>, picks: &Picks) -> Result<()> {
+fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<PathBuf>, picks: &Picks, preset: Option<&Preset>) -> Result<()> {
     if picks.resolution.is_some() || picks.codec.is_some() || picks.quality.is_some() || picks.container.is_some() || picks.smaller || picks.smooth {
         bail!("--resolution, --codec, --quality, --container, --smaller and --smooth are for videos; pictures take --scale or --long, and --format");
     }
-    let offer = picture::Offer::new(media, tools.ai)?.with_sharp_model(tools.x4plus.is_some()).with_face_models(tools.face.is_some());
+    if let Some(p) = preset
+        && p.picture.is_none()
+    {
+        eprintln!("warning: preset {:?} has no picture settings; using recommended settings", p.name);
+    }
+    let offer = tools.picture_offer(media)?;
     let mut c = offer.recommended;
+    let mut missed = Vec::new();
+    if let Some(saved) = preset.and_then(|p| p.picture) {
+        c = offer.choices_saved(&saved);
+        missed = filter_picture_missed(offer.missed(&saved, &c), picks);
+    }
     if let Some(k) = picks.scale {
         c.size = picture::Size::Times(k);
     }
@@ -531,7 +682,8 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
     }
     c.method = picks.method.unwrap_or(c.method);
     c.format = picks.format.unwrap_or(c.format);
-    c.faces = picks.faces;
+    c.faces = picks.faces.or(c.faces);
+    c.colours = picks.colours.over(c.colours)?;
     if (picks.sharp || picks.strength.is_some()) && !offer.styles {
         bail!("--sharp and --strength need an AI runtime and a picture AI can take");
     }
@@ -539,14 +691,16 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
         c.sharp = picks.sharp;
     }
     if let Some(strength) = picks.strength {
-        (c.method, c.sharp, c.strength) = (Method::Ai, true, strength);
+        (c.method, c.sharp, c.strength) = (Method::Ai, strength > 0, strength);
     }
     if !offer.sizes.contains(&c.size) {
         bail!("that size is not on offer for this picture; see `upscaler info`");
     }
     let (w, h) = c.size.of(media.video.width, media.video.height);
     let output = output.unwrap_or_else(|| picture::default_output(&media.path, w, h, c.format));
-    upscale_picture(config, tools, &offer.plan(&c, output)?)
+    let plan = offer.plan(&c, output)?;
+    tell_missed(&missed);
+    upscale_picture(config, tools, &plan)
 }
 
 fn upscale_picture(config: &Config, tools: &Tools, plan: &picture::Plan) -> Result<()> {
@@ -669,7 +823,7 @@ fn already_done(input: &Path, dir: &Path) -> bool {
     })
 }
 
-fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
+fn watch_loop(config: &Config, input: &Path, output: &Path, preset: Option<&Preset>) -> Result<()> {
     let tools = Tools::find(config)?;
     let g = gpu::detect(&tools);
     let w = &config.watch;
@@ -684,25 +838,22 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
             let result = (|| -> Result<()> {
                 let media = Media::probe(&tools, &file)?;
                 if media.is_image() {
-                    let offer = picture::Offer::new(&media, tools.ai)?.with_sharp_model(tools.x4plus.is_some());
-                    let mut c = offer.recommended;
-                    if offer.ai.is_ok() {
-                        c.method = w.method;
-                    }
+                    let offer = tools.picture_offer(&media)?;
+                    let usual = picture::Saved { method: Some(w.method), ..Default::default() };
+                    let c = offer.choices_saved(&preset.and_then(|p| p.picture).unwrap_or(usual));
                     let (pw, ph) = c.size.of(media.video.width, media.video.height);
                     let name = picture::default_output(&file, pw, ph, c.format);
                     let target = output.join(name.file_name().context("output name")?);
                     return upscale_picture(config, &tools, &offer.plan(&c, target)?);
                 }
-                let offer = Offer::new(&media, &g, tools.ai)?
-                    .with_sharp_model(tools.x4plus.is_some())
-                    .with_span2x_model(tools.span2x.is_some());
                 // The configured size and codec when this file allows them, else the recommendation.
                 let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None };
-                let mut c = offer.choices_for(&preferred);
-                c.method = w.method;
+                let saved = preset.and_then(|p| p.video).unwrap_or(Saved { method: Some(w.method), ..preferred.into() });
+                let smoother = if saved.smooth { smooth::find(&config.comfyui, &config.comfyui_models) } else { Err(String::new()) };
+                let offer = tools.video_offer(&media, &g, smoother)?;
+                let c = offer.choices_saved(&saved);
                 let res = offer.resolution(c.resolution).context("no size on offer")?.clone();
-                let name = options::default_output(&file, res.width, res.height, c.container);
+                let name = options::default_output(&file, res.width, res.height, c.container());
                 let target = output.join(name.file_name().context("output name")?);
                 upscale(config, &tools, &offer.plan(&c, target)?)
             })();
@@ -712,5 +863,48 @@ fn watch_loop(config: &Config, input: &Path, output: &Path) -> Result<()> {
             }
         }
         watch::sleep(w.poll_seconds);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faces_flag_is_not_greedy_and_validates_range() {
+        let parsed = Cli::try_parse_from(["upscaler", "run", "--faces", "input.mp4"]).expect("--faces before positional input");
+        match parsed.command {
+            Cmd::Run { input, picks, .. } => {
+                assert_eq!(input, PathBuf::from("input.mp4"));
+                assert_eq!(picks.faces, Some(0.65));
+            }
+            _ => panic!("expected Run"),
+        }
+
+        let explicit = Cli::try_parse_from(["upscaler", "run", "--faces=0.8", "input.mp4"]).expect("--faces=0.8");
+        match explicit.command {
+            Cmd::Run { input, picks, .. } => {
+                assert_eq!(input, PathBuf::from("input.mp4"));
+                assert_eq!(picks.faces, Some(0.8));
+            }
+            _ => panic!("expected Run"),
+        }
+
+        assert!(Cli::try_parse_from(["upscaler", "run", "--faces=0.0", "input.mp4"]).is_err());
+        assert!(Cli::try_parse_from(["upscaler", "run", "--faces=1.5", "input.mp4"]).is_err());
+        assert!(Cli::try_parse_from(["upscaler", "run", "--faces=NaN", "input.mp4"]).is_err());
+    }
+
+    #[test]
+    fn tell_missed_filters_cli_overridden_fields() {
+        let parsed = Cli::try_parse_from(["upscaler", "run", "clip.mp4", "--resolution", "2160", "--brightness", "10", "--natural"]).unwrap();
+        let Cmd::Run { picks, .. } = parsed.command else { panic!("expected Run") };
+        let missed = filter_video_missed(vec!["the size", "the Sharp style", "the colours", "smoother motion"], &picks);
+        assert_eq!(missed, vec!["smoother motion"]);
+
+        let parsed = Cli::try_parse_from(["upscaler", "run", "photo.jpg", "--scale", "2", "--strength", "0"]).unwrap();
+        let Cmd::Run { picks, .. } = parsed.command else { panic!("expected Run") };
+        let missed = filter_picture_missed(vec!["the size", "the Sharp style", "restored faces"], &picks);
+        assert_eq!(missed, vec!["restored faces"]);
     }
 }

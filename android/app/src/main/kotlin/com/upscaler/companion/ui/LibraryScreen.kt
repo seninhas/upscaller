@@ -75,12 +75,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.upscaler.companion.R
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.ApiClient
@@ -117,7 +118,7 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
     var phoneItems by remember { mutableStateOf<List<LibraryItem>?>(null) }
     var cubiculumItems by remember { mutableStateOf<List<LibraryItem>?>(null) }
     var privateLockedCount by remember { mutableIntStateOf(0) }
-    var privateUnlocked by remember { mutableStateOf(app.privateGalleryUnlocked.get()) }
+    val privateUnlocked by app.privateUnlocked.collectAsState()
     var favsOnly by rememberSaveable { mutableStateOf(false) }
 
     var status by remember { mutableStateOf<String?>("Connecting to your PC…") }
@@ -142,26 +143,26 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
     // Only what is in sight: nothing hidden by the search is saved or removed.
     val chosen = shown.filter { it.key in picked }
 
-    // Always re-lock Private Cubiculum works when leaving the screen or backgrounding the app.
-    DisposableEffect(lifecycle) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                app.privateGalleryUnlocked.set(false)
-                privateUnlocked = false
-                cubiculumItems = cubiculumItems?.filterNot { it.adult }
-            }
+    // Strip adult items immediately whenever Private is locked (manual lock or app backgrounding).
+    LaunchedEffect(privateUnlocked) {
+        if (!privateUnlocked) {
+            cubiculumItems = cubiculumItems?.filterNot { it.adult }
         }
-        lifecycle.addObserver(observer)
+    }
+
+    // Re-lock Private Cubiculum works when leaving the Library screen (but not on screen rotation
+    // or while handing off to PlayerActivity, which is tracked at the app activity level).
+    DisposableEffect(Unit) {
         onDispose {
-            lifecycle.removeObserver(observer)
-            app.privateGalleryUnlocked.set(false)
+            if ((context as? Activity)?.isChangingConfigurations != true) {
+                app.lockPrivateGallery()
+            }
         }
     }
 
     val confirmDeviceLock = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            app.privateGalleryUnlocked.set(true)
-            privateUnlocked = true
+            app.unlockPrivateGallery()
             attempt++
         }
     }
@@ -193,8 +194,7 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
     }
 
     fun lockPrivateNow() {
-        app.privateGalleryUnlocked.set(false)
-        privateUnlocked = false
+        app.lockPrivateGallery()
         cubiculumItems = cubiculumItems?.filterNot { it.adult }
         attempt++
     }
@@ -540,14 +540,26 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
                         toggle(item.key)
                     },
                     thumbnail = { modifier ->
+                        val thumbModel: Any = if (item.adult) {
+                            ImageRequest.Builder(context)
+                                .data(app.api.libraryThumbUrl(config, item.key))
+                                .diskCachePolicy(CachePolicy.DISABLED)
+                                .memoryCacheKey("cub:private:${item.key}")
+                                .build()
+                        } else {
+                            app.api.libraryThumbUrl(config, item.key)
+                        }
                         AsyncImage(
-                            model = app.api.libraryThumbUrl(config, item.key),
+                            model = thumbModel,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = modifier,
                         )
                     },
                     onPlay = {
+                        if (privateUnlocked) {
+                            app.suppressNextStopLock.set(true)
+                        }
                         context.startActivity(
                             PlayerActivity.intent(
                                 context = context,
@@ -608,6 +620,9 @@ private suspend fun share(
         .setType(GallerySaver.guessMime(item.name, item.isImage))
         .putExtra(Intent.EXTRA_STREAM, uri)
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    if (includePrivate || app.privateGalleryUnlocked.get()) {
+        app.suppressNextStopLock.set(true)
+    }
     context.startActivity(Intent.createChooser(send, null))
 }
 

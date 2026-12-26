@@ -183,7 +183,7 @@ programs aren't signed, so Windows may ask the first time: **More info**, then *
      recommended for 720p and below. It is not offered for HDR video. For video up to 720p,
      **AI style** picks **Natural** (SPAN: faithful, fast) or **Sharp** (Real-ESRGAN x4plus:
      crisp edges for soft video, much slower).
-   - **Format**: AV1, HEVC or H.264.
+   - **Format**: AV1, HEVC or H.264, or ProRes and DNxHR [for editing programs](#for-editing-programs).
    - **Quality**: Balanced, High or Maximum (see
      [How the quality presets were set](#how-the-quality-presets-were-set)).
    - **More options**: MKV or MP4 (the app shows what MP4 would drop or convert in this
@@ -192,6 +192,7 @@ programs aren't signed, so Windows may ask the first time: **More info**, then *
      source as `name (upscaled 3840x2160).mkv`.
    - **Use these settings for every video** applies the choices to the rest of the queue
      where each file allows them, and remembers them for next time.
+     Files still waiting when you close the app keep their own settings.
 3. The **preview** shows one frame before and after, with a divider you can drag. Scroll to
    zoom, drag to move around, and double-click to see it at 1:1. The slider picks the frame.
    The AI preview takes about two seconds.
@@ -211,6 +212,31 @@ programs aren't signed, so Windows may ask the first time: **More info**, then *
    ComfyUI, then counts down 60 seconds with a **Cancel** button. It is normal sleep, not
    hibernation, so your phone can still wake the PC. Closing the window while something is
    running asks first.
+
+**Presets.** Under **Preset**, at the top of a file's settings, **Save…** keeps them all under a
+name: size, engine, format, quality, motion, faces and colours, but not the trim or a marked area. Choose
+one from the list for the selected file, or for several: Ctrl+click adds a file to the selection,
+Shift+click takes all up to it, and Ctrl+A every one. **For all** uses it for the whole queue.
+Each file takes what fits it, and the window says what was left out. Saving a picture's settings
+under the name of a preset for videos makes it good for both. The watched folder and each followed
+channel can have a preset of their own, under **Auto**. Presets don't change your usual settings.
+
+**Colours.** Open **Colours** in a file's settings for brightness, contrast, saturation and
+temperature, each from -100 to 100, and for a colour table of your own (a `.cube` file, which goes
+before the sliders). The preview shows the result. It works for videos and pictures, but not for HDR.
+They are changed on the processor, at about 180 frames a second for
+1080p; AI detail is slower than that anyway, and the time shown for a file includes it.
+
+<a id="for-editing-programs"></a>
+**For editing programs.** Under **Format**, **ProRes** (422 HQ) and **DNxHR** (HQX) make a file for
+an editing program such as DaVinci Resolve, Premiere Pro, Final Cut Pro or Avid: a `.mov` in 10-bit
+4:2:2 with uncompressed sound, at a steady frame rate, without subtitles. These files are many
+times larger. At 4K and 30 frames a second, DNxHR always takes about 6.6 GB a minute; ProRes takes
+about the same, less for calm pictures and more for grainy ones. They have one quality, so
+**Quality** and MKV or MP4 don't apply. No graphics card writes them, so the processor does; on a
+Ryzen 7 9800X3D, that ran at 40 (DNxHR) to 80 (ProRes) frames a second in 4K. SDR video becomes BT.709, HDR stays
+HDR. Many video players and phones can't play them. The next file starts with your usual format
+again; save a preset to use one of these often.
 
 **Clean up an area.** Under **Trim**, **Draw a box** marks a place in your own video, such as a
 date stamp or a scratch, and fills it in from what is around it, before upscaling. The preview
@@ -240,7 +266,7 @@ or `upscaler install-face-models`, then toggle **Restore faces** in the app or p
 **Playlists and channels.** Paste a playlist or channel link and the app lists its videos (up
 to 200) with a tick box each. If the link also names one video, **Just this video** downloads
 only that. **Follow** looks for new videos every 6 hours, and downloads, queues or upscales
-them, as you choose for each. Videos already there when you start following are left alone. It
+them, as you choose for each, with your usual settings or a preset. Videos already there when you start following are left alone. It
 adds at most 10 per check, and none when less than 20 GB is free. The list is under **Auto** in
 the top bar and in `%APPDATA%\Upscaler\follows.toml`.
 
@@ -251,7 +277,8 @@ yt-dlp doesn't know; a link that yt-dlp does know is downloaded as before. As wi
 download what you have the right to. It doesn't get around paywalls or copy protection.
 
 **Watched folder** (under **Auto**). Pick a folder, and new videos and pictures that land in it
-are upscaled with your usual settings into its `Upscaled` folder, or another one you pick.
+are upscaled with your usual settings or a preset into its `Upscaled` folder, or another one you
+pick.
 Files that were there already are left alone, and finished ones aren't done again after a
 restart. Following and watching work while the window or the background server is open.
 
@@ -266,7 +293,8 @@ affected.
 an unclear reason, which is then tried once more. The switch is under **Auto**.
 
 Your last choices and folder are saved in `%APPDATA%\Upscaler\settings.toml` (read from
-the old `%APPDATA%\Video Upscaler` folder until the first save).
+the old `%APPDATA%\Video Upscaler` folder until the first save), and presets in `presets.json`
+next to it.
 
 ### New versions
 
@@ -320,12 +348,16 @@ upscaler info  movie.mkv            # what the app would show and recommend
 upscaler info  https://www.youtube.com/watch?v=...   # what a download would get, without downloading
 upscaler run   movie.mkv            # upscale with the recommended settings
 upscaler run   movie.mkv --resolution 2160 --codec hevc --quality maximum --container mp4
+upscaler run   movie.mkv --codec prores     # for an editing program, a .mov; or dnxhr
 upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
 upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft video (--natural for SPAN)
 upscaler run   movie.mkv --start 0:15 --end 1:30  # upscale only a trimmed clip
 upscaler run   movie.mp4 --clean 440,400,160,40  # fill in a date stamp: x,y,width,height in pixels
 upscaler run   movie.mkv --smooth   # twice the frame rate, made in your ComfyUI
 upscaler run   portrait.jpg --faces 0.7     # restore faces with ONNX (default strength 0.65)
+upscaler run   movie.mp4 --brightness 15 --temperature -20 --cube film.cube  # colours; --contrast and --saturation too
+upscaler presets                    # the presets saved in the window
+upscaler run   movie.mkv --preset "TV"   # with one of them; other options go on top (watch has it too)
 upscaler install-face-models        # download and verify YuNet + GFPGAN v1.4 face models
 upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
 upscaler run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
@@ -373,6 +405,8 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 |---|---|
 | `src/bin/upscaler-gui/main.rs` | the window app (egui): the queue, background work, messages |
 | `src/bin/upscaler-gui/companion.rs` | Phone Companion bridge and QR pairing state for the window app |
+| `src/bin/upscaler-gui/colours.rs` | the colour correction in the settings |
+| `src/bin/upscaler-gui/presets.rs` | choosing and saving presets, and selecting several files |
 | `src/bin/upscaler-gui/auto.rs` | the background server's items, playlists, followed channels, the watched folder's settings and "when done" |
 | `src/bin/upscaler-daemon.rs` | low-energy, windowless Windows background companion daemon |
 | `src/bin/upscaler-gui/views.rs` | the window's screens and panels |
@@ -388,6 +422,8 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/report.rs` | self-check reports sent by the phone |
 | `src/server/` | Wi-Fi LAN HTTP/1.1 + SSE + Range companion server (`mod`, `auth`, `qr`, `routes`, `startup`), QR pairing, mDNS |
 | `src/client.rs` | how the window talks to the background server |
+| `src/look.rs` | colour tables: correction for one file, and matching and looks for films |
+| `src/preset.rs` | settings saved under a name, shared by the window, the background server and the command line |
 | `src/chores.rs` | what goes on by itself: checking followed channels, the watched folder, yt-dlp updates |
 | `src/follow.rs` | followed channels and which of their videos are new |
 | `src/power.rs` | sleep or shut down |
@@ -401,6 +437,7 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/job.rs` | running a job: progress, cancel, partial-then-rename, the chunked AI pipeline, pictures |
 | `src/onnx.rs` | the AI model in ONNX Runtime (TensorRT-RTX or DirectML) |
 | `src/face.rs` | native ONNX face detection (YuNet) and restoration (GFPGAN v1.4 / CodeFormer) + verified model installer |
+| `scripts/fake_comfyui.py` | a stand-in for ComfyUI, to test Cubiculum without a graphics card |
 | `assets/onnx/` | the AI model, with its licence (`scripts/build_onnx_models.py` makes it) |
 | `src/smooth.rs` | smoother motion: the pieces, resuming, and joining them for upscaling |
 | `assets/comfy/` | the small ComfyUI node that makes the frames, streaming them through FFmpeg |

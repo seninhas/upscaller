@@ -19,7 +19,7 @@ use upscaler::share;
 use upscaler::units;
 
 use crate::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, DIVIDER, GOOD, RAISED, RADIUS, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
-use crate::{Action, App, Item, Status, auto, compare};
+use crate::{Action, App, Item, QueueFilter, Status, auto, colours, compare, presets};
 
 // ---------------------------------------------------------------------------------------
 // Shared UI temp state helpers
@@ -133,7 +133,8 @@ fn summary(item: &Item) -> String {
             (Method::Ai, false) => "AI",
         };
         let faces = if p.choices.faces.is_some() { " · FACES" } else { "" };
-        return format!("→ {} · {method} · {}{faces}", p.choices.size.label(), p.choices.format.label());
+        let colours = if p.choices.colours.is_neutral() { "" } else { " · COLOURS" };
+        return format!("→ {} · {method} · {}{faces}{colours}", p.choices.size.label(), p.choices.format.label());
     }
     let Some(offer) = &item.offer else { return String::new() };
     let to = offer.resolution(item.choices.resolution).map(|r| short_name(r.short)).unwrap_or_default();
@@ -144,7 +145,8 @@ fn summary(item: &Item) -> String {
     };
     let smooth = if item.choices.smooth { " · SMOOTH" } else { "" };
     let faces = if item.choices.faces.is_some() { " · FACES" } else { "" };
-    format!("→ {to} · {method} · {}{smooth}{faces}", codec_short(item.choices.codec))
+    let colours = if item.choices.colours.is_neutral() { "" } else { " · COLOURS" };
+    format!("→ {to} · {method} · {}{smooth}{faces}{colours}", codec_short(item.choices.codec))
 }
 
 /// The Sharp style for a picture, with its strength when that isn't all of it.
@@ -161,6 +163,8 @@ fn codec_short(c: Codec) -> &'static str {
         Codec::Av1 => "AV1",
         Codec::Hevc => "HEVC",
         Codec::H264 => "H.264",
+        Codec::ProRes => "PRORES",
+        Codec::DnxHr => "DNXHR",
     }
 }
 
@@ -179,13 +183,6 @@ fn thumbnail(ui: &mut egui::Ui, item: &Item, size: Vec2) -> egui::Response {
     r
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueueFilter {
-    All,
-    Active,
-    Done,
-}
-
 pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(10)).stroke(Stroke::new(1.0, BORDER));
     egui::Panel::left("queue").frame(frame).resizable(false).exact_size(274.0).show(ui, |ui| {
@@ -202,8 +199,7 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             });
         });
 
-        let filter_id = egui::Id::unique("queue-filter");
-        let mut filter: QueueFilter = ui.ctx().data(|d| d.get_temp(filter_id).unwrap_or(QueueFilter::All));
+        let mut filter = app.effective_filter();
         let done_count = app.items.iter().filter(|i| matches!(i.status, Status::Done(_))).count();
         let active_count = app.items.len() - done_count;
         if app.items.len() >= 4 && done_count > 0 && active_count > 0 {
@@ -213,24 +209,23 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                 theme::Segment { value: QueueFilter::Active, label: format!("ACT {active_count}"), enabled: Ok(()), hover: String::new(), recommended: false },
                 theme::Segment { value: QueueFilter::Done, label: format!("DONE {done_count}"), enabled: Ok(()), hover: String::new(), recommended: false },
             ];
-            theme::segmented(ui, &mut filter, &segs);
-        } else {
-            filter = QueueFilter::All;
+            if theme::segmented(ui, &mut filter, &segs) {
+                actions.push(Action::SetQueueFilter(filter));
+            }
         }
-        ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter));
 
         link_box(ui, app, actions);
         ui.add_space(6.0);
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
+            let chosen = app.chosen();
             for item in &app.items {
-                let is_done = matches!(item.status, Status::Done(_));
-                if (filter == QueueFilter::Active && is_done) || (filter == QueueFilter::Done && !is_done) {
+                if !app.item_visible(item) {
                     continue;
                 }
                 let selected = app.selected == Some(item.id);
-                let fill = if selected { RAISED } else { theme::BG };
+                let fill = if chosen.contains(&item.id) { RAISED } else { theme::BG };
                 let stroke = Stroke::new(1.0, if selected { BORDER } else { DIVIDER });
                 let inner = egui::Frame::new().fill(fill).stroke(stroke).corner_radius(RADIUS).inner_margin(Margin::same(7)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -279,7 +274,8 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     }
                 }
                 if r.clicked() && !removed {
-                    actions.push(Action::Select(item.id));
+                    let held = ui.input(|i| i.modifiers);
+                    actions.push(if held.command || held.shift { Action::SelectMore(item.id, held.shift) } else { Action::Select(item.id) });
                 }
             }
             auto::server_section(ui, app, actions);
@@ -374,13 +370,15 @@ pub fn inspector_panel(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Actio
         return;
     }
     let face_label = app.tools().and_then(|t| t.face.as_ref()).map(|f| f.kind.label());
-    let item_count = app.items.iter().filter(|i| i.editable()).count();
+    let is_pic = app.items[index].is_picture();
+    let item_count = app.items.iter().filter(|i| i.editable() && i.is_picture() == is_pic).count();
     let config = app.config.clone();
-    let item = &mut app.items[index];
-    let get_face = &mut app.get_face;
 
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(0)).stroke(Stroke::new(1.0, BORDER));
     egui::Panel::right("inspector").frame(frame).resizable(false).exact_size(336.0).show(ui, |ui| {
+        presets::row(ui, app, actions);
+        let item = &mut app.items[index];
+        let get_face = &mut app.get_face;
         if item.is_picture() {
             picture_inspector(ui, item, &config, item_count, face_label, get_face, actions);
         } else {
@@ -575,9 +573,8 @@ fn video_inspector(
                     let codec_readout = format!("{}{}", codec_short(choices.codec), if choices.codec.ten_bit() { " 10-BIT" } else { " 8-BIT" });
                     theme::spec_header(ui, "Codec", &codec_readout);
                     let res = offer.resolution(choices.resolution).cloned();
-                    let codec_segs: Vec<theme::Segment<Codec>> = [Codec::Av1, Codec::Hevc, Codec::H264]
-                        .into_iter()
-                        .map(|c| {
+                    let codec_segs = |of: &[Codec]| -> Vec<theme::Segment<Codec>> {
+                        of.iter().map(|&c| {
                             let why = match &res {
                                 Some(r) => offer.why_not(c, r),
                                 None => Some("Pick a target resolution first."),
@@ -589,13 +586,16 @@ fn video_inspector(
                                 hover: c.blurb().into(),
                                 recommended: c == rec.codec,
                             }
-                        })
-                        .collect();
-                    changed |= theme::segmented(ui, &mut choices.codec, &codec_segs);
+                        }).collect()
+                    };
+                    changed |= theme::segmented(ui, &mut choices.codec, &codec_segs(&[Codec::Av1, Codec::Hevc, Codec::H264]));
+                    ui.label(theme::mono("FOR EDITING", 10.5, WEAK));
+                    changed |= theme::segmented(ui, &mut choices.codec, &codec_segs(&Codec::EDITING));
+                    let editing = choices.codec.for_editing();
 
                     // QUALITY
                     ui.add_space(6.0);
-                    theme::spec_header(ui, "Quality", &choices.quality.label().to_uppercase());
+                    theme::spec_header(ui, "Quality", &if editing { "ALWAYS FULL".into() } else { choices.quality.label().to_uppercase() });
                     let q_segs: Vec<theme::Segment<Quality>> = [
                         (Quality::Balanced, "BAL"),
                         (Quality::High, "HIGH"),
@@ -604,7 +604,9 @@ fn video_inspector(
                     .into_iter()
                     .map(|(q, lbl)| theme::Segment { value: q, label: lbl.into(), enabled: Ok(()), hover: q.blurb().into(), recommended: q == rec.quality })
                     .collect();
-                    changed |= theme::segmented(ui, &mut choices.quality, &q_segs);
+                    if !editing {
+                        changed |= theme::segmented(ui, &mut choices.quality, &q_segs);
+                    }
 
                     // TRIM (inline right in inspector)
                     ui.add_space(6.0);
@@ -692,6 +694,10 @@ fn video_inspector(
                     ];
                     changed |= theme::segmented(ui, &mut choices.smooth, &motion);
 
+                    // COLOURS
+                    ui.add_space(6.0);
+                    changed |= colours::control(ui, item_id, &mut choices.colours, offer.can_colour());
+
                     if own_file {
                         ui.add_space(6.0);
                         if let Some(mark) = mark_row(ui, choices.clean, preview.view.marking, offer.can_clean()) {
@@ -708,7 +714,11 @@ fn video_inspector(
                     // MORE (Container, Deinterlace, Smaller, Output Path)
                     ui.add_space(6.0);
                     let mut more_tags: Vec<&str> = Vec::new();
-                    more_tags.push(if choices.container == Container::Mp4 { "MP4" } else { "MKV" });
+                    more_tags.push(match choices.container() {
+                        Container::Mkv => "MKV",
+                        Container::Mp4 => "MP4",
+                        Container::Mov => "MOV",
+                    });
                     if choices.deinterlace {
                         more_tags.push("DEINT");
                     }
@@ -721,14 +731,17 @@ fn video_inspector(
                     egui::CollapsingHeader::new(theme::mono(format!("MORE · {}", more_tags.join(" · ")), 11.0, WEAK))
                         .id_salt(("more", item_id))
                         .show(ui, |ui| {
-                            let losses = offer.mp4_losses();
+                            let losses = offer.losses(Container::Mp4);
                             let mp4_hover = if losses.is_empty() { "Widest device compatibility.".to_string() } else { losses.join(" ") };
                             let cont_segs = [
                                 theme::Segment { value: Container::Mkv, label: "MKV".into(), enabled: Ok(()), hover: "Keeps every audio and subtitle track.".into(), recommended: true },
                                 theme::Segment { value: Container::Mp4, label: "MP4".into(), enabled: Ok(()), hover: mp4_hover, recommended: false },
                             ];
-                            changed |= theme::segmented(ui, &mut choices.container, &cont_segs);
-                            if choices.container == Container::Mp4 && !losses.is_empty() {
+                            if !editing {
+                                changed |= theme::segmented(ui, &mut choices.container, &cont_segs);
+                            }
+                            let losses = offer.losses(choices.container());
+                            if !losses.is_empty() {
                                 ui.label(RichText::new(losses.join(" ")).color(WARN).size(11.5));
                             }
                             if offer.media.video.interlaced || choices.deinterlace {
@@ -741,7 +754,7 @@ fn video_inspector(
                             ui.add(egui::Label::new(theme::mono(output.display().to_string(), 10.5, WEAK)).truncate());
                             ui.horizontal(|ui| {
                                 if theme::micro_btn(ui, "SAVE AS…").clicked() {
-                                    let ext = choices.container.ext();
+                                    let ext = choices.container().ext();
                                     let mut dialog = rfd::FileDialog::new().set_title("Save upscaled video as").add_filter(ext.to_uppercase(), &[ext]);
                                     if let Some(dir) = output.parent() {
                                         dialog = dialog.set_directory(dir);
@@ -915,6 +928,10 @@ fn picture_inspector(
                     })
                     .collect();
                 changed |= theme::segmented(ui, &mut c.format, &fmt_segs);
+
+                // COLOURS
+                ui.add_space(6.0);
+                changed |= colours::control(ui, item.id, &mut c.colours, offer.can_colour());
 
                 // OUTPUT PATH & SYNC
                 ui.add_space(6.0);

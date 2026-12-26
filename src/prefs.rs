@@ -118,6 +118,16 @@ pub struct SavedItem {
     pub wish: crate::options::Wish,
     /// The phone that sent it.
     pub from: Option<crate::library::Origin>,
+    /// What was set for it, as a video or as a picture.
+    #[serde(deserialize_with = "if_readable", skip_serializing_if = "Option::is_none")]
+    pub video: Option<crate::options::Choices>,
+    #[serde(deserialize_with = "if_readable", skip_serializing_if = "Option::is_none")]
+    pub picture: Option<picture::Choices>,
+}
+
+/// Settings another version wrote differently are left out, instead of losing the whole queue.
+fn if_readable<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
+    Ok(toml::Value::deserialize(from)?.try_into().ok())
 }
 
 fn queue_path() -> Option<PathBuf> {
@@ -149,11 +159,12 @@ impl SavedQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::look::{Cube, Grade};
     use crate::options::{Codec, Quality};
 
     #[test]
     fn prefs_round_trip_and_tolerate_missing_keys() {
-        let p = Prefs { choices: Preferred { resolution: Some(2160), codec: Some(Codec::Hevc), quality: Some(Quality::Maximum), container: None, smaller: Some(true) }, last_dir: Some("D:\\Videos".into()), sign_in: Some(Browser::Edge), picture: picture::Preferred { size: Some(picture::Size::Times(3)), format: None, strength: Some(60) }, cookies_file: Some(PathBuf::from(r"D:\keys\cookies.txt")), companion_enabled: true, no_ytdlp_updates: true, watch: crate::chores::WatchPrefs { on: true, folder: Some("D:\\in".into()), output: None } };
+        let p = Prefs { choices: Preferred { resolution: Some(2160), codec: Some(Codec::Hevc), quality: Some(Quality::Maximum), container: None, smaller: Some(true) }, last_dir: Some("D:\\Videos".into()), sign_in: Some(Browser::Edge), picture: picture::Preferred { size: Some(picture::Size::Times(3)), format: None, strength: Some(60) }, cookies_file: Some(PathBuf::from(r"D:\keys\cookies.txt")), companion_enabled: true, no_ytdlp_updates: true, watch: crate::chores::WatchPrefs { on: true, folder: Some("D:\\in".into()), output: None, preset: Some("TV".into()) } };
         let back: Prefs = toml::from_str(&toml::to_string_pretty(&p).unwrap()).unwrap();
         assert_eq!(back, p);
         assert_eq!(toml::from_str::<Prefs>("").unwrap(), Prefs::default());
@@ -161,13 +172,23 @@ mod tests {
 
     #[test]
     fn saved_queue_round_trips() {
+        use crate::options::{Area, Choices, Container, Method};
+        let video = Choices { resolution: 2160, method: Method::Ai, codec: Codec::Hevc, quality: Quality::High, container: Container::Mp4, deinterlace: true, smaller: false, sharp: true, trim_start: Some(1.5), trim_end: None, clean: Some(Area { x: 1, y: 2, w: 30, h: 40 }), smooth: true, faces: Some(0.5), colours: Grade { brightness: 20, cube: Some(Cube::at(Path::new("film.cube"))), ..Default::default() } };
+        let picture = picture::Choices { size: picture::Size::Times(3), method: Method::Ai, sharp: true, strength: 40, format: picture::Format::Webp, faces: None, colours: Grade { saturation: -30, ..Default::default() } };
         let q = SavedQueue {
             items: vec![
-                SavedItem { path: Some(PathBuf::from(r"D:\Videos\clip.mp4")), link: None, custom_output: Some(PathBuf::from(r"D:\Out\clip.mkv")), download_only: false, wish: crate::options::Wish::parse(Some("natural"), None), from: None },
-                SavedItem { path: None, link: Some("https://example.com/a.mp4".into()), custom_output: None, download_only: true, wish: Default::default(), from: crate::library::Origin::parse("0123456789abcdef", "fedcba9876543210") },
+                SavedItem { path: Some(PathBuf::from(r"D:\Videos\clip.mp4")), link: None, custom_output: Some(PathBuf::from(r"D:\Out\clip.mkv")), download_only: false, wish: crate::options::Wish::parse(Some("natural"), None), video: Some(video), ..Default::default() },
+                SavedItem { path: Some(PathBuf::from(r"D:\Pictures\a.png")), picture: Some(picture), ..Default::default() },
+                SavedItem { path: None, link: Some("https://example.com/a.mp4".into()), custom_output: None, download_only: true, wish: Default::default(), from: crate::library::Origin::parse("0123456789abcdef", "fedcba9876543210"), ..Default::default() },
             ],
         };
-        let back: SavedQueue = toml::from_str(&toml::to_string_pretty(&q).unwrap()).unwrap();
+        let text = toml::to_string_pretty(&q).unwrap();
+        let back: SavedQueue = toml::from_str(&text).unwrap();
         assert_eq!(back, q);
+
+        // Settings of another version don't cost the rest.
+        let back: SavedQueue = toml::from_str(&text.replace("\"hevc\"", "\"vvc\"")).unwrap();
+        assert_eq!((back.items.len(), back.items[0].video), (3, None));
+        assert_eq!((back.items[0].path.as_ref(), back.items[1].picture), (q.items[0].path.as_ref(), Some(picture)));
     }
 }

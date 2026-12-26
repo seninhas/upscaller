@@ -69,7 +69,7 @@ class IngestWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as UpscalerApp
         val dao = app.db.dao()
-        if (kind == Kind.FILES) sweepOrphanedStaged(app, dao)
+        if (kind == Kind.FILES || kind == Kind.MAKE) sweepOrphanedStaged(app, dao)
 
         val pending = dao.getPendingByKind(kind.entityKind)
         if (pending.isEmpty()) return Result.success()

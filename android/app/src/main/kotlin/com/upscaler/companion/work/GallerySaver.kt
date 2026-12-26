@@ -30,6 +30,9 @@ import java.util.concurrent.TimeUnit
  * is whole; what has arrived of it before waits for the next try.
  */
 object GallerySaver {
+    /** Result of saving a media file to the Android gallery. */
+    data class SavedMedia(val summary: String, val uri: Uri?, val mime: String)
+
     /** Android 8 and 9 only let an app into the gallery's folders once the user agreed. */
     fun mayWrite(context: Context): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
         context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
@@ -54,21 +57,35 @@ object GallerySaver {
         filename: String,
         kind: String?,
         download: suspend (Arriving) -> Unit,
-    ): String = withContext(Dispatchers.IO) {
+    ): String = saveWithUri(context, id, filename, kind, download).summary
+
+    /**
+     * Saves what [download] gets as [filename], returning the user-facing summary, MediaStore
+     * content [Uri] (on Android 10+), and MIME type.
+     */
+    suspend fun saveWithUri(
+        context: Context,
+        id: String,
+        filename: String,
+        kind: String?,
+        download: suspend (Arriving) -> Unit,
+    ): SavedMedia = withContext(Dispatchers.IO) {
         val isImage = kind == "image" || filename.lowercase().let {
             it.endsWith(".png") || it.endsWith(".jpg") || it.endsWith(".jpeg") || it.endsWith(".webp") || it.endsWith(".avif")
         }
+        val mime = guessMime(filename, isImage)
         val safeId = id.replace(Regex("[^A-Za-z0-9._-]"), "_")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val notes = File(context.filesDir, "saving").apply { mkdirs() }
             val old = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(3)
             notes.listFiles()?.filter { it.name != safeId && it.lastModified() < old }?.forEach { PendingEntry(context.contentResolver, it).discard() }
             val entry = PendingEntry(context.contentResolver, File(notes, safeId), filename, isImage)
+            var publishedUri: Uri? = null
             keepIfLost(entry::discard) {
                 download(entry)
-                entry.publish()
+                publishedUri = entry.publish()
             }
-            "Saved to ${PendingEntry.folder(isImage)}/$filename"
+            SavedMedia("Saved to ${PendingEntry.folder(isImage)}/$filename", publishedUri, mime)
         } else {
             // On the same storage as the gallery, but where it doesn't look.
             val part = File(File(context.externalCacheDir ?: context.cacheDir, "saving").apply { mkdirs() }, safeId)
@@ -84,7 +101,7 @@ object GallerySaver {
                 arriving.delete()
             }
             MediaScannerConnection.scanFile(context, arrayOf(target.path), null, null)
-            "Saved to ${target.absolutePath}"
+            SavedMedia("Saved to ${target.absolutePath}", null, mime)
         }
     }
 
@@ -162,11 +179,12 @@ private class PendingEntry(
         return resolver.openOutputStream(uri, if (from == 0L) "w" else "wa") ?: error("Could not open MediaStore output stream")
     }
 
-    fun publish() {
+    fun publish(): Uri {
         val (uri, _) = noted() ?: error("The file is gone")
         val changed = resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
         check(changed > 0) { "The file is gone" }
         note.delete()
+        return uri
     }
 
     fun discard() {

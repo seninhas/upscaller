@@ -9,7 +9,11 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result};
 
 use crate::config::Config;
-use crate::options::{AiEngine, Provider};
+use crate::gpu::Gpu;
+use crate::media::Media;
+use crate::options::{self, AiEngine, Provider};
+use crate::picture;
+use crate::smooth::Smoother;
 
 /// Where TensorRT-RTX's files go by default: this folder next to the app.
 pub const TENSORRT_RTX_FOLDER: &str = "tensorrt-rtx";
@@ -83,6 +87,20 @@ pub fn locate(configured: &Path, name: &str, also_beside: Option<&Path>) -> Opti
 }
 
 impl Tools {
+    /// What is on offer for a video, with the models there are here.
+    pub fn video_offer(&self, media: &Media, gpu: &Gpu, smoother: Result<Smoother, String>) -> Result<options::Offer> {
+        Ok(options::Offer::new(media, gpu, self.ai)?
+            .with_sharp_model(self.x4plus.is_some())
+            .with_span2x_model(self.span2x.is_some())
+            .with_face_models(self.face.is_some())
+            .with_smoother(smoother))
+    }
+
+    /// The same for a picture.
+    pub fn picture_offer(&self, media: &Media) -> Result<picture::Offer> {
+        Ok(picture::Offer::new(media, self.ai)?.with_sharp_model(self.x4plus.is_some()).with_face_models(self.face.is_some()))
+    }
+
     pub fn find(config: &Config) -> Result<Self> {
         let ffmpeg = locate(&config.ffmpeg, "ffmpeg", None).with_context(|| {
             format!("FFmpeg was not found. Download a \"full\" build from {FFMPEG_DOWNLOAD} and put ffmpeg.exe and ffprobe.exe next to this app.")

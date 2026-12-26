@@ -29,7 +29,7 @@ pub enum RemoteCmd {
     IngestLink(u64, String, IngestMode, Wish, Option<Origin>),
     IngestFile(u64, PathBuf, IngestMode, Wish, Option<Origin>),
     /// From the watched folder, and where the result goes.
-    IngestWatched(PathBuf, PathBuf),
+    IngestWatched(PathBuf, PathBuf, Wish),
     Start(u64),
     StartAll,
     Cancel(u64),
@@ -127,7 +127,7 @@ impl GuiBridge {
             st.health.ytdlp_ready = t.ytdlp.is_some();
             st.health.deno_ready = t.deno.is_some();
         }
-        st.health.comfy_ready = comfy_ready;
+        st.health.comfy_ready = comfy_ready || st.health.comfy_ready;
         st.health.active_downloads = snaps.iter().filter(|i| i.state == ItemState::Downloading).count();
         st.health.active_upscale = snaps.iter().any(|i| i.state == ItemState::Working);
         st.health.queued_count = snaps.iter().filter(|i| matches!(i.state, ItemState::Queued | ItemState::Ready | ItemState::DownloadWaiting)).count();
@@ -141,8 +141,10 @@ impl GuiBridge {
         drop(st);
         if refresh_free {
             let free = upscaler::job::free_space(&self.dl_dir);
+            let any_comfy = comfy_ready || upscaler::make::any_ready(&self.config);
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             st.health.free_download_bytes = free;
+            st.health.comfy_ready = any_comfy;
             st.free_checked = Instant::now();
         }
     }
@@ -178,6 +180,10 @@ impl CompanionBackend for GuiBridge {
 
     fn why_no_pictures(&self) -> Option<String> {
         upscaler::make::why_not(&self.config)
+    }
+
+    fn why_not_for_task(&self, task: &upscaler::studio::Task) -> Option<String> {
+        upscaler::make::why_not_task(&self.config, task)
     }
 
     fn health(&self) -> HealthSnapshot {
@@ -223,8 +229,8 @@ impl CompanionBackend for GuiBridge {
         Ok(snap)
     }
 
-    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()> {
-        self.send_cmd(RemoteCmd::IngestWatched(path, out_dir));
+    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf, wish: Wish) -> Result<()> {
+        self.send_cmd(RemoteCmd::IngestWatched(path, out_dir, wish));
         Ok(())
     }
 

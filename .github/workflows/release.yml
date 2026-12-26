@@ -66,6 +66,24 @@ jobs:
         working-directory: android
     steps:
       - uses: actions/checkout@v5
+      - name: Verify Android versionName matches tag
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${TAG#v}"
+          TAG_VERSION="${TAG_VERSION%%-*}"
+          ANDROID_VERSION="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          if [ -z "$ANDROID_VERSION" ]; then
+            echo "Could not find versionName in android/app/build.gradle.kts" >&2
+            exit 1
+          fi
+          if [ "$ANDROID_VERSION" != "$TAG_VERSION" ]; then
+            echo "Tag $TAG ($TAG_VERSION) does not match Android versionName ($ANDROID_VERSION)" >&2
+            exit 1
+          fi
+          echo "Verified tag $TAG matches Android versionName $ANDROID_VERSION"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod canvas;
+mod film;
 mod panels;
 #[cfg(test)]
 mod tests;
@@ -31,7 +32,7 @@ use upscaler::preview::{self, Picture};
 use upscaler::studio::brush::Mask;
 use upscaler::studio::finish::Finish;
 use upscaler::studio::gallery::{Gallery, Work};
-use upscaler::studio::queue::Queue;
+use upscaler::studio::queue::{Queue, State};
 use upscaler::studio::settings::Settings;
 use upscaler::studio::storyboard::Shot;
 use upscaler::studio::{self, Request, Studio, Task};
@@ -73,8 +74,11 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
             let mut app = App::new(&cc.egui_ctx, window);
-            if let Some(Ok(all)) = app.gallery.as_ref().map(Gallery::all) {
-                studio::sweep_masks(&all, &app.queue.jobs);
+            if let Some(g) = &app.gallery {
+                if let Ok(all) = g.all() {
+                    studio::sweep_masks(&all, &app.queue.jobs);
+                }
+                g.sweep_thumbs();
             }
             app.open(files);
             app.news.watch(&cc.egui_ctx);
@@ -97,11 +101,12 @@ pub enum Mode {
     Edit,
     Animate,
     EditVideo,
+    Film,
     Gallery,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 5] = [Mode::Create, Mode::Edit, Mode::Animate, Mode::EditVideo, Mode::Gallery];
+    pub const ALL: [Mode; 6] = [Mode::Create, Mode::Edit, Mode::Animate, Mode::EditVideo, Mode::Film, Mode::Gallery];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -109,6 +114,7 @@ impl Mode {
             Mode::Edit => "EDIT",
             Mode::Animate => "ANIMATE",
             Mode::EditVideo => "EDIT VIDEO",
+            Mode::Film => "FILM",
             Mode::Gallery => "GALLERY",
         }
     }
@@ -119,6 +125,7 @@ impl Mode {
             Mode::Edit => "Change a picture by saying what to change",
             Mode::Animate => "Turn a picture into a clip",
             Mode::EditVideo => "Change a few seconds of a video",
+            Mode::Film => "Plan shots, make them one by one and cut them together",
             Mode::Gallery => "Everything you made, and how",
         }
     }
@@ -130,6 +137,7 @@ impl Mode {
             Task::Edit(_) => Mode::Edit,
             Task::Animate(_) => Mode::Animate,
             Task::EditVideo(_) | Task::Frame { .. } | Task::Splice { .. } => Mode::EditVideo,
+            Task::Film(_) => Mode::Film,
         }
     }
 }
@@ -266,6 +274,11 @@ pub enum Msg {
     Following(Progress),
     /// Where the painted thing is through the piece. None is cancelled.
     Followed(Option<Result<Box<Followed>, String>>),
+    Drafting(Progress),
+    /// A quick version of the film, to play. None is cancelled.
+    Drafted(Option<Result<PathBuf, String>>),
+    /// The user's clip for a shot, and how long it is.
+    OwnClip(upscaler::studio::film::Spot, PathBuf, Result<Option<f64>, String>),
 }
 
 /// The rewriter at work on a request.
@@ -314,6 +327,8 @@ pub enum Ask {
     Settings,
     Adult,
     Delete(Vec<String>),
+    /// A film, by id and name.
+    DeleteFilm(String, String),
 }
 
 pub struct App {
@@ -370,6 +385,8 @@ pub struct App {
     pub picked: Option<String>,
     /// The takes to keep, of those side by side.
     pub chosen: HashSet<String>,
+    /// The films.
+    pub room: film::Room,
     looks: Looks,
     pub last_frame: Option<(PathBuf, egui::TextureHandle)>,
     looked_for_mail: Instant,
@@ -440,6 +457,7 @@ impl App {
             search: String::new(),
             picked: None,
             chosen: HashSet::new(),
+            room: film::Room::new(upscaler::studio::film::Films::open()),
             looks: Looks { all: HashMap::new(), waiting: Vec::new(), loading: 0, turn: 0 },
             last_frame: None,
             looked_for_mail: Instant::now(),
@@ -479,6 +497,7 @@ impl App {
         match g.all() {
             Ok(all) => {
                 self.works = all.into_iter().map(Arc::new).collect();
+                self.room.look_again();
                 self.works_version = self.works_version.wrapping_add(1);
             }
             Err(e) => self.problem = Some(format!("{e:#}")),
@@ -487,7 +506,93 @@ impl App {
     }
 
     pub fn work(&self, id: &str) -> Option<&Arc<Work>> {
-        self.works.iter().find(|w| w.id == id)
+        self.works.iter().find(|w| w.id == id && (self.s.adult || !w.adult))
+    }
+
+    pub fn is_private_path(&self, path: &Path) -> bool {
+        if self.works.iter().any(|w| w.adult && w.file == path) {
+            return true;
+        }
+        path_in_dir(path, &self.s.folder().join("Private"))
+    }
+
+    pub fn request_uses_private_path(&self, request: &Request) -> bool {
+        request.source.as_deref().into_iter().chain(request.task.inputs()).any(|p| self.is_private_path(p))
+    }
+
+    /// Turns adult mode off and purges any private work IDs, paths, refs, and cached private
+    /// textures from active UI state so nothing leaks after `TURN OFF`.
+    pub fn turn_off_adult(&mut self) {
+        self.s.adult = false;
+        self.problem = self.room.close();
+        self.revealed.clear();
+
+        let private_ids: HashSet<String> = self.works.iter().filter(|w| w.adult).map(|w| w.id.clone()).collect();
+        for stage in self.stages.values_mut() {
+            match stage {
+                Stage::Work(id) if private_ids.contains(id) => *stage = Stage::Source,
+                Stage::Side(ids) => {
+                    ids.retain(|id| !private_ids.contains(id));
+                    match ids.as_slice() {
+                        [] => *stage = Stage::Source,
+                        [one] => *stage = Stage::Work(one.clone()),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.picked.as_ref().is_some_and(|id| private_ids.contains(id)) {
+            self.picked = None;
+        }
+        self.chosen.retain(|id| !private_ids.contains(id));
+
+        if self.picture.as_ref().is_some_and(|s| self.is_private_path(&s.path)) {
+            self.picture = None;
+            self.s.edit.mask = None;
+            self.s.edit.area = None;
+        }
+        if self.video.as_ref().is_some_and(|s| self.is_private_path(&s.path)) {
+            self.video = None;
+            self.s.edit_video.mask = None;
+            self.found = None;
+        }
+        if self.storyboard_source.as_deref().is_some_and(|p| self.is_private_path(p)) {
+            self.storyboard_source = None;
+        }
+        if self.s.storyboard.prepend_clip.as_deref().is_some_and(|p| self.is_private_path(p)) {
+            self.s.storyboard.prepend_clip = None;
+        }
+        let private_dir = self.s.folder().join("Private");
+        let private_files: HashSet<PathBuf> = self.works.iter().filter(|w| w.adult).map(|w| w.file.clone()).collect();
+        let is_priv = |p: &Path| private_files.contains(p) || path_in_dir(p, &private_dir);
+
+        self.s.edit.refs.retain(|p| !is_priv(p));
+        self.s.picture.refs.retain(|p| !is_priv(p));
+        if self.s.animate.end_frame.as_deref().is_some_and(is_priv) {
+            self.s.animate.end_frame = None;
+        }
+        if self.s.edit_video.ref_image.as_deref().is_some_and(is_priv) {
+            self.s.edit_video.ref_image = None;
+        }
+        for shot in &mut self.s.storyboard.shots {
+            if shot.end_frame.as_deref().is_some_and(is_priv) {
+                shot.end_frame = None;
+            }
+        }
+        if self.last_frame.as_ref().is_some_and(|(p, _)| is_priv(p)) {
+            self.last_frame = None;
+        }
+        self.looks.all.retain(|w, _| {
+            let p = match w {
+                Want::Thumb(p) | Want::Blur(p) | Want::Full(p, _) | Want::Sized(p, _) | Want::Clip(p) => p,
+            };
+            !is_priv(p)
+        });
+        if self.filter == works::Filter::Private {
+            self.filter = works::Filter::All;
+        }
+        self.works_version = self.works_version.wrapping_add(1);
     }
 
     pub fn hidden(&self, w: &Work) -> bool {
@@ -509,7 +614,7 @@ impl App {
         match self.mode {
             Mode::Edit | Mode::Animate => self.picture.as_ref(),
             Mode::EditVideo => self.video.as_ref(),
-            Mode::Create | Mode::Gallery => None,
+            Mode::Create | Mode::Film | Mode::Gallery => None,
         }
     }
 
@@ -517,12 +622,16 @@ impl App {
         match self.mode {
             Mode::Edit | Mode::Animate => self.picture.as_mut(),
             Mode::EditVideo => self.video.as_mut(),
-            Mode::Create | Mode::Gallery => None,
+            Mode::Create | Mode::Film | Mode::Gallery => None,
         }
     }
 
     /// Opens the first file; more pictures become references of the edit.
     fn open(&mut self, files: Vec<PathBuf>) {
+        if self.mode == Mode::Film && self.room.open.is_some() {
+            self.drop_on_film(files.into_iter().filter(|p| upscaler::media::is_media_file(p)).collect());
+            return;
+        }
         let mut files = files.into_iter().filter(|p| upscaler::media::is_media_file(p));
         let Some(first) = files.next() else { return };
         let is_picture = is_picture(&first);
@@ -554,6 +663,11 @@ impl App {
 
     /// Makes `path` what the current mode works on.
     pub fn work_on(&mut self, path: PathBuf) {
+        // Going on from what was made for a shot is still for that shot.
+        let same_shot = |spot| self.works.iter().any(|w| w.file == path && w.film.as_ref() == Some(spot));
+        if !self.room.for_shot.as_ref().is_some_and(|(spot, _)| self.mode == Mode::Edit && same_shot(spot)) {
+            self.room.for_shot = None;
+        }
         let source = Some(Source::new(path.clone()));
         if self.mode == Mode::EditVideo {
             self.video = source;
@@ -584,7 +698,7 @@ impl App {
     pub fn current_is_clip(&self) -> bool {
         matches!(
             (self.mode, self.create_kind),
-            (Mode::Create, CreateKind::Clip | CreateKind::Storyboard) | (Mode::Animate | Mode::EditVideo, _)
+            (Mode::Create, CreateKind::Clip | CreateKind::Storyboard) | (Mode::Animate | Mode::EditVideo | Mode::Film, _)
         )
     }
 
@@ -619,6 +733,11 @@ impl App {
         self.set_stage(Stage::Work(w.id.clone()));
     }
 
+    /// Whether the faster picture model is there.
+    pub fn has_turbo(&self) -> bool {
+        self.models.as_ref().and_then(|m| m.comfy.as_ref().ok()).is_some_and(Comfy::has_turbo)
+    }
+
     /// What the panel asks for, once per take. The painted mask goes with it.
     pub fn requests(&self) -> Result<Vec<Request>, String> {
         let mut source = self.source().map(|s| s.path.clone());
@@ -633,7 +752,7 @@ impl App {
             (Mode::Edit, _) => (Task::Edit(self.s.edit.clone()), false),
             (Mode::Animate, _) => (Task::Animate(self.s.animate.clone()), true),
             (Mode::EditVideo, _) => (Task::EditVideo(self.s.edit_video.clone()), true),
-            (Mode::Gallery, _) => return Err(String::new()),
+            (Mode::Gallery | Mode::Film, _) => return Err(String::new()),
         };
         if self.mode != Mode::Create && source.is_none() {
             return Err(if self.mode == Mode::EditVideo { "Open a video first." } else { "Open a picture first." }.into());
@@ -645,11 +764,12 @@ impl App {
         let group = (self.takes > 1).then(library::new_key);
         let seed = task.seed().unwrap_or(0);
         let finish = self.active_finish(is_clip);
+        let film = self.room.for_shot.as_ref().filter(|_| self.mode == Mode::Edit).map(|(spot, _)| spot.clone());
         Ok((0..self.takes)
             .map(|n| {
                 let mut task = task.clone();
                 task.set_seed(seed.wrapping_add(n.into()));
-                Request { task, source: source.clone(), group: group.clone(), finish }
+                Request { task, source: source.clone(), group: group.clone(), finish, film: film.clone() }
             })
             .collect())
     }
@@ -672,7 +792,7 @@ impl App {
                 (Mode::Edit, _) => self.s.edit.seed = self.s.edit.seed.wrapping_add(n),
                 (Mode::Animate, _) => self.s.animate.seed = self.s.animate.seed.wrapping_add(n),
                 (Mode::EditVideo, _) => self.s.edit_video.seed = self.s.edit_video.seed.wrapping_add(n),
-                (Mode::Gallery, _) => {}
+                (Mode::Gallery | Mode::Film, _) => {}
             }
         }
         self.brush.on = false;
@@ -703,8 +823,9 @@ impl App {
                     }
                 }
                 let works = gallery.map_or_else(|| Ok(Vec::new()), |g| g.all())?;
-                // Takes only differ in their seed.
-                if let Some(r) = requests.first() {
+                // Takes only differ in their seed; the shots of a film are requests of their own.
+                let different = requests.iter().enumerate().filter(|(n, r)| *n == 0 || r.film.is_some());
+                for (_, r) in different {
                     studio::allowed(r, &studio::lineage(r, &works), comfy.as_ref(), adult)?;
                 }
                 anyhow::Ok(())
@@ -847,7 +968,7 @@ impl App {
                     c.mask = Some(to.clone());
                     drawn = Some(to);
                 }
-                let request = Request { task: Task::EditVideo(c), source: Some(source), group: None, finish: Default::default() };
+                let request = Request { task: Task::EditVideo(c), source: Some(source), group: None, finish: Default::default(), film: None };
                 let found = studio::follow(&s, &request, &cancel, &mut |p| {
                     let _ = tx.send(Msg::Following(p));
                     ctx.request_repaint();
@@ -883,9 +1004,16 @@ impl App {
                     }
                 }
                 Msg::Looked(want, result) => self.looked(want, result),
-                Msg::Checked(_, Err(why)) => self.problem = Some(why),
+                Msg::Checked(_, Err(why)) => {
+                    self.room.asking = false;
+                    self.problem = Some(why);
+                }
                 Msg::Checked(requests, Ok(())) => {
+                    self.room.asking = false;
                     for r in requests {
+                        // Asked for again, so that it failed before is no longer news.
+                        let same = |o: &Request| o.film.is_some() && o.film == r.film && o.task.makes_clip() == r.task.makes_clip();
+                        self.queue.jobs.retain(|j| !(matches!(j.state, State::Failed(_)) && same(&j.request)));
                         self.queue.add(r);
                     }
                     self.save_queue();
@@ -928,6 +1056,13 @@ impl App {
                         None => {}
                     }
                 }
+                Msg::Drafting(p) => {
+                    if let Some(d) = self.room.draft.as_mut().filter(|d| !d.cancel.is_cancelled()) {
+                        d.stage = p.stage;
+                    }
+                }
+                Msg::Drafted(result) => self.drafted(result),
+                Msg::OwnClip(spot, path, found) => self.own_clip(&spot, path, found),
                 Msg::Deleted(ids, result) => {
                     if let Err(why) = result {
                         self.problem = Some(why);
@@ -981,6 +1116,11 @@ impl App {
 
     /// Shows what was just made, unless the user is in the middle of painting there.
     fn show_new(&mut self, work: Work) {
+        self.room.made(&work);
+        // A shot's picture or clip shows up in its film.
+        if work.film.as_ref().is_some_and(|s| !s.shot.is_empty()) && !matches!(work.task, Task::Edit(_)) {
+            return;
+        }
         let mode = Mode::of(&work.task);
         if mode == self.mode && self.brush.on {
             return;
@@ -1076,9 +1216,9 @@ impl App {
             Task::Edit(_) => self.mode = Mode::Edit,
             Task::Animate(_) => self.mode = Mode::Animate,
             Task::EditVideo(_) => self.mode = Mode::EditVideo,
-            Task::Frame { .. } | Task::Splice { .. } => return,
+            Task::Frame { .. } | Task::Splice { .. } | Task::Film(_) => return,
         }
-        self.finish = Finish::from_model_label(&w.model);
+        self.finish = w.finishing();
         if self.mode == Mode::Create {
             self.set_stage(Stage::Source);
         } else {
@@ -1106,8 +1246,8 @@ impl App {
         });
         let next = used.filter_map(|o| o.task.seed()).max().unwrap_or(0).wrapping_add(1);
         task.set_seed(next);
-        let finish = Finish::from_model_label(&w.model).for_kind(w.is_clip());
-        self.add(vec![Request { task, source: w.source.clone(), group: None, finish }], None);
+        let finish = w.finishing().for_kind(w.is_clip());
+        self.add(vec![Request { task, source: w.source.clone(), group: None, finish, film: w.film.clone() }], None);
     }
 
     /// A picture or frame to show. Asks for it the first time, and gives None until it is here.
@@ -1182,7 +1322,11 @@ impl App {
         self.looks.loading -= 1;
         let look = match result {
             Ok(pictures) => {
-                let images: Vec<Arc<egui::ColorImage>> = pictures.iter().map(|p| Arc::new(egui::ColorImage::from_rgba_unmultiplied([p.width as usize, p.height as usize], &p.rgba))).collect();
+                // Consume each Picture as it converts so raw RGBA buffers drop instead of doubling peak RAM.
+                let mut images: Vec<Arc<egui::ColorImage>> = Vec::with_capacity(pictures.len());
+                for p in pictures {
+                    images.push(Arc::new(egui::ColorImage::from_rgba_unmultiplied([p.width as usize, p.height as usize], &p.rgba)));
+                }
                 match images.first() {
                     Some(first) => {
                         let texture = self.ctx.load_texture(format!("{want:?}"), first.clone(), egui::TextureOptions::LINEAR);
@@ -1239,6 +1383,23 @@ pub fn is_picture(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| upscaler::media::IMAGE_EXTENSIONS.iter().any(|i| i.eq_ignore_ascii_case(e)))
 }
 
+fn path_in_dir(path: &Path, dir: &Path) -> bool {
+    if path.starts_with(dir) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        let p = norm(path);
+        let d = norm(dir);
+        p == d || p.strip_prefix(&d).is_some_and(|rest| rest.starts_with('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn load(tools: &Tools, want: &Want, known_media: Option<&Media>) -> anyhow::Result<Vec<Picture>> {
     let path = match want {
         Want::Thumb(p) | Want::Blur(p) | Want::Full(p, _) | Want::Sized(p, _) | Want::Clip(p) => p,
@@ -1278,10 +1439,10 @@ impl eframe::App for App {
         }
         if self.ask.is_none() {
             let (open, run, back) = ui.ctx().input(|i| (i.modifiers.command && i.key_pressed(egui::Key::O), i.modifiers.command && i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-            if open {
+            if open && self.mode != Mode::Film {
                 panels::pick_source(self);
             }
-            if run && self.mode != Mode::Gallery {
+            if run && !matches!(self.mode, Mode::Gallery | Mode::Film) {
                 self.run_panel();
             }
             if back && !self.view.marking && ui.ctx().memory(|m| m.focused().is_none()) {
@@ -1295,9 +1456,17 @@ impl eframe::App for App {
 
         self.news.show(ui);
         panels::left(ui, self);
+        if self.mode != Mode::Film {
+            if let Some(why) = self.room.save() {
+                self.problem = Some(why);
+            }
+            self.room.look_again();
+        }
         if self.mode == Mode::Gallery {
             works::details(ui, self);
             works::grid(ui, self);
+        } else if self.mode == Mode::Film {
+            film::show(ui, self);
         } else {
             panels::right(ui, self);
             works::strip(ui, self);
@@ -1312,6 +1481,13 @@ impl eframe::App for App {
         // Saved while it still runs, so it waits in the queue next time.
         self.save_queue();
         self.save_settings();
+        if let Some(why) = self.room.save() {
+            tracing::error!("{why}");
+        }
+        if let Some(d) = &self.room.draft {
+            d.cancel.cancel();
+        }
+        self.room.drop_draft();
         if let Some(c) = &cancel {
             c.cancel();
         }

@@ -51,6 +51,13 @@ pub fn fit(rect: Rect, w: &Work) -> Rect {
     Rect::from_center_size(rect.center(), Vec2::new(w.width as f32, w.height as f32) * k)
 }
 
+/// UV rect that fills `rect` with a `(w, h)` image by cropping the excess evenly from both sides.
+pub fn cover_uv((w, h): (u32, u32), rect: Rect) -> Rect {
+    let (pic, room) = (w.max(1) as f32 / h.max(1) as f32, rect.width() / rect.height().max(1.0));
+    let cut = if pic > room { Vec2::new((1.0 - room / pic) / 2.0, 0.0) } else { Vec2::new(0.0, (1.0 - pic / room) / 2.0) };
+    Rect::from_min_max(cut.to_pos2(), (Vec2::splat(1.0) - cut).to_pos2())
+}
+
 pub fn badge(painter: &egui::Painter, at: Pos2, text: &str, accent: bool) {
     if text.is_empty() {
         return;
@@ -70,7 +77,6 @@ fn shown(app: &mut App) -> Vec<Arc<Work>> {
     {
         return app.shown_cache.results.clone();
     }
-    let terms: Vec<String> = app.search.to_lowercase().split_whitespace().map(String::from).collect();
     let results: Vec<Arc<Work>> = app
         .works
         .iter()
@@ -78,15 +84,9 @@ fn shown(app: &mut App) -> Vec<Arc<Work>> {
         .filter(|w| match app.filter {
             Filter::All => !w.adult,
             Filter::Favourites => w.favourite && !w.adult,
-            Filter::Private => w.adult,
+            Filter::Private => app.s.adult && w.adult,
         })
-        .filter(|w| {
-            if terms.is_empty() {
-                return true;
-            }
-            let text = format!("{} {} {}", w.task.all_prompts(), w.task.label(), w.file.file_name().unwrap_or_default().to_string_lossy()).to_lowercase();
-            terms.iter().all(|term| text.contains(term))
-        })
+        .filter(|w| app.search.trim().is_empty() || w.matches(&app.search))
         .cloned()
         .collect();
     app.shown_cache.works_version = app.works_version;
@@ -125,9 +125,7 @@ fn thumb(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>, size: Vec2, on: bool) 
     let want = if hidden { Want::Blur(w.file.clone()) } else { Want::Thumb(w.file.clone()) };
     if let Some(t) = app.look(&want) {
         // Filled, with what sticks out cut off evenly.
-        let (pic, room) = (w.width.max(1) as f32 / w.height.max(1) as f32, rect.width() / rect.height());
-        let cut = if pic > room { Vec2::new((1.0 - room / pic) / 2.0, 0.0) } else { Vec2::new(0.0, (1.0 - pic / room) / 2.0) };
-        painter.image(t.id(), rect, Rect::from_min_max(cut.to_pos2(), (Vec2::splat(1.0) - cut).to_pos2()), if hidden { Color32::from_gray(130) } else { Color32::WHITE });
+        painter.image(t.id(), rect, cover_uv((w.width, w.height), rect), if hidden { Color32::from_gray(130) } else { Color32::WHITE });
     } else if app.look_failed(&want).is_some() {
         painter.text(rect.center(), egui::Align2::CENTER_CENTER, "GONE", egui::FontId::monospace(11.0), WEAK);
     }
@@ -229,6 +227,11 @@ fn menu(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
         }
         app.set_stage(Stage::Side(vec![other, w.id.clone()]));
     }
+    if let Some(name) = app.room.open.as_ref().map(|f| f.name.clone())
+        && item(ui, &format!("Put it in the film \"{name}\""))
+    {
+        app.put_in_film(w);
+    }
     ui.separator();
     if w.task.seed().is_some() {
         if item(ui, "Another take") {
@@ -288,7 +291,7 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
             && source.is_file()
             && theme::micro_btn(ui, "PUT BACK INTO THE VIDEO").on_hover_text("Makes a new video with this piece in place. The original isn't changed.").clicked()
         {
-            app.add(vec![Request { task: Task::Splice { clip: w.file.clone(), start, duration, mask: w.changed_in().map(Into::into) }, source: Some(source.clone()), group: None, finish: Default::default() }], None);
+            app.add(vec![Request { task: Task::Splice { clip: w.file.clone(), start, duration, mask: w.changed_in().map(Into::into) }, source: Some(source.clone()), group: None, finish: Default::default(), film: None }], None);
         }
         if w.task.seed().is_some() {
             if theme::micro_btn(ui, "ANOTHER TAKE").on_hover_text("The same again with another seed").clicked() {
@@ -347,10 +350,12 @@ pub fn grid(ui: &mut egui::Ui, app: &mut App) {
 /// How a work was made, as names and values.
 fn settings_of(w: &Work) -> Vec<(&'static str, String)> {
     let lora = |l: &Option<upscaler::comfy::Lora>| l.as_ref().map(|l| ("LoRA", format!("{} at {:.2}", l.name, l.strength)));
+    let refs = |all: &[std::path::PathBuf]| (!all.is_empty()).then(|| ("Also used", all.iter().map(|p| name_of(p)).collect::<Vec<_>>().join(", ")));
     let mut out = vec![("Kind", w.task.label().to_string()), ("Size", about(w))];
     match &w.task {
         Task::Picture(c) => {
             out.extend([("Shape", c.shape.label().into()), ("Quality", c.quality.label().into()), ("Seed", c.seed.to_string())]);
+            out.extend(refs(&c.refs));
             out.extend(lora(&c.lora));
         }
         Task::Clip(c) => {
@@ -362,9 +367,7 @@ fn settings_of(w: &Work) -> Vec<(&'static str, String)> {
             if c.mask.is_some() || c.area.is_some() {
                 out.push(("Where", "only a part".into()));
             }
-            if !c.refs.is_empty() {
-                out.push(("Also used", c.refs.iter().map(|p| name_of(p)).collect::<Vec<_>>().join(", ")));
-            }
+            out.extend(refs(&c.refs));
             out.extend(lora(&c.lora));
         }
         Task::Animate(c) => {
@@ -389,6 +392,12 @@ fn settings_of(w: &Work) -> Vec<(&'static str, String)> {
                 ("Seed", c.seed.to_string()),
             ]);
             out.extend(lora(&c.lora));
+        }
+        Task::Film(c) => {
+            out.push(("Shots", c.pieces.len().to_string()));
+            if c.look.preset != upscaler::look::Preset::None {
+                out.push(("Look", format!("{} at {:.2}", c.look.preset.label(), c.look.strength)));
+            }
         }
     }
     if !w.model.is_empty() {
@@ -427,7 +436,7 @@ pub fn details(ui: &mut egui::Ui, app: &mut App) {
                 }
             });
             let parents: Vec<Arc<Work>> = w.parents.iter().filter_map(|id| app.work(id).cloned()).collect();
-            let children: Vec<Arc<Work>> = app.works.iter().filter(|c| c.parents.contains(&w.id)).cloned().collect();
+            let children: Vec<Arc<Work>> = app.works.iter().filter(|c| (app.s.adult || !c.adult) && c.parents.contains(&w.id)).cloned().collect();
             if let Some(s) = &w.source {
                 ui.add_space(8.0);
                 theme::spec_header(ui, "Made from", "");

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::fetch;
 use crate::follow::Follows;
 use crate::media::{IMAGE_EXTENSIONS, VIDEO_EXTENSIONS};
+use crate::options::Wish;
 use crate::prefs::{self, Prefs};
 use crate::queue::{CompanionBackend, ItemState};
 use crate::watch::{Seen, Watcher};
@@ -98,7 +99,7 @@ pub fn start(backend: Arc<dyn CompanionBackend>, prefs: fn() -> Prefs) -> Chores
                         folder = Folder::open(&set, &d.join("watched.toml"));
                     }
                     if let Some(f) = &mut folder {
-                        f.look(&*backend, &set.output_dir().unwrap_or_default());
+                        f.look(&*backend, &set.output_dir().unwrap_or_default(), &set.preset);
                     }
                     next_watch = Instant::now() + if folder.is_some() { LOOK } else { DUE };
                 }
@@ -135,6 +136,8 @@ pub struct WatchPrefs {
     pub folder: Option<PathBuf>,
     /// Where the upscaled files go; none: "Upscaled" inside the folder.
     pub output: Option<PathBuf>,
+    /// The preset for them; none: the usual settings.
+    pub preset: Option<String>,
 }
 
 impl WatchPrefs {
@@ -173,6 +176,10 @@ struct Folder {
     watcher: Watcher,
     /// Handed to the queue: when, and whether the queue has shown it since.
     going: HashMap<PathBuf, (Instant, bool)>,
+    /// Files that failed (e.g. missing `.cube` LUT or transient GPU/config error) in this session,
+    /// keyed with their file metadata and the active preset so they don't loop-retry, yet are NOT
+    /// permanently poisoned in `watched.toml` once the user fixes the preset or restarts.
+    failed: HashMap<PathBuf, (Settled, Option<String>)>,
     _alone: File,
 }
 
@@ -201,7 +208,7 @@ impl Folder {
 
     fn begin(path: PathBuf, file: &Path, alone: File) -> Self {
         let kept = load(file);
-        let mut f = Self { path, file: file.to_path_buf(), kept, watcher: Watcher::default(), going: HashMap::new(), _alone: alone };
+        let mut f = Self { path, file: file.to_path_buf(), kept, watcher: Watcher::default(), going: HashMap::new(), failed: HashMap::new(), _alone: alone };
         if f.kept.folder != f.path {
             let there = std::fs::read_dir(&f.path).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| crate::media::is_media_file(p));
             f.kept = Kept { folder: f.path.clone(), settled: there.filter_map(|p| Settled::of(&p)).collect() };
@@ -227,15 +234,18 @@ impl Folder {
     }
 
     /// Hands files that have finished arriving to the queue, and remembers those it is done with.
-    fn look(&mut self, backend: &dyn CompanionBackend, output: &Path) {
+    fn look(&mut self, backend: &dyn CompanionBackend, output: &Path, preset: &Option<String>) {
         let items = backend.items();
         let mut done = Vec::new();
+        let mut failed = Vec::new();
         for (path, (since, shown)) in &mut self.going {
             match items.iter().rfind(|i| i.path.as_deref() == Some(path)) {
                 Some(i) => {
                     *shown = true;
-                    if matches!(i.state, ItemState::Done | ItemState::Unusable | ItemState::Failed) {
+                    if matches!(i.state, ItemState::Done | ItemState::Unusable) {
                         done.push(path.clone());
+                    } else if i.state == ItemState::Failed {
+                        failed.push(path.clone());
                     }
                 }
                 // Taken off the list by the user, or never taken up.
@@ -245,7 +255,14 @@ impl Folder {
         }
         for p in done {
             self.going.remove(&p);
+            self.failed.remove(&p);
             self.settle(&p);
+        }
+        for p in failed {
+            self.going.remove(&p);
+            if let Some(s) = Settled::of(&p) {
+                self.failed.insert(p, (s, preset.clone()));
+            }
         }
         let known: Vec<String> = VIDEO_EXTENSIONS.iter().chain(IMAGE_EXTENSIONS).map(|e| (*e).to_string()).collect();
         let ready = match self.watcher.settled(&self.path, &known) {
@@ -259,20 +276,27 @@ impl Folder {
         let there: std::collections::HashSet<String> = self.watcher.names().collect();
         let before = self.kept.settled.len();
         self.kept.settled.retain(|s| there.contains(&s.name));
+        self.failed.retain(|_, (s, _)| there.contains(&s.name));
         if self.kept.settled.len() != before {
             self.save();
         }
         for path in ready {
-            if self.going.contains_key(&path) || path.to_string_lossy().contains(".partial.") || Settled::of(&path).is_none_or(|s| self.kept.settled.contains(&s)) {
+            let Some(meta) = Settled::of(&path) else { continue };
+            if self.going.contains_key(&path)
+                || path.to_string_lossy().contains(".partial.")
+                || self.kept.settled.contains(&meta)
+                || self.failed.get(&path).is_some_and(|(s, p)| *s == meta && p == preset)
+            {
                 continue;
             }
-            match backend.ingest_watched(path.clone(), output.to_path_buf()) {
+            match backend.ingest_watched(path.clone(), output.to_path_buf(), Wish { preset: preset.clone(), ..Wish::default() }) {
                 Ok(()) => {
+                    self.failed.remove(&path);
                     self.going.insert(path, (Instant::now(), false));
                 }
                 Err(e) => {
                     tracing::warn!("{}: {e:#}", path.display());
-                    self.settle(&path);
+                    self.failed.insert(path, (meta, preset.clone()));
                 }
             }
         }
@@ -302,27 +326,60 @@ mod tests {
         let mut f = Folder::begin(folder.clone(), &file, alone());
         std::fs::write(folder.join("new.mp4"), b"new").unwrap();
         std::fs::write(folder.join("notes.txt"), b"x").unwrap();
-        f.look(&backend, &out);
+        f.look(&backend, &out, &Some("TV".into()));
         assert!(backend.watched.lock().unwrap().is_empty(), "still arriving, for all it knows");
-        f.look(&backend, &out);
-        f.look(&backend, &out);
-        assert_eq!(*backend.watched.lock().unwrap(), [(folder.join("new.mp4"), out.clone())]);
+        f.look(&backend, &out, &Some("TV".into()));
+        f.look(&backend, &out, &Some("TV".into()));
+        assert_eq!(*backend.watched.lock().unwrap(), [(folder.join("new.mp4"), out.clone(), Wish { preset: Some("TV".into()), ..Wish::default() })]);
         // Restarted before it was finished: again. After: not again.
         for (state, times) in [(ItemState::Working, 2), (ItemState::Done, 2)] {
             let mut item = ItemSnapshot::placeholder(1, "new.mp4".into(), IngestMode::Upscale);
             (item.state, item.path) = (state, Some(folder.join("new.mp4")));
             *backend.items.lock().unwrap() = vec![item];
-            f.look(&backend, &out);
+            f.look(&backend, &out, &Some("TV".into()));
             f = Folder::begin(folder.clone(), &file, alone());
-            f.look(&backend, &out);
-            f.look(&backend, &out);
+            f.look(&backend, &out, &Some("TV".into()));
+            f.look(&backend, &out, &Some("TV".into()));
             assert_eq!(backend.watched.lock().unwrap().len(), times, "{state:?}");
         }
         // Replaced by another file of the same name: that one is new.
         std::fs::write(folder.join("new.mp4"), b"different").unwrap();
-        f.look(&backend, &out);
-        f.look(&backend, &out);
+        f.look(&backend, &out, &Some("TV".into()));
+        f.look(&backend, &out, &Some("TV".into()));
         assert_eq!(backend.watched.lock().unwrap().len(), 3);
+        drop(f);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_watched_files_do_not_poison_watched_toml_and_retry_on_preset_change_or_restart() {
+        let dir = std::env::temp_dir().join(format!("upscaler-watched-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (folder, file, out) = (dir.join("in"), dir.join("watched.toml"), dir.join("out"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let alone = || File::options().create(true).truncate(false).write(true).open(dir.join("l")).unwrap();
+        let backend = Fake::default();
+        let mut f = Folder::begin(folder.clone(), &file, alone());
+
+        let clip = folder.join("clip.mp4");
+        std::fs::write(&clip, b"video").unwrap();
+        f.look(&backend, &out, &Some("BrokenCube".into()));
+        f.look(&backend, &out, &Some("BrokenCube".into()));
+        assert_eq!(backend.watched.lock().unwrap().len(), 1);
+
+        // Simulate missing .cube failure in queue: must NOT settle in watched.toml, nor loop-retry under same preset.
+        let mut item = ItemSnapshot::placeholder(1, "clip.mp4".into(), IngestMode::Upscale);
+        (item.state, item.path, item.error) = (ItemState::Failed, Some(clip.clone()), Some("missing .cube".into()));
+        *backend.items.lock().unwrap() = vec![item];
+        f.look(&backend, &out, &Some("BrokenCube".into()));
+        f.look(&backend, &out, &Some("BrokenCube".into()));
+        assert_eq!(backend.watched.lock().unwrap().len(), 1, "does not tight-loop under same broken preset");
+        assert!(load(&file).settled.is_empty(), "failed item must not be persisted as settled");
+
+        // Changing preset retries the file cleanly.
+        f.look(&backend, &out, &Some("FixedPreset".into()));
+        assert_eq!(backend.watched.lock().unwrap().len(), 2, "preset fix retries previously failed file");
+
         drop(f);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -124,7 +124,7 @@ impl Wanted {
             smooth: self.finish_smooth && is_clip,
             faces: self.finish_faces.then_some(crate::face::DEFAULT_STRENGTH),
         };
-        let request = Request { task, source, group: None, finish };
+        let request = Request { task, source, group: None, finish, film: None };
         // The same check comes again before it is made. This one answers the phone at once.
         // Remote phone creation is always non-adult (adult_on = false), whatever Cubiculum's setting.
         studio::allowed(&request, &Lineage { imported: request.source.is_some(), ..Default::default() }, None, false)?;
@@ -138,6 +138,21 @@ pub fn why_not(config: &Config) -> Option<String> {
         Err(e) => Some(format!("{e:#}")),
         Ok(c) => Some(c.missing()).filter(|m| !m.is_empty()).map(|m| format!("ComfyUI is missing the model for pictures: {}.", m.join(", "))),
     }
+}
+
+/// Why a specific Cubiculum task cannot run on this PC, if ComfyUI or its required models are missing.
+pub fn why_not_task(config: &Config, task: &Task) -> Option<String> {
+    match Comfy::find(&config.comfyui, &config.comfyui_models) {
+        Err(e) => Some(format!("{e:#}")),
+        Ok(c) => why_not_for(&c, task),
+    }
+}
+
+/// Whether ComfyUI is installed with at least one usable model family (pictures/edits, Wan 2.2
+/// animation, or Wan 2.2 text-to-video clips).
+pub fn any_ready(config: &Config) -> bool {
+    Comfy::find(&config.comfyui, &config.comfyui_models)
+        .is_ok_and(|c| c.missing().is_empty() || c.wan_inventory().is_ready() || !c.clip_models().is_empty())
 }
 
 /// Why a specific Cubiculum task cannot run in `comfy`, if its required models are missing.
@@ -214,14 +229,43 @@ struct Saved {
     error: Option<String>,
 }
 
+/// A staged photo or mask waiting for its `/api/v1/make` request.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Staged {
+    from: Origin,
+    path: PathBuf,
+    #[serde(default)]
+    staged_unix_ms: u64,
+}
+
+impl<'de> Deserialize<'de> for Staged {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            New {
+                from: Origin,
+                path: PathBuf,
+                #[serde(default)]
+                staged_unix_ms: u64,
+            },
+            Legacy(Origin, PathBuf),
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::New { from, path, staged_unix_ms } => Self { from, path, staged_unix_ms },
+            Wire::Legacy(from, path) => Self { from, path, staged_unix_ms: 0 },
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct File {
     jobs: Vec<Saved>,
     /// Photos that arrived before the request they are for.
-    photos: Vec<(Origin, PathBuf)>,
+    photos: Vec<Staged>,
     /// Masks that arrived before the request they are for.
-    masks: Vec<(Origin, PathBuf)>,
+    masks: Vec<Staged>,
 }
 
 struct Job {
@@ -287,11 +331,15 @@ impl Job {
     }
 }
 
+/// How long a cancelled upload's origin is remembered so a racing mask/photo upload is discarded.
+const CANCELLED_REMEMBERED: Duration = Duration::from_secs(600);
+
 #[derive(Default)]
 struct State {
     jobs: Vec<Job>,
-    photos: Vec<(Origin, PathBuf)>,
-    masks: Vec<(Origin, PathBuf)>,
+    photos: Vec<Staged>,
+    masks: Vec<Staged>,
+    cancelled_staged: Vec<(Origin, Instant)>,
     listeners: Vec<Sender<QueueEvent>>,
     next: u64,
     /// A thread is making them.
@@ -382,21 +430,58 @@ impl Makes {
         self.lock().listeners.push(tx);
     }
 
+    fn prune_cancelled_staged(st: &mut State) {
+        st.cancelled_staged.retain(|(_, at)| at.elapsed() < CANCELLED_REMEMBERED);
+    }
+
+    fn prune_finished(st: &mut State) -> Vec<Request> {
+        let mut done = st.jobs.iter().filter(|j| j.state == ItemState::Done).count();
+        let mut failed = st.jobs.iter().filter(|j| j.state == ItemState::Failed).count();
+        let mut gone = Vec::new();
+        let mut evicted_reqs = Vec::new();
+        st.jobs.retain(|j| {
+            let drop_done = j.state == ItemState::Done && done > LISTED;
+            let drop_failed = j.state == ItemState::Failed && failed > LISTED;
+            if drop_done {
+                done -= 1;
+                gone.push(j.id);
+                false
+            } else if drop_failed {
+                failed -= 1;
+                gone.push(j.id);
+                evicted_reqs.push(j.request.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for id in gone {
+            Self::tell(st, QueueEvent::Removed { id });
+        }
+        evicted_reqs
+    }
+
     /// Keeps a photo until its request comes, deleting any displaced photo for the same origin.
     pub fn photo_arrived(&self, from: Origin, file: PathBuf) -> ItemSnapshot {
         let mut displaced = Vec::new();
         let mut st = self.lock();
-        st.photos.retain(|(o, p)| {
-            if *o == from {
-                if *p != file {
-                    displaced.push(p.clone());
+        Self::prune_cancelled_staged(&mut st);
+        if st.cancelled_staged.iter().any(|(o, _)| *o == from) {
+            drop(st);
+            let _ = std::fs::remove_file(file);
+            return Self::photo_item(&from);
+        }
+        st.photos.retain(|s| {
+            if s.from == from {
+                if s.path != file {
+                    displaced.push(s.path.clone());
                 }
                 false
             } else {
                 true
             }
         });
-        st.photos.push((from.clone(), file));
+        st.photos.push(Staged { from: from.clone(), path: file, staged_unix_ms: crate::queue::now_unix_ms() });
         self.save(&st);
         drop(st);
         for old in displaced {
@@ -416,34 +501,40 @@ impl Makes {
 
     /// What to answer when this phone sends a photo again whose arrival it didn't hear of.
     pub fn photo_here(&self, from: &Origin) -> Option<ItemSnapshot> {
-        self.lock().photos.iter().any(|(o, p)| o == from && p.is_file()).then(|| Self::photo_item(from))
+        self.lock().photos.iter().any(|s| s.from == *from && s.path.is_file()).then(|| Self::photo_item(from))
     }
 
     /// The phone changed its mind before it asked.
     pub fn forget_photo(&self, from: &Origin) {
         let mut st = self.lock();
-        let Some(n) = st.photos.iter().position(|(o, _)| o == from) else { return };
-        let (_, file) = st.photos.remove(n);
+        let Some(n) = st.photos.iter().position(|s| s.from == *from) else { return };
+        let staged = st.photos.remove(n);
         self.save(&st);
         drop(st);
-        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_file(staged.path);
     }
 
     /// Keeps a mask PNG until its edit request comes, deleting any displaced mask for the same origin.
     pub fn stage_mask(&self, from: Origin, file: PathBuf) {
         let mut displaced = Vec::new();
         let mut st = self.lock();
-        st.masks.retain(|(o, p)| {
-            if *o == from {
-                if *p != file {
-                    displaced.push(p.clone());
+        Self::prune_cancelled_staged(&mut st);
+        if st.cancelled_staged.iter().any(|(o, _)| *o == from) {
+            drop(st);
+            let _ = std::fs::remove_file(file);
+            return;
+        }
+        st.masks.retain(|s| {
+            if s.from == from {
+                if s.path != file {
+                    displaced.push(s.path.clone());
                 }
                 false
             } else {
                 true
             }
         });
-        st.masks.push((from, file));
+        st.masks.push(Staged { from, path: file, staged_unix_ms: crate::queue::now_unix_ms() });
         self.save(&st);
         drop(st);
         for old in displaced {
@@ -454,20 +545,102 @@ impl Makes {
     /// Pops and returns a staged mask for `from`, if it still exists on disk.
     pub fn take_mask(&self, from: &Origin) -> Option<PathBuf> {
         let mut st = self.lock();
-        let n = st.masks.iter().position(|(o, _)| o == from)?;
-        let (_, file) = st.masks.remove(n);
+        let n = st.masks.iter().position(|s| s.from == *from)?;
+        let staged = st.masks.remove(n);
         self.save(&st);
-        Some(file).filter(|p| p.is_file())
+        Some(staged.path).filter(|p| p.is_file())
     }
 
     /// Removes any staged mask for `from` from state and disk.
     pub fn forget_mask(&self, from: &Origin) {
         let mut st = self.lock();
-        let Some(n) = st.masks.iter().position(|(o, _)| o == from) else { return };
-        let (_, file) = st.masks.remove(n);
+        let Some(n) = st.masks.iter().position(|s| s.from == *from) else { return };
+        let staged = st.masks.remove(n);
         self.save(&st);
         drop(st);
-        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_file(staged.path);
+    }
+
+    /// Cancels an in-flight staged upload (`DELETE /api/v1/ingest/piece`), cleaning up any
+    /// staged photo/mask and discarding racing photo/mask uploads for the same origin.
+    pub fn cancel_staged(&self, from: &Origin) {
+        let mut removed = Vec::new();
+        let mut st = self.lock();
+        Self::prune_cancelled_staged(&mut st);
+        st.cancelled_staged.retain(|(o, _)| o != from);
+        st.cancelled_staged.push((from.clone(), Instant::now()));
+        let mut changed = false;
+        st.photos.retain(|s| {
+            if s.from == *from {
+                removed.push(s.path.clone());
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
+        st.masks.retain(|s| {
+            if s.from == *from {
+                removed.push(s.path.clone());
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if changed {
+            self.save(&st);
+        }
+        drop(st);
+        for path in removed {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Sweeps staged photos and masks older than `max_age` (or missing on disk).
+    pub fn sweep_stale(&self, max_age: Duration) {
+        let now_ms = crate::queue::now_unix_ms();
+        let max_ms = max_age.as_millis() as u64;
+        let is_stale = |s: &Staged| -> bool {
+            if !s.path.is_file() {
+                return true;
+            }
+            if s.staged_unix_ms > 0 {
+                now_ms.saturating_sub(s.staged_unix_ms) > max_ms
+            } else {
+                std::fs::metadata(&s.path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age > max_age)
+            }
+        };
+        let mut to_delete = Vec::new();
+        let mut st = self.lock();
+        let before = st.photos.len() + st.masks.len();
+        st.photos.retain(|s| {
+            if is_stale(s) {
+                to_delete.push(s.path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        st.masks.retain(|s| {
+            if is_stale(s) {
+                to_delete.push(s.path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if st.photos.len() + st.masks.len() != before {
+            self.save(&st);
+        }
+        drop(st);
+        for path in to_delete {
+            self.cleanup_temp_file(Some(&path));
+        }
     }
 
     /// Takes a phone's wish. The error says why not.
@@ -480,8 +653,8 @@ impl Makes {
                 self.lock()
                     .photos
                     .iter()
-                    .find(|(o, _)| *o == from)
-                    .map(|(_, p)| p.clone())
+                    .find(|s| s.from == from)
+                    .map(|s| s.path.clone())
                     .filter(|p| p.is_file())
                     .context("The photo didn't arrive. Send it again.")?,
             )
@@ -494,8 +667,8 @@ impl Makes {
                 self.lock()
                     .masks
                     .iter()
-                    .find(|(o, _)| *o == from)
-                    .map(|(_, p)| p.clone())
+                    .find(|s| s.from == from)
+                    .map(|s| s.path.clone())
                     .filter(|p| p.is_file())
                     .context("The mask didn't arrive. Send it again.")?,
             )
@@ -510,7 +683,7 @@ impl Makes {
                 return Err(e);
             }
         };
-        if let Some(why) = backend.why_no_pictures() {
+        if let Some(why) = backend.why_not_for_task(&request.task) {
             self.forget_photo(&from);
             self.forget_mask(&from);
             bail!("{why}");
@@ -527,20 +700,20 @@ impl Makes {
         let job = Job::new(id, Saved { from: from.clone(), request, created_unix_ms: crate::queue::now_unix_ms(), error: None });
         let item = job.snapshot();
         st.jobs.push(job);
-        st.photos.retain(|(o, p)| {
-            if *o == from {
-                if used_source.as_ref() != Some(p) {
-                    unused_files.push(p.clone());
+        st.photos.retain(|s| {
+            if s.from == from {
+                if used_source.as_ref() != Some(&s.path) {
+                    unused_files.push(s.path.clone());
                 }
                 false
             } else {
                 true
             }
         });
-        st.masks.retain(|(o, p)| {
-            if *o == from {
-                if used_mask.as_ref() != Some(p) {
-                    unused_files.push(p.clone());
+        st.masks.retain(|s| {
+            if s.from == from {
+                if used_mask.as_ref() != Some(&s.path) {
+                    unused_files.push(s.path.clone());
                 }
                 false
             } else {
@@ -617,32 +790,44 @@ impl Makes {
         if finished_ok {
             self.cleanup_request_files(&request);
         }
-        let mut st = self.lock();
-        let mut done = st.jobs.iter().filter(|j| j.state == ItemState::Done).count();
-        let mut gone = Vec::new();
-        st.jobs.retain(|j| {
-            let drop = j.state == ItemState::Done && done > LISTED;
-            if drop {
-                done -= 1;
-                gone.push(j.id);
-            }
-            !drop
-        });
-        for id in gone {
-            Self::tell(&mut st, QueueEvent::Removed { id });
+        let evicted = {
+            let mut st = self.lock();
+            let evicted = Self::prune_finished(&mut st);
+            self.save(&st);
+            evicted
+        };
+        for req in evicted {
+            self.cleanup_request_files(&req);
         }
-        self.save(&st);
         true
     }
 
     pub fn cancel(&self, id: u64) -> Result<()> {
-        self.change(id, |j| match j.state {
-            ItemState::Queued => (j.state, j.error) = (ItemState::Failed, Some("Cancelled".into())),
-            ItemState::Working => j.cancel.cancel(),
-            _ => {}
-        })
-        .context("not found")?;
-        self.save(&self.lock());
+        let to_clean = {
+            let mut st = self.lock();
+            let j = st.jobs.iter_mut().find(|j| j.id == id).context("not found")?;
+            let mut queued_req = None;
+            match j.state {
+                ItemState::Queued => {
+                    j.state = ItemState::Failed;
+                    j.error = Some("Cancelled".into());
+                    queued_req = Some(j.request.clone());
+                }
+                ItemState::Working => j.cancel.cancel(),
+                _ => {}
+            }
+            let item = Box::new(j.snapshot());
+            Self::tell(&mut st, QueueEvent::Updated { item });
+            let mut evicted = Self::prune_finished(&mut st);
+            self.save(&st);
+            if let Some(req) = queued_req {
+                evicted.push(req);
+            }
+            evicted
+        };
+        for req in to_clean {
+            self.cleanup_request_files(&req);
+        }
         Ok(())
     }
 
@@ -808,5 +993,204 @@ mod tests {
         makes.forget_mask(&origin);
         assert!(!m2.exists(), "forgotten mask should be removed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_staged_blocks_racing_mask_and_sweep_stale_removes_old_files() {
+        let dir = std::env::temp_dir().join(format!("upscaler-make-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let makes = Makes::open(Some(dir.join("makes.json")), Some(dir.clone()));
+
+        // 1) Racing mask upload after cancel_staged is immediately discarded.
+        let cancelled = Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-cancel111111111".into() };
+        makes.cancel_staged(&cancelled);
+        let late_mask = dir.join("late.png");
+        std::fs::write(&late_mask, b"late").unwrap();
+        makes.stage_mask(cancelled.clone(), late_mask.clone());
+        assert!(!late_mask.exists(), "mask arriving after cancel_staged must be deleted");
+        assert!(makes.take_mask(&cancelled).is_none());
+
+        // 2) Stale staged photo and mask are swept while fresh ones stay.
+        let old_origin = Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-old111111111111".into() };
+        let new_origin = Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-new111111111111".into() };
+        let old_photo = dir.join("old.jpg");
+        let new_photo = dir.join("new.jpg");
+        std::fs::write(&old_photo, b"old").unwrap();
+        std::fs::write(&new_photo, b"new").unwrap();
+        makes.photo_arrived(old_origin.clone(), old_photo.clone());
+        makes.photo_arrived(new_origin.clone(), new_photo.clone());
+        // Age only the old entry.
+        {
+            let mut st = makes.lock();
+            if let Some(s) = st.photos.iter_mut().find(|s| s.from == old_origin) {
+                s.staged_unix_ms = 1;
+            }
+        }
+        makes.sweep_stale(Duration::from_secs(60));
+        assert!(!old_photo.exists(), "stale photo must be deleted");
+        assert!(new_photo.is_file(), "fresh photo must stay");
+        assert!(makes.photo_here(&old_origin).is_none());
+        assert!(makes.photo_here(&new_origin).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_jobs_are_capped_and_cancelled_queued_job_cleans_temp_files() {
+        let dir = std::env::temp_dir().join(format!("upscaler-make-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let makes = Makes::open(Some(dir.join("makes.json")), Some(dir.clone()));
+
+        // Seed LISTED + 5 failed jobs with temp source files and trigger prune via cancel on a queued job.
+        let mut temp_files = Vec::new();
+        {
+            let mut st = makes.lock();
+            for i in 0..(LISTED + 5) {
+                let p = dir.join(format!("src-{i}.jpg"));
+                std::fs::write(&p, b"img").unwrap();
+                temp_files.push(p.clone());
+                let req = Request {
+                    task: Task::Edit(edit::Choices { prompt: format!("p{i}"), ..Default::default() }),
+                    source: Some(p),
+                    group: None,
+                    finish: Finish::default(),
+                    film: None,
+                };
+                let id = FIRST_ID + st.next;
+                st.next += 1;
+                st.jobs.push(Job::new(
+                    id,
+                    Saved {
+                        from: Origin { phone: "phone-aaaaaaaaaaaa".into(), key: format!("key-{i:016}") },
+                        request: req,
+                        created_unix_ms: i as u64,
+                        error: Some("boom".into()),
+                    },
+                ));
+            }
+            // Add one queued job with source + mask to cancel.
+            let q_src = dir.join("queued-src.jpg");
+            let q_mask = dir.join("queued-mask.png");
+            std::fs::write(&q_src, b"qsrc").unwrap();
+            std::fs::write(&q_mask, b"qmask").unwrap();
+            let req = Request {
+                task: Task::Edit(edit::Choices { prompt: "cancel me".into(), mask: Some(q_mask), ..Default::default() }),
+                source: Some(q_src),
+                group: None,
+                finish: Finish::default(),
+                film: None,
+            };
+            let id = FIRST_ID + st.next;
+            st.next += 1;
+            st.jobs.push(Job::new(
+                id,
+                Saved { from: Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-queued000000000".into() }, request: req, created_unix_ms: 999, error: None },
+            ));
+        }
+        let queued_id = makes.items().last().unwrap().id;
+        makes.cancel(queued_id).unwrap();
+
+        assert!(!dir.join("queued-src.jpg").exists(), "cancelled queued source must be deleted");
+        assert!(!dir.join("queued-mask.png").exists(), "cancelled queued mask must be deleted");
+        let failed_count = makes.items().iter().filter(|i| i.state == ItemState::Failed).count();
+        assert_eq!(failed_count, LISTED, "failed jobs must be capped at LISTED");
+        for evicted in &temp_files[..6] {
+            assert!(!evicted.exists(), "evicted failed job's temp file {} should be deleted", evicted.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_checks_task_specific_models_not_picture_models() {
+        struct VideoOnlyBackend;
+        impl CompanionBackend for VideoOnlyBackend {
+            fn make_picture(&self, _: &Request, _: &Cancel, _: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+                bail!("not run")
+            }
+            fn why_no_pictures(&self) -> Option<String> {
+                Some("missing Qwen-Image".into())
+            }
+            fn why_not_for_task(&self, task: &Task) -> Option<String> {
+                match task {
+                    Task::Picture(_) | Task::Edit(_) => Some("missing Qwen-Image".into()),
+                    Task::Clip(_) => None,
+                    _ => Some("missing Wan I2V".into()),
+                }
+            }
+            fn makes_file(&self) -> Option<PathBuf> {
+                None
+            }
+            fn health(&self) -> crate::queue::HealthSnapshot {
+                unimplemented!()
+            }
+            fn link_info(&self, _: &str) -> Result<crate::fetch::LinkInfo> {
+                unimplemented!()
+            }
+            fn items(&self) -> Vec<ItemSnapshot> {
+                vec![]
+            }
+            fn ingest_link(&self, _: String, _: IngestMode, _: crate::options::Wish, _: Option<Origin>) -> Result<ItemSnapshot> {
+                unimplemented!()
+            }
+            fn ingest_file(&self, _: PathBuf, _: IngestMode, _: crate::options::Wish, _: Option<Origin>) -> Result<ItemSnapshot> {
+                unimplemented!()
+            }
+            fn ingest_watched(&self, _: PathBuf, _: PathBuf, _: crate::options::Wish) -> Result<()> {
+                Ok(())
+            }
+            fn playlist(&self, _: &str, _: usize) -> Result<crate::fetch::Playlist> {
+                unimplemented!()
+            }
+            fn start_item(&self, _: u64) -> Result<ItemSnapshot> {
+                unimplemented!()
+            }
+            fn start_all(&self) -> usize {
+                0
+            }
+            fn cancel_item(&self, _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn retry_item(&self, _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn remove_item(&self, _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn thumbnail_png(&self, _: u64) -> Option<Vec<u8>> {
+                None
+            }
+            fn output_file(&self, _: u64) -> Option<PathBuf> {
+                None
+            }
+            fn update_ytdlp(&self) -> Result<String> {
+                unimplemented!()
+            }
+            fn subscribe(&self) -> Receiver<QueueEvent> {
+                channel().1
+            }
+            fn download_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn tools(&self) -> Option<Tools> {
+                None
+            }
+        }
+
+        let backend: Arc<dyn CompanionBackend> = Arc::new(VideoOnlyBackend);
+        let makes = Makes::open(None, None);
+        // Picture request is rejected because Qwen-Image is missing.
+        let pic_err = makes
+            .ask(&backend, Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-pic000000000000".into() }, &Wanted { kind: "picture".into(), prompt: "a cat".into(), ..Default::default() })
+            .unwrap_err();
+        assert!(pic_err.to_string().contains("Qwen-Image"));
+
+        // Clip request is accepted even though picture models are missing!
+        let clip_item = makes
+            .ask(&backend, Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-clip00000000000".into() }, &Wanted { kind: "clip".into(), prompt: "waves".into(), ..Default::default() })
+            .unwrap();
+        assert!(Makes::owns(clip_item.id));
+        makes.stop();
     }
 }

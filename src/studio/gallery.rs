@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::Task;
+use super::film::Spot;
+use super::finish::Finish;
 use super::store::Store;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,6 +36,9 @@ pub struct Work {
     pub imported: bool,
     #[serde(default)]
     pub adult: bool,
+    /// Built from a minor subject, directly or some steps back.
+    #[serde(default)]
+    pub minor: bool,
     #[serde(default)]
     pub favourite: bool,
     pub width: u32,
@@ -53,12 +58,29 @@ pub struct Work {
     /// The place an edit followed through the piece, as a video.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<PathBuf>,
+    /// The finishing that was asked for. None in works from before 0.6.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<Finish>,
+    /// The film and the shot it was made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film: Option<Spot>,
+}
+
+impl AsRef<Work> for Work {
+    fn as_ref(&self) -> &Work {
+        self
+    }
 }
 
 impl Work {
     /// Where an edit was allowed to change something: the place it followed, or the mask it had.
     pub fn changed_in(&self) -> Option<&Path> {
         self.place.as_deref().or(self.task.mask())
+    }
+
+    /// The finishing that was asked for, or what an older work's model says about it.
+    pub fn finishing(&self) -> Finish {
+        self.finish.unwrap_or_else(|| Finish::from_model_label(&self.model))
     }
 
     pub fn is_clip(&self) -> bool {
@@ -122,6 +144,11 @@ impl Gallery {
         Self { store: Store::at(path) }
     }
 
+    /// Where its list is.
+    pub fn folder(&self) -> &Path {
+        self.store.path().parent().unwrap_or(Path::new(""))
+    }
+
     pub fn open() -> Option<Self> {
         super::data_dir().map(|d| Self::at(d.join("gallery.json")))
     }
@@ -147,9 +174,35 @@ impl Gallery {
         })
     }
 
-    /// Takes it off the list; the file is up to the caller.
+    /// Path to the cached LAN thumbnail for a work id, if `id` is a safe single-segment key.
+    fn thumb_path(&self, id: &str) -> Option<PathBuf> {
+        crate::library::is_id(id).then(|| self.folder().join("thumbs").join(format!("{id}.png")))
+    }
+
+    /// Takes it off the list and removes any cached thumbnail; the file is up to the caller.
     pub fn forget(&self, id: &str) -> Result<()> {
-        self.store.change(|all: &mut Vec<Work>| all.retain(|w| w.id != id))
+        self.store.change(|all: &mut Vec<Work>| all.retain(|w| w.id != id))?;
+        if let Some(thumb) = self.thumb_path(id) {
+            let _ = std::fs::remove_file(thumb);
+        }
+        Ok(())
+    }
+
+    /// Removes cached thumbnails whose works are no longer in the gallery.
+    pub fn sweep_thumbs(&self) {
+        let dir = self.folder().join("thumbs");
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        let Ok(all) = self.all() else { return };
+        let live: std::collections::HashSet<&str> = all.iter().map(|w| w.id.as_str()).collect();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && !live.contains(stem)
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -193,8 +246,8 @@ pub(crate) mod tests {
 
     pub(crate) fn work(id: &str, imported: bool, adult: bool) -> Work {
         Work {
-            id: id.into(), file: format!("{id}.png").into(), sha256: String::new(), made_unix: 1, task: Task::Edit(crate::edit::Choices { prompt: "Stormy sky".into(), ..Default::default() }), source: None, group: None, parents: vec![], imported, adult,
-            favourite: false, width: 64, height: 64, seconds: None, bytes: 0, model: String::new(), warning: None, span: None, place: None,
+            id: id.into(), file: format!("{id}.png").into(), sha256: String::new(), made_unix: 1, task: Task::Edit(crate::edit::Choices { prompt: "Stormy sky".into(), ..Default::default() }), source: None, group: None, parents: vec![], imported, adult, minor: false,
+            favourite: false, width: 64, height: 64, seconds: None, bytes: 0, model: String::new(), warning: None, span: None, place: None, finish: None, film: None,
         }
     }
 
@@ -253,6 +306,32 @@ pub(crate) mod tests {
         std::fs::write(&file, vec![0xABu8; 70 * 1024 + 1]).unwrap();
         let h3 = fingerprint(&file).unwrap();
         assert_ne!(h1, h3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forget_and_sweep_remove_cached_thumbnails() {
+        let dir = std::env::temp_dir().join(format!("cubiculum-thumbs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let g = Gallery::at(dir.join("gallery.json"));
+        let thumbs = dir.join("thumbs");
+        std::fs::create_dir_all(&thumbs).unwrap();
+        g.add(work("keepwork00000001", false, false)).unwrap();
+        g.add(work("privwork00000002", false, true)).unwrap();
+        let keep_thumb = thumbs.join("keepwork00000001.png");
+        let priv_thumb = thumbs.join("privwork00000002.png");
+        let orphan_thumb = thumbs.join("orphan0000000003.png");
+        std::fs::write(&keep_thumb, b"png").unwrap();
+        std::fs::write(&priv_thumb, b"png").unwrap();
+        std::fs::write(&orphan_thumb, b"png").unwrap();
+
+        g.forget("privwork00000002").unwrap();
+        assert!(!priv_thumb.exists(), "forgetting a work must delete its cached thumbnail");
+        assert!(keep_thumb.exists());
+
+        g.sweep_thumbs();
+        assert!(!orphan_thumb.exists(), "sweep_thumbs must remove orphaned thumbnails");
+        assert!(keep_thumb.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -79,11 +79,6 @@ pub fn load_span_bytes(path: &Path, out_w: u32, out_h: u32) -> Result<Vec<u8>> {
     patch_size(&raw, out_w, out_h)
 }
 
-/// Loads an external 2× SPAN model from `path` and patches [`OUT_SIZE_SENTINEL`] with `out_w` × `out_h`.
-pub fn load_span2x_bytes(path: &Path, out_w: u32, out_h: u32) -> Result<Vec<u8>> {
-    load_span_bytes(path, out_w, out_h)
-}
-
 /// The 4× SPAN video model for `provider` with the output size filled in, loaded from
 /// [`crate::tools::MODELS_FOLDER`] (or `assets/onnx` in dev/test builds).
 pub fn model_bytes(provider: Provider, out_w: u32, out_h: u32) -> Result<Vec<u8>> {
@@ -222,7 +217,7 @@ impl Upscaler {
             }
             (false, SpanScale::X2, Output::Yuv) => {
                 let path = files.span2x.with_context(|| format!("2× SPAN model ({}) was not found", span2x_file(provider)))?;
-                load_span2x_bytes(path, out_w, out_h)?
+                load_span_bytes(path, out_w, out_h)?
             }
             (false, SpanScale::X4, Output::Yuv) => match files.span4x {
                 Some(path) => load_span_bytes(path, out_w, out_h)?,
@@ -377,7 +372,9 @@ pub fn with_preview_model<T>(provider: Provider, sharp: bool, scale: SpanScale, 
 
 /// Whether a model is kept or working.
 pub fn keeps_any() -> bool {
-    KEPT.try_lock().map_or(true, |k| !k.is_empty()) || PREVIEW.try_lock().map_or(true, |k| k.is_some())
+    KEPT.try_lock().map_or(true, |k| !k.is_empty())
+        || PREVIEW.try_lock().map_or(true, |k| k.is_some())
+        || crate::face::keeps_any()
 }
 
 /// Frees the kept models, for pictures and for video previews (before a job, which needs the
@@ -441,7 +438,7 @@ mod tests {
         fake_model.extend_from_slice(b"footer");
         let path = std::env::temp_dir().join(format!("upscaler-test-span2x-{}.onnx", std::process::id()));
         std::fs::write(&path, &fake_model).unwrap();
-        let patched = load_span2x_bytes(&path, 3840, 2160).unwrap();
+        let patched = load_span_bytes(&path, 3840, 2160).unwrap();
         let _ = std::fs::remove_file(&path);
         let want: Vec<u8> = [1i64, 3, 2160, 3840].iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(patched.len(), fake_model.len());

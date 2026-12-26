@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::animate::{self, Length, Resolution, WanBackend};
-use crate::comfy::{Comfy, Lora, with_server};
-use crate::edit::{DIFFUSION_MODEL, Quality};
+use crate::comfy::{self, Comfy, Lora, with_server};
+use crate::edit::{DIFFUSION_MODEL, MAX_REFS, Quality};
 use crate::job::{Cancel, Progress};
+use crate::tools::Tools;
 use crate::video_edit::{self, V2vBackend};
 
 /// The shape of what is made, as width to height.
@@ -64,11 +65,14 @@ pub struct PictureChoices {
     pub quality: Quality,
     pub seed: u64,
     pub lora: Option<Lora>,
+    /// Pictures of who and what is in it, named in the prompt as picture 1, 2 and so on.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<PathBuf>,
 }
 
 impl Default for PictureChoices {
     fn default() -> Self {
-        Self { prompt: String::new(), shape: Shape::Square, side: 1024, quality: Quality::Fast, seed: 42, lora: None }
+        Self { prompt: String::new(), shape: Shape::Square, side: 1024, quality: Quality::Fast, seed: 42, lora: None, refs: Vec::new() }
     }
 }
 
@@ -135,10 +139,12 @@ fn with_turbo(w: &mut Value) {
         "sampler": ["t2", 0], "sigmas": ["t1", 0]}});
 }
 
-pub fn picture_workflow(c: &PictureChoices, prefix: &str) -> Value {
+/// `refs` are the names of [`PictureChoices::refs`] in ComfyUI's input folder.
+pub fn picture_workflow(c: &PictureChoices, refs: &[String], prefix: &str) -> Value {
     let (width, height) = c.shape.picture_size(c.side);
     let mut w = crate::edit::base_workflow(&c.prompt, c.side, picture_steps(c.quality), c.quality.cfg(), c.seed, json!(["4", 0]), c.lora.as_ref(), prefix);
     w["4"] = json!({"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}});
+    crate::edit::with_pictures(&mut w, refs, 1);
     w
 }
 
@@ -255,46 +261,36 @@ fn check(comfy: &Comfy, prompt: &str, lora: Option<&Lora>) -> Result<()> {
     if prompt.trim().is_empty() {
         bail!("Describe what to make first.");
     }
-    if let Some(l) = lora
-        && !comfy.models.join("loras").join(&l.name).is_file()
-    {
-        bail!("The LoRA {} isn't in {}.", l.name, comfy.models.join("loras").display());
-    }
-    Ok(())
+    comfy::check_lora(comfy, lora)
 }
 
-fn warning(lora: Option<&Lora>, misses: usize) -> Option<String> {
-    lora.filter(|_| misses > 0).map(|l| format!("ComfyUI couldn't use {misses} layers of the LoRA {}, so it may not show fully.", l.name))
-}
-
-fn stamp() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
-}
-
-pub fn picture(comfy: &Comfy, scratch: &Path, c: &PictureChoices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Made> {
+pub fn picture(tools: &Tools, comfy: &Comfy, scratch: &Path, c: &PictureChoices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Made> {
     check(comfy, &c.prompt, c.lora.as_ref())?;
     let missing = comfy.missing();
     if !missing.is_empty() {
         bail!("ComfyUI is missing Qwen-Image-2.1's files in {}: {}.", comfy.models.display(), missing.join(", "));
     }
-    let mut w = picture_workflow(c, &format!("made-{}", stamp()));
     // LoRAs are made for the usual model, so they get it.
     let turbo = c.quality == Quality::Fast && c.lora.is_none() && comfy.has_turbo();
-    if turbo {
-        with_turbo(&mut w);
-    }
     let family = if turbo { TURBO } else { DIFFUSION_MODEL };
-    let res = with_server(comfy, scratch, cancel, report, |server, report| server.submit_and_wait(family, w, "Preparing the picture", "Making the picture", cancel, report))?;
-    Ok(Made { path: res.path, model: if turbo { "Qwen-Image-2.1 Turbo" } else { "Qwen-Image-2.1" }.into(), warning: warning(c.lora.as_ref(), res.lora_misses) })
+    let res = with_server(comfy, scratch, cancel, report, |server, report| {
+        let (refs, _temp) = crate::edit::put_pictures(server, tools, c.refs.iter().take(MAX_REFS).map(PathBuf::as_path))?;
+        let mut w = picture_workflow(c, &refs, &format!("made-{}", comfy::stamp()));
+        if turbo {
+            with_turbo(&mut w);
+        }
+        server.submit_and_wait(family, w, "Preparing the picture", "Making the picture", cancel, report)
+    })?;
+    Ok(Made { path: res.path, model: if turbo { "Qwen-Image-2.1 Turbo" } else { "Qwen-Image-2.1" }.into(), warning: comfy::lora_warning(c.lora.as_ref(), res.lora_misses) })
 }
 
 pub fn clip(comfy: &Comfy, scratch: &Path, c: &ClipChoices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Made> {
     check(comfy, &c.prompt, c.lora.as_ref())?;
     let models = comfy.clip_models();
     let model = pick(&models, c.model.as_deref()).context("None of the video models in ComfyUI can make a clip from a description alone. Wan 2.2 Fun VACE or TI2V-5B can.")?;
-    let w = clip_workflow(model, c, &format!("clip-{}", stamp()));
+    let w = clip_workflow(model, c, &format!("clip-{}", comfy::stamp()));
     let res = with_server(comfy, scratch, cancel, report, |server, report| server.submit_and_wait(model.id(), w, "Loading the video model", "Making the clip", cancel, report))?;
-    Ok(Made { path: res.path, model: model.label().into(), warning: warning(c.lora.as_ref(), res.lora_misses) })
+    Ok(Made { path: res.path, model: model.label().into(), warning: comfy::lora_warning(c.lora.as_ref(), res.lora_misses) })
 }
 
 #[cfg(test)]
@@ -328,15 +324,21 @@ mod tests {
     #[test]
     fn a_picture_starts_from_nothing_in_the_shape_asked_for() {
         let c = PictureChoices { prompt: "a lighthouse".into(), shape: Shape::Tall, lora: Some(Lora { name: "a.safetensors".into(), strength: 0.5 }), ..Default::default() };
-        let w = picture_workflow(&c, "p");
+        let w = picture_workflow(&c, &[], "p");
         whole(&w);
         assert!(w["5"]["inputs"].get("images.image_1").is_none());
         assert_eq!((&w["4"]["inputs"]["width"], &w["4"]["inputs"]["height"]), (&json!(768), &json!(1376)));
         assert_eq!(w["6"]["inputs"]["model"], json!(["9", 0]));
-        whole(&picture_workflow(&PictureChoices::default(), "p"));
+        whole(&picture_workflow(&PictureChoices::default(), &[], "p"));
+
+        // With pictures of who is in it, it still has its own shape.
+        let w = picture_workflow(&c, &["a.png".into(), "b.png".into()], "p");
+        whole(&w);
+        assert_eq!((&w["r1"]["inputs"]["image"], &w["5"]["inputs"]["images.image_2"]), (&json!("b.png"), &json!(["r1", 0])));
+        assert_eq!(w["6"]["inputs"]["latent_image"], json!(["4", 0]));
 
         // The same with the model for few steps.
-        let mut w = picture_workflow(&c, "p");
+        let mut w = picture_workflow(&c, &[], "p");
         with_turbo(&mut w);
         whole(&w);
         assert_eq!((&w["6"]["class_type"], &w["6"]["inputs"]["noise_seed"], &w["1"]["inputs"]["unet_name"]), (&json!("SamplerCustom"), &json!(c.seed), &json!(TURBO)));

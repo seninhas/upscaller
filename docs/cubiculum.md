@@ -41,7 +41,9 @@ The app finds what Comfy Desktop installed. For another place, set `comfyui` and
   happen. It may add things you didn't ask for, such as a shop sign in a street.
 - **Animate** a picture, with an end picture if you like.
 - **Extend & Storyboard:** Chain Wan 2.2 shots seamlessly while keeping the model warm in VRAM. Click **EXTEND** on any finished clip (or run `cubiculum-cli extend`) to continue smoothly from its final frame, or build multi-shot **STORYBOARD** sequences (`cubiculum-cli storyboard`) with per-shot prompts, durations, and optional end frames joined cleanly with FFmpeg.
-- **Chained AI Finishing:** Attach optional post-generation finishing directly to any picture, edit, animation, clip, extension, or storyboard: AI upscale (`--finish hd` / `--finish 4k`), 2× RIFE motion smoothing for clips (`--smooth`), and ONNX face restoration (`--faces`). ComfyUI automatically releases VRAM before Upscaler's ONNX/NVENC finishing pass runs, and the finished result lands straight in the gallery.
+- **Film:** plan a film shot by shot, make each shot on its own, and cut them together. See
+  [Films](#films).
+- **Chained AI Finishing:** Attach optional post-generation finishing directly to any picture, edit, animation, clip, extension, or storyboard: AI upscale (`--finish hd` / `--finish 4k`), 2× RIFE motion smoothing for clips (`--smooth`), and ONNX face restoration (`--faces` or `--faces=0.8`; install the face models with `cubiculum-cli install-face-models`). ComfyUI automatically releases VRAM before Upscaler's ONNX/NVENC finishing pass runs, and the finished result lands straight in the gallery.
 - **Edit video**: up to 5 seconds at a time, all of it or a painted place, and put back into
   the whole video if you want. With **follow it**, the painted place goes with the person, animal
   or thing under it. Paint all of it on the first frame of the piece; **TRY IT** shows where the
@@ -49,6 +51,37 @@ The app finds what Comfy Desktop installed. For another place, set `comfyui` and
   doesn't edit.
 - **Takes**: 2 to 4 versions side by side. Keep the ones you like.
 - **LoRAs** from ComfyUI's `loras` folder, with the ones made for other models greyed out.
+
+## Films
+
+Under **FILM** you go from left to right: plan, pictures, clips, cut, export.
+
+- **A shot starts in one of three ways:** from a **picture** of its own (a cut), from the **shot
+  before** (it goes on where that one ends), or it is **my clip**: a video of yours or a clip from
+  the gallery.
+- **Pictures first.** Say what each shot shows and make all pictures at once, in seconds each. Take
+  another, or **CHANGE IT** under EDIT. Clips, which take a minute or more, are only made from
+  pictures you **APPROVE**.
+- **Redo one shot.** Every picture and clip is its own job, and earlier takes stay to choose from. If a
+  shot no longer starts where the one before ends, or its picture changed, it says **OUT OF DATE**.
+  Nothing is made again until you ask.
+- **Cut.** Drag shots along the strip to move them, and their edges to trim them. **PLAY** makes a
+  small, quick version and opens it in your video player, with pictures in place of missing clips.
+- **Colours.** Let the other shots follow the light and colours of one, and add a look or a `.cube`
+  file of your own over all of them. The clips themselves aren't changed.
+- **EXPORT** cuts the clips in full quality and puts the film in the gallery, upscaled or smoothed
+  if you choose that under FINISH. Clips of yours keep their sound; the others are silent. Next to
+  it you choose **MP4**, or **PRORES** or **DNXHR** for an editing program: a much larger `.mov` with
+  uncompressed sound, which a video player may not show. Set FRAMES A SECOND to 24, 25 or 30 for
+  those, as editing programs don't expect the 16 that most clips have.
+
+**OPEN AS A FILM** on a storyboard turns its shots into a film. Each film is one small file in
+`%APPDATA%\Cubiculum\films` that points to works in the gallery, so deleting a film keeps what was
+made for it. HDR clips have to be turned into SDR in Upscaler first.
+
+A film is checked as a whole by the rules for [adult content](#adult-content): private shots and
+imported clips can't be cut together. The picture model, Qwen-Image-2.1, is for research and
+evaluation only, so films made with it are for yourself.
 
 **The queue** does one thing after another, and jobs that use the same model together, since
 loading a model takes longer than most jobs. **↑** moves a job forward. What wasn't finished is
@@ -153,16 +186,23 @@ every job starts.
 
 ```
 cubiculum-cli check                                      # which models were found
+cubiculum-cli install-face-models                        # download and verify ONNX face restoration models
 cubiculum-cli create "a lighthouse at dusk" --shape wide --takes 3 --finish 4k --faces
 cubiculum-cli create-clip "waves on a rocky beach" --duration 3 --write-out --finish hd --smooth
 cubiculum-cli edit photo.jpg "make the sky stormy"
 cubiculum-cli edit photo.jpg "a red hot air balloon" --mask mask.png    # only where the mask is white
 cubiculum-cli edit photo.jpg "" --area 812,632,276,86                   # fill in a place
 cubiculum-cli edit photo.jpg "wearing the coat from picture 2" --ref coat.jpg
+cubiculum-cli create "the lamp from picture 1 on a ship's table" --ref lamp.png --shape wide
 cubiculum-cli edit photo.jpg "only one boat" --write-out                # first in detail, by the rewriter
 cubiculum-cli animate photo.jpg "the clouds drift by"
 cubiculum-cli extend clip.mp4 "the camera pulls back over the harbour" --duration 3
 cubiculum-cli storyboard "sunrise over misty hills" "a train crosses a stone bridge" --finish hd --smooth
+cubiculum-cli film list                                  # your films, and how far each shot is
+cubiculum-cli film make "The lighthouse"                 # missing pictures, then clips of approved ones
+cubiculum-cli film make "The lighthouse" --shot 3        # another take of one clip
+cubiculum-cli film export "The lighthouse" --finish hd --faces -o lighthouse.mp4
+cubiculum-cli film export "The lighthouse" --format prores -o lighthouse.mov   # for an editing program
 cubiculum-cli edit-video clip.mp4 "make it snow" --start 0:03 --splice
 cubiculum-cli edit-video clip.mp4 "a red coat" --mask first-frame.png --follow
 cubiculum-cli loras                                      # the LoRAs, and which fit
@@ -174,11 +214,13 @@ Results are in the gallery like the window's; `-o` also copies them somewhere.
 
 | File | Role |
 |---|---|
-| `src/bin/cubiculum/` | the window: `panels.rs` (settings), `canvas.rs` (the middle), `works.rs` (strip and gallery) |
+| `src/bin/cubiculum/` | the window: `panels.rs` (settings), `canvas.rs` (the middle), `works.rs` (strip and gallery), `film.rs` (the FILM tab) |
 | `src/bin/cubiculum-cli.rs` | the command line |
 | `src/studio/mod.rs` | what a job is, and the one place where jobs run |
 | `src/studio/finish.rs` | chained post-generation AI finishing (upscale, 2× motion smoothing, face restoration) |
 | `src/studio/storyboard.rs` | seamless clip extension and multi-shot Wan 2.2 storyboards |
+| `src/studio/film.rs`, `cut.rs` | a film and what still fits in it, and cutting its shots together |
+| `src/look.rs` | matching the colours of shots, looks and `.cube` files |
 | `src/studio/content.rs` | the rules for adult content |
 | `src/studio/queue.rs`, `gallery.rs`, `store.rs` | the queue, the gallery, and saving both safely |
 | `src/studio/brush.rs` | painting masks, with undo |

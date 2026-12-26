@@ -25,7 +25,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod auto;
+mod colours;
 mod companion;
+mod presets;
 mod views;
 
 use std::path::{Path, PathBuf};
@@ -122,7 +124,7 @@ pub enum Analysis {
 pub struct PreviewDone {
     pub before: Picture,
     pub after: Picture,
-    pub made: Option<(picture::Choices, PathBuf)>,
+    pub made: Option<(picture::Choices, u64, PathBuf)>,
 }
 
 /// What a preview was made for; a new one is needed when any of it changes.
@@ -143,6 +145,8 @@ pub struct PreviewKey {
     pub clean: Option<options::Area>,
     /// Face restoration strength quantized to `0..=100`, or `None` when off.
     pub faces: Option<u8>,
+    pub colours: upscaler::look::Grade,
+    pub colours_mark: u64,
 }
 
 fn quantize_faces(s: f32) -> u8 {
@@ -154,18 +158,19 @@ pub struct PictureItem {
     pub offer: Box<picture::Offer>,
     pub choices: picture::Choices,
     /// The preview's finished file, and the choices it was made with: Start saves it when the
-    /// choices are still the same.
+    /// choices and colour table mark (`made_colours_mark`) are still the same.
     pub made: Option<(picture::Choices, PathBuf)>,
+    pub made_colours_mark: u64,
 }
 
 impl PictureItem {
     /// Forgets the preview's rendered file, removing it from scratch.
-    fn drop_made(&mut self) {
+    pub fn drop_made(&mut self) {
         if let Some((_, f)) = self.made.take() {
             let _ = std::fs::remove_file(f);
         }
+        self.made_colours_mark = 0;
     }
-
 }
 
 pub enum Status {
@@ -281,6 +286,8 @@ pub struct Item {
     pub from: Option<Origin>,
     /// That phone's library has it.
     recorded: bool,
+    /// What was set for it in the last run, until the file has been read again.
+    kept: (Option<Choices>, Option<picture::Choices>),
     /// The last small copy asked for.
     pub copy: Option<CopyState>,
     /// From the watched folder: where the result goes.
@@ -380,9 +387,9 @@ impl Item {
             self.choices.faces = None;
         }
         if self.custom_output {
-            self.output.set_extension(self.choices.container.ext());
+            self.output.set_extension(self.choices.container().ext());
         } else {
-            self.output = placed(options::default_output(&offer.media.path, res.width, res.height, self.choices.container), self.out_dir.as_deref());
+            self.output = placed(options::default_output(&offer.media.path, res.width, res.height, self.choices.container()), self.out_dir.as_deref());
         }
         let plan = self.plan();
         self.estimate = plan.as_ref().and_then(estimate::estimate);
@@ -421,16 +428,36 @@ impl Item {
                 at_ms: 0,
                 clean: None,
                 faces: p.choices.faces.map(quantize_faces),
+                colours: p.choices.colours,
+                colours_mark: p.choices.colours.mark(),
             };
         }
         let at = self.offer.as_ref().map_or(0.0, |o| preview::moment(&o.media, f64::from(self.preview.at)));
-        PreviewKey { method: self.choices.method, resolution: self.choices.resolution, deinterlace: self.choices.deinterlace, sharp: self.choices.sharp, strength: picture::FULL, format: None, quick_crop: false, at_ms: (at * 1000.0) as u64, clean: self.choices.clean, faces: self.choices.faces.map(quantize_faces) }
+        PreviewKey {
+            method: self.choices.method,
+            resolution: self.choices.resolution,
+            deinterlace: self.choices.deinterlace,
+            sharp: self.choices.sharp,
+            strength: picture::FULL,
+            format: None,
+            quick_crop: false,
+            at_ms: (at * 1000.0) as u64,
+            clean: self.choices.clean,
+            faces: self.choices.faces.map(quantize_faces),
+            colours: self.choices.colours,
+            colours_mark: self.choices.colours.mark(),
+        }
     }
 
     /// Why this item can't start as it is, if it can't.
     pub fn blocker(&self, config: &Config) -> Option<String> {
         if self.media().is_some_and(|m| m.path == self.output) {
             return Some("The output can't replace the original. Choose another name under More options.".into());
+        }
+        if let Some(p) = &self.pic
+            && let Err(e) = p.offer.plan(&p.choices, self.output.clone())
+        {
+            return Some(format!("{e:#}"));
         }
         // The AI's scratch space is a video matter: pictures need none.
         if let Some(offer) = &self.offer {
@@ -446,6 +473,14 @@ impl Item {
         }
         None
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QueueFilter {
+    #[default]
+    All,
+    Active,
+    Done,
 }
 
 #[derive(Debug)]
@@ -494,6 +529,11 @@ pub enum Action {
     CancelCopy(u64),
     /// The background server's items, playlists, followed channels, the watched folder.
     Auto(auto::Auto),
+    Preset(presets::Do),
+    /// One more file selected, or all up to it.
+    SelectMore(u64, bool),
+    SelectAll,
+    SetQueueFilter(QueueFilter),
 }
 
 pub struct App {
@@ -506,6 +546,7 @@ pub struct App {
     pub get_face: upscaler::ui::face::GetFaceModels,
     pub items: Vec<Item>,
     pub selected: Option<u64>,
+    pub queue_filter: QueueFilter,
     /// Start was pressed and there may be more to do.
     pub running: bool,
     next_id: Arc<AtomicU64>,
@@ -524,6 +565,7 @@ pub struct App {
     pub companion: companion::CompanionState,
     pub news: upscaler::ui::news::Notice,
     pub auto: auto::AutoState,
+    pub presets: presets::PresetState,
     _chores: upscaler::chores::Chores,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -552,6 +594,7 @@ impl App {
             get_face: Default::default(),
             items: Vec::new(),
             selected: None,
+            queue_filter: QueueFilter::All,
             running: false,
             next_id,
             ytdlp_update: None,
@@ -565,6 +608,7 @@ impl App {
             _chores: upscaler::chores::start(companion.bridge.clone(), prefs::Prefs::load),
             companion,
             auto: auto::AutoState::default(),
+            presets: presets::PresetState::load(),
             tx,
             rx,
             ctx: ctx.clone(),
@@ -577,12 +621,10 @@ impl App {
         let mut restore_files = Vec::new();
         let mut from_before = Vec::new();
         let mut restore_links = Vec::new();
-        for s in saved.items {
-            if let Some(p) = s.path.filter(|p| p.is_file()) {
-                if s.from.is_some() || s.download_only {
-                    from_before.push((p.clone(), s.download_only, s.wish, s.from));
-                }
-                restore_files.push(p);
+        for mut s in saved.items {
+            if let Some(p) = s.path.take().filter(|p| p.is_file()) {
+                restore_files.push(p.clone());
+                from_before.push(prefs::SavedItem { path: Some(p), ..s });
             } else if let Some(l) = s.link.filter(|l| fetch::is_link(l)) {
                 restore_links.push((l, s.download_only.then_some(IngestMode::DownloadOnly), s.wish, s.from));
             }
@@ -605,10 +647,13 @@ impl App {
         let (links, files): (Vec<PathBuf>, Vec<PathBuf>) = args.into_iter().partition(|a| fetch::is_link(&a.to_string_lossy()));
         restore_files.extend(files);
         app.add(restore_files);
-        for (path, download_only, wish, from) in from_before {
-            if let Some(i) = app.items.iter_mut().find(|i| i.path == path) {
-                i.remote_mode = download_only.then_some(IngestMode::DownloadOnly);
-                (i.wish, i.from) = (wish, from);
+        for s in from_before {
+            if let Some(i) = app.items.iter_mut().find(|i| Some(&i.path) == s.path.as_ref()) {
+                i.remote_mode = s.download_only.then_some(IngestMode::DownloadOnly);
+                (i.wish, i.from, i.kept) = (s.wish, s.from, (s.video, s.picture));
+                if let Some(output) = s.custom_output {
+                    (i.output, i.custom_output) = (output, true);
+                }
             }
         }
         app.save_queue();
@@ -634,8 +679,10 @@ impl App {
                 link: i.link.clone(),
                 custom_output: i.custom_output.then(|| i.output.clone()),
                 download_only: i.remote_mode == Some(IngestMode::DownloadOnly),
-                wish: i.wish,
+                wish: i.wish.clone(),
                 from: i.from.clone(),
+                video: if i.offer.is_some() { Some(i.choices) } else { i.kept.0 },
+                picture: i.pic.as_ref().map(|p| p.choices).or(i.kept.1),
             })
             .collect();
         prefs::SavedQueue { items }.save();
@@ -677,6 +724,35 @@ impl App {
 
     fn item_mut(&mut self, id: u64) -> Option<&mut Item> {
         self.items.iter_mut().find(|i| i.id == id)
+    }
+
+    pub fn effective_filter(&self) -> QueueFilter {
+        let done = self.items.iter().filter(|i| matches!(i.status, Status::Done(_))).count();
+        let active = self.items.len() - done;
+        if self.items.len() >= 4 && done > 0 && active > 0 {
+            self.queue_filter
+        } else {
+            QueueFilter::All
+        }
+    }
+
+    pub fn item_visible(&self, item: &Item) -> bool {
+        let is_done = matches!(item.status, Status::Done(_));
+        match self.effective_filter() {
+            QueueFilter::All => true,
+            QueueFilter::Active => !is_done,
+            QueueFilter::Done => is_done,
+        }
+    }
+
+    pub fn visible_item_ids(&self) -> Vec<u64> {
+        self.items.iter().filter(|i| self.item_visible(i)).map(|i| i.id).collect()
+    }
+
+    fn release_kept_models(&self) {
+        if upscaler::onnx::keeps_any() {
+            self.spawn("upscaler-release", |_| upscaler::onnx::release_kept());
+        }
     }
 
     /// Adds videos and pictures, and those directly inside folders, skipping ones already
@@ -732,6 +808,7 @@ impl App {
                     clean: None,
                     smooth: false,
                     faces: None,
+                    colours: Default::default(),
                 },
                 pic: None,
                 output: PathBuf::new(),
@@ -748,6 +825,7 @@ impl App {
                 wish: Wish::default(),
                 from: None,
                 recorded: false,
+                kept: (None, None),
                 copy: None,
                 out_dir: None,
                 probing: false,
@@ -780,12 +858,9 @@ impl App {
                 let result = Media::probe(&tools, &path)
                     .and_then(|m| {
                         if m.is_image() {
-                            picture::Offer::new(&m, tools.ai).map(|o| Analysis::Picture(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_face_models(tools.face.is_some()))))
+                            tools.picture_offer(&m).map(|o| Analysis::Picture(Box::new(o)))
                         } else {
-                            Offer::new(&m, &gpu, tools.ai).map(|o| {
-                                let smoother = upscaler::smooth::find(&comfyui, &models);
-                                Analysis::Video(Box::new(o.with_sharp_model(tools.x4plus.is_some()).with_span2x_model(tools.span2x.is_some()).with_face_models(tools.face.is_some()).with_smoother(smoother)))
-                            })
+                            tools.video_offer(&m, &gpu, upscaler::smooth::find(&comfyui, &models)).map(|o| Analysis::Video(Box::new(o)))
                         }
                     })
                     .map(|analysis| {
@@ -848,6 +923,7 @@ impl App {
                 clean: None,
                 smooth: false,
                 faces: None,
+                colours: Default::default(),
             },
             pic: None,
             output: PathBuf::new(),
@@ -864,6 +940,7 @@ impl App {
             wish,
             from,
             recorded: false,
+            kept: (None, None),
             copy: None,
             out_dir: None,
             probing: false,
@@ -1001,9 +1078,11 @@ impl App {
                             self.analyse_waiting();
                         }
                         Err(m) if m == CANCELLED => {
+                            let at = self.items.iter().position(|i| i.id == id);
                             self.items.retain(|i| i.id != id);
-                            if self.selected == Some(id) {
-                                self.selected = self.items.first().map(|i| i.id);
+                            self.selection_after_remove(id, at);
+                            if self.items.is_empty() {
+                                self.release_kept_models();
                             }
                         }
                         Err(m) => item.status = Status::DownloadFailed(m),
@@ -1014,7 +1093,7 @@ impl App {
                 Msg::YtdlpUpdated(result) => self.ytdlp_update = Some(Some(result)),
                 Msg::OriginalRecycled(id, result) => self.original_recycled(id, result),
                 Msg::Analysed(id, result) => {
-                    let (preferred, preferred_picture) = (self.prefs.choices, self.prefs.picture);
+                    let Some((saved, saved_picture)) = self.item(id).map(|i| upscaler::preset::settings(&self.prefs, &self.presets.all, &i.wish)) else { continue };
                     let config = self.config.clone();
                     let running = self.running;
                     let thumb = match &result {
@@ -1026,16 +1105,19 @@ impl App {
                         Ok((analysis, _)) => {
                             match analysis {
                                 Analysis::Video(offer) => {
-                                    item.choices = queue::video_choices(&offer, &preferred, item.wish, &config);
+                                    let kept = item.kept.0.take().and_then(|was| offer.choices_again(&was));
+                                    item.choices = kept.unwrap_or_else(|| queue::video_choices(&offer, &saved, &item.wish, &config));
                                     item.offer = Some(offer);
                                 }
                                 Analysis::Picture(offer) => {
+                                    let kept = item.kept.1.take().and_then(|was| offer.choices_again(&was));
                                     let v = &offer.media.video;
                                     item.preview.quick_crop = preview::is_large_picture(v.width, v.height);
                                     item.pic = Some(PictureItem {
-                                        choices: offer.choices_wished(&preferred_picture, item.wish),
+                                        choices: kept.unwrap_or_else(|| offer.choices_wished(&saved_picture, &item.wish)),
                                         offer,
                                         made: None,
+                                        made_colours_mark: 0,
                                     });
                                 }
                             }
@@ -1092,7 +1174,7 @@ impl App {
                 Msg::Preview(id, key, result) => {
                     let textures = result.as_ref().ok().map(|d| (self.texture(format!("before-{id}"), &d.before), self.texture(format!("after-{id}"), &d.after)));
                     let Some(item) = self.item_mut(id) else {
-                        if let Ok(PreviewDone { made: Some((_, f)), .. }) = result {
+                        if let Ok(PreviewDone { made: Some((_, _, f)), .. }) = result {
                             let _ = std::fs::remove_file(f);
                         }
                         continue;
@@ -1102,7 +1184,7 @@ impl App {
                         item.preview.cancel = None;
                     } else {
                         // Stale preview from before an option change; clean up any temp file.
-                        if let Ok(PreviewDone { made: Some((_, f)), .. }) = result {
+                        if let Ok(PreviewDone { made: Some((_, _, f)), .. }) = result {
                             let _ = std::fs::remove_file(f);
                         }
                         continue;
@@ -1111,9 +1193,10 @@ impl App {
                         (Ok(done), Some((b, a))) => {
                             item.preview.shown = Some((key, b, a));
                             item.preview.error = None;
-                            if let (Some(p), Some(made)) = (&mut item.pic, done.made) {
+                            if let (Some(p), Some((choices, mark, path))) = (&mut item.pic, done.made) {
                                 p.drop_made();
-                                p.made = Some(made);
+                                p.made = Some((choices, path));
+                                p.made_colours_mark = mark;
                             }
                         }
                         (Err(e), _) if e == CANCELLED => {}
@@ -1201,10 +1284,12 @@ impl App {
                     self.save_queue();
                 }
             }
-            RemoteCmd::IngestWatched(path, out_dir) => {
+            RemoteCmd::IngestWatched(path, out_dir, wish) => {
                 // In the queue already, from an earlier run or added by hand: that one goes there.
-                if !self.items.iter().any(|i| i.path == path && !matches!(i.status, Status::Done(_))) {
-                    self.add(vec![path.clone()]);
+                if !self.items.iter().any(|i| i.path == path && !matches!(i.status, Status::Done(_)))
+                    && let Some(added) = self.add(vec![path.clone()]).and_then(|id| self.item_mut(id))
+                {
+                    added.wish = wish;
                 }
                 let config = self.config.clone();
                 let Some(item) = self.items.iter_mut().rfind(|i| i.path == path && !matches!(i.status, Status::Done(_))) else { return };
@@ -1275,6 +1360,14 @@ impl App {
         let Some(item) = self.items.iter_mut().find(|i| matches!(i.status, Status::Queued)) else {
             self.running = false;
             self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            let ai_selected = self.selected.and_then(|id| self.item(id)).is_some_and(|it| {
+                it.editable()
+                    && (it.pic.as_ref().is_some_and(|p| p.choices.method == Method::Ai || p.choices.faces.is_some())
+                        || (it.offer.is_some() && it.choices.method == Method::Ai))
+            });
+            if !ai_selected {
+                self.release_kept_models();
+            }
             return;
         };
         if item.pic.is_some() {
@@ -1322,8 +1415,10 @@ impl App {
         let id = item.id;
         let use_made = !item.preview.quick_crop;
         let made = item.pic.as_mut().and_then(|p| {
-            let fits = use_made && p.made.as_ref().is_some_and(|(c, f)| *c == p.choices && f.is_file());
+            let mark = p.choices.colours.mark();
+            let fits = use_made && p.made_colours_mark == mark && p.made.as_ref().is_some_and(|(c, f)| *c == p.choices && f.is_file());
             if fits {
+                p.made_colours_mark = 0;
                 p.made.take().map(|(_, f)| f)
             } else {
                 p.drop_made();
@@ -1401,6 +1496,7 @@ impl App {
             return;
         }
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let colours_mark = key.colours_mark;
         plan.output = job::scratch_dir(&config.work_dir).join(format!("upscaler-preview-{}-{id}-{stamp}.{}", std::process::id(), choices.format.ext()));
         self.spawn("upscaler-preview", move |tx| {
             let settings = Settings { tools: &tools, work_dir: &config.work_dir };
@@ -1409,7 +1505,7 @@ impl App {
                 if pair.is_err() {
                     let _ = std::fs::remove_file(&made);
                 }
-                pair.map(|(before, after)| PreviewDone { before, after, made: Some((choices, made)) })
+                pair.map(|(before, after)| PreviewDone { before, after, made: Some((choices, colours_mark, made)) })
             });
             let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
             let _ = tx.send(Msg::Preview(id, key, result));
@@ -1461,7 +1557,22 @@ impl App {
             Action::Add(paths) => {
                 self.add(paths);
             }
-            Action::Select(id) => self.selected = Some(id),
+            Action::Select(id) => {
+                self.presets.forget_note();
+                self.select_all(vec![id]);
+            }
+            Action::SelectMore(id, range) => self.select_more(id, range),
+            Action::SelectAll => {
+                let mut all = self.visible_item_ids();
+                // The one that is shown stays.
+                all.sort_by_key(|id| Some(*id) != self.selected);
+                self.select_all(all);
+            }
+            Action::SetQueueFilter(f) => {
+                self.queue_filter = f;
+                self.prune_selection();
+            }
+            Action::Preset(p) => self.preset_do(p),
             Action::AddLink(url) => self.link_given(url),
             Action::Auto(a) => self.auto_do(a),
             Action::Copy(id, preset) => self.start_copy(id, preset),
@@ -1504,8 +1615,9 @@ impl App {
                     }
                 }
                 self.items.retain(|i| i.id != id);
-                if self.selected == Some(id) {
-                    self.selected = at.and_then(|a| self.items.get(a.min(self.items.len().saturating_sub(1)))).map(|i| i.id);
+                self.selection_after_remove(id, at);
+                if self.items.is_empty() {
+                    self.release_kept_models();
                 }
                 self.save_queue();
             }
@@ -1516,8 +1628,9 @@ impl App {
                     }
                 }
                 self.items.retain(|i| !matches!(i.status, Status::Done(_)));
-                if self.selected.is_some_and(|s| self.item(s).is_none()) {
-                    self.selected = self.items.first().map(|i| i.id);
+                self.prune_selection();
+                if self.items.is_empty() {
+                    self.release_kept_models();
                 }
             }
             Action::Start => {
@@ -1555,17 +1668,22 @@ impl App {
             }
             Action::Changed(id) => {
                 let config = self.config.clone();
+                self.presets.forget_note();
                 if let Some(item) = self.item_mut(id) {
                     item.refresh(&config);
                     // What is set here by hand counts from now on.
                     item.wish = Wish::default();
                     item.preview.debounce();
-                    match &item.pic {
+                    match &mut item.pic {
                         Some(p) => {
+                            p.drop_made();
                             // The format is remembered only when it isn't simply the original's.
                             let format = (p.choices.format != p.offer.recommended.format).then_some(p.choices.format);
                             self.prefs.picture = picture::Preferred { size: Some(p.choices.size), format, strength: (p.choices.strength != picture::FULL).then_some(p.choices.strength) };
                         }
+                        // A format for editing is for the file at hand: the next ones, and those from
+                        // a phone, would be many times larger without anyone asking for it.
+                        None if item.choices.codec.for_editing() => self.prefs.choices.resolution = Some(item.choices.resolution),
                         None => self.prefs.choices = Preferred::from(&item.choices),
                     }
                     self.prefs.save();
@@ -1574,36 +1692,17 @@ impl App {
             }
             Action::ApplyToAll(id) => {
                 let config = self.config.clone();
-                if let Some(p) = self.item(id).and_then(|i| i.pic.as_ref()) {
+                let Some(from) = self.item(id) else { return };
+                // The style isn't carried over to other videos: it is right for soft, small ones only.
+                let video = from.offer.as_ref().map(|o| options::Saved { sharp: None, ..o.to_save(&from.choices) });
+                let picture = from.pic.as_ref().map(|p| {
                     let preferred = picture::Preferred { size: Some(p.choices.size), format: Some(p.choices.format), strength: Some(p.choices.strength) };
-                    let (method, sharp, faces) = (p.choices.method, p.choices.sharp, p.choices.faces);
-                    for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
-                        if let Some(q) = &mut i.pic {
-                            let mut c = q.offer.choices_for(&preferred);
-                            c.method = if q.offer.ai.is_ok() { method } else { Method::Fast };
-                            c.sharp = sharp && q.offer.styles;
-                            c.faces = faces.filter(|_| q.offer.can_faces().is_ok());
-                            q.choices = c;
-                            i.refresh(&config);
-                        }
-                    }
-                    return;
-                }
-                let Some((preferred, method, smooth, faces)) = self.item(id).map(|i| (Preferred::from(&i.choices), i.choices.method, i.choices.smooth, i.choices.faces)) else { return };
+                    picture::Saved { preferred, sharp: Some(p.choices.sharp), ..p.offer.to_save(&p.choices) }
+                });
                 for i in self.items.iter_mut().filter(|i| i.id != id && i.editable()) {
-                    if let Some(offer) = &i.offer {
-                        let mut c = offer.choices_for(&preferred);
-                        c.method = if offer.ai.is_ok() { method } else { Method::Fast };
-                        c.deinterlace = i.choices.deinterlace;
-                        c.trim_start = i.choices.trim_start;
-                        c.trim_end = i.choices.trim_end;
-                        c.clean = i.choices.clean;
-                        c.smooth = smooth && offer.can_smooth().is_ok();
-                        c.faces = faces.filter(|_| c.method == Method::Ai && offer.can_faces().is_ok());
-                        i.choices = c;
-                        i.refresh(&config);
-                    }
+                    i.apply(video.as_ref(), picture.as_ref(), &config);
                 }
+                self.save_queue();
             }
             Action::Retry(id) => {
                 if let Some(i) = self.item_mut(id) {
@@ -1788,7 +1887,7 @@ impl eframe::App for App {
                     actions.push(Action::AddLink(link.to_string()));
                 }
             }
-            let (up, down, del, open_files, start_run, esc) = ui.ctx().input(|i| {
+            let (up, down, del, open_files, start_run, esc, every) = ui.ctx().input(|i| {
                 (
                     i.key_pressed(egui::Key::ArrowUp),
                     i.key_pressed(egui::Key::ArrowDown),
@@ -1796,6 +1895,7 @@ impl eframe::App for App {
                     i.modifiers.command && i.key_pressed(egui::Key::O),
                     i.modifiers.command && i.key_pressed(egui::Key::Enter),
                     i.key_pressed(egui::Key::Escape),
+                    i.modifiers.command && i.key_pressed(egui::Key::A),
                 )
             });
             if open_files {
@@ -1805,23 +1905,29 @@ impl eframe::App for App {
                 if has_ready {
                     actions.push(Action::Start);
                 }
-            } else if (up || down) && !self.items.is_empty() {
-                let cur = self.selected.and_then(|id| self.items.iter().position(|it| it.id == id));
-                let next_idx = match (cur, down) {
-                    (Some(idx), true) => (idx + 1).min(self.items.len() - 1),
-                    (Some(idx), false) => idx.saturating_sub(1),
-                    (None, _) => 0,
-                };
-                if let Some(next) = self.items.get(next_idx)
-                    && self.selected != Some(next.id)
-                {
-                    actions.push(Action::Select(next.id));
+            } else if up || down {
+                let visible = self.visible_item_ids();
+                if !visible.is_empty() {
+                    let cur = self.selected.and_then(|id| visible.iter().position(|&v| v == id));
+                    let next_idx = match (cur, down) {
+                        (Some(idx), true) => (idx + 1).min(visible.len() - 1),
+                        (Some(idx), false) => idx.saturating_sub(1),
+                        (None, _) => 0,
+                    };
+                    if let Some(&next_id) = visible.get(next_idx)
+                        && self.selected != Some(next_id)
+                    {
+                        actions.push(Action::Select(next_id));
+                    }
                 }
-            } else if del
-                && let Some(id) = self.selected
-                && self.item(id).is_some_and(|it| !matches!(it.status, Status::Working(_) | Status::Downloading(_)))
-            {
-                actions.push(Action::Remove(id));
+            } else if del {
+                let idle = |id: &u64| {
+                    self.item(*id)
+                        .is_some_and(|it| self.item_visible(it) && !matches!(it.status, Status::Working(_) | Status::Downloading(_)))
+                };
+                actions.extend(self.chosen().into_iter().filter(idle).map(Action::Remove));
+            } else if every {
+                actions.push(Action::SelectAll);
             } else if esc {
                 views::close_link_box(ui);
             }

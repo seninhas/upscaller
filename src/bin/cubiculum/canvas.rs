@@ -26,7 +26,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         },
         Stage::Side(ids) => {
             let all: Vec<Arc<Work>> = ids.iter().filter_map(|id| app.work(id).cloned()).collect();
-            side(ui, app, &all);
+            if all.is_empty() {
+                source(ui, app);
+            } else {
+                side(ui, app, &all);
+            }
         }
     });
 }
@@ -44,7 +48,7 @@ fn head(ui: &mut egui::Ui, app: &mut App, title: &str, about: &str) {
     ui.add_space(4.0);
 }
 
-fn frame_with(ui: &mut egui::Ui, height: f32, text: &str, color: Color32) {
+pub fn frame_with(ui: &mut egui::Ui, height: f32, text: &str, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     ui.painter().rect_filled(rect, RADIUS, CANVAS);
     ui.painter().rect_stroke(rect, RADIUS, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
@@ -129,7 +133,7 @@ fn scrubber(ui: &mut egui::Ui, app: &mut App, total: f64) {
         }
         let at = s.at;
         if theme::micro_btn(ui, "SAVE FRAME").on_hover_text("Keep this frame as a picture, to edit and use under LOOK LIKE").clicked() {
-            app.add(vec![upscaler::studio::Request { task: Task::Frame { at }, source: Some(path.clone()), group: None, finish: Default::default() }], None);
+            app.add(vec![upscaler::studio::Request { task: Task::Frame { at }, source: Some(path.clone()), group: None, finish: Default::default(), film: None }], None);
         }
         if theme::micro_btn(ui, "PLAY").on_hover_text("Open in your video player").clicked() {
             upscaler::shell::play(&path);
@@ -172,7 +176,7 @@ fn painted(ui: &egui::Ui, app: &mut App, (w, h): (u32, u32)) -> Option<egui::Tex
     p.shown.as_ref().map(egui::TextureHandle::id)
 }
 
-fn work(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
+pub fn work(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
     let title = match w.task.prompt() {
         _ if app.hidden(w) => "Private".to_string(),
         "" => name_of(&w.file),
@@ -338,7 +342,7 @@ fn welcome(ui: &mut egui::Ui, app: &mut App) {
         (Mode::Animate, _) => ("Open a picture to bring to life", "Drop it here, or pick one of your works below."),
         (Mode::EditVideo, _) => ("Open a video to change", "Drop it here. You change 1 to 5 seconds at a time and can put them back into the video."),
         (Mode::Create, CreateKind::Storyboard) => ("Build a storyboard on the right", "Chain up to 8 shots seamlessly on Wan 2.2, or click EXTEND on any clip below to continue where it left off."),
-        (Mode::Create | Mode::Gallery, _) => ("Describe it on the right", "A picture takes seconds, a clip a minute or two. Everything runs on this PC, and what you make shows up here and below."),
+        (Mode::Create | Mode::Film | Mode::Gallery, _) => ("Describe it on the right", "A picture takes seconds, a clip a minute or two. Everything runs on this PC, and what you make shows up here and below."),
     };
     ui.add_space((ui.available_height() * 0.3).max(20.0));
     ui.vertical_centered(|ui| {

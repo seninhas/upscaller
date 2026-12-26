@@ -97,9 +97,18 @@ pub fn is_link(text: &str) -> bool {
     (t.starts_with("https://") || t.starts_with("http://")) && t.len() > 10 && !t.contains(char::is_whitespace)
 }
 
-/// Rejects loopback (`127.0.0.0/8`, `::1`, `localhost`, `0.0.0.0`, `::`) and link-local
-/// (`169.254.0.0/16`, `fe80::/10`) URLs submitted through the LAN companion API to prevent SSRF.
+/// Rejects loopback (`127.0.0.0/8`, `::1`, `localhost`, `0.0.0.0`, `::`), link-local
+/// (`169.254.0.0/16`, `fe80::/10`), and this host PC's own local LAN IP submitted through the
+/// LAN companion API to prevent SSRF.
 pub fn check_companion_url(url: &str) -> Result<()> {
+    let own_v4 = crate::server::local_lan_ip()
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
+    check_companion_url_against(url, own_v4)
+}
+
+fn check_companion_url_against(url: &str, own_v4: Option<std::net::Ipv4Addr>) -> Result<()> {
     let trimmed = url.trim();
     if !is_link(trimmed) {
         bail!("That is not a web link.");
@@ -119,7 +128,9 @@ pub fn check_companion_url(url: &str) -> Result<()> {
     if host == "localhost" || host.ends_with(".localhost") {
         bail!("Localhost links are not allowed over the LAN companion API.");
     }
-    let blocked_v4 = |v4: std::net::Ipv4Addr| v4.is_loopback() || v4.is_unspecified() || v4.is_link_local();
+    let blocked_v4 = |v4: std::net::Ipv4Addr| {
+        v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || own_v4 == Some(v4)
+    };
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         let blocked = match ip {
             std::net::IpAddr::V4(v4) => blocked_v4(v4),
@@ -131,12 +142,12 @@ pub fn check_companion_url(url: &str) -> Result<()> {
             }
         };
         if blocked {
-            bail!("Loopback and link-local addresses are not allowed over the LAN companion API.");
+            bail!("Loopback, link-local, and host LAN addresses are not allowed over the LAN companion API.");
         }
     } else if let Some(v4) = parse_nonstandard_ipv4(&host)
         && blocked_v4(v4)
     {
-        bail!("Loopback and link-local addresses are not allowed over the LAN companion API.");
+        bail!("Loopback, link-local, and host LAN addresses are not allowed over the LAN companion API.");
     }
     Ok(())
 }
@@ -1171,7 +1182,16 @@ mod tests {
             "https://example.com/films/clip.mp4",
             "http://192.168.1.20/clip.mp4",
         ] {
-            assert!(check_companion_url(good).is_ok(), "expected allowed URL {good}");
+            assert!(check_companion_url_against(good, Some(std::net::Ipv4Addr::new(192, 168, 1, 50))).is_ok(), "expected allowed URL {good}");
+        }
+        // Rejects the host PC's own LAN IP (plain, IPv4-mapped IPv6, and integer form).
+        let host_lan = Some(std::net::Ipv4Addr::new(192, 168, 1, 50));
+        for own in [
+            "http://192.168.1.50:7865/api/v1/health",
+            "http://[::ffff:192.168.1.50]:7865/api/v1/health",
+            "http://3232235826:7865/api/v1/health",
+        ] {
+            assert!(check_companion_url_against(own, host_lan).is_err(), "expected host LAN SSRF rejection for {own}");
         }
     }
 

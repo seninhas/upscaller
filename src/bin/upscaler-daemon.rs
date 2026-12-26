@@ -52,9 +52,10 @@ fn summarize_queue(host_ip: &str, port: u16, items: &[ItemSnapshot]) -> TrayStat
 
     let active = downloading > 0 || working.is_some();
     let state_tag = if let Some(w) = working {
+        let verb = if upscaler::make::Makes::owns(w.id) { "Creating" } else { "Upscaling" };
         match w.fraction {
-            Some(f) => format!("Upscaling {:.0}%", f * 100.0),
-            None => "Upscaling".into(),
+            Some(f) => format!("{verb} {:.0}%", f * 100.0),
+            None => verb.into(),
         }
     } else if downloading > 0 {
         format!("Downloading ({downloading})")
@@ -197,7 +198,7 @@ fn run() -> Result<()> {
 }
 
 #[cfg(windows)]
-fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
+fn run_loop(queue: Arc<Queue>, srv: server::RunningServer) -> Result<()> {
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
     use winit::application::ApplicationHandler;
@@ -223,9 +224,9 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
         let _ = menu_proxy.send_event(DaemonEvent::Menu(ev));
     }));
 
-    // Wake the tray thread whenever the queue changes (zero polling while idle).
+    // Wake the tray thread whenever the queue or phone AI creation jobs change (zero polling while idle).
     let q_proxy = event_loop.create_proxy();
-    let rx = queue.subscribe();
+    let rx = srv.subscribe();
     let _ = std::thread::Builder::new().name("upscaler-tray-watch".into()).spawn(move || {
         while rx.recv().is_ok() {
             if q_proxy.send_event(DaemonEvent::QueueChanged).is_err() {
@@ -234,7 +235,7 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
         }
     });
 
-    let initial = summarize_queue(&srv.host_ip, srv.port, &queue.items());
+    let initial = summarize_queue(&srv.host_ip, srv.port, &srv.items());
 
     let status_item = MenuItem::new(&initial.status_line, false, None);
     let queue_item = MenuItem::new(&initial.queue_line, false, None);
@@ -275,6 +276,7 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
     struct TrayApp {
         tray: Option<TrayIcon>,
         queue: Arc<Queue>,
+        srv: server::RunningServer,
         host_ip: String,
         port: u16,
         idle_icon: Icon,
@@ -296,7 +298,7 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
 
     impl TrayApp {
         fn refresh(&mut self) {
-            let items = self.queue.items();
+            let items = self.srv.items();
             if let Some((title, text)) = self.watcher.update(items.iter().filter(|i| i.error.as_deref() != Some("Cancelled")).map(|i| (i.id, i.state))) {
                 std::thread::spawn(move || upscaler::notify::show(upscaler::APP_NAME, &title, &text));
             }
@@ -381,11 +383,14 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
         }
     }
 
+    let host_ip = srv.host_ip.clone();
+    let port = srv.port;
     let mut app = TrayApp {
         tray: Some(tray),
         queue,
-        host_ip: srv.host_ip.clone(),
-        port: srv.port,
+        srv,
+        host_ip,
+        port,
         idle_icon,
         active_icon,
         was_active: initial.active,
@@ -404,7 +409,7 @@ fn run_loop(queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
     };
 
     let res = event_loop.run_app(&mut app).context("running Windows tray loop");
-    srv.stop();
+    app.srv.stop();
     res
 }
 

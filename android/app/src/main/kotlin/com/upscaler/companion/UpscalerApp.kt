@@ -9,6 +9,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
+import coil.Coil
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import com.upscaler.companion.data.ApiClient
@@ -28,6 +29,7 @@ import com.upscaler.companion.data.PendingIngestEntity
 import com.upscaler.companion.data.SentItemEntity
 import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.TokenVault
+import com.upscaler.companion.data.clearPrivateSharedCache
 import com.upscaler.companion.work.FollowWorker
 import com.upscaler.companion.work.IngestWorker
 import com.upscaler.companion.work.PhoneCheck
@@ -36,10 +38,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class UpscalerApp : Application(), ImageLoaderFactory {
     lateinit var vault: TokenVault
@@ -66,8 +72,54 @@ class UpscalerApp : Application(), ImageLoaderFactory {
     /** True only while the user has explicitly unlocked Cubiculum's private gallery on this screen. */
     val privateGalleryUnlocked = AtomicBoolean(false)
 
+    private val _privateUnlocked = MutableStateFlow(false)
+    val privateUnlocked: StateFlow<Boolean> = _privateUnlocked.asStateFlow()
+
+    /** Suppresses one background auto-lock when handing off to PlayerActivity or the Share chooser. */
+    val suppressNextStopLock = AtomicBoolean(false)
+
+    private val startedActivities = AtomicInteger(0)
+
     /** Fires each time the PC accepts a link. */
     val linkSent = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+
+    fun unlockPrivateGallery() {
+        privateGalleryUnlocked.set(true)
+        _privateUnlocked.value = true
+    }
+
+    /** Immediately locks Cubiculum's private vault and purges private thumbnails and cached files. */
+    fun lockPrivateGallery() {
+        privateGalleryUnlocked.set(false)
+        _privateUnlocked.value = false
+        suppressNextStopLock.set(false)
+        runCatching {
+            val mem = Coil.imageLoader(this).memoryCache ?: return@runCatching
+            val toRemove = mem.keys.filter { key ->
+                key.key.contains("cub:") || key.key.contains("/api/v1/cubiculum/works/")
+            }
+            toRemove.forEach { mem.remove(it) }
+        }
+        clearPrivateSharedCache(this)
+    }
+
+    fun onActivityStarted() {
+        startedActivities.incrementAndGet()
+        suppressNextStopLock.set(false)
+    }
+
+    /**
+     * Tracks foreground activity transitions across MainActivity and PlayerActivity.
+     * Returns true when the app has genuinely moved to the background (not a config change or
+     * suppressed handoff) and the private vault was locked.
+     */
+    fun onActivityStopped(isChangingConfigurations: Boolean): Boolean {
+        val remaining = startedActivities.updateAndGet { (it - 1).coerceAtLeast(0) }
+        if (remaining > 0 || isChangingConfigurations) return false
+        if (suppressNextStopLock.compareAndSet(true, false)) return false
+        lockPrivateGallery()
+        return true
+    }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 

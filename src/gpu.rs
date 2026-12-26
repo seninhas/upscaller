@@ -43,6 +43,8 @@ pub struct Gpu {
     /// in the test. FFmpeg documents it as splitting only on cards with more than one NVENC;
     /// testing it means a driver that refuses it never fails a job.
     pub split_encode: Vec<Codec>,
+    /// Formats for editing programs that this FFmpeg can write, on the CPU.
+    pub editing: Vec<Codec>,
 }
 
 impl Gpu {
@@ -143,8 +145,15 @@ fn try_encoder(tools: &Tools, encoder: &str, cuda: bool, extra: &[&str]) -> Resu
 
 pub fn detect(tools: &Tools) -> Gpu {
     let nvenc_codecs = [Codec::Av1, Codec::Hevc, Codec::H264];
-    let (card, nvenc_results) = std::thread::scope(|scope| {
+    let (card, editing, nvenc_results) = std::thread::scope(|scope| {
         let card_h = scope.spawn(card);
+        let editing = Codec::EDITING.map(|codec| {
+            let probe = scope.spawn(move || {
+                let args = codec.editing_args();
+                try_encoder(tools, codec.software(), false, &args.iter().map(String::as_str).collect::<Vec<_>>())
+            });
+            (codec, probe)
+        });
         let probes: Vec<_> = nvenc_codecs
             .into_iter()
             .map(|codec| (codec, scope.spawn(move || try_encoder(tools, codec.nvenc(), true, &[]))))
@@ -153,9 +162,10 @@ pub fn detect(tools: &Tools) -> Gpu {
             .into_iter()
             .map(|(codec, h)| (codec, h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("probe thread panicked")))))
             .collect();
-        (card_h.join().ok().flatten(), results)
+        let editing = editing.into_iter().filter_map(|(codec, h)| h.join().is_ok_and(|r| r.is_ok()).then_some(codec)).collect();
+        (card_h.join().ok().flatten(), editing, results)
     });
-    let mut gpu = Gpu { card, ..Gpu::default() };
+    let mut gpu = Gpu { card, editing, ..Gpu::default() };
     for (codec, res) in nvenc_results {
         match res {
             Ok(()) => gpu.nvenc.push(codec),

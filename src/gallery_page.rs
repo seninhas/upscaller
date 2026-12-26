@@ -72,12 +72,19 @@ fn ytdlp_reads(ytdlp: &Path, url: &str) -> bool {
 
 /// Lists up to `max` pictures and videos of the page, without downloading any.
 pub fn list(tools: &Tools, url: &str, sign_in: Option<&SignIn>, max: usize) -> Result<Playlist> {
+    list_with(url, max, |page| ask(tools, page, sign_in, max))
+}
+
+fn list_with(url: &str, max: usize, mut fetch_page: impl FnMut(&str) -> Result<String>) -> Result<Playlist> {
     let mut page = url.trim().to_string();
     // Somebody's profile often only leads on to their gallery.
     for _ in 0..3 {
-        match read(&ask(tools, &page, sign_in, max)?, url.trim(), max)? {
+        match read(&fetch_page(&page)?, url.trim(), max)? {
             Page::Pictures(p) => return Ok(p),
-            Page::LeadsTo(next) => page = next,
+            Page::LeadsTo(next) => {
+                fetch::check_companion_url(&next)?;
+                page = next;
+            }
             Page::Albums(names) => bail!("This page has {} albums and no pictures of its own{}. Open one of them and use its link.", names.len(), example(&names)),
         }
     }
@@ -179,7 +186,10 @@ fn read(json: &str, page: &str, max: usize) -> Result<Page> {
         let pages: Vec<(String, String)> = all.iter().filter(|m| kind(m) == Some(6)).filter_map(|m| Some((link(m)?, m.get(2).map(|a| text(a, "title")).unwrap_or_default()))).collect();
         return Ok(match pages.as_slice() {
             [] => Page::Pictures(Playlist { title: String::new(), entries: Vec::new() }),
-            [(one, _)] if fetch::is_link(one) => Page::LeadsTo(one.clone()),
+            [(one, _)] if fetch::is_link(one) => {
+                fetch::check_companion_url(one)?;
+                Page::LeadsTo(one.clone())
+            }
             _ => Page::Albums(pages.into_iter().map(|(_, title)| title).collect()),
         });
     }
@@ -276,5 +286,25 @@ mod tests {
         assert!(explain(e, Some(&SignIn::Browser(fetch::Browser::Firefox))).contains("Firefox"));
         assert!(explain("[site][error] NotFoundError: Requested gallery could not be found", None).starts_with("There is no such page"));
         assert_eq!(args("https://e.org/x", None, 200).join(" "), "--no-input --no-colors -j -o output.jsonl=false -o cookies-update=false --range 1-200 -- https://e.org/x");
+    }
+
+    #[test]
+    fn leads_to_rejects_loopback_and_link_local_redirects() {
+        for bad in [
+            "http://127.0.0.1:7865/api/v1/health",
+            "http://localhost:8188/prompt",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:7865/secret",
+        ] {
+            let json = format!(r#"[[6, "{bad}", {{}}]]"#);
+            assert!(read(&json, "https://e.org/me", 9).is_err(), "read should reject {bad}");
+            let mut visited = Vec::new();
+            let res = list_with("https://e.org/me", 9, |p| {
+                visited.push(p.to_string());
+                Ok(json.clone())
+            });
+            assert!(res.is_err(), "list should reject redirect to {bad}");
+            assert_eq!(visited, ["https://e.org/me"], "must never fetch the blocked target {bad}");
+        }
     }
 }

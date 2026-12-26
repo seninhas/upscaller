@@ -46,7 +46,7 @@ poll_seconds = 10
 extensions = ["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "wmv", "png", "jpg", "jpeg", "webp", "avif"]
 resolution = 2160      # short side: 1080, 1440 or 2160 (4K)
 method = "fast"        # fast | ai
-codec = "av1"          # av1 | hevc | h264
+codec = "av1"          # av1 | hevc | h264, or prores | dnxhr for editing programs (very large, always .mov)
 quality = "high"       # balanced | high | maximum
 container = "mkv"      # mkv | mp4
 

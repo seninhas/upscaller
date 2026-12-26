@@ -23,9 +23,10 @@ use crate::gpu::{self, Gpu};
 use crate::job::{self, Cancel, Cancelled, Progress, Settings};
 use crate::media::{Kind, Media};
 use crate::library::{self, Origin};
-use crate::options::{self, Choices, Method, Offer, Preferred, Wish};
+use crate::options::{self, Choices, Method, Offer, Saved, Wish};
 use crate::picture;
 use crate::prefs::Prefs;
+use crate::preset;
 use crate::preview;
 use crate::tools::Tools;
 
@@ -184,7 +185,7 @@ pub trait CompanionBackend: Send + Sync {
     fn ingest_link(&self, url: String, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot>;
     fn ingest_file(&self, path: PathBuf, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot>;
     /// Upscales a file from the watched folder into `out_dir`.
-    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()>;
+    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf, wish: Wish) -> Result<()>;
     /// The videos of a playlist or channel, at most `max`.
     fn playlist(&self, url: &str, max: usize) -> Result<fetch::Playlist>;
     /// Whether this link is a page with pictures, which [`Self::playlist`] can list.
@@ -232,6 +233,10 @@ pub trait CompanionBackend: Send + Sync {
     fn make_picture(&self, request: &crate::studio::Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf>;
     /// Why [`Self::make_picture`] can't work on this PC, if so.
     fn why_no_pictures(&self) -> Option<String>;
+    /// Why a specific Cubiculum task can't run on this PC, if so.
+    fn why_not_for_task(&self, _task: &crate::studio::Task) -> Option<String> {
+        self.why_no_pictures()
+    }
     /// Where the pictures still to be made are kept.
     fn makes_file(&self) -> Option<PathBuf> {
         crate::make::store_path()
@@ -418,7 +423,7 @@ impl Entry {
             start: self.start,
             download_error: if self.state == ItemState::DownloadFailed { self.error.clone() } else { None },
             created_unix_ms: self.created_unix_ms,
-            wish: self.wish,
+            wish: self.wish.clone(),
             from: self.from.clone(),
         })
     }
@@ -539,19 +544,25 @@ pub fn placed(beside: PathBuf, dir: Option<&Path>) -> PathBuf {
     }
 }
 
-/// The choices for a video that was sent with a `wish`. AI on a video that wouldn't get it by
-/// itself needs a lot of space for its work; without that, the wish is dropped, not the video.
-pub fn video_choices(offer: &Offer, preferred: &Preferred, wish: Wish, config: &Config) -> Choices {
-    let (usual, wished) = (offer.choices_for(preferred), offer.choices_wished(preferred, wish));
-    if wished == usual || wished.method != Method::Ai {
+/// The choices for a video that starts from `saved` and was sent with a `wish`. AI needs scratch
+/// space for its frame work; when free space is too tight, it falls back to `Method::Fast` while
+/// preserving colour grading, motion smoothing, resolution, codec, and other non-AI choices.
+pub fn video_choices(offer: &Offer, saved: &Saved, wish: &Wish, config: &Config) -> Choices {
+    video_choices_with_free(offer, saved, wish, config, job::free_space)
+}
+
+fn video_choices_with_free(offer: &Offer, saved: &Saved, wish: &Wish, config: &Config, free_space: impl Fn(&Path) -> Option<u64>) -> Choices {
+    let wished = offer.choices_wished(saved, wish);
+    if wished.method != Method::Ai {
         return wished;
     }
-    let Some(res) = offer.resolution(wished.resolution) else { return usual };
-    let output = options::default_output(&offer.media.path, res.width, res.height, wished.container);
-    let Ok(plan) = offer.plan(&wished, output) else { return usual };
+    let fallback = Choices { method: Method::Fast, sharp: false, faces: None, ..wished };
+    let Some(res) = offer.resolution(wished.resolution) else { return fallback };
+    let output = options::default_output(&offer.media.path, res.width, res.height, wished.container());
+    let Ok(plan) = offer.plan(&wished, output) else { return fallback };
     let base = job::ai_work_base(&config.work_dir, &plan);
-    let fits = job::free_space(&base).is_none_or(|free| job::scratch_fits(job::ai_space_needed(&base, &plan), free));
-    if fits { wished } else { usual }
+    let fits = free_space(&base).is_none_or(|free| job::scratch_fits(job::ai_space_needed(&base, &plan), free));
+    if fits { wished } else { fallback }
 }
 
 struct State {
@@ -790,9 +801,10 @@ impl Queue {
         let _ = std::thread::Builder::new().name(format!("upscaler-probe-{id}")).spawn(move || {
             let (mode, wish) = {
                 let st = q.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.items.iter().find(|i| i.id == id).map(|i| (i.mode, i.wish)).unwrap_or_default()
+                st.items.iter().find(|i| i.id == id).map(|i| (i.mode, i.wish.clone())).unwrap_or_default()
             };
-            let prefs = (q.prefs)();
+            let (saved, saved_picture) = preset::settings(&(q.prefs)(), &preset::all(), &wish);
+            let smoother = || if saved.smooth { crate::smooth::find(&q.config.comfyui, &q.config.comfyui_models) } else { Err(String::new()) };
             let probed = Media::probe(&q.tools, &path);
             let thumb_png = probed.as_ref().ok().and_then(|m| make_thumbnail_png(&q.tools, m).ok());
             let mut kick_gpu = false;
@@ -813,22 +825,22 @@ impl Queue {
                         if mode == IngestMode::DownloadOnly {
                             // Still store basic Offer/media if possible so dimensions show in UI.
                             if media.is_image() {
-                                if let Ok(o) = picture::Offer::new(&media, q.tools.ai) {
-                                    item.pic_choices = Some(o.choices_for(&prefs.picture));
-                                    item.pic_offer = Some(o.with_sharp_model(q.tools.x4plus.is_some()));
+                                if let Ok(o) = q.tools.picture_offer(&media) {
+                                    item.pic_choices = Some(o.choices_saved(&saved_picture));
+                                    item.pic_offer = Some(o);
                                 }
                             } else {
                                 let g = q.gpu();
-                                if let Ok(o) = Offer::new(&media, &g, q.tools.ai) {
-                                    item.video_choices = Some(o.choices_for(&prefs.choices));
-                                    item.offer = Some(o.with_sharp_model(q.tools.x4plus.is_some()));
+                                if let Ok(o) = q.tools.video_offer(&media, &g, smoother()) {
+                                    item.video_choices = Some(o.choices_saved(&saved));
+                                    item.offer = Some(o);
                                 }
                             }
                             item.keep_original();
                         } else if media.is_image() {
-                            match picture::Offer::new(&media, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some())) {
+                            match q.tools.picture_offer(&media) {
                                 Ok(offer) => {
-                                    let c = offer.choices_wished(&prefs.picture, wish);
+                                    let c = offer.choices_wished(&saved_picture, &wish);
                                     let (w, h) = c.size.of(media.video.width, media.video.height);
                                     let out = item.place(picture::default_output(&media.path, w, h, c.format));
                                     item.estimate = offer.plan(&c, out.clone()).ok().map(|p| estimate::picture(&p));
@@ -847,11 +859,11 @@ impl Queue {
                             }
                         } else {
                             let g = q.gpu();
-                            match Offer::new(&media, &g, q.tools.ai).map(|o| o.with_sharp_model(q.tools.x4plus.is_some()).with_span2x_model(q.tools.span2x.is_some())) {
+                            match q.tools.video_offer(&media, &g, smoother()) {
                                 Ok(offer) => {
-                                    let c = video_choices(&offer, &prefs.choices, wish, &q.config);
+                                    let c = video_choices(&offer, &saved, &wish, &q.config);
                                     let res = offer.resolution(c.resolution).cloned();
-                                    let out = res.map(|r| item.place(options::default_output(&media.path, r.width, r.height, c.container))).unwrap_or_default();
+                                    let out = res.map(|r| item.place(options::default_output(&media.path, r.width, r.height, c.container()))).unwrap_or_default();
                                     item.estimate = offer.plan(&c, out.clone()).ok().and_then(|p| estimate::estimate(&p));
                                     item.output = out;
                                     item.video_choices = Some(c);
@@ -1040,6 +1052,10 @@ impl CompanionBackend for Arc<Queue> {
         crate::make::why_not(&self.config)
     }
 
+    fn why_not_for_task(&self, task: &crate::studio::Task) -> Option<String> {
+        crate::make::why_not_task(&self.config, task)
+    }
+
     fn health(&self) -> HealthSnapshot {
         let (comfy_ready, free_download_bytes) = {
             let cached = *self.health_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1048,7 +1064,7 @@ impl CompanionBackend for Arc<Queue> {
                 (comfy, free)
             } else {
                 let dl_dir = fetch::download_dir(&self.config);
-                let comfy = crate::edit::Comfy::find(&self.config.comfyui, &self.config.comfyui_models).is_ok_and(|c| c.missing().is_empty());
+                let comfy = crate::make::any_ready(&self.config);
                 let free = job::free_space(&dl_dir);
                 *self.health_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), comfy, free));
                 (comfy, free)
@@ -1129,11 +1145,11 @@ impl CompanionBackend for Arc<Queue> {
         Ok(snap)
     }
 
-    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()> {
+    fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf, wish: Wish) -> Result<()> {
         let id = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            st.items.push(Entry { out_dir: Some(out_dir), ..Entry::new(id, None, path.clone(), IngestMode::Upscale, Wish::default(), None) });
+            st.items.push(Entry { out_dir: Some(out_dir), ..Entry::new(id, None, path.clone(), IngestMode::Upscale, wish, None) });
             self.broadcast_item(&mut st, id);
             id
         };
@@ -1344,7 +1360,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Fake {
         pub items: Mutex<Vec<ItemSnapshot>>,
-        pub watched: Mutex<Vec<(PathBuf, PathBuf)>>,
+        pub watched: Mutex<Vec<(PathBuf, PathBuf, Wish)>>,
         pub links: Mutex<Vec<(String, IngestMode, Wish)>>,
         pub playlist: Mutex<fetch::Playlist>,
     }
@@ -1378,8 +1394,8 @@ pub(crate) mod tests {
         fn ingest_file(&self, _: PathBuf, _: IngestMode, _: Wish, _: Option<Origin>) -> Result<ItemSnapshot> {
             unimplemented!()
         }
-        fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf) -> Result<()> {
-            self.watched.lock().unwrap().push((path, out_dir));
+        fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf, wish: Wish) -> Result<()> {
+            self.watched.lock().unwrap().push((path, out_dir, wish));
             Ok(())
         }
         fn playlist(&self, _: &str, max: usize) -> Result<fetch::Playlist> {
@@ -1465,7 +1481,7 @@ pub(crate) mod tests {
         );
         assert_eq!(back[0].from.as_ref().map(|f| f.key.as_str()), Some("k"));
         assert_eq!(back[1].error.as_deref(), Some("gone"));
-        assert_eq!((back[2].wish, back[3].wish), (Wish::default(), Wish::parse(Some("sharp"), Some("4k"))));
+        assert_eq!((&back[2].wish, &back[3].wish), (&Wish::default(), &Wish::parse(Some("sharp"), Some("4k"))));
 
         std::fs::write(&path, "not toml [").unwrap();
         assert!(Store::open(&path).unwrap().saved.items.is_empty());
@@ -1481,5 +1497,44 @@ pub(crate) mod tests {
         assert_eq!(IngestMode::parse("auto-upscale"), Some(IngestMode::Upscale));
         assert_eq!(IngestMode::parse("download"), Some(IngestMode::DownloadOnly));
         assert_eq!(IngestMode::parse("unknown"), None);
+    }
+
+    #[test]
+    fn video_choices_falls_back_to_fast_preserving_grade_on_tight_scratch_for_720p() {
+        use crate::look::Grade;
+        use crate::options::{AiEngine, Provider};
+
+        let media = crate::options::tests::media(1280, 720);
+        let gpu = crate::options::tests::rtx();
+        let offer = Offer::new(&media, &gpu, Some(AiEngine::Span(Provider::DirectMl)))
+            .unwrap()
+            .with_sharp_model(true)
+            .with_face_models(true);
+        let grade = Grade { brightness: 10, contrast: 20, saturation: -5, temperature: 15, cube: None };
+        let saved = Saved {
+            preferred: options::Preferred { resolution: Some(2160), ..Default::default() },
+            method: Some(Method::Ai),
+            sharp: Some(false),
+            smooth: false,
+            faces: Some(0.6),
+            colours: grade,
+        };
+        let cfg = Config::default();
+
+        // With plenty of scratch space, Natural AI + faces + grade stay intact.
+        let ok = video_choices_with_free(&offer, &saved, &Wish::default(), &cfg, |_| Some(u64::MAX));
+        assert_eq!(ok.method, Method::Ai);
+        assert!(!ok.sharp);
+        assert_eq!(ok.faces, Some(0.6));
+        assert_eq!(ok.colours, grade);
+
+        // With tight scratch space, 720p must fall back to Method::Fast + sharp: false + faces: None
+        // while preserving colour grade and target resolution (never staying on Method::Ai or flipping Natural -> Sharp).
+        let tight = video_choices_with_free(&offer, &saved, &Wish::default(), &cfg, |_| Some(1024));
+        assert_eq!(tight.method, Method::Fast);
+        assert!(!tight.sharp);
+        assert_eq!(tight.faces, None);
+        assert_eq!(tight.colours, grade);
+        assert_eq!(tight.resolution, ok.resolution);
     }
 }

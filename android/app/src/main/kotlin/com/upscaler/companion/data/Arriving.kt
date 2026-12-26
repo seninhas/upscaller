@@ -1,5 +1,6 @@
 package com.upscaler.companion.data
 
+import android.content.Context
 import com.upscaler.companion.UpscalerApp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -51,10 +52,18 @@ class PartFile(private val file: File) : Arriving {
 private val fetching = ConcurrentHashMap<String, Mutex>()
 private const val SHARED_CACHE_MAX_AGE_MS = 30L * 60 * 1000
 private const val SHARED_CACHE_MAX_BYTES = 250L * 1024 * 1024
+private const val PRIVATE_SUBDIR = "private"
 
-private fun sweepSharedCache(root: File, keepKey: String) {
+/** Deletes all cached Private Cubiculum files immediately (called on vault lock or viewer exit). */
+fun clearPrivateSharedCache(context: Context) {
+    runCatching {
+        File(File(context.cacheDir, "shared"), PRIVATE_SUBDIR).deleteRecursively()
+    }
+}
+
+private fun sweepSharedCache(root: File, keepKey: String, preserve: Set<String> = emptySet()) {
     val now = System.currentTimeMillis()
-    val others = root.listFiles()?.filter { it.name != keepKey }.orEmpty()
+    val others = root.listFiles()?.filter { it.name != keepKey && it.name !in preserve }.orEmpty()
     val remaining = mutableListOf<Triple<File, Long, Long>>()
     for (dir in others) {
         val files = dir.walk().toList()
@@ -79,20 +88,27 @@ private fun sweepSharedCache(root: File, keepKey: String) {
 /**
  * Brings a finished file into the app's cache, for another app or the picture viewer, and goes on
  * from what is there of it. [bytes] is its size if that is known: a file that has it is complete.
+ * Private Cubiculum files are isolated under `cacheDir/shared/private/` so they can be wiped
+ * immediately when the private vault locks or the viewer closes.
  */
 suspend fun fetchFinished(
     app: UpscalerApp,
     key: String,
     name: String,
     bytes: Long? = null,
-    includePrivate: Boolean = app.privateGalleryUnlocked.get(),
+    includePrivate: Boolean = false,
     onProgress: (done: Long, total: Long) -> Unit,
 ): File = withContext(Dispatchers.IO) {
     // Sharing it and looking at it may want the same file at once.
     fetching.getOrPut(key) { Mutex() }.withLock {
         val safeKey = key.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val root = File(app.cacheDir, "shared").apply { mkdirs() }
-        sweepSharedCache(root, keepKey = safeKey)
+        val sharedRoot = File(app.cacheDir, "shared").apply { mkdirs() }
+        val root = if (includePrivate) File(sharedRoot, PRIVATE_SUBDIR).apply { mkdirs() } else sharedRoot
+        sweepSharedCache(
+            root = root,
+            keepKey = safeKey,
+            preserve = if (includePrivate) emptySet() else setOf(PRIVATE_SUBDIR),
+        )
         val target = File(File(root, safeKey).apply { mkdirs() }, name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "file" })
         if (bytes != null && target.isFile && target.length() == bytes) return@withLock target
         for (left in 2 downTo 0) {

@@ -166,7 +166,13 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
 
     match (method, path) {
         (Method::Get, "/api/v1/health") => {
-            let mut health = serde_json::to_value(ctx.backend.health()).unwrap_or_default();
+            let mut snap = ctx.backend.health();
+            let makes = ctx.makes.items();
+            if makes.iter().any(|i| i.state == ItemState::Working) {
+                snap.active_upscale = true;
+            }
+            snap.queued_count += makes.iter().filter(|i| i.state == ItemState::Queued).count();
+            let mut health = serde_json::to_value(snap).unwrap_or_default();
             health["wake"] = serde_json::to_value(ctx.wake.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
             // What an app can count on here, as it may be newer than this program.
             let mut features = vec![
@@ -315,8 +321,7 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
             let _ = match origin(&req) {
                 Some(from) => {
                     ctx.uploads.forget(&ctx.backend.download_dir(), &from);
-                    ctx.makes.forget_photo(&from);
-                    ctx.makes.forget_mask(&from);
+                    ctx.makes.cancel_staged(&from);
                     req.respond(json_response(200, &serde_json::json!({ "ok": true })))
                 }
                 None => req.respond(error_response(400, "Expected X-Phone-Id and X-Item-Key")),
@@ -622,6 +627,11 @@ fn handle_make_mask(mut req: Request, ctx: &ServerCtx) {
         let _ = req.respond(error_response(400, "Expected X-Phone-Id and X-Item-Key"));
         return;
     };
+    if sent_before(ctx, Some(&from)).is_some() {
+        req.skip_body_drain();
+        let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true })));
+        return;
+    }
     let limit = ctx.max_upload_bytes.min(MAX_MASK_BYTES);
     let expected = req.body_length().map(|len| len as u64);
     if expected.is_some_and(|len| len > limit) {
@@ -718,7 +728,7 @@ fn handle_make_route(req: Request, method: Method, id: u64, action: Option<&str>
         },
         (Method::Get, Some("output")) => match ctx.makes.file(id) {
             Some(path) => {
-                send_file(req, &path);
+                send_file(req, &path, false);
                 return;
             }
             None => req.respond(error_response(404, "No finished file available")),
@@ -873,7 +883,7 @@ fn handle_library(mut req: Request, method: Method, rest: &str, ctx: &ServerCtx)
         }
     };
     match (method, action) {
-        (Method::Get, Some("file")) => send_file(req, &record.file),
+        (Method::Get, Some("file")) => send_file(req, &record.file, false),
         (Method::Get, Some("thumbnail")) => {
             let _ = match library_thumbnail(ctx, &lib, &record) {
                 Ok(png) => {
@@ -1087,7 +1097,7 @@ fn handle_cubiculum_works(req: Request, method: Method, rest: &str, ctx: &Server
                 Err(e) => req.respond(error_response(404, format!("{e:#}"))),
             };
         }
-        (Method::Get, "file") => send_file(req, &work.file),
+        (Method::Get, "file") => send_file(req, &work.file, work.adult),
         (Method::Post, "favourite") => {
             let mut next_fav = None;
             let res = gallery.update(&work.id, |w| {
@@ -1139,7 +1149,7 @@ fn cubiculum_thumbnail(ctx: &ServerCtx, thumbs_dir: &Path, work: &crate::studio:
 
 fn handle_output_download(req: Request, id: u64, ctx: &ServerCtx) {
     match ctx.backend.output_file(id) {
-        Some(path) => send_file(req, &path),
+        Some(path) => send_file(req, &path, false),
         None => {
             let _ = req.respond(error_response(404, "No finished file available"));
         }
@@ -1153,7 +1163,8 @@ fn version_tag(meta: &std::fs::Metadata) -> Option<String> {
 }
 
 /// Sends a file, or the part of it that a player asks for, or that a phone still misses.
-fn send_file(req: Request, path: &Path) {
+/// When `no_store` is true, adds `Cache-Control: no-store` so clients/proxies do not cache private files.
+fn send_file(req: Request, path: &Path, no_store: bool) {
     let Ok(mut file) = File::open(path) else {
         let _ = req.respond(error_response(404, "File no longer exists"));
         return;
@@ -1206,6 +1217,9 @@ fn send_file(req: Request, path: &Path) {
         headers.push(h);
     }
     if let Some(h) = version.and_then(|v| Header::from_bytes("ETag", v).ok()) {
+        headers.push(h);
+    }
+    if no_store && let Ok(h) = Header::from_bytes("Cache-Control", "no-store") {
         headers.push(h);
     }
     let body = file.take(len);

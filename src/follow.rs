@@ -109,9 +109,8 @@ impl Follows {
         let before = kept.follows.clone();
         let answer = change(&mut kept.follows);
         if kept.follows != before {
-            let part = self.path.with_extension("partial.toml");
-            std::fs::write(&part, toml::to_string_pretty(&kept)?).with_context(|| format!("writing {}", part.display()))?;
-            std::fs::rename(&part, &self.path).with_context(|| format!("writing {}", self.path.display()))?;
+            let text = toml::to_string_pretty(&kept)?;
+            crate::prefs::atomic_write(&self.path, text).with_context(|| format!("writing {}", self.path.display()))?;
         }
         Ok(answer)
     }
@@ -140,6 +139,16 @@ impl Follows {
         })
     }
 
+    /// The preset for its new videos; none: the usual settings. The last one to choose counts:
+    /// this, or what a phone wished for before.
+    pub fn set_preset(&self, id: &str, preset: Option<String>) -> Result<()> {
+        self.with(|f| {
+            if let Some(x) = f.iter_mut().find(|x| x.id == id) {
+                x.wish = Wish { preset, ..Wish::default() };
+            }
+        })
+    }
+
     /// Follows the channel or playlist at `url`. Everything in it now counts as seen. One that
     /// is followed already only gets the new mode and wish.
     pub fn add(&self, backend: &dyn CompanionBackend, url: &str, mode: IngestMode, wish: Wish) -> Result<Shown> {
@@ -147,13 +156,16 @@ impl Follows {
         if !fetch::is_collection_link(&url) {
             bail!("Only a channel or a playlist can be followed.");
         }
-        if let Some(there) = self.list()?.into_iter().find(|f| f.url == url) {
-            self.with(|f| {
-                if let Some(x) = f.iter_mut().find(|x| x.id == there.id) {
-                    (x.mode, x.wish) = (mode, wish);
-                }
-            })?;
-            return Ok(Shown { mode, wish, ..there.into() });
+        let updated = self.with(|f| {
+            let x = f.iter_mut().find(|x| x.url == url)?;
+            x.mode = mode;
+            if !wish.is_none() {
+                x.wish = wish.clone();
+            }
+            Some(Shown::from(x.clone()))
+        })?;
+        if let Some(shown) = updated {
+            return Ok(shown);
         }
         let list = backend.playlist(&url, look(&url))?;
         let new = Follow {
@@ -219,7 +231,15 @@ fn look(url: &str) -> usize {
 fn hand_over(backend: &dyn CompanionBackend, f: &Follow, entries: &[PlaylistEntry]) -> (Vec<String>, Option<String>) {
     let (mut added, mut error) = (Vec::new(), None);
     for e in new_ones(&f.seen, entries, fetch::is_channel_link(&f.url)) {
-        match backend.ingest_link(e.url.clone(), f.mode, f.wish, None) {
+        let url = match fetch::companion_link(&e.url) {
+            Ok(u) => u,
+            Err(err) => {
+                tracing::warn!(follow = %f.id, url = %e.url, "skipped unsafe followed playlist entry: {err:#}");
+                error = Some(format!("{err:#}"));
+                continue;
+            }
+        };
+        match backend.ingest_link(url, f.mode, f.wish.clone(), None) {
             Ok(_) => added.push(e.id.clone()),
             Err(e) => error = Some(format!("{e:#}")),
         }
@@ -268,8 +288,8 @@ mod tests {
         let shown = f.add(&backend, "https://www.youtube.com/@name", IngestMode::DownloadOnly, Wish::default()).unwrap();
         assert_eq!((shown.title.as_str(), shown.url.as_str()), ("Name", "https://www.youtube.com/@name/videos"));
         let wish = Wish::parse(Some("natural"), Some("4k"));
-        assert_eq!(f.add(&backend, "https://www.youtube.com/@name/", IngestMode::Upscale, wish).unwrap().id, shown.id);
-        assert!(f.add(&backend, "https://www.youtube.com/watch?v=a", IngestMode::Queue, wish).is_err());
+        assert_eq!(f.add(&backend, "https://www.youtube.com/@name/", IngestMode::Upscale, wish.clone()).unwrap().id, shown.id);
+        assert!(f.add(&backend, "https://www.youtube.com/watch?v=a", IngestMode::Queue, wish.clone()).is_err());
         assert_eq!(f.check(&backend, true).unwrap(), 0);
         set(&["refused", "c", "b", "a"]);
         assert_eq!(f.check(&backend, false).unwrap(), 0, "not due yet");
@@ -279,6 +299,11 @@ mod tests {
         assert_eq!((now.added, now.error.as_deref()), (1, Some("no")));
         assert!(!now.seen.contains(&"refused".to_string()));
         assert_eq!(f.check(&backend, true).unwrap(), 0);
+        // A preset chosen here takes the place of what the phone wished for.
+        f.set_preset(&shown.id, Some("TV".into())).unwrap();
+        set(&["d", "c", "b", "a"]);
+        assert_eq!(f.check(&backend, true).unwrap(), 1);
+        assert_eq!(backend.links.lock().unwrap().last().unwrap().2, Wish { preset: Some("TV".into()), ..Wish::default() });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -292,5 +317,44 @@ mod tests {
         assert_eq!(Follows::at(&dir.join("follows.toml")).list().unwrap()[0].mode, IngestMode::Upscale);
         assert!(f.remove("a").unwrap() && !f.remove("a").unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mode_update_without_wish_preserves_desktop_preset() {
+        let dir = std::env::temp_dir().join(format!("upscaler-follow-preset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = Follows::at(&dir.join("follows.toml"));
+        let backend = crate::queue::tests::Fake::default();
+        let shown = f.add(&backend, "https://www.youtube.com/@cinema", IngestMode::Queue, Wish::default()).unwrap();
+        f.set_preset(&shown.id, Some("Film 4K".into())).unwrap();
+
+        // Phone toggles mode to Upscale without sending style/size (empty Wish): desktop preset survives.
+        let updated = f.add(&backend, "https://www.youtube.com/@cinema", IngestMode::Upscale, Wish::default()).unwrap();
+        assert_eq!(updated.mode, IngestMode::Upscale);
+        assert_eq!(updated.wish, Wish { preset: Some("Film 4K".into()), ..Wish::default() });
+        assert_eq!(f.list().unwrap()[0].wish.preset.as_deref(), Some("Film 4K"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hand_over_rejects_loopback_and_link_local_playlist_entries() {
+        let backend = crate::queue::tests::Fake::default();
+        let follow = Follow {
+            id: "f1".into(),
+            url: "https://www.youtube.com/playlist?list=PL123".into(),
+            mode: IngestMode::Upscale,
+            ..Follow::default()
+        };
+        let entries = vec![
+            PlaylistEntry { id: "bad1".into(), url: "http://127.0.0.1:7865/api/v1/health".into(), title: "local".into(), seconds: None, live: false },
+            PlaylistEntry { id: "bad2".into(), url: "http://169.254.169.254/latest/meta-data/".into(), title: "meta".into(), seconds: None, live: false },
+            entry("good1", false),
+        ];
+        let (added, err) = hand_over(&backend, &follow, &entries);
+        assert_eq!(added, ["good1"]);
+        assert!(err.is_some(), "rejected SSRF entries should record an error");
+        let ingested: Vec<_> = backend.links.lock().unwrap().iter().map(|(u, _, _)| u.clone()).collect();
+        assert_eq!(ingested, ["https://e.com/good1"]);
     }
 }

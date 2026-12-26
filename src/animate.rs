@@ -124,6 +124,9 @@ pub struct Choices {
     pub lora: Option<Lora>,
     /// Selected detected backend id (when multiple Wan 2.2 variants are installed).
     pub backend_id: Option<String>,
+    /// Starting from a clip instead of a picture: where in it, in seconds. None is its last frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<f64>,
 }
 
 impl Default for Choices {
@@ -138,6 +141,7 @@ impl Default for Choices {
             end_frame: None,
             lora: None,
             backend_id: None,
+            from: None,
         }
     }
 }
@@ -583,7 +587,7 @@ fn run_on_server(
     if choices.prompt.trim().is_empty() {
         bail!("Enter a motion prompt first.");
     }
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let stamp = comfy::stamp();
     let mut temp = TempFiles::new();
     let start_name = format!("i2v-start-{stamp}.png");
     let start_in = server.input_dir().join(&start_name);
@@ -605,9 +609,7 @@ fn run_on_server(
     let prefix = format!("animated-{stamp}");
     let wf = workflow(backend, Some(&start_name), end_name.as_deref(), src_size, choices, &prefix);
     let res = server.submit_and_wait(backend.id(), wf, "Loading Wan 2.2 model", "Animating", cancel, report)?;
-    let warning = choices.lora.as_ref().filter(|_| res.lora_misses > 0).map(|l| {
-        format!("ComfyUI skipped {} layers of LoRA {}: verify it was trained for this Wan 2.2 architecture.", res.lora_misses, l.name)
-    });
+    let warning = comfy::lora_warning(choices.lora.as_ref(), res.lora_misses);
     Ok(Animated { path: res.path, backend_label: backend.label().to_string(), warning })
 }
 
@@ -618,11 +620,7 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices
         .pick(choices.backend_id.as_deref())
         .with_context(|| format!("Wan 2.2 I2V models missing in {}: {}", comfy.models.display(), inv.missing.join("; ")))?
         .clone();
-    if let Some(lora) = &choices.lora
-        && !comfy.models.join("loras").join(&lora.name).is_file()
-    {
-        bail!("LoRA {} not found in {}.", lora.name, comfy.models.join("loras").display());
-    }
+    comfy::check_lora(comfy, choices.lora.as_ref())?;
     if let Some(end) = &choices.end_frame
         && !end.is_file()
     {

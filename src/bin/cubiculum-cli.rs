@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use upscaler::comfy::{Comfy, Lora, LoraFile};
 use upscaler::config::Config;
 use upscaler::job::{self, Cancel};
+use upscaler::studio::film::{Fit, Start};
 use upscaler::studio::finish::{Finish, FinishScale};
 use upscaler::studio::storyboard::{self, Shot, StoryboardChoices};
 use upscaler::studio::{self, Request, Studio, Task, gallery::Gallery, settings::Settings};
@@ -50,22 +51,30 @@ struct Common {
     /// Double clip frame rate with ComfyUI RIFE before upscaling.
     #[arg(long)]
     smooth: bool,
-    /// Restore faces using ONNX face restoration (optional strength 0.1..=1.0, default 0.65).
-    #[arg(long, num_args = 0..=1, default_missing_value = "0.65", value_name = "STRENGTH")]
+    /// Restore faces using ONNX face restoration (use `--faces` or `--faces=0.65`, strength 0.1..=1.0).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "0.65", value_name = "STRENGTH")]
     faces: Option<f32>,
+}
+
+fn parse_finish(scale_str: &str, is_clip: bool, smooth: bool, faces: Option<f32>) -> Result<Finish> {
+    let scale = FinishScale::parse(scale_str)
+        .with_context(|| format!("invalid --finish {scale_str:?} (expected off, hd, or 4k)"))?;
+    if let Some(strength) = faces
+        && (!strength.is_finite() || !(0.1..=1.0).contains(&strength))
+    {
+        bail!("--faces strength must be between 0.1 and 1.0");
+    }
+    Ok(Finish { scale, smooth: is_clip && smooth, faces })
 }
 
 impl Common {
     fn finish(&self, is_clip: bool) -> Result<Finish> {
-        let scale = FinishScale::parse(&self.finish)
-            .with_context(|| format!("invalid --finish {:?} (expected off, hd, or 4k)", self.finish))?;
-        if let Some(strength) = self.faces
-            && (!strength.is_finite() || !(0.1..=1.0).contains(&strength))
-        {
-            bail!("--faces strength must be between 0.1 and 1.0");
-        }
-        Ok(Finish { scale, smooth: is_clip && self.smooth, faces: self.faces })
+        parse_finish(&self.finish, is_clip, self.smooth, self.faces)
     }
+}
+
+fn abs(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 #[derive(Subcommand)]
@@ -80,6 +89,10 @@ enum Cmd {
         size: u32,
         #[arg(long, value_enum, default_value_t = edit::Quality::Fast)]
         quality: edit::Quality,
+        /// A picture of who or what is in it ("the woman from picture 1 rows a boat"). Repeat it
+        /// for more.
+        #[arg(long = "ref", value_name = "FILE")]
+        refs: Vec<PathBuf>,
         #[command(flatten)]
         common: Common,
     },
@@ -224,10 +237,164 @@ enum Cmd {
         #[command(flatten)]
         common: Common,
     },
+    /// The films planned in Cubiculum's FILM tab: list them, make what is missing, export them.
+    Film {
+        #[command(subcommand)]
+        command: FilmCmd,
+    },
     /// Show what was found: ComfyUI and its models.
     Check,
+    /// Download and verify the ONNX face restoration models (YuNet + GFPGAN 1.4).
+    InstallFaceModels,
     /// List the LoRAs in ComfyUI's loras folder, and whether each fits the picture model.
     Loras,
+}
+
+#[derive(Subcommand)]
+enum FilmCmd {
+    /// List the films, and how far each shot is.
+    List,
+    /// Make the pictures that are missing, then the clips of approved pictures and of shots that
+    /// carry on. Nothing that is there is made again, unless asked for with --shot or --again.
+    Make {
+        /// Its name or id.
+        film: String,
+        /// Say yes to all pictures as they are.
+        #[arg(long)]
+        approve: bool,
+        /// Only the pictures.
+        #[arg(long, conflicts_with = "approve")]
+        pictures: bool,
+        /// Also remake clips that no longer fit the shot before them.
+        #[arg(long)]
+        again: bool,
+        /// Another take of this shot (1 is the first): of its clip, or with --pictures of its picture.
+        #[arg(long, value_name = "N", conflicts_with = "again")]
+        shot: Option<usize>,
+    },
+    /// Cut the film together. It goes into the gallery, like everything made.
+    Export {
+        /// Its name or id.
+        film: String,
+        /// Also copy it here.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Upscale it: off, hd (1080p), or 4k.
+        #[arg(long, default_value = "off", value_name = "SCALE")]
+        finish: String,
+        /// Double its frame rate.
+        #[arg(long)]
+        smooth: bool,
+        /// Restore faces using ONNX face restoration (use `--faces` or `--faces=0.65`, strength 0.1..=1.0).
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "0.65", value_name = "STRENGTH")]
+        faces: Option<f32>,
+        /// mp4, or for editing programs prores or dnxhr, which make a .mov. Otherwise what is set
+        /// for the film.
+        #[arg(long, value_name = "FORMAT", value_parser = ["mp4", "prores", "dnxhr"])]
+        format: Option<String>,
+        /// Only a small, quick version at --output, to look at the cut. Pictures stand in for clips
+        /// that aren't made yet.
+        #[arg(long, requires = "output", conflicts_with_all = ["finish", "smooth", "faces", "format"])]
+        draft: bool,
+    },
+}
+
+fn film(s: &Studio, command: FilmCmd) -> Result<()> {
+    let films = s.films();
+    match command {
+        FilmCmd::List => {
+            let works = s.gallery.all()?;
+            let (all, broken) = films.all();
+            for f in &all {
+                // Turned off, there is no trace of private ones.
+                if !s.adult && f.is_adult(&works) {
+                    continue;
+                }
+                let seconds: f64 = (0..f.shots.len()).map(|n| f.seconds(n, &works)).sum();
+                println!("{}  ({} shots, {})  {}", f.name, f.shots.len(), units::duration(seconds), f.id);
+                for (n, shot) in f.shots.iter().enumerate() {
+                    let state = match (f.clip_fit(n, &works), f.start(n)) {
+                        (Fit::Good, _) => "clip ready",
+                        (Fit::Changed, _) => "clip made with other words or settings",
+                        (Fit::OutOfDate, _) => "clip no longer fits the shot before or its picture",
+                        (Fit::Missing, Start::Own) => "your clip is missing",
+                        (Fit::Missing, Start::Picture) if f.is_approved(n, &works) => "picture approved, no clip yet",
+                        (Fit::Missing, Start::Picture) if f.still(n, &works).is_some() => "picture ready to approve",
+                        (Fit::Missing, _) => "nothing yet",
+                    };
+                    let own = shot.own.as_deref().filter(|_| f.start(n) == Start::Own).and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+                    let what = own.unwrap_or_else(|| if shot.motion.is_empty() { &shot.picture } else { &shot.motion }.clone());
+                    println!("  {}. {what} - {state}", n + 1);
+                }
+            }
+            if all.is_empty() {
+                println!("No films yet. Plan one under FILM in Cubiculum.");
+            }
+            for why in broken {
+                eprintln!("warning: {why}");
+            }
+        }
+        FilmCmd::Make { film, approve, pictures, again, shot } => {
+            let mut f = films.find(&film)?;
+            let works = s.gallery.all()?;
+            if let Some(n) = shot {
+                let n = n.checked_sub(1).filter(|n| *n < f.shots.len()).with_context(|| format!("{} has {} shots", f.name, f.shots.len()))?;
+                one(s, &if pictures { f.ask_still(n, &works)? } else { f.ask_clip(n, &works)? })?;
+                return Ok(());
+            }
+            for n in f.stills_to_make(&works) {
+                one(s, &f.ask_still(n, &works)?)?;
+            }
+            if pictures {
+                return Ok(());
+            }
+            let works = s.gallery.all()?;
+            if approve {
+                // The pictures took a while, and the film may have been changed in the window.
+                films.change(&f.id, |f| {
+                    for n in 0..f.shots.len() {
+                        f.shots[n].approved = f.still(n, &works).map(|w| w.id.clone());
+                    }
+                })?;
+            }
+            f = films.load(&f.id)?;
+            for n in f.clips_to_make(&works, again) {
+                let works = s.gallery.all()?;
+                one(s, &f.ask_clip(n, &works)?)?;
+            }
+            let works = s.gallery.all()?;
+            let waiting = (0..f.shots.len()).filter(|&n| f.start(n) == Start::Picture && f.still(n, &works).is_some() && !f.is_approved(n, &works)).count();
+            if waiting > 0 {
+                eprintln!("{waiting} pictures wait for your yes: look at them in Cubiculum, or run this again with --approve");
+            }
+        }
+        FilmCmd::Export { film, output, finish, smooth, faces, format, draft } => {
+            let mut f = films.find(&film)?;
+            let works = s.gallery.all()?;
+            if let Some(to) = output.as_ref().filter(|_| draft) {
+                let made = studio::draft(s, &f.cut(&works, true)?, &Cancel::default(), &mut |_| {})?;
+                let copied = std::fs::copy(&made.path, to).with_context(|| format!("copying to {}", to.display()));
+                let _ = std::fs::remove_file(&made.path);
+                copied?;
+                println!("{}", to.display());
+                return Ok(());
+            }
+            if let Some(format) = format {
+                f.format = options::Codec::from_str(&format, true).ok().filter(|c| c.for_editing());
+            }
+            if let (Some(c), Some(to)) = (f.format, &output)
+                && !to.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+            {
+                bail!("{} goes in a .mov file; give the output that ending", c.label());
+            }
+            let finish = parse_finish(&finish, true, smooth, faces)?;
+            let made = one(s, &f.ask_film(&works, finish)?)?;
+            if let Some(to) = output {
+                std::fs::copy(&made.file, &to).with_context(|| format!("copying to {}", to.display()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -261,11 +428,36 @@ fn pick_lora(all: impl FnOnce() -> Vec<LoraFile>, common: &Common, picture_model
 
 fn run(cli: Cli) -> Result<()> {
     let config = Config::load(cli.config.as_deref())?;
+    if matches!(cli.command, Cmd::InstallFaceModels) {
+        let dir = upscaler::face::models_dir_for(&config.models)?;
+        eprintln!("Installing face models into {}...", dir.display());
+        let mut last = (String::new(), -1i32);
+        upscaler::face::install(&dir, &Cancel::default(), &mut |p| {
+            let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
+            if p.stage != last.0 || pct / 5 != last.1 / 5 {
+                if pct >= 0 {
+                    eprintln!("{}: {pct}%", p.stage);
+                } else {
+                    eprintln!("{}", p.stage);
+                }
+                last = (p.stage.clone(), pct);
+            }
+        })?;
+        println!("Face models ready in {}", dir.display());
+        return Ok(());
+    }
     let comfy = Comfy::find(&config.comfyui, &config.comfyui_models)?;
     let side = |s: u32| if edit::SIZES.contains(&s) { Ok(s) } else { Err(anyhow::anyhow!("--size must be one of {:?}", edit::SIZES)) };
     let mut splice = false;
     let mut rewrite = false;
     let (mut task, source, is_clip, common) = match cli.command {
+        Cmd::InstallFaceModels => unreachable!("handled before Comfy::find"),
+        Cmd::Film { command } => {
+            let (settings, tools) = (Settings::load()?, Tools::find(&config)?);
+            let gallery = Gallery::open().context("APPDATA isn't set")?;
+            let (scratch, folder) = (job::scratch_dir(&config.work_dir), settings.folder());
+            return film(&Studio { tools: &tools, comfy: Ok(&comfy), scratch: &scratch, gallery: &gallery, folder: &folder, adult: settings.adult }, command);
+        }
         Cmd::Check => {
             println!("Pictures:   {}", comfy.describe());
             println!("Clips:      {}", comfy.describe_wan());
@@ -290,9 +482,13 @@ fn run(cli: Cli) -> Result<()> {
             }
             return Ok(());
         }
-        Cmd::Create { prompt, shape, size, quality, common } => {
+        Cmd::Create { prompt, shape, size, quality, refs, common } => {
+            if refs.len() > edit::MAX_REFS {
+                bail!("at most {} --ref pictures", edit::MAX_REFS);
+            }
+            let refs = refs.into_iter().map(abs).collect();
             let lora = pick_lora(|| comfy.loras(), &common, true)?;
-            (Task::Picture(create::PictureChoices { prompt, shape, side: side(size)?, quality, seed: common.seed, lora }), None, false, common)
+            (Task::Picture(create::PictureChoices { prompt, shape, side: side(size)?, quality, seed: common.seed, lora, refs }), None, false, common)
         }
         Cmd::CreateClip { prompt, negative, shape, duration, size, quality, write_out, common } => {
             rewrite = write_out;
@@ -306,19 +502,24 @@ fn run(cli: Cli) -> Result<()> {
             if refs.len() > edit::MAX_REFS {
                 bail!("at most {} --ref pictures", edit::MAX_REFS);
             }
+            let mask = mask.map(abs);
+            let refs = refs.into_iter().map(abs).collect();
             let lora = pick_lora(|| comfy.loras(), &common, true)?;
             (Task::Edit(edit::Choices { prompt, quality, side: side(size)?, seed: common.seed, lora, mask, area, refs }), Some(input), false, common)
         }
         Cmd::Animate { input, prompt, negative, duration, size, quality, end_frame, write_out, common } => {
             rewrite = write_out;
+            let end_frame = end_frame.map(abs);
             let inv = comfy.wan_inventory();
             let lora = pick_lora(|| inv.backends.first().map(|b| comfy.wan_loras(b)).unwrap_or_default(), &common, false)?;
-            let c = animate::Choices { prompt, negative_prompt: negative, length: duration, resolution: size, quality, seed: common.seed, end_frame, lora, backend_id: None };
+            let c = animate::Choices { prompt, negative_prompt: negative, length: duration, resolution: size, quality, seed: common.seed, end_frame, lora, backend_id: None, from: None };
             (Task::Animate(c), Some(input), true, common)
         }
         Cmd::EditVideo { input, prompt, negative, start, duration, size, quality, strength, ref_image, mask, follow, splice: back, common } => {
             splice = back;
             let start = units::parse_timestamp(&start).map_err(|e| anyhow::anyhow!("invalid --start {start}: {e}"))?;
+            let ref_image = ref_image.map(abs);
+            let mask = mask.map(abs);
             let inv = comfy.v2v_inventory();
             let lora = pick_lora(|| inv.backends.first().map(|b| comfy.v2v_loras(b)).unwrap_or_default(), &common, false)?;
             let c = video_edit::Choices { prompt, negative_prompt: negative, start, duration, resolution: size, quality, strength, ref_image, mask, follow, lora, seed: common.seed, backend_id: None };
@@ -374,7 +575,7 @@ fn run(cli: Cli) -> Result<()> {
 
     if rewrite {
         let mut last = String::new();
-        let request = Request { task: task.clone(), source: source.clone(), group: None, finish: Default::default() };
+        let request = Request { task: task.clone(), source: source.clone(), group: None, finish: Default::default(), film: None };
         let text = studio::write_out(&s, &request, &Cancel::default(), &mut |p| {
             if p.stage != last {
                 eprintln!("{}", p.stage);
@@ -389,10 +590,10 @@ fn run(cli: Cli) -> Result<()> {
         let mut task = task.clone();
         task.set_seed(common.seed.wrapping_add(take.into()));
         let first_finish = if splice { Default::default() } else { finish };
-        let mut made = one(&s, &Request { task, source: source.clone(), group: group.clone(), finish: first_finish })?;
+        let mut made = one(&s, &Request { task, source: source.clone(), group: group.clone(), finish: first_finish, film: None })?;
         if let (true, Some((start, duration))) = (splice, made.span) {
             let mask = made.changed_in().map(PathBuf::from);
-            made = one(&s, &Request { task: Task::Splice { clip: made.file, start, duration, mask }, source: source.clone(), group: None, finish })?;
+            made = one(&s, &Request { task: Task::Splice { clip: made.file, start, duration, mask }, source: source.clone(), group: None, finish, film: None })?;
         }
         if let Some(to) = &common.output {
             let to = if take == 0 { to.clone() } else { numbered(to, take + 1) };
@@ -411,7 +612,7 @@ fn numbered(path: &Path, n: u8) -> PathBuf {
 }
 
 fn one(s: &Studio, request: &Request) -> Result<studio::gallery::Work> {
-    if !matches!(request.task, Task::Frame { .. } | Task::Splice { .. })
+    if !matches!(request.task, Task::Frame { .. } | Task::Splice { .. } | Task::Film(_))
         && let Some(text) = upscaler::vram::crowd().and_then(|c| c.warning(upscaler::vram::CREATE_NEEDS_MB))
     {
         eprintln!("{text}");
@@ -483,8 +684,7 @@ mod tests {
             "the door opens slowly",
             "--finish",
             "hd",
-            "--faces",
-            "0.8",
+            "--faces=0.8",
         ])
         .unwrap();
         match cli.command {
@@ -496,12 +696,34 @@ mod tests {
             _ => panic!("expected Extend"),
         }
 
+        // `--faces` before positional arguments must NOT greedily eat the filename as a float.
+        let cli = Cli::try_parse_from(["cubiculum-cli", "extend", "--faces", "clip.mp4", "next"]).unwrap();
+        match cli.command {
+            Cmd::Extend { input, prompt, common, .. } => {
+                assert_eq!(input, PathBuf::from("clip.mp4"));
+                assert_eq!(prompt, "next");
+                assert_eq!(common.finish(true).unwrap().faces, Some(0.65));
+            }
+            _ => panic!("expected Extend"),
+        }
+
+        // `install-face-models` and `film export --faces` parse cleanly.
+        assert!(matches!(Cli::try_parse_from(["cubiculum-cli", "install-face-models"]).unwrap().command, Cmd::InstallFaceModels));
+        let cli = Cli::try_parse_from(["cubiculum-cli", "film", "export", "Harbour", "--faces=0.75"]).unwrap();
+        match cli.command {
+            Cmd::Film { command: FilmCmd::Export { film, faces, .. } } => {
+                assert_eq!(film, "Harbour");
+                assert_eq!(faces, Some(0.75));
+            }
+            _ => panic!("expected Film Export"),
+        }
+
         // Invalid finish scale and out-of-range face strength fail cleanly.
         let bad_scale = Cli::try_parse_from(["cubiculum-cli", "create", "sky", "--finish", "8k"]).unwrap();
         if let Cmd::Create { common, .. } = bad_scale.command {
             assert!(common.finish(false).is_err());
         }
-        let bad_faces = Cli::try_parse_from(["cubiculum-cli", "create", "sky", "--faces", "1.5"]).unwrap();
+        let bad_faces = Cli::try_parse_from(["cubiculum-cli", "create", "sky", "--faces=1.5"]).unwrap();
         if let Cmd::Create { common, .. } = bad_faces.command {
             assert!(common.finish(false).is_err());
         }

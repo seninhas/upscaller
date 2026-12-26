@@ -185,10 +185,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as UpscalerApp).onActivityStarted()
+    }
+
     override fun onStop() {
         super.onStop()
+        val app = application as UpscalerApp
+        app.onActivityStopped(isChangingConfigurations)
         if (!isChangingConfigurations) {
-            (application as UpscalerApp).resumeFollowIfNeeded()
+            app.resumeFollowIfNeeded()
         }
     }
 

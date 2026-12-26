@@ -210,6 +210,28 @@ impl Drop for TempFiles {
     }
 }
 
+/// Verifies that `lora`, if set, exists under `comfy.models/loras/`.
+pub(crate) fn check_lora(comfy: &Comfy, lora: Option<&Lora>) -> Result<()> {
+    if let Some(l) = lora
+        && !comfy.models.join("loras").join(&l.name).is_file()
+    {
+        bail!("LoRA {} not found in {}.", l.name, comfy.models.join("loras").display());
+    }
+    Ok(())
+}
+
+/// Formats a user-facing warning when ComfyUI skipped layers of a requested LoRA.
+pub(crate) fn lora_warning(lora: Option<&Lora>, misses: usize) -> Option<String> {
+    lora.filter(|_| misses > 0).map(|l| {
+        format!("ComfyUI couldn't use {misses} layers of the LoRA {}: it may be made for another model, so it may have had little or no effect.", l.name)
+    })
+}
+
+/// Millisecond timestamp for unique ComfyUI temporary input/output filenames.
+pub(crate) fn stamp() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+}
+
 // ---------------------------------------------------------------------------------------
 // Shared Wan 2.2 discovery & workflow helpers
 

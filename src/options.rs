@@ -18,13 +18,16 @@
 //! - **Quality**: three NVENC presets, Balanced to Maximum.
 //! - **Container**: MKV keeps every audio and subtitle track as is; MP4 plays on more
 //!   devices but cannot carry picture subtitles, and some audio formats are converted.
+//! - **For editing**: ProRes and DNxHR, made on the CPU, in a `.mov` with uncompressed sound.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::gpu::Gpu;
+use crate::look::{Grade, TableFile};
 use crate::media::{Dynamic, Media};
 use crate::smooth::Smoother;
 
@@ -34,14 +37,41 @@ pub enum Codec {
     Av1,
     Hevc,
     H264,
+    /// ProRes 422 HQ, for editing programs.
+    #[value(name = "prores")]
+    ProRes,
+    /// DNxHR HQX, the same from Avid.
+    #[value(name = "dnxhr")]
+    DnxHr,
 }
 
 impl Codec {
+    /// The formats for editing programs: every frame whole, 10 bits, 4:2:2, in a `.mov`.
+    pub const EDITING: [Codec; 2] = [Codec::ProRes, Codec::DnxHr];
+
+    pub fn for_editing(self) -> bool {
+        Self::EDITING.contains(&self)
+    }
+
+    /// Encoder, quality and pixel format of a format for editing.
+    ///
+    /// `prores_aw` over `prores_ks`: measured on a Ryzen 7 9800X3D it was four times as fast to
+    /// 4K (82 against 21 fps) and closer to the source, most of all in grain, where it takes
+    /// more room instead.
+    pub fn editing_args(self) -> Vec<String> {
+        s(match self {
+            Codec::DnxHr => &["-c:v", "dnxhd", "-profile:v", "dnxhr_hqx", "-pix_fmt", "yuv422p10le"],
+            _ => &["-c:v", "prores_aw", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le"],
+        })
+    }
+
     pub fn nvenc(self) -> &'static str {
         match self {
             Codec::Av1 => "av1_nvenc",
             Codec::Hevc => "hevc_nvenc",
             Codec::H264 => "h264_nvenc",
+            // No card writes these.
+            Codec::ProRes | Codec::DnxHr => self.software(),
         }
     }
 
@@ -50,6 +80,8 @@ impl Codec {
             Codec::Av1 => "libsvtav1",
             Codec::Hevc => "libx265",
             Codec::H264 => "libx264",
+            Codec::ProRes => "prores_aw",
+            Codec::DnxHr => "dnxhd",
         }
     }
 
@@ -58,6 +90,8 @@ impl Codec {
             Codec::Av1 => "AV1",
             Codec::Hevc => "HEVC (H.265)",
             Codec::H264 => "H.264",
+            Codec::ProRes => "ProRes 422 HQ",
+            Codec::DnxHr => "DNxHR HQX",
         }
     }
 
@@ -66,6 +100,8 @@ impl Codec {
             Codec::Av1 => "Smallest files at the same quality. Plays on recent PCs, phones, TVs and YouTube.",
             Codec::Hevc => "Plays on almost every TV and phone from the last ten years.",
             Codec::H264 => "Plays on anything, but files are about twice the size. Up to 4096 wide.",
+            Codec::ProRes => "For editing programs, with uncompressed sound, in a .mov. Many times larger: about 6 GB a minute at 4K30, less for calm pictures and more for grainy ones.",
+            Codec::DnxHr => "For editing programs such as Avid and DaVinci Resolve, with uncompressed sound, in a .mov. Always the same size: about 6.6 GB a minute at 4K30.",
         }
     }
 
@@ -73,7 +109,7 @@ impl Codec {
     pub fn max_side(self) -> u32 {
         match self {
             Codec::H264 => 4096,
-            Codec::Av1 | Codec::Hevc => 8192,
+            _ => 8192,
         }
     }
 
@@ -136,6 +172,11 @@ impl Quality {
 pub enum Container {
     Mkv,
     Mp4,
+    /// What the formats for editing go in. It comes with them and can't be chosen (see
+    /// [`Choices::container`]).
+    #[serde(skip)]
+    #[value(skip)]
+    Mov,
 }
 
 impl Container {
@@ -143,6 +184,7 @@ impl Container {
         match self {
             Container::Mkv => "mkv",
             Container::Mp4 => "mp4",
+            Container::Mov => "mov",
         }
     }
 }
@@ -202,7 +244,9 @@ pub struct Choices {
     pub resolution: u32,
     pub method: Method,
     pub codec: Codec,
+    /// Not for the formats for editing, which have one quality.
     pub quality: Quality,
+    /// What was chosen; [`Choices::container`] is what the file will be.
     pub container: Container,
     pub deinterlace: bool,
     /// AV1 only: NVENC's slowest tuning, for smaller files at the same quality.
@@ -221,6 +265,21 @@ pub struct Choices {
     /// Optional ONNX face restoration strength (`0.1..=1.0`, `None` = off).
     #[serde(default)]
     pub faces: Option<f32>,
+    /// Colour correction, for SDR (see [`crate::look::Grade`]).
+    #[serde(default)]
+    pub colours: Grade,
+}
+
+impl Choices {
+    /// The kind of file it becomes.
+    pub fn container(&self) -> Container {
+        if self.codec.for_editing() { Container::Mov } else { self.container }
+    }
+
+    /// These, with what is about one video alone taken from `was`.
+    pub fn keeping(self, was: &Choices) -> Self {
+        Self { deinterlace: was.deinterlace, trim_start: was.trim_start, trim_end: was.trim_end, clean: was.clean, ..self }
+    }
 }
 
 /// A box in the source's pixels.
@@ -278,11 +337,78 @@ pub struct Preferred {
     // the rest, so each video gets the style recommended for it.
 }
 
-/// What someone asks for when they send a file from their phone. It holds where the file's own
-/// offer has it; otherwise the file gets what it would have got without.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// All the settings a preset holds: those that aren't about one video alone, as its trim is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    #[serde(flatten)]
+    pub preferred: Preferred,
+    /// None: what is recommended for each video. So with the style.
+    pub method: Option<Method>,
+    pub sharp: Option<bool>,
+    pub smooth: bool,
+    pub faces: Option<f32>,
+    pub colours: Grade,
+}
+
+impl From<Preferred> for Saved {
+    fn from(preferred: Preferred) -> Self {
+        Self { preferred, ..Self::default() }
+    }
+}
+
+impl Saved {
+    /// In a few words, e.g. "4K, AI detail (Sharp), HEVC (H.265), High, MKV".
+    pub fn describe(&self) -> String {
+        let p = &self.preferred;
+        let style = |s: bool| if s { " (Sharp)" } else { " (Natural)" };
+        let mut out = Vec::new();
+        out.extend(p.resolution.map(|r| if r == 2160 { "4K".into() } else { format!("{r}p") }));
+        out.extend(self.method.map(|m| match m {
+            Method::Fast => "Fast".into(),
+            Method::Ai => format!("AI detail{}", self.sharp.map_or("", style)),
+        }));
+        out.extend(p.codec.map(|c| c.label().into()));
+        // The quality and the kind of file come with a format for editing.
+        if !p.codec.is_some_and(Codec::for_editing) {
+            out.extend(p.quality.map(|q| q.label().into()));
+            out.extend(p.container.map(|c| c.ext().to_uppercase()));
+        }
+        out.extend(p.smaller.filter(|&s| s).map(|_| "smaller files".into()));
+        out.extend(self.smooth.then(|| "smoother motion".into()));
+        out.extend(self.faces.map(|f| format!("faces {:.0}%", f * 100.0)));
+        out.extend((!self.colours.is_neutral()).then(|| self.colours.describe()));
+        out.join(", ")
+    }
+
+    /// What of this a video didn't get, in a few words each.
+    pub fn missed(&self, got: &Choices) -> Vec<&'static str> {
+        let p = &self.preferred;
+        let ai = self.method == Some(Method::Ai);
+        [
+            (p.resolution.is_some_and(|r| r != got.resolution), "the size"),
+            (p.codec.is_some_and(|c| c != got.codec), "the format"),
+            (ai && got.method != Method::Ai, "AI detail"),
+            (ai && got.method == Method::Ai && self.sharp == Some(true) && !got.sharp, "the Sharp style"),
+            (self.smooth && !got.smooth, "smoother motion"),
+            (self.faces.is_some() && got.faces.is_none(), "restored faces"),
+            (self.colours != got.colours, "the colours"),
+        ]
+        .into_iter()
+        .filter_map(|(missed, what)| missed.then_some(what))
+        .collect()
+    }
+}
+
+/// What someone asks for when they send a file from their phone, or have files come by
+/// themselves. It holds where the file's own offer has it; otherwise the file gets what it would
+/// have got without.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Wish {
+    /// The settings to start from, by name (see [`crate::preset`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     pub style: Option<Style>,
     pub size: Option<WishedSize>,
 }
@@ -307,6 +433,7 @@ impl Wish {
     /// From a phone's words. One this version doesn't know, from a newer app, is no wish.
     pub fn parse(style: Option<&str>, size: Option<&str>) -> Self {
         Self {
+            preset: None,
             style: match style {
                 Some("natural") => Some(Style::Natural),
                 Some("sharp") => Some(Style::Sharp),
@@ -464,6 +591,9 @@ impl Offer {
             bail!("this is HDR video, and the only working encoder here is 8-bit, which would lose the HDR");
         };
 
+        let mut codecs = codecs;
+        codecs.extend(&gpu.editing);
+
         let mut notes = Vec::new();
         match engine {
             Engine::Nvidia if gpu_decode => notes.push("Decoding, scaling and encoding all run on the graphics card.".to_string()),
@@ -511,6 +641,7 @@ impl Offer {
                 clean: None,
                 smooth: false,
                 faces: None,
+                colours: Grade::default(),
             },
             notes,
         })
@@ -572,8 +703,62 @@ impl Offer {
         c
     }
 
-    /// [`Offer::choices_for`], with a wish on top where this file allows it.
-    pub fn choices_wished(&self, preferred: &Preferred, wish: Wish) -> Choices {
+    /// What a preset sets, where this file allows it.
+    pub fn choices_saved(&self, saved: &Saved) -> Choices {
+        let mut c = self.choices_for(&saved.preferred);
+        if let Some(method) = saved.method {
+            c.method = if self.ai.is_ok() { method } else { Method::Fast };
+        }
+        if let Some(sharp) = saved.sharp {
+            c.sharp = sharp && self.sharp_ok && self.sharp_model.is_ok();
+        }
+        c.smooth = saved.smooth && self.can_smooth().is_ok();
+        c.faces = saved.faces.filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0 && c.method == Method::Ai && self.can_faces().is_ok());
+        c.colours = if self.can_colour().is_ok() { saved.colours.sanitized() } else { Grade::default() };
+        c
+    }
+
+    /// What of `choices` goes into a preset.
+    pub fn to_save(&self, choices: &Choices) -> Saved {
+        // The style only where there was one to choose.
+        let sharp = (choices.method == Method::Ai && self.sharp_ok).then_some(choices.sharp);
+        Saved { preferred: Preferred::from(choices), method: Some(choices.method), sharp, smooth: choices.smooth, faces: choices.faces, colours: choices.colours }
+    }
+
+    /// What was set for this file before. What can't be done any more is left out (the smoother
+    /// may be gone); None if it no longer fits the file at all.
+    pub fn choices_again(&self, was: &Choices) -> Option<Choices> {
+        let mut colours_opts = vec![was.colours];
+        let sanitized = was.colours.sanitized();
+        if sanitized != was.colours {
+            colours_opts.push(sanitized);
+        }
+        if !colours_opts.contains(&Grade::default()) {
+            colours_opts.push(Grade::default());
+        }
+        // As much of it as possible: first all, then without one of the three, then without more.
+        let masks = [0b000u8, 0b001, 0b010, 0b100, 0b011, 0b101, 0b110, 0b111];
+        for colours in colours_opts {
+            if let Some(c) = masks.into_iter().find_map(|without| {
+                let kept = |bit: u8| without & bit == 0;
+                let c = Choices {
+                    smaller: was.smaller && self.smaller_ok,
+                    smooth: was.smooth && kept(1),
+                    faces: was.faces.filter(|s| kept(2) && s.is_finite() && *s > 0.0 && *s <= 1.0),
+                    sharp: was.sharp && kept(4),
+                    colours,
+                    ..*was
+                };
+                self.plan(&c, PathBuf::new()).is_ok().then_some(c)
+            }) {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// [`Offer::choices_saved`], with a wish on top where this file allows it.
+    pub fn choices_wished(&self, saved: &Saved, wish: &Wish) -> Choices {
         let short = self.media.short_side();
         let size = match wish.size {
             Some(WishedSize::FourK) => Some(2160),
@@ -582,8 +767,8 @@ impl Offer {
             None => None,
         };
         let mut c = match size.filter(|&s| self.resolution(s).is_some()) {
-            Some(s) => self.choices_for(&Preferred { resolution: Some(s), ..*preferred }),
-            None => self.choices_for(preferred),
+            Some(s) => self.choices_saved(&Saved { preferred: Preferred { resolution: Some(s), ..saved.preferred }, ..*saved }),
+            None => self.choices_saved(saved),
         };
         let styles = self.ai.is_ok() && matches!(self.ai_engine, Some(AiEngine::Span(_)));
         match wish.style {
@@ -616,14 +801,17 @@ impl Offer {
         }
     }
 
-    /// Warnings about what MP4 would drop or convert in this file.
-    pub fn mp4_losses(&self) -> Vec<String> {
+    /// Warnings about what such a file would drop or convert of this one.
+    pub fn losses(&self, container: Container) -> Vec<String> {
         let mut out = Vec::new();
+        if container == Container::Mkv {
+            return out;
+        }
         if !self.media.subtitles.is_empty() {
             out.push(format!("{} subtitle track(s) will be left out.", self.media.subtitles.len()));
         }
         let converted: Vec<&str> = self.media.audio.iter().filter(|a| !MP4_AUDIO.contains(&a.codec.as_str())).map(|a| a.codec.as_str()).collect();
-        if !converted.is_empty() {
+        if container == Container::Mp4 && !converted.is_empty() {
             out.push(format!("Audio in {} will be converted to AAC.", converted.join(", ")));
         }
         out
@@ -665,6 +853,11 @@ impl Offer {
         if known && self.media.dynamic() == Dynamic::Sdr { Ok(()) } else { Err("Only for ordinary 8-bit video: this one would lose colour depth.".into()) }
     }
 
+    /// Whether the colours can be changed: HDR would need tables of another kind.
+    pub fn can_colour(&self) -> Result<(), String> {
+        if self.media.dynamic() == Dynamic::Sdr { Ok(()) } else { Err("Not for HDR.".into()) }
+    }
+
     pub fn plan(&self, choices: &Choices, output: PathBuf) -> Result<Plan> {
         let res = self.resolution(choices.resolution).cloned().ok_or_else(|| anyhow::anyhow!("that size is not on offer"))?;
         if let Some(why) = self.why_not(choices.codec, &res) {
@@ -704,14 +897,25 @@ impl Offer {
                 bail!("the area to clean up must lie inside the video, a pixel from its edges");
             }
         }
+        if !choices.colours.is_neutral() {
+            choices.colours.check()?;
+            if let Err(why) = self.can_colour() {
+                bail!("the colours can't be changed: {why}");
+            }
+            if let Some(cube) = choices.colours.cube
+                && !cube.path().is_file()
+            {
+                bail!("colour table {} was not found", cube.path().display());
+            }
+        }
         if choices.smooth
             && let Err(why) = self.can_smooth()
         {
             bail!("{why}");
         }
         if let Some(strength) = choices.faces {
-            if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
-                bail!("face restoration strength must be between 0.0 and 1.0");
+            if !strength.is_finite() || strength <= 0.0 || strength > 1.0 {
+                bail!("face restoration strength must be between 0.1 and 1.0");
             }
             if choices.method != Method::Ai {
                 bail!("Face restoration on video requires the AI method.");
@@ -727,13 +931,16 @@ impl Offer {
             choices: *choices,
             width: res.width,
             height: res.height,
-            engine: self.engine,
-            // The filling runs on the CPU, so the frames start there.
-            gpu_decode: self.gpu_decode && choices.clean.is_none(),
+            // Editing formats are made on the CPU, and it scales to 4K several times faster than
+            // it writes them, so the frames never need to go to the card.
+            engine: if choices.codec.for_editing() { Engine::Cpu } else { self.engine },
+            // The filling and the colours run on the CPU, so the frames start there.
+            gpu_decode: self.gpu_decode && choices.clean.is_none() && choices.colours.is_neutral() && !choices.codec.for_editing(),
             ai_engine: self.ai_engine,
             split_encode: self.engine == Engine::Nvidia && self.split_encode.contains(&choices.codec),
             span2x_model: self.span2x_model,
             smoother: self.smoother.as_ref().ok().filter(|_| choices.smooth).cloned(),
+            table: None,
         })
     }
 }
@@ -791,7 +998,21 @@ pub fn nvenc_cq(codec: Codec, quality: Quality) -> u8 {
         (Codec::H264, Quality::Balanced) => 25,
         (Codec::H264, Quality::High) => 22,
         (Codec::H264, Quality::Maximum) => 20,
+        // Not made by NVENC, and of one quality.
+        (Codec::ProRes | Codec::DnxHr, _) => 0,
     }
+}
+
+/// The filter that says frames are BT.709.
+pub(crate) const BT709_TAGS: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+
+/// The rate an editing program knows that is closest to `rate`, where that is within half a
+/// percent: a phone's video has some 29.97 frames a second, never quite.
+pub(crate) fn standard_rate(rate: &str) -> String {
+    const KNOWN: [&str; 13] = ["24000/1001", "24/1", "25/1", "30000/1001", "30/1", "48000/1001", "48/1", "50/1", "60000/1001", "60/1", "100/1", "120000/1001", "120/1"];
+    let fps = crate::units::rate(rate);
+    let off = |r: &str| (crate::units::rate(r) / fps - 1.0).abs();
+    KNOWN.into_iter().min_by(|a, b| off(a).total_cmp(&off(b))).filter(|r| off(r) < 0.005).map_or_else(|| rate.to_string(), str::to_string)
 }
 
 /// One job, fully decided.
@@ -812,6 +1033,8 @@ pub struct Plan {
     pub span2x_model: bool,
     /// Set when the frame rate is to be doubled first.
     pub smoother: Option<Smoother>,
+    /// The colour table's file, once it is written (see [`Plan::with_table`]).
+    pub table: Option<Arc<TableFile>>,
 }
 
 /// `rate` times two, in the same form.
@@ -827,6 +1050,31 @@ fn s(v: &[&str]) -> Vec<String> {
 }
 
 impl Plan {
+    /// This plan with its colour table written out, which FFmpeg needs before it runs any of it.
+    pub fn with_table(&self) -> Result<Plan> {
+        Ok(Plan { table: self.choices.colours.file()?, ..self.clone() })
+    }
+
+    /// Applies the colours to full-range RGB, with a comma after it; empty without any.
+    pub(crate) fn colour_filter(&self) -> String {
+        if self.choices.colours.is_neutral() {
+            return String::new();
+        }
+        // More than 8 bits in between, so that no steps show.
+        format!("format=gbrp10le,{},", self.table.as_ref().map_or_else(|| "lut3d".into(), |t| t.filter()))
+    }
+
+    /// The colours for the fast method: to RGB, changed, and back to what the source was.
+    fn recolour(&self, format: &str) -> Vec<String> {
+        let (matrix, range) = (self.source_matrix(), if self.media.video.color.range.as_deref() == Some("pc") { "full" } else { "limited" });
+        vec![
+            format!("scale=in_color_matrix={matrix}:out_range=full"),
+            self.colour_filter().trim_end_matches(',').into(),
+            format!("scale=out_color_matrix={matrix}:out_range={range}"),
+            format!("format={format}"),
+        ]
+    }
+
     /// The Sharp AI style is on and applies (see [`Choices::sharp`]).
     pub fn sharp(&self) -> bool {
         self.choices.method == Method::Ai && self.choices.sharp && matches!(self.ai_engine, Some(AiEngine::Span(_)))
@@ -867,6 +1115,9 @@ impl Plan {
 
     /// `-c:v <encoder>` and its quality settings.
     pub fn encoder_args(&self) -> Vec<String> {
+        if self.choices.codec.for_editing() {
+            return self.choices.codec.editing_args();
+        }
         let mut a = s(&["-c:v", self.encoder_name()]);
         let q = self.choices.quality;
         match self.engine {
@@ -912,13 +1163,16 @@ impl Plan {
                 a.extend(s(&["-preset", preset, "-crf", crf]));
             }
         }
-        if self.choices.container == Container::Mp4 && self.choices.codec == Codec::Hevc {
+        if self.choices.container() == Container::Mp4 && self.choices.codec == Codec::Hevc {
             a.extend(s(&["-tag:v", "hvc1"])); // what Apple devices and many TVs look for
         }
         a
     }
 
     fn pixel_format(&self) -> &'static str {
+        if self.choices.codec.for_editing() {
+            return "yuv422p10le";
+        }
         match (self.engine, self.choices.codec.ten_bit()) {
             (Engine::Nvidia, true) => "p010le",
             (Engine::Nvidia, false) => "nv12",
@@ -939,9 +1193,19 @@ impl Plan {
         let deint = self.choices.deinterlace;
         let fmt = self.pixel_format();
         let mut f: Vec<String> = Vec::new();
+        let colours = !self.choices.colours.is_neutral();
+        // The colours come before the scaling, where there are fewer pixels, and after the
+        // deinterlacing, as colour is stored for a field at a time.
+        if colours && deint {
+            f.push("bwdif=mode=send_field".into());
+        }
+        let deint = deint && !colours;
         match self.engine {
             Engine::Nvidia => {
-                if !self.gpu_decode {
+                if colours {
+                    f.extend(self.recolour(self.upload_format(self.media.video.bit_depth > 8 || self.choices.codec.ten_bit())));
+                    f.push("hwupload".into());
+                } else if !self.gpu_decode {
                     f.push(format!("format={}", self.upload_format(self.media.video.bit_depth > 8)));
                     f.push("hwupload".into());
                 }
@@ -954,9 +1218,21 @@ impl Plan {
                 if deint {
                     f.push("bwdif=mode=send_field".into());
                 }
-                f.push(format!("scale={w}:{h}:flags=lanczos"));
+                if self.choices.codec.for_editing() {
+                    // One frame after another from the very start, whatever the source's timing:
+                    // editing programs count frames.
+                    f.push(format!("fps={}:start_time=0", self.out_frame_rate()));
+                }
+                if colours {
+                    f.extend(self.recolour("yuv444p10le"));
+                }
+                f.push(format!("scale={w}:{h}:flags=lanczos{}", if self.to_bt709() { format!(":in_color_matrix={}:out_color_matrix=bt709:out_range=limited", self.source_matrix()) } else { String::new() }));
                 f.push(format!("format={fmt}"));
             }
+        }
+        if self.to_bt709() {
+            f.push(BT709_TAGS.into());
+            return clean + &f.join(",");
         }
         // FFmpeg takes colour tags from the frames, and untagged frames say "unknown": the
         // tags made up for SD video go on the frames too, or only the matrix sticks. setparams
@@ -967,14 +1243,20 @@ impl Plan {
         clean + &f.join(",")
     }
 
+    /// Whether the fast method changes the colours to BT.709 too: SDR for editing programs, which
+    /// take it for that at these sizes whatever the tags say. A DNxHR file can't say BT.601 at all.
+    fn to_bt709(&self) -> bool {
+        self.choices.codec.for_editing() && self.media.dynamic() == Dynamic::Sdr
+    }
+
     /// The filter that fills in the marked area, with a comma after it; empty without one.
     pub fn clean_filter(&self) -> String {
         self.choices.clean.map_or_else(String::new, |a| format!("delogo=x={}:y={}:w={}:h={},", a.x, a.y, a.w, a.h))
     }
 
     /// Colour tags for the output: the source's for the fast method, BT.709 for the AI one.
-    fn color_args(&self, from_png: bool) -> Vec<String> {
-        if from_png {
+    fn color_args(&self, bt709: bool) -> Vec<String> {
+        if bt709 {
             return s(&["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]);
         }
         let c = &self.media.video.color;
@@ -1017,7 +1299,11 @@ impl Plan {
         let mut a = Vec::new();
         a.extend(["-map".to_string(), format!("{}:v:0", if self.choices.method == Method::Ai { 0 } else { n })]);
         a.extend(["-map".into(), format!("{n}:a?")]);
-        match self.choices.container {
+        match self.choices.container() {
+            Container::Mov => {
+                // Uncompressed, with more depth than any source needs, from the very start on.
+                a.extend(s(&["-c:a", "pcm_s24le", "-af", "aresample=async=1:first_pts=0"]));
+            }
             Container::Mkv => {
                 a.extend(["-map".into(), format!("{n}:s?"), "-map".into(), format!("{n}:t?")]);
                 a.extend(s(&["-c:a", "copy", "-c:s", "copy", "-c:t", "copy"]));
@@ -1049,7 +1335,7 @@ impl Plan {
     /// The AAC bitrate audio track `i` is re-encoded at, when MP4 can't take it as it is.
     pub fn audio_reencoded(&self, i: usize) -> Option<u64> {
         let audio = self.media.audio.get(i)?;
-        (self.choices.container == Container::Mp4 && !MP4_AUDIO.contains(&audio.codec.as_str())).then_some(if audio.channels > 2 { 640_000 } else { 256_000 })
+        (self.choices.container() == Container::Mp4 && !MP4_AUDIO.contains(&audio.codec.as_str())).then_some(if audio.channels > 2 { 640_000 } else { 256_000 })
     }
 
     fn common() -> Vec<String> {
@@ -1091,7 +1377,7 @@ impl Plan {
         a.push("-vf".into());
         a.push(self.filter());
         a.extend(self.encoder_args());
-        a.extend(self.color_args(false));
+        a.extend(self.color_args(self.to_bt709()));
         a.push(output.display().to_string());
         a
     }
@@ -1118,7 +1404,8 @@ impl Plan {
     /// stays as smooth as on a TV.
     pub fn out_frame_rate(&self) -> String {
         let r = &self.media.video.frame_rate;
-        if self.choices.deinterlace { doubled(r) } else { r.clone() }
+        let r = if self.choices.deinterlace { doubled(r) } else { r.clone() };
+        if self.choices.codec.for_editing() { standard_rate(&r) } else { r }
     }
 
     /// Frames in the output, when the source says how many it has (or from the trimmed length).
@@ -1185,9 +1472,10 @@ impl Plan {
         // Only the first chunk pads from the start of the file; later ones start mid-stream.
         let start = if first == 0 { format!(":start_time={base_time:.6}") } else { String::new() };
         a.push(format!(
-            "{deint}fps={}{start},select='gte(t,{from:.6})*lt(t,{to:.6})',scale=in_color_matrix={}:out_range=full,format=rgb24",
+            "{deint}fps={}{start},select='gte(t,{from:.6})*lt(t,{to:.6})',scale=in_color_matrix={}:out_range=full,{}format=rgb24",
             self.out_frame_rate(),
-            self.source_matrix()
+            self.source_matrix(),
+            self.colour_filter()
         ));
         a.extend(s(&["-fps_mode", "passthrough", "-frames:v", &count.to_string(), "-f", "rawvideo", "pipe:1"]));
         a
@@ -1236,10 +1524,17 @@ impl Plan {
     }
 
     /// The upscaling that is left once `media`, the smoothed video, is there: trimming,
-    /// deinterlacing and cleaning up are done.
+    /// deinterlacing, cleaning up and the colours are done.
     pub fn smoothed(&self, media: Media) -> Plan {
-        let choices = Choices { smooth: false, deinterlace: false, trim_start: None, trim_end: None, clean: None, ..self.choices };
-        Plan { input: media.path.clone(), media, choices, gpu_decode: self.engine == Engine::Nvidia, smoother: None, ..self.clone() }
+        let choices = Choices { smooth: false, deinterlace: false, trim_start: None, trim_end: None, clean: None, colours: Grade::default(), ..self.choices };
+        Plan { table: None, input: media.path.clone(), media, choices, gpu_decode: self.engine == Engine::Nvidia, smoother: None, ..self.clone() }
+    }
+
+    /// The kind of file the AI's segments are. Matroska rounds times to milliseconds, and joined
+    /// from it the frames of a `.mov` would no longer all be equally long, as an editing program
+    /// wants them.
+    pub fn segment_ext(&self) -> &'static str {
+        if self.choices.codec.for_editing() { "mov" } else { "mkv" }
     }
 
     /// The SPAN engine's output: frames at the final size as raw yuv444p (BT.709, limited
@@ -1257,6 +1552,11 @@ impl Plan {
                 } else {
                     format!("hwupload,scale_cuda=format={fmt}")
                 }
+            }
+            // It has to be said what these are, or a DNxHR encoder has them converted.
+            Engine::Cpu if self.choices.codec.for_editing() => {
+                let resize = if resize { format!("scale={}:{}:flags=lanczos,", self.width, self.height) } else { String::new() };
+                format!("{BT709_TAGS},{resize}format={fmt}")
             }
             Engine::Cpu if resize => format!("scale={}:{}:flags=lanczos,format={fmt}", self.width, self.height),
             Engine::Cpu => format!("format={fmt}"),
@@ -1290,7 +1590,7 @@ impl Plan {
         a.push(self.input.display().to_string());
         a.extend(self.stream_args(1));
         a.extend(s(&["-c:v", "copy"]));
-        if self.choices.container == Container::Mp4 && self.choices.codec == Codec::Hevc {
+        if self.choices.container() == Container::Mp4 && self.choices.codec == Codec::Hevc {
             a.extend(s(&["-tag:v", "hvc1"]));
         }
         a.push("-shortest".into());
@@ -1533,26 +1833,26 @@ pub(crate) mod tests {
         // Nothing wished: as before, with the window's choices.
         let o = offer(854, 480);
         let p = Preferred { resolution: Some(1440), codec: Some(Codec::Hevc), ..any };
-        assert_eq!(o.choices_wished(&p, Wish::default()), o.choices_for(&p));
+        assert_eq!(o.choices_wished(&p.into(), &Wish::default()), o.choices_for(&p));
         // The size changes, the rest of the window's choices stay.
-        let c = o.choices_wished(&p, wish(Some("natural"), Some("4k")));
+        let c = o.choices_wished(&p.into(), &wish(Some("natural"), Some("4k")));
         assert_eq!((c.resolution, c.codec, c.method, c.sharp), (2160, Codec::Hevc, Method::Ai, false));
         // Twice, in standard sizes.
         for ((w, h), twice) in [((640, 360), 720), ((854, 480), 1080), ((1280, 720), 1440), ((1920, 1080), 2160), ((1080, 1920), 2160)] {
-            assert_eq!(offer(w, h).choices_wished(&any, wish(None, Some("2x"))).resolution, twice, "{w}x{h}");
+            assert_eq!(offer(w, h).choices_wished(&any.into(), &wish(None, Some("2x"))).resolution, twice, "{w}x{h}");
         }
         // 240p has nothing near twice its size.
         let o = offer(426, 240);
-        assert_eq!(o.choices_wished(&any, wish(None, Some("2x"))), o.recommended);
+        assert_eq!(o.choices_wished(&any.into(), &wish(None, Some("2x"))), o.recommended);
         // AI on 1080p isn't suggested, but can be had; Sharp can't.
         let o = offer(1920, 1080);
         assert_eq!(o.recommended.method, Method::Fast);
-        assert_eq!(o.choices_wished(&any, wish(Some("natural"), None)).method, Method::Ai);
-        assert_eq!(o.choices_wished(&any, wish(Some("sharp"), None)), o.recommended);
-        assert!(!offer(854, 480).with_sharp_model(false).choices_wished(&any, wish(Some("sharp"), None)).sharp);
+        assert_eq!(o.choices_wished(&any.into(), &wish(Some("natural"), None)).method, Method::Ai);
+        assert_eq!(o.choices_wished(&any.into(), &wish(Some("sharp"), None)), o.recommended);
+        assert!(!offer(854, 480).with_sharp_model(false).choices_wished(&any.into(), &wish(Some("sharp"), None)).sharp);
         // No AI here, or not for HDR.
         let o = Offer::new(&media(1280, 720), &rtx(), None).unwrap();
-        assert_eq!(o.choices_wished(&any, wish(Some("natural"), None)), o.recommended);
+        assert_eq!(o.choices_wished(&any.into(), &wish(Some("natural"), None)), o.recommended);
         for w in [wish(None, None), wish(Some("Loud"), Some("9x"))] {
             assert!(w.is_none());
         }
@@ -1615,7 +1915,7 @@ pub(crate) mod tests {
     #[test]
     fn mp4_converts_what_it_cannot_carry() {
         let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
-        assert_eq!(o.mp4_losses().len(), 2);
+        assert_eq!(o.losses(Container::Mp4).len(), 2);
         let mut c = o.recommended;
         c.container = Container::Mp4;
         c.codec = Codec::Hevc;
@@ -1801,5 +2101,113 @@ pub(crate) mod tests {
         assert!(o.plan(&Choices { trim_end: Some(0.0), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
         assert!(o.plan(&Choices { trim_start: Some(5.0), trim_end: Some(5.0), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
         assert!(o.plan(&Choices { trim_start: Some(6.0), trim_end: Some(3.0), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
+    }
+
+    #[test]
+    fn colours_come_before_the_scaling_and_go_back_to_what_the_source_was() {
+        let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
+        let colours = Grade { temperature: -20, ..Default::default() };
+        let c = Choices { codec: Codec::Hevc, colours, ..o.recommended };
+        let plan = o.plan(&c, "o.mkv".into()).unwrap();
+        assert!(!plan.gpu_decode && !plan.fast_args(Path::new("o.mkv")).contains(&"-hwaccel".to_string()));
+        let recolour = "scale=in_color_matrix=bt709:out_range=full,format=gbrp10le,lut3d,scale=out_color_matrix=bt709:out_range=limited";
+        assert!(plan.filter().starts_with(&format!("{recolour},format=p010le,hwupload,scale_cuda=")), "{}", plan.filter());
+        // An 8-bit result is uploaded as such; fields are put together before their colours change.
+        let old = o.plan(&Choices { codec: Codec::H264, deinterlace: true, ..c }, "o.mkv".into()).unwrap().filter();
+        assert!(old.starts_with(&format!("bwdif=mode=send_field,{recolour},format=nv12,hwupload,scale_cuda=")) && !old.contains("bwdif_cuda"), "{old}");
+        // The AI's input, on the way to RGB anyway.
+        let read = plan.pipe_read_args(0, 10).join(" ");
+        assert!(read.contains("scale=in_color_matrix=bt709:out_range=full,format=gbrp10le,lut3d,format=rgb24"), "{read}");
+        // The table's file is there for as long as the plan.
+        let ready = plan.with_table().unwrap();
+        assert!(ready.filter().contains("lut3d=file='") && ready.pipe_read_args(0, 10).join(" ").contains("lut3d=file='"));
+        // Without any, everything is as it was.
+        let none = o.plan(&Choices { colours: Grade::default(), ..c }, "o.mkv".into()).unwrap();
+        assert!(none.gpu_decode && none.with_table().unwrap().table.is_none() && !none.filter().contains("lut3d"));
+        // Smoother motion takes them along in its own step.
+        assert!(plan.smoothed(plan.smoothed_media()).choices.colours.is_neutral());
+
+        let mut hdr = media(1920, 1080);
+        hdr.video.color.transfer = Some("smpte2084".into());
+        let o = Offer::new(&hdr, &rtx(), None).unwrap();
+        assert!(o.plan(&Choices { colours, ..o.recommended }, "o.mkv".into()).is_err());
+    }
+
+    #[test]
+    fn formats_for_editing_are_made_on_the_cpu_in_a_mov() {
+        let gpu = Gpu { editing: Codec::EDITING.to_vec(), ..rtx() };
+        assert!(!Offer::new(&media(1920, 1080), &rtx(), None).unwrap().codecs.iter().any(|c| c.for_editing()), "this FFmpeg can't");
+        let o = Offer::new(&media(1920, 1080), &gpu, None).unwrap();
+        assert!(o.codecs.ends_with(&Codec::EDITING) && !o.recommended.codec.for_editing());
+        for (codec, encoder) in [(Codec::ProRes, "-c:v prores_aw -profile:v 3"), (Codec::DnxHr, "-c:v dnxhd -profile:v dnxhr_hqx")] {
+            let c = Choices { codec, container: Container::Mp4, ..o.recommended };
+            assert_eq!((c.container(), Choices { codec: Codec::Hevc, ..c }.container()), (Container::Mov, Container::Mp4));
+            let plan = o.plan(&c, "o.mov".into()).unwrap();
+            assert!(!plan.gpu_decode && plan.engine == Engine::Cpu && !plan.smaller());
+            let a = plan.fast_args(Path::new("o.mov")).join(" ");
+            for part in [encoder, "-pix_fmt yuv422p10le", "-c:a pcm_s24le -af aresample=async=1:first_pts=0", "-vf fps=24000/1001:start_time=0,scale=3840:2160:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=limited,format=yuv422p10le,setparams=", "-colorspace bt709"] {
+                assert!(a.contains(part), "{part} in {a}");
+            }
+            assert!(!a.contains("cuda") && !a.contains("0:s?") && !a.contains("faststart") && !a.contains("hvc1"), "{a}");
+            // The AI's frames are BT.709 already.
+            let part = plan.pipe_segment_args(Path::new("s.mkv")).join(" ");
+            assert!(part.contains("-vf setparams=color_primaries=bt709") && part.contains(encoder), "{part}");
+        }
+        // HDR keeps its colours and says so.
+        let mut hdr = media(1920, 1080);
+        (hdr.video.color.transfer, hdr.video.color.space) = (Some("smpte2084".into()), Some("bt2020nc".into()));
+        let o = Offer::new(&hdr, &gpu, None).unwrap();
+        let a = o.plan(&Choices { codec: Codec::ProRes, ..o.recommended }, "o.mov".into()).unwrap().fast_args(Path::new("o.mov")).join(" ");
+        assert!(a.contains("-color_trc smpte2084 -colorspace bt2020nc") && !a.contains("out_color_matrix"), "{a}");
+        // A preset for editing says no more than it has to.
+        let saved = o.to_save(&Choices { codec: Codec::DnxHr, ..o.recommended });
+        assert_eq!(saved.describe(), "4K, Fast, DNxHR HQX");
+    }
+
+    #[test]
+    fn editing_programs_get_a_rate_they_know() {
+        for (rate, known) in [("24000/1001", "24000/1001"), ("30/1", "30/1"), ("30", "30/1"), ("2997/100", "30000/1001"), ("1198800/40001", "30000/1001"), ("16/1", "16/1"), ("15/1", "15/1"), ("59940/1000", "60000/1001")] {
+            assert_eq!(standard_rate(rate), known, "{rate}");
+        }
+    }
+
+    #[test]
+    fn missing_cube_and_invalid_saved_values_are_sanitized_and_rejected_by_plan() {
+        use crate::look::Cube;
+        let span = Some(AiEngine::Span(Provider::TensorRtRtx));
+        let o = Offer::new(&media(1280, 720), &rtx(), span).unwrap().with_face_models(true);
+        let missing = Cube::at(Path::new("C:/no-such-folder/missing-lut.cube"));
+
+        // Missing .cube in Saved is stripped while keeping valid sliders, and missed() reports it.
+        let saved = Saved {
+            method: Some(Method::Ai),
+            faces: Some(0.0),
+            colours: Grade { brightness: 20, contrast: 120, cube: Some(missing), ..Default::default() },
+            ..Default::default()
+        };
+        let got = o.choices_saved(&saved);
+        assert_eq!(got.faces, None, "faces=0.0 must be dropped");
+        assert_eq!(got.colours, Grade { brightness: 20, contrast: 0, cube: None, ..Default::default() });
+        assert_eq!(saved.missed(&got), vec!["restored faces", "the colours"]);
+        assert!(o.plan(&got, PathBuf::from("o.mkv")).is_ok());
+
+        // NaN faces is also filtered out.
+        let nan_saved = Saved { method: Some(Method::Ai), faces: Some(f32::NAN), ..Default::default() };
+        assert_eq!(o.choices_saved(&nan_saved).faces, None);
+
+        // plan() rejects missing .cube, out-of-range sliders, and invalid faces directly.
+        assert!(o.plan(&Choices { colours: Grade { cube: Some(missing), ..Default::default() }, ..o.recommended }, "o.mkv".into()).is_err());
+        assert!(o.plan(&Choices { colours: Grade { contrast: -128, ..Default::default() }, ..o.recommended }, "o.mkv".into()).is_err());
+        assert!(o.plan(&Choices { method: Method::Ai, faces: Some(0.0), ..o.recommended }, "o.mkv".into()).is_err());
+        assert!(o.plan(&Choices { method: Method::Ai, faces: Some(f32::NAN), ..o.recommended }, "o.mkv".into()).is_err());
+
+        // choices_again strips missing .cube while keeping valid slider adjustments.
+        let was = Choices {
+            method: Method::Ai,
+            colours: Grade { brightness: 15, cube: Some(missing), ..Default::default() },
+            ..o.recommended
+        };
+        let recovered = o.choices_again(&was).expect("recovers without missing cube");
+        assert_eq!(recovered.colours, Grade { brightness: 15, cube: None, ..Default::default() });
     }
 }

@@ -44,6 +44,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -52,6 +53,7 @@ import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.CopyPreset
 import com.upscaler.companion.data.LibraryItem
+import com.upscaler.companion.data.clearPrivateSharedCache
 import com.upscaler.companion.data.fetchFinished
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -60,6 +62,8 @@ import java.io.File
 
 /** Plays a finished file straight from the PC, without saving it first. */
 class PlayerActivity : ComponentActivity() {
+    private var isPrivateItem: Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(SystemBarStyle.dark(0), SystemBarStyle.dark(0))
         super.onCreate(savedInstanceState)
@@ -67,6 +71,10 @@ class PlayerActivity : ComponentActivity() {
         if (key == null) {
             finish()
             return
+        }
+        isPrivateItem = intent.getBooleanExtra(PRIVATE, false)
+        if (isPrivateItem) {
+            window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContent {
@@ -76,9 +84,34 @@ class PlayerActivity : ComponentActivity() {
                     firstKey = key,
                     name = intent.getStringExtra(NAME).orEmpty(),
                     image = intent.getStringExtra(KIND) == "image",
-                    includePrivate = intent.getBooleanExtra(PRIVATE, false),
+                    includePrivate = isPrivateItem,
                 )
             }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val app = application as UpscalerApp
+        app.onActivityStarted()
+        if (isPrivateItem && !app.privateGalleryUnlocked.get()) {
+            finish()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val app = application as UpscalerApp
+        val backgrounded = app.onActivityStopped(isChangingConfigurations)
+        if (isPrivateItem && backgrounded && !isChangingConfigurations) {
+            finish()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (isPrivateItem && !isChangingConfigurations) {
+            clearPrivateSharedCache(this)
         }
     }
 
@@ -103,7 +136,7 @@ class PlayerActivity : ComponentActivity() {
 }
 
 /** What stands in the way of playing. */
-private enum class Trouble { NO_ANSWER, FORMAT, GONE, NO_ROOM }
+private enum class Trouble { NO_ANSWER, FORMAT, GONE, NO_ROOM, LOCKED }
 
 @Composable
 private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Boolean, includePrivate: Boolean) {
@@ -161,13 +194,14 @@ private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Bool
                             "This phone can't play this format. Your PC can make a small copy that it can."
                         }
                         Trouble.GONE -> "This file isn't on your PC any more."
+                        Trouble.LOCKED -> "Private gallery is locked — unlock it in Library first."
                         Trouble.NO_ROOM -> "This phone can't store the picture. Is there enough free space?"
                         else -> "Your PC doesn't answer. Is it on, with Upscaler running?"
                     },
                     color = UpscalerColors.Text, fontSize = 15.sp, textAlign = TextAlign.Center,
                 )
                 note?.let { Text(it, color = UpscalerColors.Bad, fontSize = 13.sp, textAlign = TextAlign.Center) }
-                if (trouble != Trouble.GONE && !(trouble == Trouble.FORMAT && isCubiculum)) {
+                if (trouble != Trouble.GONE && trouble != Trouble.LOCKED && !(trouble == Trouble.FORMAT && isCubiculum)) {
                     Button(
                         shape = UpscalerRadii.Sharp,
                         colors = ButtonDefaults.buttonColors(containerColor = UpscalerColors.Accent, contentColor = UpscalerColors.OnAccent),
@@ -192,7 +226,7 @@ private fun Picture(app: UpscalerApp, key: String, name: String, includePrivate:
                 app = app,
                 key = key,
                 name = name,
-                includePrivate = includePrivate || app.privateGalleryUnlocked.get(),
+                includePrivate = includePrivate,
             ) { done, total -> if (total > 0) percent = (done * 100 / total).toInt() }
         } catch (e: CancellationException) {
             throw e
@@ -201,6 +235,7 @@ private fun Picture(app: UpscalerApp, key: String, name: String, includePrivate:
             onTrouble(
                 when {
                     ApiClient.isLost(e) -> Trouble.NO_ANSWER
+                    e is ApiClient.PcException && (e.code == 401 || e.code == 403) -> Trouble.LOCKED
                     e is ApiClient.PcException -> Trouble.GONE
                     else -> Trouble.NO_ROOM
                 }
@@ -229,7 +264,7 @@ private fun Video(app: UpscalerApp, key: String, includePrivate: Boolean, onTrou
     val player = remember(key) {
         val cfg = app.vault.current()
         val source = OkHttpDataSource.Factory(app.api.httpClient)
-            .setDefaultRequestProperties(app.api.headers(cfg, includePrivate = includePrivate || app.privateGalleryUnlocked.get()))
+            .setDefaultRequestProperties(app.api.headers(cfg, includePrivate = includePrivate))
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(source))
             .setHandleAudioBecomingNoisy(true)
@@ -246,10 +281,16 @@ private fun Video(app: UpscalerApp, key: String, includePrivate: Boolean, onTrou
             override fun onPlayerError(error: PlaybackException) {
                 app.diag.add("Playing failed: ${error.errorCodeName}")
                 position = player.currentPosition
+                val httpCode = generateSequence(error.cause) { it.cause }
+                    .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()
+                    ?.responseCode
                 onTrouble(
-                    when (error.errorCode) {
-                        PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS, PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> Trouble.GONE
-                        in 2000..2999 -> Trouble.NO_ANSWER
+                    when {
+                        httpCode == 401 || httpCode == 403 -> Trouble.LOCKED
+                        error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                            error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> Trouble.GONE
+                        error.errorCode in 2000..2999 -> Trouble.NO_ANSWER
                         else -> Trouble.FORMAT
                     }
                 )

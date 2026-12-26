@@ -16,10 +16,12 @@
 //! carries over, and puts the original's transparency back, scaled with Lanczos.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::look::{Grade, TableFile};
 use crate::media::{Dynamic, Media};
 use crate::options::{AiEngine, Method, Style, UPSCALED_MARK, Wish, WishedSize};
 
@@ -45,7 +47,7 @@ impl Size {
     /// The output size for a `width` × `height` original, keeping its shape.
     pub fn of(self, width: u32, height: u32) -> (u32, u32) {
         match self {
-            Size::Times(k) => (width * k, height * k),
+            Size::Times(k) => (width.saturating_mul(k), height.saturating_mul(k)),
             Size::Long(long) => {
                 let (w, h) = (u64::from(width.max(1)), u64::from(height.max(1)));
                 let l = u64::from(long);
@@ -159,6 +161,9 @@ pub struct Choices {
     /// Optional ONNX face restoration strength (`0.1..=1.0`, `None` = off).
     #[serde(default)]
     pub faces: Option<f32>,
+    /// Colour correction, for SDR (see [`crate::look::Grade`]).
+    #[serde(default)]
+    pub colours: Grade,
 }
 
 /// All of the Sharp style, as it always was.
@@ -173,6 +178,45 @@ pub struct Preferred {
     pub format: Option<Format>,
     /// How sharp the Sharp style is; none: [`FULL`].
     pub strength: Option<u8>,
+}
+
+/// All the settings a preset holds for pictures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    #[serde(flatten)]
+    pub preferred: Preferred,
+    /// None: what is recommended for each picture. So with the style.
+    pub method: Option<Method>,
+    pub sharp: Option<bool>,
+    pub faces: Option<f32>,
+    pub colours: Grade,
+}
+
+impl Saved {
+    /// In a few words, e.g. "4×, AI detail (Sharp 60%), WebP".
+    pub fn describe(&self) -> String {
+        let p = &self.preferred;
+        let mut out = Vec::new();
+        out.extend(p.size.map(Size::label));
+        out.extend(self.method.map(|m| match (m, self.sharp, p.strength) {
+            (Method::Fast, ..) => "Fast".into(),
+            (Method::Ai, None, _) => "AI detail".into(),
+            (Method::Ai, Some(false), _) => "AI detail (Natural)".into(),
+            (Method::Ai, Some(true), None) => "AI detail (Sharp)".into(),
+            (Method::Ai, Some(true), Some(s)) => format!("AI detail (Sharp {s}%)"),
+        }));
+        out.push(p.format.map_or("format as the original", Format::label).into());
+        out.extend(self.faces.map(|f| format!("faces {:.0}%", f * 100.0)));
+        out.extend((!self.colours.is_neutral()).then(|| self.colours.describe()));
+        out.join(", ")
+    }
+}
+
+impl From<Preferred> for Saved {
+    fn from(preferred: Preferred) -> Self {
+        Self { preferred, ..Self::default() }
+    }
 }
 
 /// What the app offers for one picture.
@@ -254,7 +298,7 @@ impl Offer {
         Ok(Self {
             media: media.clone(),
             sizes,
-            recommended: Choices { size, method: if ai.is_ok() { Method::Ai } else { Method::Fast }, sharp: styles, strength: FULL, format, faces: None },
+            recommended: Choices { size, method: if ai.is_ok() { Method::Ai } else { Method::Fast }, sharp: styles, strength: FULL, format, faces: None, colours: Grade::default() },
             ai,
             ai_engine,
             styles,
@@ -330,14 +374,82 @@ impl Offer {
         c
     }
 
-    /// [`Offer::choices_for`], with a wish on top where this picture allows it.
-    pub fn choices_wished(&self, preferred: &Preferred, wish: Wish) -> Choices {
+    /// What a preset sets, where this picture allows it.
+    pub fn choices_saved(&self, saved: &Saved) -> Choices {
+        let mut c = self.choices_for(&saved.preferred);
+        if let Some(method) = saved.method {
+            c.method = if self.ai.is_ok() { method } else { Method::Fast };
+        }
+        if let Some(sharp) = saved.sharp {
+            c.sharp = sharp && self.styles && self.sharp_model.is_ok();
+        }
+        c.faces = saved.faces.filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0 && self.can_faces().is_ok());
+        c.colours = if self.can_colour().is_ok() { saved.colours.sanitized() } else { Grade::default() };
+        c
+    }
+
+    /// What of `choices` goes into a preset.
+    pub fn to_save(&self, choices: &Choices) -> Saved {
+        // The format only when it isn't simply the original's.
+        let format = (choices.format != self.recommended.format).then_some(choices.format);
+        let sharp = (choices.method == Method::Ai && self.styles).then_some(choices.sharp);
+        Saved { preferred: Preferred { size: Some(choices.size), format, strength: (choices.strength != FULL).then_some(choices.strength) }, method: Some(choices.method), sharp, faces: choices.faces, colours: choices.colours }
+    }
+
+    /// What of `saved` this picture didn't get, in a few words each.
+    pub fn missed(&self, saved: &Saved, got: &Choices) -> Vec<&'static str> {
+        let ai = saved.method == Some(Method::Ai);
+        [
+            (saved.preferred.size.is_some_and(|s| self.on_offer(s) != Some(got.size)), "the size"),
+            (saved.preferred.format.is_some_and(|f| f != got.format), "the format"),
+            (ai && got.method != Method::Ai, "AI detail"),
+            (ai && got.method == Method::Ai && saved.sharp == Some(true) && !got.sharp, "the Sharp style"),
+            (saved.faces.is_some() && got.faces.is_none(), "restored faces"),
+            (saved.colours != got.colours, "the colours"),
+        ]
+        .into_iter()
+        .filter_map(|(missed, what)| missed.then_some(what))
+        .collect()
+    }
+
+    /// What was set for this picture before, dropping only what can't be done any more (such as
+    /// missing face/Sharp models or a deleted `.cube` file); None if it no longer fits.
+    pub fn choices_again(&self, was: &Choices) -> Option<Choices> {
+        let mut colours_opts = vec![was.colours];
+        let sanitized = was.colours.sanitized();
+        if sanitized != was.colours {
+            colours_opts.push(sanitized);
+        }
+        if !colours_opts.contains(&Grade::default()) {
+            colours_opts.push(Grade::default());
+        }
+        let masks = [0b00u8, 0b01, 0b10, 0b11];
+        for colours in colours_opts {
+            if let Some(c) = masks.into_iter().find_map(|without| {
+                let kept = |bit: u8| without & bit == 0;
+                let c = Choices {
+                    faces: was.faces.filter(|s| kept(1) && s.is_finite() && *s > 0.0 && *s <= 1.0),
+                    sharp: was.sharp && kept(2),
+                    strength: was.strength.min(FULL),
+                    colours,
+                    ..*was
+                };
+                self.plan(&c, PathBuf::new()).is_ok().then_some(c)
+            }) {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// [`Offer::choices_saved`], with a wish on top where this picture allows it.
+    pub fn choices_wished(&self, saved: &Saved, wish: &Wish) -> Choices {
         let wanted = wish.size.map(|s| match s {
             WishedSize::Twice => Size::Times(2),
             WishedSize::FourK => Size::Long(3840),
         });
         let size = wanted.and_then(|s| self.on_offer(s));
-        let mut c = self.choices_for(&Preferred { size: size.or(preferred.size), ..*preferred });
+        let mut c = self.choices_saved(&Saved { preferred: Preferred { size: size.or(saved.preferred.size), ..saved.preferred }, ..*saved });
         if self.styles {
             match wish.style {
                 Some(Style::Natural) => (c.method, c.sharp) = (Method::Ai, false),
@@ -346,6 +458,11 @@ impl Offer {
             }
         }
         c
+    }
+
+    /// Whether the colours can be changed: HDR would need tables of another kind.
+    pub fn can_colour(&self) -> Result<(), String> {
+        if self.media.dynamic() == Dynamic::Sdr { Ok(()) } else { Err("Not for HDR.".into()) }
     }
 
     pub fn plan(&self, choices: &Choices, output: PathBuf) -> Result<Plan> {
@@ -362,21 +479,33 @@ impl Offer {
         }
         if choices.method == Method::Ai
             && choices.sharp
+            && choices.strength > 0
             && self.styles
             && let Err(why) = &self.sharp_model
         {
             bail!("{why}");
         }
+        if !choices.colours.is_neutral() {
+            choices.colours.check()?;
+            if let Err(why) = self.can_colour() {
+                bail!("the colours can't be changed: {why}");
+            }
+            if let Some(cube) = choices.colours.cube
+                && !cube.path().is_file()
+            {
+                bail!("colour table {} was not found", cube.path().display());
+            }
+        }
         if let Some(strength) = choices.faces {
-            if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
-                bail!("face restoration strength must be between 0.0 and 1.0");
+            if !strength.is_finite() || strength <= 0.0 || strength > 1.0 {
+                bail!("face restoration strength must be between 0.1 and 1.0");
             }
             if let Err(why) = self.can_faces() {
                 bail!("{why}");
             }
         }
         let (width, height) = choices.size.of(self.media.video.width, self.media.video.height);
-        Ok(Plan { input: self.media.path.clone(), output, media: self.media.clone(), choices: *choices, width, height, ai_engine: self.ai_engine })
+        Ok(Plan { input: self.media.path.clone(), output, media: self.media.clone(), choices: *choices, width, height, ai_engine: self.ai_engine, table: None })
     }
 }
 
@@ -397,6 +526,8 @@ pub struct Plan {
     pub width: u32,
     pub height: u32,
     pub ai_engine: Option<AiEngine>,
+    /// The colour table's file, once it is written (see [`Plan::with_table`]).
+    pub table: Option<Arc<TableFile>>,
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -411,6 +542,27 @@ pub enum AiPicture {
 }
 
 impl Plan {
+    /// This plan with its colour table written out, which FFmpeg needs before it runs any of it.
+    pub fn with_table(&self) -> Result<Plan> {
+        Ok(Plan { table: self.choices.colours.file()?, ..self.clone() })
+    }
+
+    /// Changes the finished picture's colours, with a comma before it; empty without any. It is
+    /// the last step, so that trying other colours doesn't need the AI again.
+    fn colour_filter(&self) -> String {
+        if self.choices.colours.is_neutral() {
+            return String::new();
+        }
+        let v = &self.media.video;
+        let format = match (v.alpha, v.bit_depth > 8) {
+            (false, false) => "gbrp",
+            (true, false) => "gbrap",
+            (false, true) => "gbrp16le",
+            (true, true) => "gbrap16le",
+        };
+        format!(",format={format},{}", self.table.as_ref().map_or_else(|| "lut3d".into(), |t| t.filter()))
+    }
+
     pub fn ai(&self) -> bool {
         self.choices.method == Method::Ai
     }
@@ -444,7 +596,7 @@ impl Plan {
     pub fn filter(&self, ai: bool) -> String {
         let (w, h) = (self.width, self.height);
         let scale = format!("scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int");
-        let fin = self.choices.format.final_filter().map(|f| format!(",{f}")).unwrap_or_default();
+        let fin = self.colour_filter() + &self.choices.format.final_filter().map(|f| format!(",{f}")).unwrap_or_default();
         match (ai, self.media.video.alpha) {
             (false, _) => format!("[0:v]{scale}{fin}[out]"),
             (true, false) => format!("[0:v]{scale},format=rgb24[bg];[1:v]{scale}[up];[bg][up]overlay=format=auto{fin}[out]"),
@@ -504,14 +656,14 @@ mod tests {
         assert_eq!((plan(Some(0)).mixed(), plan(Some(0)).sharp()), (None, false));
         assert_eq!(plan(Some(200)).choices.strength, FULL);
         // A phone that asks for Sharp gets it as strong as it is set here.
-        let c = o.choices_wished(&Preferred { strength: Some(60), ..Preferred::default() }, Wish::parse(Some("sharp"), None));
+        let c = o.choices_wished(&Preferred { strength: Some(60), ..Preferred::default() }.into(), &Wish::parse(Some("sharp"), None));
         assert_eq!((c.sharp, c.strength), (true, 60));
     }
 
     #[test]
     fn a_small_photo_gets_4x_sharp_ai_in_its_own_format() {
         let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap();
-        assert_eq!(o.recommended, Choices { size: Size::Times(4), method: Method::Ai, sharp: true, strength: FULL, format: Format::Jpeg, faces: None });
+        assert_eq!(o.recommended, Choices { size: Size::Times(4), method: Method::Ai, sharp: true, strength: FULL, format: Format::Jpeg, faces: None, colours: Grade::default() });
         assert_eq!(o.sizes, vec![Size::Times(2), Size::Times(3), Size::Times(4), Size::Long(3840), Size::Long(7680)]);
         assert!(o.styles);
     }
@@ -541,6 +693,37 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_gives_each_picture_what_fits_it() {
+        let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap().with_face_models(true);
+        let set = Choices { size: Size::Times(3), method: Method::Ai, sharp: true, strength: 60, faces: Some(0.5), colours: Grade { saturation: -100, ..Default::default() }, ..o.recommended };
+        let saved = o.to_save(&set);
+        assert_eq!(o.choices_saved(&saved), set);
+        assert_eq!(saved.describe(), "3×, AI detail (Sharp 60%), format as the original, faces 50%, saturation -100");
+        // JPEG was simply the original's format, so a PNG stays one.
+        let png = Offer::new(&picture("png", 800, 600, "rgba"), SPAN).unwrap();
+        let c = png.choices_saved(&saved);
+        assert_eq!((c.format, c.size, c.strength, c.faces), (Format::Png, Size::Times(3), 60, None));
+        assert_eq!(png.missed(&saved, &c), ["restored faces"]);
+        // A big one without AI: still something that can be done.
+        let big = Offer::new(&picture("mjpeg", 6000, 4000, "yuvj420p"), SPAN).unwrap();
+        let c = big.choices_saved(&Saved { preferred: Preferred { format: Some(Format::Webp), ..saved.preferred }, ..saved });
+        assert!(big.plan(&c, PathBuf::from("o")).is_ok() && c.method == Method::Fast);
+    }
+
+    #[test]
+    fn colours_come_last_with_the_transparency_and_the_depth_kept() {
+        let filter = |codec: &str, pix_fmt: &str, ai: bool| {
+            let o = Offer::new(&picture(codec, 500, 500, pix_fmt), SPAN).unwrap();
+            let c = Choices { colours: Grade { brightness: 10, ..Default::default() }, format: Format::Avif, ..o.recommended };
+            let c = if o.media.video.alpha { Choices { format: Format::Png, ..c } } else { c };
+            o.plan(&c, PathBuf::from("o")).unwrap().filter(ai)
+        };
+        assert!(filter("png", "rgb24", true).ends_with("overlay=format=auto,format=gbrp,lut3d,scale=out_color_matrix=bt709:out_range=full,format=yuv444p[out]"));
+        assert!(filter("png", "rgba", true).ends_with("alphamerge,format=gbrap,lut3d[out]"));
+        assert!(filter("png", "rgb48be", false).contains(",format=gbrp16le,lut3d,"));
+    }
+
+    #[test]
     fn deep_pictures_and_no_engine() {
         let o = Offer::new(&picture("png", 500, 500, "rgb48be"), SPAN).unwrap();
         assert!(o.ai.is_err());
@@ -553,19 +736,19 @@ mod tests {
         let wish = |style, size| Wish::parse(style, size);
         let any = Preferred::default();
         let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap();
-        assert_eq!(o.choices_wished(&any, Wish::default()), o.choices_for(&any));
-        let c = o.choices_wished(&any, wish(Some("natural"), Some("2x")));
+        assert_eq!(o.choices_wished(&any.into(), &Wish::default()), o.choices_for(&any));
+        let c = o.choices_wished(&any.into(), &wish(Some("natural"), Some("2x")));
         assert_eq!((c.size, c.method, c.sharp), (Size::Times(2), Method::Ai, false));
-        assert_eq!(o.choices_wished(&any, wish(Some("sharp"), Some("4k"))).size, Size::Long(3840));
+        assert_eq!(o.choices_wished(&any.into(), &wish(Some("sharp"), Some("4k"))).size, Size::Long(3840));
         // Without its model there is no Sharp.
-        assert!(!o.clone().with_sharp_model(false).choices_wished(&any, wish(Some("sharp"), None)).sharp);
+        assert!(!o.clone().with_sharp_model(false).choices_wished(&any.into(), &wish(Some("sharp"), None)).sharp);
         // 4K is 2x here, and offered as that.
         let o = Offer::new(&picture("png", 1920, 1080, "rgb24"), SPAN).unwrap();
-        assert_eq!(o.choices_wished(&Preferred { size: Some(Size::Times(4)), ..any }, wish(None, Some("4k"))).size, Size::Times(2));
+        assert_eq!(o.choices_wished(&Preferred { size: Some(Size::Times(4)), ..any }.into(), &wish(None, Some("4k"))).size, Size::Times(2));
         assert_eq!(o.choices_for(&Preferred { size: Some(Size::Long(3840)), ..any }).size, Size::Times(2));
         // Too big for AI, and 4K already: as recommended.
         let o = Offer::new(&picture("mjpeg", 6000, 4000, "yuvj420p"), SPAN).unwrap();
-        assert_eq!(o.choices_wished(&any, wish(Some("natural"), Some("4k"))), o.recommended);
+        assert_eq!(o.choices_wished(&any.into(), &wish(Some("natural"), Some("4k"))), o.recommended);
     }
 
     #[test]
@@ -604,5 +787,46 @@ mod tests {
         let p = o.plan(&o.recommended, PathBuf::from("out.png")).unwrap();
         assert!(p.filter(true).ends_with("[bg][up]overlay=format=auto[o];[o][a]alphamerge[out]"));
         assert!(o.plan(&Choices { format: Format::Jpeg, ..o.recommended }, PathBuf::from("x.jpg")).is_err());
+    }
+
+    #[test]
+    fn missing_cube_invalid_values_and_zero_strength_without_sharp_model() {
+        use crate::look::Cube;
+        let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap().with_face_models(true);
+        let missing = Cube::at(Path::new("C:/no-such-folder/missing-pic.cube"));
+
+        // choices_saved drops invalid faces (0.0 / NaN), resets out-of-range sliders, and strips missing cube.
+        let saved = Saved {
+            faces: Some(0.0),
+            colours: Grade { saturation: -40, brightness: 125, cube: Some(missing), ..Default::default() },
+            ..Default::default()
+        };
+        let got = o.choices_saved(&saved);
+        assert_eq!(got.faces, None);
+        assert_eq!(got.colours, Grade { saturation: -40, brightness: 0, cube: None, ..Default::default() });
+        assert_eq!(o.missed(&saved, &got), vec!["restored faces", "the colours"]);
+        assert!(o.plan(&got, PathBuf::from("o.jpg")).is_ok());
+
+        let nan_saved = Saved { faces: Some(f32::NAN), ..Default::default() };
+        assert_eq!(o.choices_saved(&nan_saved).faces, None);
+
+        // plan() rejects missing cube, out-of-range sliders, and invalid faces.
+        assert!(o.plan(&Choices { colours: Grade { cube: Some(missing), ..Default::default() }, ..o.recommended }, "o.jpg".into()).is_err());
+        assert!(o.plan(&Choices { colours: Grade { brightness: -120, ..Default::default() }, ..o.recommended }, "o.jpg".into()).is_err());
+        assert!(o.plan(&Choices { faces: Some(0.0), ..o.recommended }, "o.jpg".into()).is_err());
+        assert!(o.plan(&Choices { faces: Some(f32::NAN), ..o.recommended }, "o.jpg".into()).is_err());
+
+        // choices_again drops missing sharp model / cube while keeping valid settings.
+        let no_sharp = o.clone().with_sharp_model(false);
+        let was = Choices { sharp: true, strength: FULL, faces: Some(0.6), colours: Grade { saturation: -20, cube: Some(missing), ..Default::default() }, ..o.recommended };
+        let again = no_sharp.choices_again(&was).expect("recovers without sharp and missing cube");
+        assert!(!again.sharp && again.faces == Some(0.6) && again.colours == Grade { saturation: -20, cube: None, ..Default::default() });
+
+        // strength == 0 runs Natural only and does not require x4plus.
+        let zero_sharp = Choices { method: Method::Ai, sharp: true, strength: 0, ..no_sharp.recommended };
+        assert!(no_sharp.plan(&zero_sharp, PathBuf::from("o.jpg")).is_ok());
+
+        // saturating_mul prevents overflow panic on huge Times(k).
+        assert_eq!(Size::Times(u32::MAX).of(800, 600), (u32::MAX, u32::MAX));
     }
 }

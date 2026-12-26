@@ -22,7 +22,7 @@ use crate::comfy::{self, Comfy};
 use crate::estimate;
 use crate::job::{self, Cancel, Progress, RemoveOnDrop, Settings};
 use crate::media::Media;
-use crate::options::{Container, Method, Plan};
+use crate::options::{Codec, Container, Method, Plan};
 use crate::units;
 
 /// The node, put next to the app's own ComfyUI server.
@@ -91,7 +91,8 @@ fn key(plan: &Plan, model: &str) -> u64 {
     model.hash(&mut h);
     plan.media.file_size.hash(&mut h);
     std::fs::metadata(&plan.input).and_then(|m| m.modified()).ok().hash(&mut h);
-    plan.smooth_read_args(0, piece_frames(plan.ai_rate())).hash(&mut h);
+    Plan { table: None, ..plan.clone() }.smooth_read_args(0, piece_frames(plan.ai_rate())).hash(&mut h);
+    plan.choices.colours.mark().hash(&mut h);
     plan.choices.trim_end.map(f64::to_bits).hash(&mut h);
     plan.smooth_write_args(Path::new("out")).hash(&mut h);
     h.finish()
@@ -107,7 +108,8 @@ impl Drop for FreeVramOnDrop {
 
 pub fn run(settings: &Settings, plan: &Plan, smoother: &Smoother, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Smoothed> {
     let base = job::ai_work_base(settings.work_dir, plan);
-    let name = format!("{}{:016x}", job::SEGMENTS_PREFIX, key(plan, &smoother.model));
+    let job_hash = key(plan, &smoother.model);
+    let name = format!("{}{:016x}", job::SEGMENTS_PREFIX, job_hash);
     let work = base.join(&name);
     let smoothed = work.join("smoothed.mkv");
     if !smoothed.is_file() {
@@ -128,12 +130,12 @@ pub fn run(settings: &Settings, plan: &Plan, smoother: &Smoother, cancel: &Cance
     if !smoothed.is_file() {
         {
             let _free_vram = FreeVramOnDrop;
-            make_pieces(settings, plan, smoother, &work, cancel, report)?;
+            make_pieces(settings, plan, smoother, job_hash, &work, cancel, report)?;
         }
         let mut join = plan.clone();
         // The source's sound and subtitles as they are; what the output needs is up to the
         // upscaling after this.
-        (join.choices.method, join.choices.container) = (Method::Ai, Container::Mkv);
+        (join.choices.method, join.choices.container, join.choices.codec) = (Method::Ai, Container::Mkv, Codec::Hevc);
         let made = work.join("smoothed.partial.mkv");
         job::join_segments(settings, &join, &work, plan.ai_frame_slots().div_ceil(piece_frames(plan.ai_rate())), &made, cancel, &mut |_| report(Progress { stage: "Smoothing motion".into(), fraction: Some(1.0), ..Progress::default() }))?;
         std::fs::rename(&made, &smoothed).with_context(|| format!("renaming {}", made.display()))?;
@@ -150,7 +152,7 @@ pub fn run(settings: &Settings, plan: &Plan, smoother: &Smoother, cancel: &Cance
     Ok(Smoothed { media, cleanup })
 }
 
-fn make_pieces(settings: &Settings, plan: &Plan, smoother: &Smoother, work: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
+fn make_pieces(settings: &Settings, plan: &Plan, smoother: &Smoother, job_hash: u64, work: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
     let total = plan.ai_frame_slots();
     let piece = piece_frames(plan.ai_rate());
     let file = |k: u64, end: &str| work.join(format!("seg-{k:05}.{end}"));
@@ -168,7 +170,7 @@ fn make_pieces(settings: &Settings, plan: &Plan, smoother: &Smoother, work: &Pat
         let mut done = 0u64; // in this run
         for (i, &k) in todo.iter().enumerate() {
             let part = file(k, "partial.mkv");
-            let id = format!("smooth{}x{:x}x{k}", std::process::id(), key(plan, &smoother.model));
+            let id = format!("smooth{}x{job_hash:x}x{k}", std::process::id());
             let order = server.node_dir().join(format!("{id}.json"));
             let what = json!({
                 "width": plan.media.video.width, "height": plan.media.video.height, "count": piece, "deep": deep,
@@ -241,6 +243,54 @@ mod tests {
 
     fn smoother() -> Smoother {
         Smoother { comfy: Comfy { root: PathBuf::new(), python: PathBuf::new(), models: PathBuf::new() }, model: MODEL.into() }
+    }
+
+    #[test]
+    fn a_preset_gives_each_video_what_fits_it() {
+        use crate::look::Grade;
+        use crate::options::{AiEngine, Codec, Container, Method, Preferred, Provider, Saved};
+        let span = Some(AiEngine::Span(Provider::TensorRtRtx));
+        let full = |w, h| Offer::new(&media(w, h), &rtx(), span).unwrap().with_smoother(Ok(smoother())).with_face_models(true);
+        let from = full(854, 480);
+        let set = Choices { resolution: 1080, method: Method::Ai, sharp: true, codec: Codec::Hevc, quality: Quality::Maximum, container: Container::Mp4, smooth: true, faces: Some(0.4), trim_end: Some(3.0), colours: Grade { contrast: 15, ..Default::default() }, ..from.recommended };
+        let saved = from.to_save(&set);
+        // The same again on such a video, but for what is about one video alone.
+        assert_eq!(from.choices_saved(&saved), Choices { trim_end: None, ..set });
+        assert_eq!(from.choices_saved(&saved).keeping(&set), set);
+        assert!(saved.missed(&set).is_empty());
+        assert_eq!(saved.describe(), "1080p, AI detail (Sharp), HEVC (H.265), Maximum, MP4, smoother motion, faces 40%, contrast +15");
+        // On others whatever is possible, never something that can't be done.
+        let hdr = { let mut m = media(1280, 720); m.video.color.transfer = Some("smpte2084".into()); Offer::new(&m, &rtx(), span).unwrap() };
+        for (o, want) in [
+            (full(1280, 720), vec![]),
+            (full(1920, 1080), vec!["the size", "the Sharp style"]),
+            (Offer::new(&media(640, 360), &rtx(), None).unwrap(), vec!["AI detail", "smoother motion", "restored faces"]),
+            (hdr, vec!["AI detail", "smoother motion", "restored faces", "the colours"]),
+        ] {
+            for method in [None, Some(Method::Fast), Some(Method::Ai)] {
+                for sharp in [None, Some(false), Some(true)] {
+                    let s = Saved { method, sharp, ..saved };
+                    let c = o.choices_saved(&s);
+                    assert!(o.plan(&c, PathBuf::from("o")).is_ok(), "{s:?} on {:?}", o.media.video);
+                }
+            }
+            assert_eq!(saved.missed(&o.choices_saved(&saved)), want);
+        }
+        // Only the usual settings: as ever.
+        let usual = Preferred { codec: Some(Codec::Hevc), ..Default::default() };
+        assert_eq!(from.choices_saved(&usual.into()), from.choices_for(&usual));
+    }
+
+    #[test]
+    fn what_was_set_before_loses_only_what_is_gone() {
+        use crate::options::{AiEngine, Method, Provider};
+        let offer = || Offer::new(&media(1280, 720), &rtx(), Some(AiEngine::Span(Provider::TensorRtRtx))).unwrap();
+        let was = Choices { method: Method::Ai, smooth: true, faces: Some(0.4), ..offer().recommended };
+        let again = |o: Offer| o.choices_again(&was).map(|c| (c.smooth, c.faces));
+        assert_eq!(again(offer().with_smoother(Ok(smoother())).with_face_models(true)), Some((true, Some(0.4))));
+        assert_eq!(again(offer().with_smoother(Ok(smoother()))), Some((true, None)), "the face models are gone, the smoother isn't");
+        assert_eq!(again(offer().with_face_models(true)), Some((false, Some(0.4))));
+        assert_eq!(again(offer()), Some((false, None)));
     }
 
     #[test]

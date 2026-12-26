@@ -672,6 +672,9 @@ fn splice_args_with_encoder(
     progress: bool,
     out: &Path,
 ) -> Vec<String> {
+    let (even_w, even_h) = (orig_w.max(2) & !1, orig_h.max(2) & !1);
+    let orig_scale = if (even_w, even_h) != (orig_w, orig_h) { format!("scale={even_w}:{even_h}:flags=lanczos,") } else { String::new() };
+    let orig_fps = if orig_fps.is_finite() && (1.0..=120.0).contains(&orig_fps) { orig_fps } else { 30.0 };
     let end = (start + duration).min(total_duration);
     let has_before = start > 0.05;
     let has_after = end < total_duration - 0.05;
@@ -681,19 +684,19 @@ fn splice_args_with_encoder(
     let mut n_segs = 0usize;
 
     if has_before {
-        filter.push_str(&format!("[0:v]trim=0:{start:.3},setpts=PTS-STARTPTS,fps={orig_fps:.4},setsar={sar},format=yuv420p[vpre];"));
+        filter.push_str(&format!("[0:v]trim=0:{start:.3},setpts=PTS-STARTPTS,{orig_scale}fps={orig_fps:.4},setsar={sar},format=yuv420p[vpre];"));
         concat_inputs.push_str("[vpre]");
         n_segs += 1;
     }
     // Exactly as long as what it replaces, or the sound after it would be out of step.
-    let edited = format!("[1:v]scale={orig_w}:{orig_h}:flags=lanczos,fps={orig_fps:.4},setpts=PTS-STARTPTS,setsar={sar},tpad=stop_mode=clone:stop_duration=1,trim=duration={:.3}", end - start);
+    let edited = format!("[1:v]scale={even_w}:{even_h}:flags=lanczos,fps={orig_fps:.4},setpts=PTS-STARTPTS,setsar={sar},tpad=stop_mode=clone:stop_duration=1,trim=duration={:.3}", end - start);
     filter.push_str(&if mask.is_some() {
         // Only the masked part comes from the edited clip, which is smaller than the original.
         // A mask that moves has as few frames as the clip.
         let moving = if mask.is_some_and(crate::track::moves) { format!("fps={orig_fps:.4},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=1,") } else { String::new() };
         format!(
-            "{edited},format=yuva420p[e];[2:v]scale={orig_w}:{orig_h},{moving}setsar={sar},format=gray,gblur=sigma={:.1}[m];[e][m]alphamerge[fg];[0:v]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS,fps={orig_fps:.4},setsar={sar},format=yuv420p[bg];[bg][fg]overlay=shortest=1:format=yuv420,format=yuv420p[ved];",
-            (f64::from(orig_h) / 160.0).max(2.0)
+            "{edited},format=yuva420p[e];[2:v]scale={even_w}:{even_h},{moving}setsar={sar},format=gray,gblur=sigma={:.1}[m];[e][m]alphamerge[fg];[0:v]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS,{orig_scale}fps={orig_fps:.4},setsar={sar},format=yuv420p[bg];[bg][fg]overlay=shortest=1:format=yuv420,format=yuv420p[ved];",
+            (f64::from(even_h) / 160.0).max(2.0)
         )
     } else {
         format!("{edited},format=yuv420p[ved];")
@@ -701,7 +704,7 @@ fn splice_args_with_encoder(
     concat_inputs.push_str("[ved]");
     n_segs += 1;
     if has_after {
-        filter.push_str(&format!("[0:v]trim=start={end:.3},setpts=PTS-STARTPTS,fps={orig_fps:.4},setsar={sar},format=yuv420p[vpost];"));
+        filter.push_str(&format!("[0:v]trim=start={end:.3},setpts=PTS-STARTPTS,{orig_scale}fps={orig_fps:.4},setsar={sar},format=yuv420p[vpost];"));
         concat_inputs.push_str("[vpost]");
         n_segs += 1;
     }
@@ -823,7 +826,7 @@ fn run_on_server(
     let size = animate::target_size(src_size.0, src_size.1, choices.resolution.short_side(), backend.spatial_step());
     let length = frame_count_f64(duration, backend.fps());
 
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let stamp = comfy::stamp();
     let mut temp = TempFiles::new();
     let clip_name = format!("v2v-in-{stamp}.mp4");
     let clip_path = server.input_dir().join(&clip_name);
@@ -885,9 +888,7 @@ fn run_on_server(
         }
         res.path = kept;
     }
-    let warning = choices.lora.as_ref().filter(|_| res.lora_misses > 0).map(|l| {
-        format!("ComfyUI skipped {} layers of LoRA {}: verify it fits this V2V architecture.", res.lora_misses, l.name)
-    });
+    let warning = comfy::lora_warning(choices.lora.as_ref(), res.lora_misses);
     Ok(EditedVideo { path: res.path, backend_label: backend.label().to_string(), start, duration, warning })
 }
 
@@ -898,11 +899,7 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, video: &Path, choices: 
         .pick(choices.backend_id.as_deref())
         .with_context(|| format!("AI video editing models missing in {}: {}", comfy.models.display(), inv.missing.join("; ")))?
         .clone();
-    if let Some(lora) = &choices.lora
-        && !comfy.models.join("loras").join(&lora.name).is_file()
-    {
-        bail!("LoRA {} not found in {}.", lora.name, comfy.models.join("loras").display());
-    }
+    comfy::check_lora(comfy, choices.lora.as_ref())?;
     if let Some(r) = &choices.ref_image
         && !r.is_file()
     {
@@ -983,10 +980,10 @@ pub fn splice_with_progress(
     if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let fps = media.video.fps.max(1.0);
+    let fps = if media.video.fps.is_finite() && (1.0..=120.0).contains(&media.video.fps) { media.video.fps } else { 30.0 };
     let total_frames = Some((total * fps).round().max(1.0) as u64);
     let partial = crate::job::partial_path(output);
-    let video_info = ((media.video.width, media.video.height), fps, total);
+    let video_info = ((media.video.width.max(2) & !1, media.video.height.max(2) & !1), fps, total);
     let sar = media.video.pixel_aspect.as_deref();
 
     let run_encode = |encoder: SpliceEncoder, report: &mut dyn FnMut(Progress)| -> Result<()> {
@@ -1139,6 +1136,10 @@ mod tests {
 
         let nvenc = splice_args_with_encoder(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((1920, 1080), 30.0, 25.0), None, None, SpliceEncoder::Nvenc, true, Path::new("sp.mp4")).join(" ");
         assert!(nvenc.contains("-progress pipe:1") && nvenc.contains("-c:v h264_nvenc"), "{nvenc}");
+
+        // Odd source dimensions round down to even and unbounded VFR fps falls back to 30.0.
+        let odd_vfr = splice_args(Path::new("a.mkv"), Path::new("ed.mp4"), (10.0, 3.0), ((853, 481), 1000.0, 25.0), None, None, Path::new("sp.mp4")).join(" ");
+        assert!(odd_vfr.contains("scale=852:480:flags=lanczos") && odd_vfr.contains("fps=30.0000"), "{odd_vfr}");
     }
 
     #[test]
