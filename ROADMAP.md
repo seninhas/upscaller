@@ -424,3 +424,25 @@ Natural or Sharp and 2× or 4K with *Auto-upscale*, where the file's own offer h
 apps and older PC versions keep working with the new ones.
 
 **Still open.** A try on more phones, Android 8 and 9 above all.
+
+## 16. Face restoration, chained finishing and storyboards
+
+**Status: built** (`v0.6.0`–`v0.6.1`). `src/face.rs`, `src/studio/finish.rs`, `src/studio/storyboard.rs`, `android/.../MaskBrushDialog.kt`.
+
+**What was built.** Native ONNX face restoration (`YuNet` + `GFPGAN v1.4` 1-click verified installer, or user-dropped `codeformer.onnx`) with ROI-only `yuv444p` processing for 4K video and continuous strength blending (`--faces`). Chained post-generation finishing in Cubiculum (`Raw` / `2×` / `1080p` / `4K` + optional `RIFE 2×` smoothing + face restoration, with explicit ComfyUI VRAM handoff). Seamless clip extension (`EXTEND`) and multi-shot Wan 2.2 storyboards (`1–8` shots with zero-duplicate-frame joins). Full phone ↔ Cubiculum loop with touch mask painting, remote `ANIMATE`/`CLIP`/`FINISH`, and device-lock-gated Cubiculum gallery browsing (`FLAG_SECURE` + `no-store`).
+
+## 17. Films and reference pictures in Cubiculum
+
+**Status: built** (`v0.7.0`). `src/studio/film.rs`, `src/studio/cut.rs`, `src/bin/cubiculum/film.rs`.
+
+**What was built.** End-to-end short film planning inside Cubiculum: shot lists mixing generated pictures, `CarryOn` continuations, and user-supplied clips; approval workflow for stills before rendering clips; per-shot trims, colour looks, draft previews, and finished cuts with transitive safety-lineage protection across multi-step shots. Text-to-image (`Task::Picture`) also accepts reference pictures of subjects.
+
+**Still open.** Multi-track film sound, background music with ducking, and local video-to-audio SFX generation.
+
+## 18. Presets, colour correction and editing formats
+
+**Status: built** (`v0.8.0`). `src/preset.rs`, `src/look.rs`, `src/bin/upscaler-gui/{presets,colours}.rs`.
+
+**What was built.** Named Upscaler presets (`presets.json`) usable across GUI multi-selection, CLI (`--preset`), watched folders, and followed channels. Live colour correction (exposure, contrast, saturation, temperature, tint, highlights/shadows, and `.cube` 3D LUTs via Oklab tetrahedral interpolation) with synchronized CPU preview and FFmpeg export paths. Native `ProRes` and `DNxHR` `.mov` export in both Upscaler and Cubiculum Film cuts.
+
+**Still open.** Exposing PC presets directly on the Android companion Share Sheet and Command Deck.
