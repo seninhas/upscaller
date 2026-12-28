@@ -11,6 +11,18 @@ use super::store::Store;
 use super::storyboard::StoryboardChoices;
 use crate::{animate, create, edit, video_edit};
 
+/// Default, minimum, and maximum logical window dimensions for Cubiculum.
+pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1380.0, 900.0];
+pub const MIN_WINDOW_SIZE: [f32; 2] = [1040.0, 660.0];
+pub const MAX_WINDOW_SIZE: [f32; 2] = [7680.0, 4320.0];
+
+/// Clamps a persisted window size to `[1040..=7680, 660..=4320]`, replacing NaN or infinite values with defaults.
+pub fn clamp_window_size([w, h]: [f32; 2]) -> [f32; 2] {
+    let cw = if w.is_finite() { w.clamp(MIN_WINDOW_SIZE[0], MAX_WINDOW_SIZE[0]) } else { DEFAULT_WINDOW_SIZE[0] };
+    let ch = if h.is_finite() { h.clamp(MIN_WINDOW_SIZE[1], MAX_WINDOW_SIZE[1]) } else { DEFAULT_WINDOW_SIZE[1] };
+    [cw, ch]
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -31,6 +43,15 @@ pub struct Settings {
     /// Optional selected camera motion preset for the current clip prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera_motion: Option<String>,
+    /// Persisted window inner size `[width, height]` when not maximized.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_size: Option<[f32; 2]>,
+    /// Whether the window was maximized on last exit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub window_maximized: bool,
+    /// Last active top-level room (`"studio" | "film" | "gallery"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_mode: Option<String>,
 }
 
 impl Settings {
@@ -79,5 +100,40 @@ mod tests {
         used.animate.end_frame = Some("me.png".into());
         let kept = used.without_content();
         assert!(kept.adult && kept.edit.side == 1536 && kept.edit.prompt.is_empty() && kept.edit.refs.is_empty() && kept.animate.end_frame.is_none());
+    }
+
+    #[test]
+    fn window_layout_and_last_mode_persist_and_survive_without_content() {
+        let mut s = Settings {
+            window_size: Some([1600.0, 980.0]),
+            window_maximized: true,
+            last_mode: Some("gallery".into()),
+            ..Default::default()
+        };
+        s.picture.prompt = "temporary prompt".into();
+
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("window_size") && json.contains("window_maximized") && json.contains("last_mode"), "{json}");
+        let round: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(round, s);
+
+        let kept = round.without_content();
+        assert!(kept.picture.prompt.is_empty());
+        assert_eq!(kept.window_size, Some([1600.0, 980.0]));
+        assert!(kept.window_maximized);
+        assert_eq!(kept.last_mode.as_deref(), Some("gallery"));
+
+        // Default omits the optional layout fields when serialized.
+        let def_json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!def_json.contains("window_size") && !def_json.contains("window_maximized") && !def_json.contains("last_mode"), "{def_json}");
+    }
+
+    #[test]
+    fn clamp_window_size_clamps_bounds_and_rejects_non_finite() {
+        assert_eq!(clamp_window_size([500.0, 400.0]), MIN_WINDOW_SIZE);
+        assert_eq!(clamp_window_size([9999.0, 9999.0]), MAX_WINDOW_SIZE);
+        assert_eq!(clamp_window_size([1600.0, 1000.0]), [1600.0, 1000.0]);
+        assert_eq!(clamp_window_size([f32::NAN, f32::INFINITY]), DEFAULT_WINDOW_SIZE);
+        assert_eq!(clamp_window_size([f32::NEG_INFINITY, 800.0]), [DEFAULT_WINDOW_SIZE[0], 800.0]);
     }
 }

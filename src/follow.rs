@@ -2,7 +2,7 @@
 //! the queue. What was there when the following began counts as seen, so that it never
 //! downloads a whole back catalogue.
 //!
-//! Kept in `%APPDATA%\Upscaler\follows.toml`, which the window and the background server
+//! Kept in `%APPDATA%\Officina\follows.toml`, which the window and the background server
 //! share. One of them checks at a time (see `chores.rs`).
 
 use std::collections::HashSet;
@@ -86,7 +86,7 @@ fn now() -> u64 {
 
 impl Follows {
     pub fn open() -> Option<Self> {
-        std::env::var_os("APPDATA").map(|a| Self::at(&PathBuf::from(a).join(crate::APP_NAME).join("follows.toml")))
+        crate::app_data_file("follows.toml").map(|p| Self::at(&p))
     }
 
     pub fn at(path: &Path) -> Self {

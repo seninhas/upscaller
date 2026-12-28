@@ -2,7 +2,7 @@
 //! and application modals.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 
@@ -19,7 +19,30 @@ use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, ACCENT_SOFT, BAD, BORDER, DIV
 use upscaler::video_edit::{self, MAX_CLIP_SECONDS, MIN_CLIP_SECONDS, STRENGTH_RANGE};
 use upscaler::{edit, face, units};
 
-use crate::{App, Ask, CAMERA_MOTIONS, Field, IngestDest, Mode, STUDIO_IMAGE_EXTENSIONS, Stage, StudioIntent, TargetKind, name_of};
+use crate::{App, Ask, BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN, CAMERA_MOTIONS, Field, IngestDest, Mode, STUDIO_IMAGE_EXTENSIONS, Stage, StudioIntent, TargetKind, name_of, recent_prompts};
+
+const SHORTCUTS_CHEATSHEET: &[(&str, &str)] = &[
+    ("Ctrl+1 / 2 / 3", "Switch to Studio, Film Room, or Gallery"),
+    ("Ctrl+Enter", "Run or queue active Studio prompt"),
+    ("Ctrl+O / Ctrl+V", "Open media file / Paste image or URL"),
+    ("Ctrl+C", "Copy active still image to clipboard"),
+    ("B", "Toggle Mask Brush on Stage target"),
+    ("[ / ]", "Decrease / increase brush size"),
+    ("Ctrl+Z / Ctrl+Y", "Undo / redo mask brush stroke"),
+    ("F", "Toggle ★ Favorite on active work"),
+    ("← / →", "Previous / next visible work"),
+    ("Delete", "Move active work to Recycle Bin"),
+    ("Space / RMB (hold)", "Flash original image 1:1"),
+    ("Esc", "Exit brush / return to Stage target"),
+];
+
+fn shortcuts_tooltip_text() -> String {
+    let mut out = String::from("KEYBOARD SHORTCUTS\n");
+    for (keys, desc) in SHORTCUTS_CHEATSHEET {
+        out.push_str(&format!("\n{keys}  —  {desc}"));
+    }
+    out
+}
 
 /// Top-level 3-room header (`STUDIO | FILM ROOM | GALLERY`) + Models & Settings shortcuts.
 pub fn header(ui: &mut egui::Ui, app: &mut App) {
@@ -38,7 +61,7 @@ pub fn header(ui: &mut egui::Ui, app: &mut App) {
 
             // 3-Room top-level navigation
             let works = app.works.iter().filter(|w| app.s.adult || !w.adult).count();
-            for m in Mode::ALL {
+            for (idx, m) in Mode::ALL.into_iter().enumerate() {
                 let on = app.mode == m;
                 let text = match m {
                     Mode::Gallery if works > 0 => format!("{} [{works}]", m.label()),
@@ -49,18 +72,23 @@ pub fn header(ui: &mut egui::Ui, app: &mut App) {
                     .stroke(Stroke::new(1.0, if on { ACCENT_HI } else { BORDER }))
                     .corner_radius(RADIUS)
                     .min_size(Vec2::new(96.0, 28.0));
-                if ui.add(b).on_hover_text(m.blurb()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
-                    let save_err = if app.mode == Mode::Film { app.room.save() } else { None };
-                    app.mode = m;
-                    app.brush.on = false;
-                    app.problem = save_err;
-                    app.view = Default::default();
+                let hover = format!("{} (Ctrl+{})", m.blurb(), idx + 1);
+                if ui.add(b).on_hover_text(hover).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+                    app.switch_mode(m);
                 }
             }
 
-            // Right-aligned utilities: Models & Updates + Settings
+            // Right-aligned utilities: Shortcuts + Settings + Models & Updates
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::micro_btn(ui, "SETTINGS").on_hover_text("Output folder, ComfyUI paths, and preferences").clicked() {
+                if theme::micro_btn(ui, "?")
+                    .on_hover_text(shortcuts_tooltip_text())
+                    .clicked()
+                {
+                    app.settings_note = None;
+                    app.ask = Some(Ask::Settings);
+                }
+                if theme::micro_btn(ui, "SETTINGS").on_hover_text("Output folder, GPU memory, diagnostics, shortcuts, and preferences").clicked() {
+                    app.settings_note = None;
                     app.ask = Some(Ask::Settings);
                 }
                 let downloading = app.models_drawer.downloading.is_some();
@@ -80,6 +108,52 @@ pub fn header(ui: &mut egui::Ui, app: &mut App) {
             });
         });
     });
+}
+
+/// Compact dismissible 1-row industrial banner at the top of Studio when ComfyUI or the active
+/// intent's required model slot is not ready.
+pub fn readiness_strip(ui: &mut egui::Ui, app: &mut App) {
+    if app.readiness_dismissed {
+        return;
+    }
+    let Some((headline, detail)) = app.readiness_issue() else { return };
+    let mut open_models = false;
+    let mut dismiss = false;
+    let frame = egui::Frame::new()
+        .fill(Color32::from_rgb(36, 28, 16))
+        .inner_margin(Margin::symmetric(12, 5))
+        .stroke(Stroke::new(1.0, WARN));
+    egui::Panel::top("readiness-strip").frame(frame).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(theme::mono("●", 10.5, WARN));
+            ui.label(theme::mono(headline.to_uppercase(), 10.5, WARN));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if theme::micro_btn(ui, "×").on_hover_text("Dismiss for this session").clicked() {
+                    dismiss = true;
+                }
+                if theme::micro_btn(ui, "MODELS & UPDATES")
+                    .on_hover_text("Open Models & Updates to inspect or install required models")
+                    .clicked()
+                {
+                    open_models = true;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&detail).color(TEXT).size(11.5)).truncate())
+                        .on_hover_text(&detail);
+                });
+            });
+        });
+    });
+    if open_models {
+        let comfy = app.models.as_ref().and_then(|m| m.comfy.as_ref().ok());
+        let tools = app.tools.as_ref().and_then(|r| r.as_ref().ok());
+        app.models_drawer.open_for(Some(app.active_slot()), comfy, tools);
+    }
+    if dismiss {
+        app.readiness_dismissed = true;
+    }
 }
 
 /// Non-blocking bottom toast bar for universal ingest progress, normalization notes, and URL input.
@@ -547,10 +621,51 @@ pub fn gap(ui: &mut egui::Ui) {
     ui.add_space(6.0);
 }
 
-fn prompt(ui: &mut egui::Ui, title: &str, hint: &str, text: &mut String) {
+const RECENT_PROMPT_LIMIT: usize = 15;
+
+fn recent_prompts_menu(ui: &mut egui::Ui, recent: &[String]) -> Option<String> {
+    let mut picked = None;
+    let enabled = !recent.is_empty();
+    let btn = ui
+        .add_enabled(enabled, theme::micro_button("RECENT ▾"))
+        .on_hover_text("Reuse a recent non-private prompt from your Gallery")
+        .on_disabled_hover_text("Recent prompts from your Gallery will appear here");
+    if enabled {
+        egui::Popup::menu(&btn).show(|ui| {
+            ui.set_max_width(300.0);
+            for p in recent {
+                let single = p.replace(['\r', '\n'], " ");
+                let preview: String = if single.chars().count() > 54 {
+                    single.chars().take(53).chain(['…']).collect()
+                } else {
+                    single
+                };
+                if ui.button(RichText::new(preview).size(11.5)).on_hover_text(p).clicked() {
+                    picked = Some(p.clone());
+                    ui.close();
+                }
+            }
+        });
+    }
+    picked
+}
+
+fn prompt_with_recent(ui: &mut egui::Ui, title: &str, hint: &str, text: &mut String, recent: &[String]) -> bool {
     gap(ui);
-    theme::spec_header(ui, title, "");
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.label(theme::mono(title.to_uppercase(), 10.5, WEAK));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            picked = recent_prompts_menu(ui, recent);
+        });
+    });
+    let mut applied = false;
+    if let Some(chosen) = picked {
+        *text = chosen;
+        applied = true;
+    }
     ui.add(egui::TextEdit::multiline(text).id_salt(title).hint_text(hint).desired_rows(4).desired_width(f32::INFINITY));
+    applied
 }
 
 pub fn negative(ui: &mut egui::Ui, text: &mut String) {
@@ -792,7 +907,13 @@ fn image_create_panel(ui: &mut egui::Ui, app: &mut App) {
     } else {
         "Cite refs as @1, @2… (\"portrait of @1 wearing the coat from @2\")"
     };
-    ui.add_enabled_ui(app.writing.is_none(), |ui| prompt(ui, "Describe it", hint, &mut app.s.picture.prompt));
+    let recent = recent_prompts(&app.works, RECENT_PROMPT_LIMIT);
+    let picked = ui
+        .add_enabled_ui(app.writing.is_none(), |ui| prompt_with_recent(ui, "Describe it", hint, &mut app.s.picture.prompt, &recent))
+        .inner;
+    if picked {
+        app.settings_dirty_since.get_or_insert_with(Instant::now);
+    }
     write_out_row(ui, app);
 
     shape(ui, &mut app.s.picture.shape, "");
@@ -810,7 +931,15 @@ fn image_create_panel(ui: &mut egui::Ui, app: &mut App) {
 }
 
 fn video_create_panel(ui: &mut egui::Ui, app: &mut App) {
-    ui.add_enabled_ui(app.writing.is_none(), |ui| prompt(ui, "Describe it", "What is in the scene, what happens, and how the camera moves", &mut app.s.clip.prompt));
+    let recent = recent_prompts(&app.works, RECENT_PROMPT_LIMIT);
+    let picked = ui
+        .add_enabled_ui(app.writing.is_none(), |ui| {
+            prompt_with_recent(ui, "Describe it", "What is in the scene, what happens, and how the camera moves", &mut app.s.clip.prompt, &recent)
+        })
+        .inner;
+    if picked {
+        app.settings_dirty_since.get_or_insert_with(Instant::now);
+    }
     write_out_row(ui, app);
     camera_motion_row(ui, app);
     negative(ui, &mut app.s.clip.negative_prompt);
@@ -869,7 +998,21 @@ fn storyboard_panel(ui: &mut egui::Ui, app: &mut App, extending: bool) {
         format!("{shot_count} SHOT{} · {total_seconds}S", if shot_count == 1 { "" } else { "S" })
     };
     gap(ui);
-    theme::spec_header(ui, "Shots", &readout);
+    let recent = recent_prompts(&app.works, RECENT_PROMPT_LIMIT);
+    let mut picked_recent = None;
+    ui.horizontal(|ui| {
+        ui.label(theme::mono("SHOTS", 10.5, WEAK));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            picked_recent = recent_prompts_menu(ui, &recent);
+            ui.label(theme::mono(&readout, 10.5, TEXT));
+        });
+    });
+    if let Some(chosen) = picked_recent
+        && let Some(first) = app.s.storyboard.shots.first_mut()
+    {
+        first.prompt = chosen;
+        app.settings_dirty_since.get_or_insert_with(Instant::now);
+    }
 
     let mut move_up = None;
     let mut move_down = None;
@@ -982,7 +1125,13 @@ fn edit_image_panel(ui: &mut egui::Ui, app: &mut App) {
     } else {
         "Cite reference tray images as @1, @2… (\"put on the hat from @1\")"
     };
-    ui.add_enabled_ui(app.writing.is_none(), |ui| prompt(ui, "What to change", hint, &mut app.s.edit.prompt));
+    let recent = recent_prompts(&app.works, RECENT_PROMPT_LIMIT);
+    let picked = ui
+        .add_enabled_ui(app.writing.is_none(), |ui| prompt_with_recent(ui, "What to change", hint, &mut app.s.edit.prompt, &recent))
+        .inner;
+    if picked {
+        app.settings_dirty_since.get_or_insert_with(Instant::now);
+    }
     write_out_row(ui, app);
     where_row(ui, app);
 
@@ -999,9 +1148,15 @@ fn edit_image_panel(ui: &mut egui::Ui, app: &mut App) {
 
 fn animate_panel(ui: &mut egui::Ui, app: &mut App) {
     let src = app.source().and_then(|s| s.media.as_ref()).map(|m| (m.video.width, m.video.height));
-    ui.add_enabled_ui(app.writing.is_none(), |ui| {
-        prompt(ui, "What happens", "What moves and how the camera moves (\"leaves sway in the breeze\")", &mut app.s.animate.prompt)
-    });
+    let recent = recent_prompts(&app.works, RECENT_PROMPT_LIMIT);
+    let picked = ui
+        .add_enabled_ui(app.writing.is_none(), |ui| {
+            prompt_with_recent(ui, "What happens", "What moves and how the camera moves (\"leaves sway in the breeze\")", &mut app.s.animate.prompt, &recent)
+        })
+        .inner;
+    if picked {
+        app.settings_dirty_since.get_or_insert_with(Instant::now);
+    }
     write_out_row(ui, app);
     camera_motion_row(ui, app);
     negative(ui, &mut app.s.animate.negative_prompt);
@@ -1036,7 +1191,10 @@ fn edit_video_panel(ui: &mut egui::Ui, app: &mut App) {
     let media = app.source().and_then(|s| s.media.clone());
     let at = app.source().map_or(0.0, |s| s.at);
     let total = media.as_ref().and_then(|m| m.duration);
-    prompt(ui, "What to change", "What it should look like (\"rain at night\", \"a red leather jacket\")", &mut app.s.edit_video.prompt);
+    let recent = recent_prompts(&app.works, RECENT_PROMPT_LIMIT);
+    if prompt_with_recent(ui, "What to change", "What it should look like (\"rain at night\", \"a red leather jacket\")", &mut app.s.edit_video.prompt, &recent) {
+        app.settings_dirty_since.get_or_insert_with(Instant::now);
+    }
     negative(ui, &mut app.s.edit_video.negative_prompt);
 
     let v2v = app.models.as_ref().map(|m| &m.v2v);
@@ -1294,21 +1452,28 @@ fn where_row(ui: &mut egui::Ui, app: &mut App) {
     if app.brush.on {
         egui::Frame::new().fill(theme::BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(RADIUS).inner_margin(Margin::same(8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(egui::Slider::new(&mut app.brush.radius, 0.005..=0.25).logarithmic(true).show_value(false).text("size"));
+            ui.add(egui::Slider::new(&mut app.brush.radius, BRUSH_RADIUS_MIN..=BRUSH_RADIUS_MAX).logarithmic(true).show_value(false).text("size"));
             ui.add(egui::Slider::new(&mut app.brush.soft, 0.0..=1.0).show_value(false).text("soft edge"));
             ui.horizontal(|ui| {
                 ui.checkbox(&mut app.brush.erase, RichText::new("erase").size(12.0));
-                let can = app.source().and_then(|s| s.mask.as_ref()).is_some_and(|p| p.mask.can_undo());
-                let undo = ui.add_enabled(can, theme::micro_button("UNDO")).on_hover_text("Ctrl+Z").clicked()
-                    || (can && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)));
-                let clear = ui.add_enabled(can, theme::micro_button("CLEAR")).clicked();
-                if let Some(p) = app.source_mut().and_then(|s| s.mask.as_mut()).filter(|_| undo || clear) {
-                    if undo { p.mask.undo() } else { p.mask.clear() }
+                let can_undo = app.source().and_then(|s| s.mask.as_ref()).is_some_and(|p| p.mask.can_undo());
+                let can_redo = app.source().and_then(|s| s.mask.as_ref()).is_some_and(|p| p.mask.can_redo());
+                let undo = ui.add_enabled(can_undo, theme::micro_button("UNDO")).on_hover_text("Undo stroke (Ctrl+Z)").clicked();
+                let redo = ui.add_enabled(can_redo, theme::micro_button("REDO")).on_hover_text("Redo stroke (Ctrl+Y / Ctrl+Shift+Z)").clicked();
+                let clear = ui.add_enabled(can_undo, theme::micro_button("CLEAR")).clicked();
+                if undo {
+                    app.brush_undo();
+                } else if redo {
+                    app.brush_redo();
+                } else if clear
+                    && let Some(p) = app.source_mut().and_then(|s| s.mask.as_mut())
+                {
+                    p.mask.clear();
                     p.shown = None;
                 }
             });
         });
-        ui.label(theme::weak("Drag to paint. Scroll to zoom, right-drag to pan.").size(11.0));
+        ui.label(theme::weak("Drag to paint · [ / ] brush size · Scroll to zoom, right-drag to pan.").size(11.0));
     }
     if !picture && now != "ANYWHERE" {
         follow_row(ui, app);
@@ -1430,6 +1595,24 @@ pub fn modals(ui: &mut egui::Ui, app: &mut App) {
                     }
                 });
             }
+            Ask::CloseWhileWorking => {
+                ui.label(theme::mono("STILL WORKING", 13.0, ACCENT_HI));
+                gap(ui);
+                ui.label(app.busy_summary());
+                ui.add_space(4.0);
+                ui.label(theme::weak("Queued jobs are saved automatically for your next launch, but closing now will stop the active task in progress.").size(12.0));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if theme::secondary(ui, "Keep working").on_hover_text("Continue running in the background (Esc)").clicked() {
+                        next = Some(None);
+                    }
+                    if theme::danger(ui, "Stop & close").on_hover_text("Abort active work and exit Cubiculum").clicked() {
+                        app.confirm_exit = true;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        next = Some(None);
+                    }
+                });
+            }
         }
     });
     app.ask = match next {
@@ -1458,12 +1641,38 @@ fn settings(ui: &mut egui::Ui, app: &mut App, next: &mut Option<Option<Ask>>) {
         }
     });
     ui.add_space(10.0);
-    theme::spec_header(ui, "ComfyUI", "");
+    theme::spec_header(ui, "ComfyUI & GPU", "");
     match app.models.as_ref().map(|m| &m.comfy) {
         None => ui.label(theme::weak("Scanning…")),
         Some(Ok(c)) => ui.label(theme::weak(format!("Found in {}. Models in {}.", shorten(&c.root), shorten(&c.models)))),
         Some(Err(why)) => ui.label(RichText::new(why).color(WARN).size(11.5)),
     };
+    ui.horizontal_wrapped(|ui| {
+        let busy = app.is_busy_working();
+        if ui
+            .add_enabled(!busy, theme::micro_button("FREE GPU MEMORY"))
+            .on_hover_text("Unload cached ONNX sessions and ComfyUI models from VRAM")
+            .on_disabled_hover_text("Wait until active work finishes before unloading GPU memory")
+            .clicked()
+        {
+            app.free_gpu_memory();
+        }
+        if theme::micro_btn(ui, "COPY DIAGNOSTICS")
+            .on_hover_text("Copy a privacy-safe system health report (no prompts, file names, or paths) to the clipboard")
+            .clicked()
+        {
+            app.copy_diagnostics(ui.ctx());
+        }
+        if theme::micro_btn(ui, "OPEN LOGS")
+            .on_hover_text("Open Cubiculum's rolling logs folder in Explorer")
+            .clicked()
+        {
+            app.open_logs();
+        }
+    });
+    if let Some(note) = &app.settings_note {
+        ui.label(RichText::new(note).color(GOOD).size(11.5));
+    }
     ui.add_space(10.0);
     theme::spec_header(ui, "Adult content", if app.s.adult { "ON" } else { "OFF" });
     ui.label(theme::weak("When off, adult requests are refused. When on, they are allowed for synthetic subjects only — never with imported photos or videos.").size(11.5));
@@ -1476,6 +1685,19 @@ fn settings(ui: &mut egui::Ui, app: &mut App, next: &mut Option<Option<Ask>>) {
         *next = Some(Some(Ask::Adult));
     }
     ui.add_space(10.0);
+    egui::CollapsingHeader::new(theme::mono("KEYBOARD SHORTCUTS", 10.5, WEAK))
+        .id_salt("settings-shortcuts")
+        .default_open(false)
+        .show(ui, |ui| {
+            egui::Grid::new("shortcuts-grid").num_columns(2).spacing(Vec2::new(12.0, 3.0)).show(ui, |ui| {
+                for (keys, desc) in SHORTCUTS_CHEATSHEET {
+                    ui.label(theme::mono(*keys, 10.5, ACCENT_HI));
+                    ui.label(theme::weak(*desc).size(11.5));
+                    ui.end_row();
+                }
+            });
+        });
+    ui.add_space(8.0);
     theme::spec_header(ui, "New versions", "");
     app.news.switch(ui);
     ui.add_space(12.0);

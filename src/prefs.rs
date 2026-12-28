@@ -2,11 +2,13 @@
 //! video where they fit it, and the folder videos were last chosen from. The background
 //! server reads the choices and the sign-in too, so an item turns out the same in both.
 //!
-//! Kept in `%APPDATA%\Upscaler\settings.toml`, apart from `upscaler.toml` (which is
-//! written by hand and never touched by the app). Settings saved under the app's old name,
-//! `%APPDATA%\Video Upscaler`, are read when the new file doesn't exist yet.
+//! Kept in `%APPDATA%\Officina\settings.toml`, apart from `officina.toml` (which is
+//! written by hand and never touched by the app). Settings saved under the app's old names,
+//! `%APPDATA%\Upscaler` or `%APPDATA%\Video Upscaler`, are migrated automatically when the
+//! new file doesn't exist yet.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -21,8 +23,9 @@ pub(crate) fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Res
     if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-    let part = path.with_file_name(format!("{name}.partial.{}", std::process::id()));
+    let part = path.with_file_name(format!("{name}.partial.{}.{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&part, bytes)?;
     let mut tries = 0;
     while let Err(e) = std::fs::rename(&part, path) {
@@ -56,17 +59,14 @@ pub struct Prefs {
     pub watch: crate::chores::WatchPrefs,
 }
 
-fn path_in(folder: &str) -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(folder).join("settings.toml"))
-}
-
-/// Upscaler's settings folder.
+/// Officina's settings folder.
 pub fn data_dir() -> Option<PathBuf> {
-    path()?.parent().map(PathBuf::from)
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME))
 }
 
 fn path() -> Option<PathBuf> {
-    path_in(crate::APP_NAME)
+    let base = std::env::var_os("APPDATA").map(PathBuf::from)?;
+    Some(crate::resolve_migrated_file(&base, "settings.toml", &[crate::LEGACY_APP_NAME, "Video Upscaler"]))
 }
 
 impl Prefs {
@@ -76,10 +76,7 @@ impl Prefs {
     }
 
     pub fn load() -> Self {
-        let Some(mut p) = path() else { return Self::default() };
-        if !p.exists() {
-            p = path_in("Video Upscaler").unwrap_or(p);
-        }
+        let Some(p) = path() else { return Self::default() };
         match std::fs::read_to_string(&p) {
             Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
                 tracing::warn!("{}: {e}; starting from the defaults", p.display());
@@ -98,7 +95,7 @@ impl Prefs {
     }
 }
 
-/// Unfinished items remembered between runs in `%APPDATA%\Upscaler\queue.toml`.
+/// Unfinished items remembered between runs in `%APPDATA%\Officina\queue.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedQueue {
@@ -131,7 +128,7 @@ fn if_readable<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>
 }
 
 fn queue_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join("queue.toml"))
+    crate::app_data_file("queue.toml")
 }
 
 impl SavedQueue {

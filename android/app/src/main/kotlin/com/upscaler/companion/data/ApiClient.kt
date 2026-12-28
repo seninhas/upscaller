@@ -402,7 +402,7 @@ class ApiClient(
     }
 
     /** The PC runs a version from before phone checks. */
-    class PcTooOldException : IOException("Upscaler on the PC is too old")
+    class PcTooOldException : IOException("Officina on the PC is too old")
 
     suspend fun sendReport(cfg: ServerConfig, json: String) = withContext(Dispatchers.IO) {
         val req = authedRequest(cfg, "/api/v1/diagnostics").post(json.toRequestBody(jsonType)).build()
@@ -787,8 +787,8 @@ class ApiClient(
             .build()
 
         internal fun parseHealth(o: JSONObject): PcHealth = PcHealth(
-            app = o.optString("app", "Upscaler"),
-            hostName = o.optString("host_name", "Upscaler PC"),
+            app = o.optString("app", "Officina"),
+            hostName = o.optString("host_name", "Officina PC"),
             gpu = o.optString("gpu", "Unknown GPU"),
             hasNvenc = o.optBoolean("has_nvenc", false),
             aiEngine = o.optString("ai_engine").takeIf { it.isNotBlank() && it != "null" },

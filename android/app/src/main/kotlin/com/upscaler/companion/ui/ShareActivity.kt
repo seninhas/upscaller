@@ -22,7 +22,7 @@ class ShareActivity : ComponentActivity() {
         val sharedUris = extractSharedUris(intent)
 
         if (sharedUrls.isEmpty() && sharedUris.isEmpty()) {
-            Toast.makeText(this, "Nothing shareable found for Upscaler", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Nothing shareable found for Nuntius", Toast.LENGTH_SHORT).show()
             finish()
             return
         }

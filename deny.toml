@@ -1,0 +1,54 @@
+# Supply-chain, license, and crate source policy for Upscaler & Cubiculum.
+# Run: cargo deny check licenses advisories bans sources
+
+[graph]
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+]
+all-features = false
+
+[advisories]
+yanked = "warn"
+ignore = []
+
+[licenses]
+# Any SPDX license not listed here (including GPL-*, AGPL-*, LGPL-*, and SSPL-*) is implicitly denied.
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "MPL-2.0",
+    "CC0-1.0",
+    "BSL-1.0",
+    "Unlicense",
+    "CDLA-Permissive-2.0",
+]
+
+# Embedded UI fonts shipped by egui/epaint (`(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0`).
+[[licenses.exceptions]]
+name = "epaint_default_fonts"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

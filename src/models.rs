@@ -1146,6 +1146,7 @@ mod tests {
 
     #[test]
     fn download_to_supports_resume_sha256_safetensors_check_and_backup() {
+        let _vram_guard = crate::vram::TEST_VRAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("download");
         let src_v1 = dir.join("src_v1.safetensors");
         let src_v2 = dir.join("src_v2.safetensors");

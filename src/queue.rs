@@ -1,5 +1,5 @@
 //! Headless ingestion, download and upscaling queue shared by the companion server,
-//! `upscaler serve`, and `upscaler-daemon`.
+//! `officina serve`, and `officina-daemon`.
 //!
 //! Keeps at most [`MAX_DOWNLOADS`] web downloads in flight concurrently and runs at most one
 //! GPU upscale job at a time (two concurrent NVENC/ONNX jobs contend on VRAM and finish slower
@@ -176,7 +176,7 @@ pub enum QueueEvent {
 }
 
 /// Shared interface between the HTTP companion server and either the headless [`Queue`] or
-/// the live `upscaler-gui` window.
+/// the live `officina-gui` window.
 pub trait CompanionBackend: Send + Sync {
     fn health(&self) -> HealthSnapshot;
     fn link_info(&self, url: &str) -> Result<fetch::LinkInfo>;
@@ -327,7 +327,7 @@ impl Store {
         let lock_path = path.with_extension("lock");
         let lock = File::options().create(true).truncate(false).write(true).open(&lock_path).with_context(|| format!("opening {}", lock_path.display()))?;
         if lock.try_lock().is_err() {
-            bail!("another Upscaler server is using {}", path.display());
+            bail!("another Officina server is using {}", path.display());
         }
         let saved = match std::fs::read_to_string(path) {
             Ok(text) => match toml::from_str(&text) {
@@ -601,7 +601,7 @@ pub fn now_unix_ms() -> u64 {
 }
 
 pub fn host_name() -> String {
-    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Upscaler PC".into())
+    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Officina PC".into())
 }
 
 /// Looks up link metadata for either a direct media URL or a yt-dlp-supported page.
@@ -645,7 +645,7 @@ impl Queue {
 
     /// Where the background server keeps its unfinished items: apart from the window's queue.
     pub fn store_path() -> Option<PathBuf> {
-        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join("server-queue.toml"))
+        crate::app_data_file("server-queue.toml")
     }
 
     /// Takes up the unfinished items kept in `path`, and keeps the queue there from now on.

@@ -176,7 +176,7 @@ class IngestWorker(
                 if (e.isFinal) {
                     dao.recordRefusal(item.id, e.message ?: "Refused by the PC")
                 } else if (item.isMake && e.code == 404) {
-                    dao.recordRefusal(item.id, "This needs a newer Upscaler on your PC.")
+                    dao.recordRefusal(item.id, "This needs a newer Officina on your PC.")
                 } else {
                     dao.recordFailure(item.id, e.message ?: "The PC could not take it")
                     hadTransientFailure = true
@@ -259,7 +259,7 @@ class IngestWorker(
     private fun buildNotification(text: String, percent: Int, item: PendingIngestEntity? = null): Notification =
         NotificationCompat.Builder(applicationContext, UpscalerApp.CHANNEL_SYNC)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle(item?.displayName ?: "Upscaler Companion")
+            .setContentTitle(item?.displayName ?: "Nuntius")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

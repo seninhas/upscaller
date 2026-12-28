@@ -35,7 +35,7 @@ pub enum Auto {
     ServerStartAll,
     ServerPlay(u64),
     ServerReveal(u64),
-    /// Opens a background server item's local file in Upscaler Studio (removing it from the daemon if Ready).
+    /// Opens a background server item's local file in Officina Studio (removing it from the daemon if Ready).
     ServerTake(u64),
     /// The first open playlist: only the video its link names, the ticked ones, or follow it.
     JustThis,
@@ -638,7 +638,7 @@ pub fn server_section(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                             if theme::micro_btn(ui, "START").clicked() {
                                 act(Auto::Server(i.id, Do::Start));
                             }
-                            if theme::micro_btn(ui, "OPEN IN STUDIO").on_hover_text("Open in Upscaler Studio to inspect, preview, trim, or edit").clicked() {
+                            if theme::micro_btn(ui, "OPEN IN STUDIO").on_hover_text("Open in Officina Studio to inspect, preview, trim, or edit").clicked() {
                                 act(Auto::ServerTake(i.id));
                             }
                         }
@@ -653,7 +653,7 @@ pub fn server_section(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                             }
                         }
                         ItemState::Done if i.has_output => {
-                            if theme::micro_btn(ui, "OPEN IN STUDIO").on_hover_text("Open this file in Upscaler Studio").clicked() {
+                            if theme::micro_btn(ui, "OPEN IN STUDIO").on_hover_text("Open this file in Officina Studio").clicked() {
                                 act(Auto::ServerTake(i.id));
                             }
                             if theme::micro_btn(ui, "PLAY").clicked() {

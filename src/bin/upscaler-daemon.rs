@@ -1,13 +1,13 @@
-//! `upscaler-daemon`: low-energy Windows background companion proxy with a native System Tray
+//! `officina-daemon`: low-energy Windows background companion proxy with a native System Tray
 //! controller (`M3 · Cold Steel + Signal Red`).
 //!
 //! Runs with no console window and holds **0 MB VRAM** while idle (no GPU context is created on
 //! startup; GPU detection is lazy until an upscale job starts). Listens on the local Wi-Fi LAN
-//! for links and photos/videos from the Android companion app, updates the tray tooltip/LED live
-//! via `Queue::subscribe()`, and lets the user open Upscaler Studio, show the pairing QR, open
+//! for links and photos/videos from the Nuntius Android companion app, updates the tray tooltip/LED live
+//! via `Queue::subscribe()`, and lets the user open Officina, show the pairing QR, open
 //! downloads, start queued jobs, toggle Windows Startup, or exit cleanly.
 //!
-//! Uses a single-instance lock file under `%LOCALAPPDATA%\Upscaler\daemon.lock` so launching it
+//! Uses a single-instance lock file under `%LOCALAPPDATA%\Officina\daemon.lock` so launching it
 //! more than once exits quietly.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -89,7 +89,7 @@ fn summarize_queue(host_ip: &str, port: u16, items: &[ItemSnapshot]) -> TrayStat
     } else {
         format!("Queue: {}", parts.join(" · "))
     };
-    let tooltip = format!("Upscaler Daemon · {host_ip}:{port}\n{state_tag} · {queue_line}");
+    let tooltip = format!("Officina · {host_ip}:{port}\n{state_tag} · {queue_line}");
 
     TrayStatus { active, ready, status_line, queue_line, tooltip }
 }
@@ -158,10 +158,9 @@ fn render_tray_icon(active: bool) -> (Vec<u8>, u32, u32) {
 }
 
 fn main() {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "info".into());
-    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+    upscaler::logging::init(upscaler::APP_NAME);
     if let Err(e) = run() {
-        tracing::error!("upscaler-daemon stopped: {e:#}");
+        tracing::error!("officina-daemon stopped: {e:#}");
     }
 }
 
@@ -172,7 +171,7 @@ fn run() -> Result<()> {
     }
     let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lp).with_context(|| format!("opening {}", lp.display()))?;
     if lock.try_lock().is_err() {
-        tracing::info!("another upscaler-daemon instance is already running; exiting");
+        tracing::info!("another officina-daemon instance is already running; exiting");
         return Ok(());
     }
 
@@ -239,7 +238,7 @@ fn run_loop(queue: Arc<Queue>, srv: server::RunningServer) -> Result<()> {
 
     let status_item = MenuItem::new(&initial.status_line, false, None);
     let queue_item = MenuItem::new(&initial.queue_line, false, None);
-    let open_gui = MenuItem::new("Open Upscaler Studio", true, None);
+    let open_gui = MenuItem::new("Open Officina", true, None);
     let show_qr = MenuItem::new("Show Pairing QR…", true, None);
     let open_downloads = MenuItem::new("Open Downloads Folder", true, None);
     let start_queued = MenuItem::new("Start Queued Jobs", initial.ready > 0, None);
@@ -317,11 +316,10 @@ fn run_loop(queue: Arc<Queue>, srv: server::RunningServer) -> Result<()> {
         }
 
         fn launch_gui(extra_arg: Option<&str>) {
-            let gui = std::env::current_exe()
+            let gui = upscaler::sibling_exe("officina-gui.exe", "upscaler-gui.exe")
                 .ok()
-                .map(|e| e.with_file_name("upscaler-gui.exe"))
                 .filter(|p| p.is_file())
-                .unwrap_or_else(|| PathBuf::from("upscaler-gui.exe"));
+                .unwrap_or_else(|| PathBuf::from("officina-gui.exe"));
             let mut cmd = upscaler::tools::command(&gui);
             if let Some(arg) = extra_arg {
                 cmd.arg(arg);

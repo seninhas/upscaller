@@ -14,8 +14,8 @@ use crate::prefs::atomic_write;
 /// Minimum required length (in bytes/characters) for a companion Bearer token.
 pub const MIN_TOKEN_LEN: usize = 32;
 
-/// Persistent companion credentials shared between `upscaler-gui`, `upscaler serve`, and
-/// `upscaler-daemon` so pairing once works across all of them.
+/// Persistent companion credentials shared between `officina-gui`, `officina serve`, and
+/// `officina-daemon` so pairing once works across all of them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompanionStore {
@@ -25,11 +25,12 @@ pub struct CompanionStore {
 }
 
 fn store_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join("companion.toml"))
+    crate::app_data_file("companion.toml")
 }
 
-/// Loads or creates the shared Bearer token. If `config.token` is set in `upscaler.toml`,
-/// that value always wins — provided it meets the minimum length of 32 characters.
+/// Loads or creates the shared Bearer token. If `config.token` is set in `officina.toml`
+/// (or legacy `upscaler.toml`), that value always wins — provided it meets the minimum length
+/// of 32 characters.
 pub fn resolve_token(config: &Companion) -> Result<String> {
     let configured = config.token.trim();
     if !configured.is_empty() {
@@ -52,7 +53,7 @@ pub fn resolve_token(config: &Companion) -> Result<String> {
 }
 
 /// Generates a fresh 32-byte cryptographically random hex token and saves it atomically to
-/// `%APPDATA%\Upscaler\companion.toml`.
+/// `%APPDATA%\Officina\companion.toml`.
 pub fn rotate_token() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("generating random token: {e}"))?;

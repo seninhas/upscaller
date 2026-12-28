@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
+use anyhow::Context as _;
 use eframe::egui;
 
 use upscaler::animate::WanInventory;
@@ -41,7 +42,7 @@ use upscaler::studio::brush::Mask;
 use upscaler::studio::finish::Finish;
 use upscaler::studio::gallery::{Gallery, Work};
 use upscaler::studio::queue::{Queue, State};
-use upscaler::studio::settings::Settings;
+use upscaler::studio::settings::{DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, Settings, clamp_window_size};
 use upscaler::studio::storyboard::Shot;
 use upscaler::studio::{self, Request, Studio, Task};
 use upscaler::tools::Tools;
@@ -52,6 +53,13 @@ use upscaler::{edit, library, notify, shell};
 
 /// Clips up to this long play in the window; longer ones open in the user's player.
 pub const PLAYS_HERE: f64 = 10.0;
+
+/// Valid mask brush radius bounds (fraction of image width).
+pub const BRUSH_RADIUS_MIN: f32 = 0.005;
+pub const BRUSH_RADIUS_MAX: f32 = 0.25;
+
+/// Idle debounce delay before modified draft settings are auto-flushed to disk.
+pub const SETTINGS_AUTOSAVE_DELAY: Duration = Duration::from_millis(1500);
 
 /// Image extensions accepted by Studio (includes HEIC/HEIF and JXR HDR captures routed through ingest).
 pub const STUDIO_IMAGE_EXTENSIONS: &[&str] = &[
@@ -87,9 +95,108 @@ pub fn apply_camera_motion(prompt: &str, motion: Option<&str>) -> String {
     }
 }
 
+/// Formats the dynamic window title showing active job progress and queued count.
+pub fn format_window_title(progress: Option<&Progress>, queued_extra: usize) -> String {
+    let Some(p) = progress else {
+        return studio::APP_NAME.to_string();
+    };
+    let short_stage = {
+        let s = p.stage.trim();
+        if s.chars().count() > 32 {
+            s.chars().take(31).chain(['…']).collect::<String>()
+        } else {
+            s.to_string()
+        }
+    };
+    let mut parts = vec![studio::APP_NAME.to_string()];
+    if let Some(frac) = p.fraction.filter(|f| f.is_finite()) {
+        let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u32;
+        parts.push(format!("{pct}%"));
+        if !short_stage.is_empty() {
+            parts.push(short_stage);
+        }
+    } else if !short_stage.is_empty() {
+        parts.push(short_stage);
+    } else {
+        parts.push("Working".to_string());
+    }
+    if queued_extra > 0 {
+        parts.push(format!("+{queued_extra} queued"));
+    }
+    parts.join(" · ")
+}
+
+/// Returns up to `limit` most recent unique non-blank prompts from non-private works (newest first).
+pub fn recent_prompts(works: &[Arc<Work>], limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for w in works.iter().rev() {
+        if w.adult {
+            continue;
+        }
+        let trimmed = w.task.prompt().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_string());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Resolves the companion Officina GUI binary next to `current_exe`, falling back to legacy `upscaler-gui.exe`.
+pub fn officina_exe_for(current_exe: &Path) -> PathBuf {
+    let officina = current_exe.with_file_name("officina-gui.exe");
+    if officina.is_file() { officina } else { current_exe.with_file_name("upscaler-gui.exe") }
+}
+
+/// Decodes a still image file into RGBA8 `(width, height, bytes)`.
+/// Decodes PNG natively first (fast, no subprocess), falling back to FFmpeg for JPEG/WebP/BMP/TIFF/etc.
+pub fn decode_image_rgba(path: &Path, tools: Option<&Tools>) -> anyhow::Result<(usize, usize, Vec<u8>)> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        && let Ok(icon) = eframe::icon_data::from_png_bytes(&bytes)
+        && icon.width > 0
+        && icon.height > 0
+    {
+        return Ok((icon.width as usize, icon.height as usize, icon.rgba));
+    }
+    let tools = tools.ok_or_else(|| anyhow::anyhow!("FFmpeg isn't ready yet to decode this image format."))?;
+    let media = Media::probe(tools, path)?;
+    if !media.is_image() {
+        anyhow::bail!("Only still images can be copied to the clipboard.");
+    }
+    let pic = preview::original_picture(tools, path, (media.video.width, media.video.height))?;
+    Ok((pic.width as usize, pic.height as usize, pic.rgba))
+}
+
+/// Copies a still image file to the Windows clipboard as RGBA8 bitmap data.
+pub fn copy_image_to_clipboard(path: &Path, tools: Option<&Tools>) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        let (width, height, rgba) = decode_image_rgba(path, tools)?;
+        let mut clipboard = arboard::Clipboard::new().context("opening Windows clipboard")?;
+        clipboard
+            .set_image(arboard::ImageData { width, height, bytes: std::borrow::Cow::Owned(rgba) })
+            .context("writing image to Windows clipboard")?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, tools);
+        anyhow::bail!("Image clipboard copy is only supported on Windows.")
+    }
+}
+
 fn main() -> eframe::Result {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "info".into());
-    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+    upscaler::logging::init(studio::APP_NAME);
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(|a| std::path::absolute(&a).unwrap_or_else(|_| a.into())).filter(|p| p.is_file()).collect();
     let window = match studio::data_dir().map(|d| Window::claim(&d).map(|w| (d, w))) {
         // There is a window already: it gets the files, and comes to the front.
@@ -106,15 +213,18 @@ fn main() -> eframe::Result {
         }
         None => None,
     };
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(studio::APP_NAME)
-            .with_icon(upscaler::ui::icon(include_bytes!("../../../assets/icons/cubiculum.png")))
-            .with_inner_size([1380.0, 900.0])
-            .with_min_inner_size([1040.0, 660.0])
-            .with_drag_and_drop(true),
-        ..Default::default()
-    };
+    let saved = Settings::load().unwrap_or_default();
+    let initial_size = saved.window_size.map(clamp_window_size).unwrap_or(DEFAULT_WINDOW_SIZE);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(studio::APP_NAME)
+        .with_icon(upscaler::ui::icon(include_bytes!("../../../assets/icons/cubiculum.png")))
+        .with_inner_size(initial_size)
+        .with_min_inner_size(MIN_WINDOW_SIZE)
+        .with_drag_and_drop(true);
+    if saved.window_maximized {
+        viewport = viewport.with_maximized(true);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
         studio::APP_NAME,
         options,
@@ -177,6 +287,23 @@ impl Mode {
         match task {
             Task::Film(_) => Mode::Film,
             _ => Mode::Studio,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Mode::Studio => "studio",
+            Mode::Film => "film",
+            Mode::Gallery => "gallery",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "studio" => Some(Mode::Studio),
+            "film" => Some(Mode::Film),
+            "gallery" => Some(Mode::Gallery),
+            _ => None,
         }
     }
 }
@@ -425,6 +552,8 @@ pub enum Msg {
     ModelDownloadProgress(DownloadProgress),
     /// Model drawer download completion. None is cancelled.
     ModelDownloadDone(Option<Result<PathBuf, String>>),
+    /// Cached ONNX + ComfyUI GPU memory has been released.
+    GpuMemoryFreed,
 }
 
 /// The prompt rewriter at work on a request.
@@ -476,6 +605,8 @@ pub enum Ask {
     Delete(Vec<String>),
     /// A film, by id and name.
     DeleteFilm(String, String),
+    /// Confirmation guard when window close is requested while a job/download is running.
+    CloseWhileWorking,
 }
 
 pub struct App {
@@ -492,6 +623,12 @@ pub struct App {
     pub models_drawer: models_drawer::DrawerState,
     /// Panel settings and preferences.
     pub s: Settings,
+    /// Path to `settings.json` on disk (`None` in unconfigured unit tests so real `%APPDATA%` stays untouched).
+    pub settings_path: Option<PathBuf>,
+    pub last_saved_settings: Settings,
+    pub settings_dirty_since: Option<Instant>,
+    pub confirm_exit: bool,
+    pub settings_note: Option<String>,
     gallery: Option<Gallery>,
     pub works: Vec<Arc<Work>>,
     pub works_version: u64,
@@ -550,8 +687,39 @@ pub struct App {
     pub room: film::Room,
     looks: Looks,
     pub last_frame: Option<(PathBuf, egui::TextureHandle)>,
+    pub last_window_title: String,
+    pub readiness_dismissed: bool,
     looked_for_mail: Instant,
     last_idle_check: Instant,
+}
+
+fn use_disk_stores() -> bool {
+    !cfg!(test) || std::env::var_os("APPDATA").is_some_and(|a| a.to_string_lossy().contains("scratchpad"))
+}
+
+fn cached_gpu_card() -> Option<&'static str> {
+    static GPU_CARD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    GPU_CARD
+        .get_or_init(|| {
+            let out = upscaler::tools::command("nvidia-smi".as_ref())
+                .args(["--query-gpu=name,driver_version,memory.total", "--format=csv,noheader,nounits"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let line = text.lines().find(|l| !l.trim().is_empty())?;
+            let mut parts = line.split(',').map(str::trim);
+            let name = parts.next().filter(|s| !s.is_empty())?;
+            let driver = parts.next().unwrap_or("unknown");
+            let mem = parts.next().and_then(|m| m.parse::<u64>().ok());
+            Some(match mem {
+                Some(mb) => format!("{name} (driver {driver}, {:.0} GiB)", mb as f64 / 1024.0),
+                None => format!("{name} (driver {driver})"),
+            })
+        })
+        .as_deref()
 }
 
 impl App {
@@ -559,22 +727,37 @@ impl App {
         let (tx, rx) = channel();
         let mut problem = None;
         let mut noted = |r: anyhow::Error| problem = Some(format!("{r:#}"));
-        let config = Config::load(None).unwrap_or_else(|e| {
-            noted(e);
+        let disk = use_disk_stores();
+        let config = if disk {
+            Config::load(None).unwrap_or_else(|e| {
+                noted(e);
+                Config::default()
+            })
+        } else {
             Config::default()
-        });
-        let mut s = Settings::load().unwrap_or_else(|e| {
-            noted(e);
-            Settings::default()
-        });
+        };
+        let settings_path = disk.then(studio::data_dir).flatten().map(|d| d.join("settings.json"));
+        let mut s = match &settings_path {
+            Some(p) => upscaler::studio::store::Store::at(p.clone()).read().unwrap_or_else(|e| {
+                noted(e);
+                Settings::default()
+            }),
+            None => Settings::default(),
+        };
         if s.storyboard.shots.is_empty() {
             s.storyboard.shots = vec![Shot::default(), Shot::default()];
         }
         let finish = s.finish;
-        let queue = Queue::load().unwrap_or_else(|e| {
-            noted(e);
+        let initial_mode = s.last_mode.as_deref().and_then(Mode::from_key).unwrap_or(Mode::Studio);
+        let last_saved_settings = s.clone();
+        let queue = if disk {
+            Queue::load().unwrap_or_else(|e| {
+                noted(e);
+                Queue::default()
+            })
+        } else {
             Queue::default()
-        });
+        };
         let mut app = Self {
             ctx: ctx.clone(),
             tx,
@@ -588,7 +771,12 @@ impl App {
             models: None,
             models_drawer: Default::default(),
             s,
-            gallery: Gallery::open(),
+            settings_path,
+            last_saved_settings,
+            settings_dirty_since: None,
+            confirm_exit: false,
+            settings_note: None,
+            gallery: if disk { Gallery::open() } else { None },
             works: Vec::new(),
             works_version: 0,
             works_changed: None,
@@ -606,7 +794,7 @@ impl App {
             url_input: String::new(),
             url_dest: IngestDest::Stage,
             unseen: (0, 0),
-            mode: Mode::Studio,
+            mode: initial_mode,
             intent: StudioIntent::Image,
             target: None,
             refs: Vec::new(),
@@ -626,15 +814,498 @@ impl App {
             search: String::new(),
             picked: None,
             chosen: HashSet::new(),
-            room: film::Room::new(upscaler::studio::film::Films::open()),
+            room: film::Room::new(if disk { upscaler::studio::film::Films::open() } else { None }),
             looks: Looks { all: HashMap::new(), waiting: Vec::new(), loading: 0, turn: 0 },
             last_frame: None,
+            last_window_title: studio::APP_NAME.to_string(),
+            readiness_dismissed: false,
             looked_for_mail: Instant::now(),
             last_idle_check: Instant::now(),
         };
         app.read_gallery();
         app.find_programs();
         app
+    }
+
+    /// Whether any active generation, export, rewrite, tracking, download, or Film preview is running.
+    pub fn is_busy_working(&self) -> bool {
+        self.running.is_some()
+            || self.writing.is_some()
+            || self.following.is_some()
+            || self.models_drawer.downloading.is_some()
+            || self.room.draft.is_some()
+    }
+
+    /// Human-readable summary of active background work for the close-confirmation modal.
+    pub fn busy_summary(&self) -> String {
+        let mut active = Vec::new();
+        if let Some((id, _, p)) = &self.running {
+            let kind = self
+                .queue
+                .jobs
+                .iter()
+                .find(|j| j.id == *id)
+                .map(|j| if matches!(j.request.task, Task::Film(_)) { "film export" } else { j.request.task.label() })
+                .unwrap_or("generation");
+            if p.stage.is_empty() {
+                active.push(format!("active {kind}"));
+            } else {
+                active.push(format!("active {kind} ({})", p.stage));
+            }
+        }
+        if let Some(dl) = &self.models_drawer.downloading {
+            active.push(format!("model download ({})", dl.label));
+        }
+        if self.writing.is_some() {
+            active.push("prompt rewrite".into());
+        }
+        if self.following.is_some() {
+            active.push("SAM 3.1 mask tracking".into());
+        }
+        if self.room.draft.is_some() {
+            active.push("Film Room preview render".into());
+        }
+        if active.is_empty() {
+            "Active work is still running.".into()
+        } else {
+            format!("Currently running: {}.", active.join(", "))
+        }
+    }
+
+    /// Switches top-level workspace room, flushing any open Film plan first.
+    pub fn switch_mode(&mut self, next: Mode) {
+        if self.mode == next {
+            return;
+        }
+        let save_err = if self.mode == Mode::Film { self.room.save() } else { None };
+        self.mode = next;
+        self.s.last_mode = Some(next.as_key().to_string());
+        self.brush.on = false;
+        self.problem = save_err;
+        self.view = Default::default();
+    }
+
+    /// Toggles the Stage mask brush when an editable Image or Video is currently on Stage.
+    pub fn toggle_brush(&mut self) {
+        if self.mode != Mode::Studio {
+            return;
+        }
+        if self.brush.on {
+            self.brush.on = false;
+            return;
+        }
+        if self.stage() != Stage::Source {
+            return;
+        }
+        let Some(kind) = self.target.as_ref().filter(|t| t.source.error.is_none()).map(|t| t.kind) else {
+            return;
+        };
+        match kind {
+            TargetKind::Image => {
+                self.set_intent(StudioIntent::EditImage);
+                self.brush.on = true;
+                self.view.marking = false;
+                self.s.edit.area = None;
+            }
+            TargetKind::Video => {
+                self.set_intent(StudioIntent::EditVideo);
+                self.brush.on = true;
+                self.view.marking = false;
+            }
+        }
+    }
+
+    /// Smoothly scales the active brush radius up or down within [`BRUSH_RADIUS_MIN`]..=[`BRUSH_RADIUS_MAX`].
+    pub fn adjust_brush_radius(&mut self, grow: bool) {
+        let factor = if grow { 1.25 } else { 0.8 };
+        self.brush.radius = (self.brush.radius * factor).clamp(BRUSH_RADIUS_MIN, BRUSH_RADIUS_MAX);
+    }
+
+    pub fn brush_undo(&mut self) {
+        if let Some(p) = self.source_mut().and_then(|s| s.mask.as_mut())
+            && p.mask.can_undo()
+        {
+            p.mask.undo();
+            p.shown = None;
+        }
+    }
+
+    pub fn brush_redo(&mut self) {
+        if let Some(p) = self.source_mut().and_then(|s| s.mask.as_mut())
+            && p.mask.redo()
+        {
+            p.shown = None;
+        }
+    }
+
+    /// Toggles `★` Favorite on the active `Stage::Work(id)` or selected Gallery work.
+    pub fn toggle_active_favourite(&mut self) {
+        let target_id = match self.mode {
+            Mode::Gallery => self.picked.clone(),
+            _ => match self.stage() {
+                Stage::Work(id) => Some(id),
+                _ => None,
+            },
+        };
+        if let Some(id) = target_id
+            && self.work(&id).is_some()
+        {
+            self.update_work(&id, |w| w.favourite = !w.favourite);
+        }
+    }
+
+    /// Steps backward (`forward = false`) or forward (`forward = true`) through visible works,
+    /// respecting `self.s.adult` and the active Gallery filter.
+    pub fn step_visible_work(&mut self, forward: bool) {
+        match self.mode {
+            Mode::Gallery => {
+                let list = works::shown(self);
+                if list.is_empty() {
+                    return;
+                }
+                let next_idx = match self.picked.as_deref().and_then(|id| list.iter().position(|w| w.id == id)) {
+                    Some(idx) if forward => (idx + 1).min(list.len() - 1),
+                    Some(idx) => idx.saturating_sub(1),
+                    None => 0,
+                };
+                let next_id = list[next_idx].id.clone();
+                if self.picked.as_deref() != Some(next_id.as_str()) {
+                    self.picked = Some(next_id);
+                    self.view = Default::default();
+                }
+            }
+            Mode::Studio => {
+                let Stage::Work(cur_id) = self.stage() else { return };
+                let mut list = works::shown(self);
+                if !list.iter().any(|w| w.id == cur_id) {
+                    list = self.works.iter().rev().filter(|w| self.s.adult || !w.adult).cloned().collect();
+                }
+                let Some(idx) = list.iter().position(|w| w.id == cur_id) else { return };
+                let next_idx = if forward { (idx + 1).min(list.len() - 1) } else { idx.saturating_sub(1) };
+                if next_idx != idx {
+                    self.set_stage(Stage::Work(list[next_idx].id.clone()));
+                }
+            }
+            Mode::Film => {}
+        }
+    }
+
+    /// Opens the Recycle Bin delete confirmation modal for the selected Gallery work or active `Stage::Work`.
+    pub fn ask_delete_active_work(&mut self) {
+        let target_id = match self.mode {
+            Mode::Gallery => self.picked.clone(),
+            _ => match self.stage() {
+                Stage::Work(id) => Some(id),
+                _ => None,
+            },
+        };
+        if let Some(id) = target_id
+            && self.work(&id).is_some()
+        {
+            self.ask = Some(Ask::Delete(vec![id]));
+        }
+    }
+
+    /// Releases cached ONNX sessions and unloads ComfyUI models from VRAM on a background thread.
+    pub fn free_gpu_memory(&mut self) {
+        if self.is_busy_working() {
+            return;
+        }
+        self.spawn(|tx| {
+            upscaler::onnx::release_kept();
+            upscaler::comfy::free_vram();
+            let _ = tx.send(Msg::GpuMemoryFreed);
+        });
+    }
+
+    /// Privacy-safe plain-text system health summary (contains zero prompts, file names, user paths, or tokens).
+    pub fn diagnostics_report(&self) -> String {
+        let gpu_card = cached_gpu_card().unwrap_or("unavailable");
+        let vram = match upscaler::vram::glance() {
+            Some(c) => format!("{:.1} / {:.1} GiB ({} / {} MiB)", c.used_mb as f64 / 1024.0, c.total_mb as f64 / 1024.0, c.used_mb, c.total_mb),
+            None => "active or unprobed".to_string(),
+        };
+        let avail_ram = upscaler::vram::available_ram_mb();
+        let total_ram = upscaler::vram::total_ram_mb();
+
+        let comfy_status = match &self.models {
+            None => "scanning",
+            Some(Models { comfy: Ok(_), .. }) => "ready",
+            Some(Models { comfy: Err(_), .. }) => "not found",
+        };
+        let comfy_ver = upscaler::comfy::detected_version()
+            .or_else(|| self.models_drawer.registry.as_ref().and_then(|r| r.comfyui_version.clone()))
+            .unwrap_or_else(|| "not probed".to_string());
+        let comfy_warn = if upscaler::comfy::version_warning().is_some() { " (warning: < 0.40.0)" } else { "" };
+
+        let tools_ok = self.tools.as_ref().and_then(|r| r.as_ref().ok());
+        let ffmpeg_status = match &self.tools {
+            None => "scanning",
+            Some(Ok(_)) => "ready",
+            Some(Err(_)) => "missing",
+        };
+        let onnx_provider = match tools_ok.and_then(|t| t.ai) {
+            Some(upscaler::options::AiEngine::Span(p)) => p.label(),
+            None => "none",
+        };
+        let span_status = match tools_ok {
+            Some(t) if t.span4x.is_some() || t.span4x_rgb.is_some() => "ready",
+            Some(_) => "missing",
+            None => "unknown",
+        };
+        let face_status = match tools_ok {
+            Some(t) if t.face.is_some() => "ready",
+            Some(_) => "not installed",
+            None => "unknown",
+        };
+        let rife_status = match self.models.as_ref().and_then(|m| m.comfy.as_ref().ok()) {
+            Some(c) if upscaler::smooth::find(&c.root, &c.models).is_ok() => "ready",
+            Some(_) => "not installed",
+            None => "unknown",
+        };
+
+        let scratch = job::scratch_dir(&self.config.work_dir);
+        let scratch_free = scratch
+            .ancestors()
+            .find(|d| d.exists())
+            .and_then(|d| fs4::available_space(d).ok())
+            .map_or_else(|| "unknown".to_string(), upscaler::units::bytes);
+
+        let running = usize::from(self.running.is_some());
+        let waiting = self.queue.waiting();
+        let failed = self.queue.jobs.iter().filter(|j| matches!(j.state, State::Failed(_))).count();
+        let visible_works = self.works.iter().filter(|w| self.s.adult || !w.adult).count();
+        let fav_works = self.works.iter().filter(|w| (self.s.adult || !w.adult) && w.favourite).count();
+
+        let mut report = format!(
+            "Cubiculum v{} ({}/{})\n\
+             GPU: {gpu_card} | VRAM: {vram}\n\
+             System RAM: {:.1} / {:.1} GiB free ({avail_ram} / {total_ram} MiB)\n\
+             ComfyUI: {comfy_status} | version: {comfy_ver}{comfy_warn}\n\
+             FFmpeg: {ffmpeg_status}\n\
+             ONNX & Finishing: runtime={onnx_provider} | SPAN={span_status} | Face={face_status} | RIFE={rife_status}\n\
+             Scratch free disk: {scratch_free}\n\
+             Queue: running={running} | waiting={waiting} | failed={failed} | paused={}\n\
+             Gallery: works={visible_works} | favorites={fav_works}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            avail_ram as f64 / 1024.0,
+            total_ram as f64 / 1024.0,
+            self.paused,
+        );
+        let recent_logs = upscaler::logging::recent_error_lines(studio::APP_NAME, 10);
+        if !recent_logs.is_empty() {
+            report.push_str("\nRecent Warnings/Errors:\n");
+            report.push_str(&recent_logs.join("\n"));
+        }
+        report
+    }
+
+    pub fn copy_diagnostics(&mut self, ctx: &egui::Context) {
+        ctx.copy_text(self.diagnostics_report());
+        let msg = "Copied privacy-safe diagnostics to clipboard.".to_string();
+        self.models_drawer.note = Some(msg.clone());
+        self.settings_note = Some(msg.clone());
+        self.ingest_note = Some(IngestNote { text: msg, until: Instant::now() + Duration::from_secs(4) });
+    }
+
+    /// Creates (if needed) and opens Cubiculum's rolling logs directory in Explorer.
+    pub fn open_logs(&mut self) {
+        if let Some(dir) = upscaler::logging::log_dir(studio::APP_NAME) {
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                self.problem = Some(format!("Could not create logs folder: {e}"));
+                return;
+            }
+            shell::play(&dir);
+        } else {
+            self.problem = Some("Logs folder is unavailable (LOCALAPPDATA not set).".into());
+        }
+    }
+
+    /// Resolves the currently displayed still image path (finished work, Stage target, or Gallery selection).
+    pub fn active_still_image_path(&self) -> Option<PathBuf> {
+        match self.mode {
+            Mode::Gallery => {
+                let id = self.picked.as_deref()?;
+                let w = self.work(id)?;
+                (!self.hidden(w) && !w.is_clip()).then(|| w.file.clone())
+            }
+            Mode::Studio => match self.stage() {
+                Stage::Work(id) => {
+                    let w = self.work(&id)?;
+                    (!self.hidden(w) && !w.is_clip()).then(|| w.file.clone())
+                }
+                Stage::Source => self
+                    .target
+                    .as_ref()
+                    .filter(|t| t.kind == TargetKind::Image && t.source.error.is_none())
+                    .map(|t| t.source.path.clone()),
+                Stage::Side(_) => None,
+            },
+            Mode::Film => None,
+        }
+    }
+
+    /// Copies a specific still image file to the OS clipboard and shows a toast.
+    pub fn copy_image_file(&mut self, path: &Path) {
+        let tools = self.tools.as_ref().and_then(|r| r.as_ref().ok());
+        match copy_image_to_clipboard(path, tools) {
+            Ok(()) => {
+                self.problem = None;
+                self.ingest_note = Some(IngestNote {
+                    text: "Copied image to clipboard.".into(),
+                    until: Instant::now() + Duration::from_secs(4),
+                });
+            }
+            Err(e) => {
+                self.problem = Some(format!("Could not copy image: {e:#}"));
+            }
+        }
+    }
+
+    /// Copies the currently shown still image on Stage or in Gallery to the OS clipboard.
+    pub fn copy_stage_image(&mut self) {
+        let Some(path) = self.active_still_image_path() else { return };
+        self.copy_image_file(&path);
+    }
+
+    /// Returns a `(headline, detail)` readiness issue for the Studio startup banner ONLY when
+    /// ComfyUI is missing, below minimum version, or the active Studio intent lacks a ready model.
+    pub fn readiness_issue(&self) -> Option<(String, String)> {
+        let m = self.models.as_ref()?;
+        let comfy = match &m.comfy {
+            Ok(c) => c,
+            Err(why) => return Some(("ComfyUI not found".into(), why.clone())),
+        };
+        if let Some(warn) = self
+            .models_drawer
+            .registry
+            .as_ref()
+            .and_then(|r| r.comfyui_warning.clone())
+            .or_else(upscaler::comfy::version_warning)
+        {
+            return Some(("ComfyUI update recommended".into(), warn));
+        }
+        match self.intent {
+            StudioIntent::Image => {
+                let flux_ready = self
+                    .s
+                    .picture
+                    .model_override
+                    .as_deref()
+                    .is_some_and(|ov| edit::is_flux2_override(ov) && comfy.find_flux2(ov).is_some());
+                if !flux_ready && m.picture.is_err() {
+                    return Some((
+                        "Image model missing".into(),
+                        "Install Qwen-Image-2.1 or Flux.2 in Models & Updates to generate images.".into(),
+                    ));
+                }
+            }
+            StudioIntent::EditImage => {
+                let flux_ready = self
+                    .s
+                    .edit
+                    .model_override
+                    .as_deref()
+                    .is_some_and(|ov| edit::is_flux2_override(ov) && comfy.find_flux2(ov).is_some());
+                if !flux_ready && m.picture.is_err() {
+                    return Some((
+                        "Image edit model missing".into(),
+                        "Install Qwen-Image-2.1 or Flux.2 in Models & Updates to edit images.".into(),
+                    ));
+                }
+            }
+            StudioIntent::Video => {
+                let wanted = self.s.clip.model_override.as_deref().or(self.s.clip.model.as_deref());
+                let ltx_ready = wanted.is_some_and(upscaler::animate::is_ltx_override) && comfy.find_ltx().is_some();
+                if !ltx_ready && m.clip.is_empty() {
+                    return Some((
+                        "Video model missing".into(),
+                        "Install Wan 2.2 or LTX-2.3 in Models & Updates to create video clips.".into(),
+                    ));
+                }
+            }
+            StudioIntent::Animate => {
+                let wanted = self.s.animate.model_override.as_deref().or(self.s.animate.backend_id.as_deref());
+                let ltx_ready = wanted.is_some_and(upscaler::animate::is_ltx_override) && comfy.find_ltx().is_some();
+                if !ltx_ready && !m.wan.is_ready() {
+                    return Some((
+                        "Animation model missing".into(),
+                        "Install Wan 2.2 I2V or LTX-2.3 in Models & Updates to animate images.".into(),
+                    ));
+                }
+            }
+            StudioIntent::EditVideo => {
+                if !m.v2v.is_ready() {
+                    return Some((
+                        "Video edit model missing".into(),
+                        "Install Wan 2.2 VACE or Lucy Edit in Models & Updates to edit videos.".into(),
+                    ));
+                }
+            }
+            StudioIntent::Storyboard => {
+                let starts_from_t2v = self.storyboard_source.is_none();
+                let needs_i2v = !starts_from_t2v || self.s.storyboard.shots.len() > 1;
+                if (starts_from_t2v && m.clip.is_empty()) || (needs_i2v && !m.wan.is_ready()) {
+                    return Some((
+                        "Storyboard video model missing".into(),
+                        "Install Wan 2.2 T2V/I2V in Models & Updates to run storyboards.".into(),
+                    ));
+                }
+            }
+            StudioIntent::Extend => {
+                if !m.wan.is_ready() {
+                    return Some((
+                        "Video extension model missing".into(),
+                        "Install Wan 2.2 I2V in Models & Updates to extend clips.".into(),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Tracks viewport size (when not maximized), maximized state, and active room without marking
+    /// settings dirty on idle frames.
+    pub fn sync_window_and_mode_settings(&mut self, ctx: &egui::Context) {
+        let (inner_size, maximized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.inner_rect.map(|r| [r.width(), r.height()]), vp.maximized)
+        });
+        if let Some(max) = maximized
+            && max != self.s.window_maximized
+        {
+            self.s.window_maximized = max;
+        }
+        if !self.s.window_maximized
+            && maximized != Some(true)
+            && let Some(raw) = inner_size
+            && raw[0].is_finite()
+            && raw[1].is_finite()
+            && raw[0] >= 100.0
+            && raw[1] >= 100.0
+        {
+            let clamped = clamp_window_size(raw);
+            let baseline = self.s.window_size.unwrap_or(DEFAULT_WINDOW_SIZE);
+            if (clamped[0] - baseline[0]).abs() > 2.0 || (clamped[1] - baseline[1]).abs() > 2.0 {
+                self.s.window_size = Some(clamped);
+            }
+        }
+        let persisted_mode = self.s.last_mode.as_deref().and_then(Mode::from_key).unwrap_or(Mode::Studio);
+        if self.mode != persisted_mode {
+            self.s.last_mode = Some(self.mode.as_key().to_string());
+        }
+    }
+
+    /// Updates the OS window title whenever active job progress or queued count changes.
+    pub fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let progress = self.running.as_ref().map(|(_, _, p)| p);
+        let title = format_window_title(progress, self.queue.waiting());
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
     }
 
     pub fn spawn(&self, work: impl FnOnce(Sender<Msg>) + Send + 'static) {
@@ -652,6 +1323,8 @@ impl App {
     pub fn find_programs(&self) {
         let config = self.config.clone();
         self.spawn(move |tx| {
+            let _ = cached_gpu_card();
+            let _ = upscaler::vram::glance();
             let _ = tx.send(Msg::Tools(Tools::find(&config).map(Box::new).map_err(|e| format!("{e:#}"))));
             let _ = tx.send(Msg::Models(Box::new(Models::find(&config))));
         });
@@ -1345,13 +2018,41 @@ impl App {
 
     pub fn save_settings(&mut self) {
         self.s.finish = self.finish;
-        let s = self.s.clone().without_content();
-        if let Err(e) = Settings::change(|now| *now = s) {
+        let persisted_mode = self.s.last_mode.as_deref().and_then(Mode::from_key).unwrap_or(Mode::Studio);
+        if self.mode != persisted_mode {
+            self.s.last_mode = Some(self.mode.as_key().to_string());
+        }
+        let s = self.s.clone();
+        if let Some(path) = &self.settings_path
+            && let Err(e) = upscaler::studio::store::Store::at(path.clone()).change(|now: &mut Settings| *now = s.clone())
+        {
             self.problem = Some(format!("{e:#}"));
+            return;
+        }
+        self.last_saved_settings = s;
+        self.settings_dirty_since = None;
+    }
+
+    /// Crash-safe debounced draft auto-save: flushes `self.s` 1.5 s after the first detected edit.
+    pub fn poll_settings_autosave(&mut self, now: Instant) {
+        self.s.finish = self.finish;
+        if self.s == self.last_saved_settings {
+            self.settings_dirty_since = None;
+            return;
+        }
+        let since = *self.settings_dirty_since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed >= SETTINGS_AUTOSAVE_DELAY {
+            self.save_settings();
+        } else {
+            self.ctx.request_repaint_after(SETTINGS_AUTOSAVE_DELAY.saturating_sub(elapsed));
         }
     }
 
     pub fn save_queue(&mut self) {
+        if !use_disk_stores() {
+            return;
+        }
         if let Err(e) = self.queue.save() {
             self.problem = Some(format!("The queue couldn't be saved: {e:#}"));
         }
@@ -1655,6 +2356,12 @@ impl App {
                         }
                     }
                 }
+                Msg::GpuMemoryFreed => {
+                    let msg = "Released cached GPU models.".to_string();
+                    self.models_drawer.note = Some(msg.clone());
+                    self.settings_note = Some(msg.clone());
+                    self.ingest_note = Some(IngestNote { text: msg, until: Instant::now() + Duration::from_secs(4) });
+                }
                 Msg::Deleted(ids, result) => {
                     if let Err(why) = result {
                         self.problem = Some(why);
@@ -1756,19 +2463,25 @@ impl App {
         }
     }
 
-    pub fn update_work(&mut self, id: &str, f: impl FnOnce(&mut Work)) {
-        if let Some(Err(e)) = self.gallery.as_ref().map(|g| g.update(id, f)) {
+    pub fn update_work(&mut self, id: &str, mut f: impl FnMut(&mut Work)) {
+        if let Some(slot) = self.works.iter_mut().find(|w| w.id == id) {
+            let mut copy = (**slot).clone();
+            f(&mut copy);
+            *slot = Arc::new(copy);
+            self.works_version = self.works_version.wrapping_add(1);
+        }
+        if let Some(Err(e)) = self.gallery.as_ref().map(|g| g.update(id, &mut f)) {
             self.problem = Some(format!("{e:#}"));
         }
         self.read_gallery();
     }
 
-    /// Opens a result in Upscaler (existing window or new launch).
-    pub fn send_to_upscaler(&mut self, file: &Path) {
-        let program = std::env::current_exe().map(|p| p.with_file_name("upscaler-gui.exe")).unwrap_or_default();
+    /// Opens a result in Officina (existing window or new launch), falling back to legacy `upscaler-gui.exe`.
+    pub fn send_to_officina(&mut self, file: &Path) {
+        let program = std::env::current_exe().map(|p| officina_exe_for(&p)).unwrap_or_default();
         let sent = upscaler::prefs::data_dir().ok_or_else(|| anyhow::anyhow!("There is no settings folder.")).and_then(|d| handover::open_in(&d, &program, &[file.to_path_buf()]));
         if let Err(e) = sent {
-            self.problem = Some(format!("Upscaler didn't open: {e:#}"));
+            self.problem = Some(format!("Officina didn't open: {e:#}"));
         }
     }
 
@@ -2067,13 +2780,22 @@ fn load(tools: &Tools, want: &Want, known_media: Option<&Media>) -> anyhow::Resu
 
 impl eframe::App for App {
     /// Background polling and queue progression (runs even when minimized).
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive();
+        self.sync_window_title(ctx);
+        self.poll_settings_autosave(Instant::now());
         self.look_around();
         self.go_on();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.sync_window_and_mode_settings(ui.ctx());
+        if ui.ctx().input(|i| i.viewport().close_requested()) && self.is_busy_working() && !self.confirm_exit {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.models_drawer.open = false;
+            self.ask = Some(Ask::CloseWhileWorking);
+        }
+
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
             self.open(dropped);
@@ -2083,31 +2805,112 @@ impl eframe::App for App {
         }
 
         if self.ask.is_none() && !self.models_drawer.open {
-            let (open, run, paste, back) = ui.ctx().input(|i| {
+            let text_focused = ui.ctx().memory(|m| m.focused().is_some());
+            let wants_kbd = ui.ctx().egui_wants_keyboard_input();
+            let (
+                room_studio,
+                room_film,
+                room_gallery,
+                open,
+                run,
+                paste,
+                copy,
+                back,
+                brush_undo,
+                brush_redo,
+                brush_shrink,
+                brush_grow,
+                brush_toggle,
+                fav_toggle,
+                step_prev,
+                step_next,
+                del_work,
+            ) = ui.ctx().input(|i| {
+                let hit = |want: egui::Key, cmd: bool, shift: bool, allow_repeat: bool| {
+                    i.events.iter().any(|e| match e {
+                        egui::Event::Key { key, pressed: true, repeat, modifiers, .. }
+                            if *key == want && (allow_repeat || !*repeat) =>
+                        {
+                            let eff = *modifiers | i.modifiers;
+                            let has_cmd = eff.command || eff.ctrl;
+                            has_cmd == cmd && !eff.alt && eff.shift == shift
+                        }
+                        _ => false,
+                    })
+                };
                 (
-                    i.modifiers.command && i.key_pressed(egui::Key::O),
-                    i.modifiers.command && i.key_pressed(egui::Key::Enter),
-                    i.modifiers.command && i.key_pressed(egui::Key::V),
-                    i.key_pressed(egui::Key::Escape),
+                    hit(egui::Key::Num1, true, false, false),
+                    hit(egui::Key::Num2, true, false, false),
+                    hit(egui::Key::Num3, true, false, false),
+                    hit(egui::Key::O, true, false, false),
+                    hit(egui::Key::Enter, true, false, false) || hit(egui::Key::Enter, true, true, false),
+                    hit(egui::Key::V, true, false, false),
+                    i.events.iter().any(|e| matches!(e, egui::Event::Copy)) || hit(egui::Key::C, true, false, false),
+                    hit(egui::Key::Escape, false, false, false),
+                    hit(egui::Key::Z, true, false, true),
+                    hit(egui::Key::Y, true, false, true) || hit(egui::Key::Z, true, true, true),
+                    hit(egui::Key::OpenBracket, false, false, true),
+                    hit(egui::Key::CloseBracket, false, false, true),
+                    hit(egui::Key::B, false, false, false),
+                    hit(egui::Key::F, false, false, false),
+                    hit(egui::Key::ArrowLeft, false, false, true),
+                    hit(egui::Key::ArrowRight, false, false, true),
+                    hit(egui::Key::Delete, false, false, false),
                 )
             });
-            let text_focused = ui.ctx().memory(|m| m.focused().is_some());
+
+            if room_studio {
+                self.switch_mode(Mode::Studio);
+            } else if room_film {
+                self.switch_mode(Mode::Film);
+            } else if room_gallery {
+                self.switch_mode(Mode::Gallery);
+            }
+
             if open && self.mode != Mode::Film {
                 panels::pick_source(self);
             }
             if paste && self.mode != Mode::Film {
                 self.paste_clipboard(IngestDest::Stage, text_focused);
             }
+            if copy && !text_focused && !wants_kbd {
+                self.copy_stage_image();
+            }
             if run && self.mode == Mode::Studio {
                 self.run_panel();
             }
-            if back && !self.view.marking && !text_focused {
-                if self.url_input_open {
-                    self.url_input_open = false;
+
+            if !text_focused {
+                if back && !self.view.marking {
+                    if self.url_input_open {
+                        self.url_input_open = false;
+                    } else if self.brush.on {
+                        self.brush.on = false;
+                    } else {
+                        self.set_stage(Stage::Source);
+                    }
                 } else if self.brush.on {
-                    self.brush.on = false;
-                } else {
-                    self.set_stage(Stage::Source);
+                    if brush_undo {
+                        self.brush_undo();
+                    } else if brush_redo {
+                        self.brush_redo();
+                    } else if brush_shrink {
+                        self.adjust_brush_radius(false);
+                    } else if brush_grow {
+                        self.adjust_brush_radius(true);
+                    } else if brush_toggle {
+                        self.toggle_brush();
+                    }
+                } else if brush_toggle {
+                    self.toggle_brush();
+                } else if fav_toggle {
+                    self.toggle_active_favourite();
+                } else if step_prev {
+                    self.step_visible_work(false);
+                } else if step_next {
+                    self.step_visible_work(true);
+                } else if del_work {
+                    self.ask_delete_active_work();
                 }
             }
         }
@@ -2128,13 +2931,14 @@ impl eframe::App for App {
         } else if self.mode == Mode::Film {
             film::show(ui, self);
         } else {
+            panels::readiness_strip(ui, self);
             panels::right(ui, self);
             works::strip(ui, self);
             canvas::ref_tray(ui, self);
             canvas::show(ui, self);
         }
-        panels::modals(ui, self);
         models_drawer::show(ui, self);
+        panels::modals(ui, self);
         upscaler::ui::drop_overlay(ui, "Drop image, video, HEIC/JXR, or URL");
     }
 

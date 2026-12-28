@@ -221,7 +221,7 @@ fn source(ui: &mut egui::Ui, app: &mut App) {
                     app.s.edit.mask = None;
                 }
                 let brush_lbl = if app.brush.on { "DONE BRUSH" } else { "MASK BRUSH" };
-                if ui.add_enabled(ready_media, theme::micro_button(brush_lbl)).on_hover_text("Paint an edit mask directly on the Stage").clicked() {
+                if ui.add_enabled(ready_media, theme::micro_button(brush_lbl)).on_hover_text("Paint an edit mask directly on the Stage (B)").clicked() {
                     app.set_intent(StudioIntent::EditImage);
                     app.brush.on = !app.brush.on;
                     app.view.marking = false;
@@ -229,7 +229,7 @@ fn source(ui: &mut egui::Ui, app: &mut App) {
                 }
             } else if app.intent == StudioIntent::EditVideo {
                 let brush_lbl = if app.brush.on { "DONE BRUSH" } else { "FRAME-0 BRUSH" };
-                if ui.add_enabled(ready_media, theme::micro_button(brush_lbl)).on_hover_text("Paint on Frame 0 to edit or track with SAM 3.1").clicked() {
+                if ui.add_enabled(ready_media, theme::micro_button(brush_lbl)).on_hover_text("Paint on Frame 0 to edit or track with SAM 3.1 (B)").clicked() {
                     app.brush.on = !app.brush.on;
                     app.view.marking = false;
                 }

@@ -1,17 +1,18 @@
 # Cubiculum
 
-A Windows app for making and editing pictures and short clips by saying what you want. It runs
-on the AI models in your own ComfyUI. Nothing leaves the PC, and your own files are never
+A Windows app for making and editing pictures, animations, and short films by saying what you want.
+It runs on the AI models in your own ComfyUI. Nothing leaves the PC, and your own files are never
 changed.
 
-It belongs with [Upscaler](../README.md): Cubiculum works at about 1 to 4 megapixels and 480p
-to 720p, and Upscaler makes the results larger. **Upscale** here and **Edit in Cubiculum**
-in Upscaler pass files between them.
+It belongs to the **Cubiculum · Officina · Nuntius (`v1.0.0`)** ecosystem alongside
+[Officina](../README.md) (formerly *Upscaler*): Cubiculum works at about 1 to 4 megapixels and 480p
+to 720p, and Officina makes the results larger. **Upscale** here and **Edit in Cubiculum**
+in Officina pass files between them.
 
 ## Setup
 
-1. Unpack `cubiculum-…-win64.zip`, into the same folder as Upscaler if you have it. The buttons
-   between the two look for the other app there.
+1. Unpack `cubiculum-…-win64.zip`, into the same folder as Officina (`officina-…-win64.zip`) if you
+   have it. The buttons between the two look for the other app there.
 2. It needs FFmpeg. If it isn't next to the app or on `PATH`, **Download FFmpeg** gets it, once for
    both apps when they share a folder.
 3. Install [ComfyUI](https://www.comfy.org/download) and, from its templates, the models for
@@ -27,7 +28,8 @@ in Upscaler pass files between them.
 | let a painted place follow the subject of a video (optional) | [`sam3.1_multiplex_fp16`](https://huggingface.co/Comfy-Org/sam3.1/tree/main/checkpoints), 1.7 GB, in `checkpoints` (Meta's SAM License) |
 
 The app finds what Comfy Desktop installed. For another place, set `comfyui` and
-`comfyui_models` in `upscaler.toml` next to the app; Upscaler uses the same file.
+`comfyui_models` in `officina.toml` (or legacy `upscaler.toml`) next to the app; Officina uses the
+same file.
 
 ## What it does
 
@@ -90,20 +92,20 @@ evaluation only, so films made with it are for yourself.
 loading a model takes longer than most jobs. **↑** moves a job forward. What wasn't finished is
 still there after a restart, paused.
 
-**From the phone.** Upscaler's phone app has **CREATE**: generate pictures from text, edit photos
+**From the phone (Nuntius).** The **Nuntius** Android companion app has **CREATE**: generate pictures from text, edit photos
 with a **touch mask brush**, **animate** photos, or create **clips from text**, with optional
-chained AI finishing (HD/4K upscale, 2× motion smoothing, and ONNX face restoration). Upscaler's
-window or its background server runs the job so Cubiculum can stay closed, and the result lands in
-Cubiculum's gallery too. Phones can also browse, favourite, stream, and save the PC's **Cubiculum
-Gallery** over Wi-Fi; works in the `Private` vault stay omitted and blocked (HTTP 403) unless the
-PC's Adult setting is on **and** the phone unlocks them behind device lock. ComfyUI closes when
-nothing has used it for 10 minutes.
+chained AI finishing (HD/4K upscale, 2× motion smoothing, and ONNX face restoration). Officina's
+window or its background daemon (`officina-daemon.exe`) runs the job so Cubiculum can stay closed,
+and the result lands in Cubiculum's gallery too. Phones can also browse, favourite, stream, and save
+the PC's **Cubiculum Gallery** over Wi-Fi; works in the `Private` vault stay omitted and blocked
+(HTTP 403) unless the PC's Adult setting is on **and** the phone unlocks them behind device lock.
+ComfyUI closes when nothing has used it for 10 minutes.
 
 **The gallery** has everything made here, with its description, settings, seed and what it was
 made from. Do it again, go on from any version, compare two, or search. The files are ordinary
 files in `Pictures\Cubiculum`. **Delete** uses the Recycle Bin.
 
-Only one program uses the graphics card at a time. When Upscaler is working, Cubiculum shows
+Only one program uses the graphics card at a time. When Officina is working, Cubiculum shows
 "Waiting for the other job", and the other way round.
 
 When programs outside these two have filled the card's memory, a line above the start button
@@ -243,4 +245,4 @@ Results are in the gallery like the window's; `-o` also copies them somewhere.
 
 How the picture model was chosen is in [ai-editing.md](ai-editing.md).
 
-Cubiculum is under the [MIT licence](../LICENSE), like Upscaler. The models have their own.
+Cubiculum is under the [MIT licence](../LICENSE), like Officina. The models have their own.

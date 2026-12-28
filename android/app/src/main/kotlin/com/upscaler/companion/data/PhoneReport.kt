@@ -31,7 +31,7 @@ data class PhoneReport(
         .toString()
 
     fun toText(): String = buildString {
-        appendLine("Upscaler phone check")
+        appendLine("Nuntius phone check")
         appendLine("$device | $android | app $appVersion | $madeAt")
         appendLine()
         checks.forEach { appendLine("[${it.status}] ${it.title}: ${it.detail}") }

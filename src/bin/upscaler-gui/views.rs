@@ -42,7 +42,7 @@ pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             ui.painter().rect_filled(rect, RADIUS, ACCENT);
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "⬆", egui::FontId::proportional(13.5), Color32::WHITE);
             ui.add_space(2.0);
-            ui.label(theme::strong("UPSCALER", 14.5));
+            ui.label(theme::strong("OFFICINA", 14.5));
             ui.label(theme::mono("STUDIO", 11.0, WEAK));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -53,7 +53,7 @@ pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     "LAN OFF".into()
                 };
                 if theme::pill_button(ui, lan_label, ACCENT, app.companion.active())
-                    .on_hover_text("Android companion proxy & QR pairing")
+                    .on_hover_text("Nuntius Android companion proxy & QR pairing")
                     .clicked()
                 {
                     actions.push(Action::ToggleCompanionModal);
@@ -1737,7 +1737,7 @@ pub fn companion_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) 
     let modal = egui::Modal::new(egui::Id::unique("phone-companion")).show(ui.ctx(), |ui| {
         ui.set_width(420.0);
         ui.horizontal(|ui| {
-            ui.label(theme::mono("PHONE COMPANION · LAN", 13.0, TEXT));
+            ui.label(theme::mono("NUNTIUS COMPANION · LAN", 13.0, TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if c.external_daemon {
                     theme::pill_dot(ui, "DAEMON", GOOD);
@@ -1755,7 +1755,7 @@ pub fn companion_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) 
                 actions.push(Action::SetCompanionEnabled(enabled));
             }
         } else {
-            ui.label(theme::mono("UPSCALER-DAEMON ACTIVE ON THIS PORT", 11.0, GOOD));
+            ui.label(theme::mono("OFFICINA-DAEMON ACTIVE ON THIS PORT", 11.0, GOOD));
         }
         ui.add_space(8.0);
         if let Some(qr) = &c.qr {
@@ -1799,7 +1799,7 @@ pub fn companion_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) 
             if theme::micro_btn(ui, "ROTATE TOKEN").on_hover_text("Generate new pairing QR & invalidate old tokens").clicked() {
                 actions.push(Action::RotateCompanionToken);
             }
-            if theme::micro_btn(ui, "INSTALL DAEMON").on_hover_text("Run upscaler-daemon.exe silently on Windows login").clicked() {
+            if theme::micro_btn(ui, "INSTALL DAEMON").on_hover_text("Run officina-daemon.exe silently on Windows login").clicked() {
                 actions.push(Action::InstallCompanionDaemon);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -70,7 +70,7 @@ pub fn badge(painter: &egui::Painter, at: Pos2, text: &str, accent: bool) {
 }
 
 /// Newest first. Private works only show up in their dedicated filter while adult mode is enabled.
-fn shown(app: &mut App) -> Vec<Arc<Work>> {
+pub fn shown(app: &mut App) -> Vec<Arc<Work>> {
     if app.shown_cache.initialized
         && app.shown_cache.works_version == app.works_version
         && app.shown_cache.filter == app.filter
@@ -283,8 +283,11 @@ fn menu(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
     if item(ui, if w.favourite { "Remove favorite" } else { "Favorite" }) {
         app.update_work(&w.id, |w| w.favourite = !w.favourite);
     }
-    if item(ui, "Send to Upscaler") {
-        app.send_to_upscaler(&w.file);
+    if !w.is_clip() && item(ui, "Copy image") {
+        app.copy_image_file(&w.file);
+    }
+    if item(ui, "Send to Officina") {
+        app.send_to_officina(&w.file);
     }
     if item(ui, "Show in folder") {
         shell::reveal(&w.file);
@@ -326,6 +329,9 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
                 }
                 app.add_ref(w.file.clone());
             }
+            if theme::micro_btn(ui, "COPY").on_hover_text("Copy image to clipboard (Ctrl+C)").clicked() {
+                app.copy_image_file(&w.file);
+            }
         }
         if let (Some((start, duration)), Some(source)) = (w.span, &w.source)
             && source.is_file()
@@ -352,16 +358,16 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
                 app.use_settings(w);
             }
         }
-        if theme::micro_btn(ui, if w.favourite { "★" } else { "☆" }).on_hover_text("Favorite").clicked() {
+        if theme::micro_btn(ui, if w.favourite { "★" } else { "☆" }).on_hover_text("Toggle favorite (F)").clicked() {
             app.update_work(&w.id, |w| w.favourite = !w.favourite);
         }
-        if theme::micro_btn(ui, "UPSCALE").on_hover_text("Send to Upscaler").clicked() {
-            app.send_to_upscaler(&w.file);
+        if theme::micro_btn(ui, "UPSCALE").on_hover_text("Send to Officina").clicked() {
+            app.send_to_officina(&w.file);
         }
         if theme::micro_btn(ui, "FOLDER").on_hover_text(w.file.display().to_string()).clicked() {
             shell::reveal(&w.file);
         }
-        if theme::micro_btn(ui, "DELETE").clicked() {
+        if theme::micro_btn(ui, "DELETE").on_hover_text("Move to Recycle Bin (Delete)").clicked() {
             app.ask = Some(Ask::Delete(vec![w.id.clone()]));
         }
     });

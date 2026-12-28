@@ -329,7 +329,7 @@ class UpscalerApp : Application(), ImageLoaderFactory {
                 "PC Sync & Uploads",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Shows upload and download progress with your Upscaler PC over Wi-Fi."
+                description = "Shows upload and download progress with your Officina PC over Wi-Fi."
             }
         )
         nm.createNotificationChannel(

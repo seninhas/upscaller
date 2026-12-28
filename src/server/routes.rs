@@ -1012,7 +1012,7 @@ fn handle_library(mut req: Request, method: Method, rest: &str, ctx: &ServerCtx)
                 return;
             }
             let Some(tools) = ctx.backend.tools() else {
-                let _ = req.respond(error_response(503, "Upscaler is still starting up"));
+                let _ = req.respond(error_response(503, "Officina is still starting up"));
                 return;
             };
             let _ = match ctx.copies.start(tools, lib, &record, wanted.preset) {
@@ -1051,7 +1051,7 @@ fn library_thumbnail(ctx: &ServerCtx, lib: &Library, r: &Record) -> Result<Vec<u
     if let Ok(png) = std::fs::read(&path) {
         return Ok(png);
     }
-    let tools = ctx.backend.tools().context("Upscaler is still starting up")?;
+    let tools = ctx.backend.tools().context("Officina is still starting up")?;
     let png = crate::queue::make_thumbnail_png(&tools, &Media::probe(&tools, &r.file)?)?;
     if let Some(dir) = path.parent()
         && std::fs::create_dir_all(dir).is_ok()
@@ -1234,7 +1234,7 @@ fn cubiculum_thumbnail(ctx: &ServerCtx, thumbs_dir: &Path, work: &crate::studio:
     {
         raw
     } else {
-        bail!("Upscaler is still starting up");
+        bail!("Officina is still starting up");
     };
     if let Some(path) = &cache_path
         && let Some(dir) = path.parent()

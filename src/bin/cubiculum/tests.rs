@@ -767,3 +767,527 @@ fn a_film_is_planned_made_redone_and_exported() {
     s.click("CANCEL");
     upscaler::comfy::stop_server();
 }
+
+#[test]
+fn close_guard_blocks_close_while_busy_and_allows_idle_or_confirmed_close() {
+    let mut s = Screen::new();
+    s.frame(vec![]);
+    assert!(!s.app.is_busy_working());
+
+    // Closing while idle does NOT emit CancelClose or open the guard modal.
+    s.0.frame(vec![], true);
+    assert!(!s.commands.contains(&egui::ViewportCommand::CancelClose));
+    s.frame(vec![]);
+    assert!(!s.shows("STILL WORKING"));
+
+    // Simulate an active render job: close_requested() must cancel close and show STILL WORKING.
+    s.app.running = Some((
+        42,
+        Cancel::default(),
+        Progress { stage: "Sampling step 4 of 8".into(), fraction: Some(0.5), ..Default::default() },
+    ));
+    assert!(s.app.is_busy_working());
+    s.0.frame(vec![], true);
+    assert!(s.commands.contains(&egui::ViewportCommand::CancelClose));
+    s.wait("STILL WORKING");
+    assert!(s.shows("KEEP WORKING"));
+    assert!(s.shows("STOP & CLOSE"));
+
+    // Clicking KEEP WORKING dismisses the guard without setting confirm_exit.
+    s.click("KEEP WORKING");
+    assert!(s.app.ask.is_none());
+    assert!(!s.app.confirm_exit);
+
+    // Trying to close again still intercepts; clicking STOP & CLOSE sets confirm_exit and emits Close.
+    s.0.frame(vec![], true);
+    assert!(s.commands.contains(&egui::ViewportCommand::CancelClose));
+    s.wait("STILL WORKING");
+
+    let pos = s.texts.iter().rfind(|(t, _)| t == "STOP & CLOSE").expect("STOP & CLOSE button").1.center();
+    let down = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    let up = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+    s.0.frame(vec![egui::Event::PointerMoved(pos)], false);
+    s.0.frame(vec![down], false);
+    s.0.frame(vec![up], false);
+    assert!(s.app.confirm_exit);
+    assert!(s.commands.contains(&egui::ViewportCommand::Close));
+}
+
+#[test]
+fn debounced_draft_autosave_flushes_prompts_shots_and_camera_motion() {
+    use upscaler::studio::finish::FinishScale;
+    use upscaler::studio::store::Store;
+
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, None);
+    let dir = std::env::temp_dir().join(format!("cubiculum-autosave-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.json");
+    app.settings_path = Some(path.clone());
+
+    let t0 = Instant::now();
+    app.s.picture.prompt = "sunset over steel bridge".into();
+    app.s.camera_motion = Some("Orbit".into());
+    app.s.storyboard.shots[0].prompt = "camera glides forward".into();
+    app.finish.scale = FinishScale::Hd;
+
+    // First poll marks dirty timestamp without writing before 1.5 s.
+    app.poll_settings_autosave(t0);
+    assert!(app.settings_dirty_since.is_some());
+    assert!(!path.exists());
+
+    // Continued typing at +800 ms still waits for the 1.5 s debounce window.
+    app.s.picture.prompt.push_str(", 35mm film");
+    app.poll_settings_autosave(t0 + Duration::from_millis(800));
+    assert!(!path.exists());
+
+    // At +1.6 s, draft settings flush atomically to disk and clear the dirty flag.
+    app.poll_settings_autosave(t0 + Duration::from_millis(1600));
+    assert!(app.settings_dirty_since.is_none());
+    assert_eq!(app.last_saved_settings, app.s);
+
+    let disk: Settings = Store::at(path).read().unwrap();
+    assert_eq!(disk.picture.prompt, "sunset over steel bridge, 35mm film");
+    assert_eq!(disk.camera_motion.as_deref(), Some("Orbit"));
+    assert_eq!(disk.storyboard.shots[0].prompt, "camera glides forward");
+    assert_eq!(disk.finish.scale, FinishScale::Hd);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diagnostics_report_includes_telemetry_and_omits_private_strings() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, None);
+    app.s.adult = false;
+    app.s.folder = Some(PathBuf::from("C:\\Users\\SecretPersonName\\Pictures\\SecretVault"));
+    app.s.picture.prompt = "SECRET_PICTURE_PROMPT_101".into();
+    app.s.edit.prompt = "SECRET_EDIT_PROMPT_102".into();
+    app.s.clip.prompt = "SECRET_CLIP_PROMPT_103".into();
+    app.s.animate.prompt = "SECRET_ANIMATE_PROMPT_104".into();
+    app.s.edit_video.prompt = "SECRET_VIDEO_PROMPT_105".into();
+    app.s.storyboard.shots[0].prompt = "SECRET_STORYBOARD_PROMPT_106".into();
+    app.url_input = "https://example.com/media.png?token=SECRET_TOKEN_XYZ".into();
+    app.search = "SECRET_SEARCH_QUERY".into();
+
+    let mk = |id: &str, adult: bool, fav: bool| {
+        Arc::new(Work {
+            id: id.into(),
+            file: PathBuf::from(format!("C:\\SecretVault\\secret_file_{id}.png")),
+            sha256: "abc".into(),
+            made_unix: 1,
+            task: Task::Picture(create::PictureChoices { prompt: format!("SECRET_WORK_PROMPT_{id}"), ..Default::default() }),
+            source: Some(PathBuf::from("C:\\SecretVault\\secret_source.png")),
+            group: None,
+            parents: vec![],
+            imported: false,
+            adult,
+            minor: false,
+            favourite: fav,
+            width: 1024,
+            height: 1024,
+            seconds: None,
+            bytes: 128,
+            model: "Qwen-Image-2.1".into(),
+            warning: None,
+            span: None,
+            place: None,
+            finish: None,
+            film: None,
+        })
+    };
+    app.works = vec![mk("pub1", false, true), mk("priv1", true, true)];
+    app.queue.add(Request {
+        task: Task::Picture(create::PictureChoices { prompt: "SECRET_QUEUE_PROMPT_107".into(), ..Default::default() }),
+        source: Some(PathBuf::from("C:\\SecretVault\\secret_input.png")),
+        group: None,
+        finish: Default::default(),
+        film: None,
+    });
+
+    let report = app.diagnostics_report();
+    assert!(report.contains(&format!("Cubiculum v{}", env!("CARGO_PKG_VERSION"))), "{report}");
+    assert!(report.contains("System RAM:"), "{report}");
+    assert!(report.contains("GPU:"), "{report}");
+    assert!(report.contains("ComfyUI:"), "{report}");
+    assert!(report.contains("FFmpeg:"), "{report}");
+    assert!(report.contains("ONNX & Finishing:"), "{report}");
+    assert!(report.contains("Scratch free disk:"), "{report}");
+    assert!(report.contains("Queue: running=0 | waiting=1 | failed=0"), "{report}");
+    assert!(report.contains("Gallery: works=1 | favorites=1"), "{report}");
+
+    for forbidden in ["SECRET_", "SecretPersonName", "SecretVault", "secret_file", "secret_source", "secret_input"] {
+        assert!(!report.contains(forbidden), "leaked {forbidden:?} in diagnostics:\n{report}");
+    }
+}
+
+#[test]
+fn keyboard_shortcuts_switch_rooms_size_brush_undo_redo_and_navigate_works() {
+    let mut s = Screen::new();
+    s.frame(vec![]);
+
+    let ctrl = egui::Modifiers { command: true, ctrl: true, ..Default::default() };
+    let ctrl_shift = egui::Modifiers { command: true, ctrl: true, shift: true, ..Default::default() };
+    let tap = |s: &mut Screen, k: egui::Key, modifiers: egui::Modifiers| {
+        s.frame(vec![egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers }]);
+        s.frame(vec![egui::Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers }]);
+    };
+
+    // Ctrl+1 / Ctrl+2 / Ctrl+3 switch directly between STUDIO, FILM ROOM, and GALLERY.
+    assert_eq!(s.app.mode, Mode::Studio);
+    tap(&mut s, egui::Key::Num2, ctrl);
+    assert_eq!(s.app.mode, Mode::Film);
+    tap(&mut s, egui::Key::Num3, ctrl);
+    assert_eq!(s.app.mode, Mode::Gallery);
+    tap(&mut s, egui::Key::Num1, ctrl);
+    assert_eq!(s.app.mode, Mode::Studio);
+
+    // Load an editable image onto Stage: 'B' toggles brush mode on, '[' / ']' resize within bounds.
+    s.app.work_on_with("stage_target.png".into(), TargetKind::Image, StudioIntent::Animate);
+    tap(&mut s, egui::Key::B, egui::Modifiers::NONE);
+    assert!(s.app.brush.on);
+    assert_eq!(s.app.intent, StudioIntent::EditImage);
+
+    let initial_r = s.app.brush.radius;
+    tap(&mut s, egui::Key::CloseBracket, egui::Modifiers::NONE);
+    let grown_r = s.app.brush.radius;
+    assert!(grown_r > initial_r && grown_r <= BRUSH_RADIUS_MAX);
+    tap(&mut s, egui::Key::OpenBracket, egui::Modifiers::NONE);
+    assert!(s.app.brush.radius < grown_r && s.app.brush.radius >= BRUSH_RADIUS_MIN);
+
+    // Clamp verification at both extremes.
+    for _ in 0..40 {
+        tap(&mut s, egui::Key::CloseBracket, egui::Modifiers::NONE);
+    }
+    assert!((s.app.brush.radius - BRUSH_RADIUS_MAX).abs() < 1e-6);
+    for _ in 0..60 {
+        tap(&mut s, egui::Key::OpenBracket, egui::Modifiers::NONE);
+    }
+    assert!((s.app.brush.radius - BRUSH_RADIUS_MIN).abs() < 1e-6);
+
+    // Brush Ctrl+Z (undo) and Ctrl+Y / Ctrl+Shift+Z (redo).
+    let mut mask = Mask::new(256, 256);
+    mask.begin((0.3, 0.5), 0.08, 0.0, false);
+    s.app.source_mut().unwrap().mask = Some(Painting { mask, shown: None });
+    assert!(!s.app.source().unwrap().mask.as_ref().unwrap().mask.can_redo());
+
+    tap(&mut s, egui::Key::Z, ctrl);
+    assert!(s.app.source().unwrap().mask.as_ref().unwrap().mask.is_empty());
+    assert!(s.app.source().unwrap().mask.as_ref().unwrap().mask.can_redo());
+
+    tap(&mut s, egui::Key::Y, ctrl);
+    assert!(!s.app.source().unwrap().mask.as_ref().unwrap().mask.is_empty());
+    assert!(!s.app.source().unwrap().mask.as_ref().unwrap().mask.can_redo());
+
+    tap(&mut s, egui::Key::Z, ctrl);
+    tap(&mut s, egui::Key::Z, ctrl_shift);
+    assert!(!s.app.source().unwrap().mask.as_ref().unwrap().mask.is_empty());
+
+    // Pressing 'B' again exits brush mode.
+    tap(&mut s, egui::Key::B, egui::Modifiers::NONE);
+    assert!(!s.app.brush.on);
+
+    // Gallery navigation (ArrowLeft / ArrowRight respecting s.adult), 'F' favorite toggle, and 'Delete'.
+    let mk_work = |id: &str, adult: bool| {
+        Arc::new(Work {
+            id: id.into(),
+            file: PathBuf::from(format!("{id}.png")),
+            sha256: id.into(),
+            made_unix: 10,
+            task: Task::Picture(create::PictureChoices { prompt: id.into(), ..Default::default() }),
+            source: None,
+            group: None,
+            parents: vec![],
+            imported: false,
+            adult,
+            minor: false,
+            favourite: false,
+            width: 512,
+            height: 512,
+            seconds: None,
+            bytes: 10,
+            model: String::new(),
+            warning: None,
+            span: None,
+            place: None,
+            finish: None,
+            film: None,
+        })
+    };
+    s.app.s.adult = false;
+    s.app.works = vec![mk_work("older_pub", false), mk_work("mid_private", true), mk_work("newer_pub", false)];
+    s.app.works_version = s.app.works_version.wrapping_add(1);
+
+    tap(&mut s, egui::Key::Num3, ctrl);
+    assert_eq!(s.app.mode, Mode::Gallery);
+    assert_eq!(s.app.picked, None);
+
+    // First ArrowRight selects newest visible work ("newer_pub"); next steps to "older_pub", skipping "mid_private"!
+    tap(&mut s, egui::Key::ArrowRight, egui::Modifiers::NONE);
+    assert_eq!(s.app.picked.as_deref(), Some("newer_pub"));
+    tap(&mut s, egui::Key::ArrowRight, egui::Modifiers::NONE);
+    assert_eq!(s.app.picked.as_deref(), Some("older_pub"));
+    tap(&mut s, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+    assert_eq!(s.app.picked.as_deref(), Some("newer_pub"));
+
+    // 'F' toggles favorite on "newer_pub".
+    assert!(!s.app.work("newer_pub").unwrap().favourite);
+    tap(&mut s, egui::Key::F, egui::Modifiers::NONE);
+    assert!(s.app.work("newer_pub").unwrap().favourite);
+    tap(&mut s, egui::Key::F, egui::Modifiers::NONE);
+    assert!(!s.app.work("newer_pub").unwrap().favourite);
+
+    // 'Delete' opens Recycle Bin confirmation for "newer_pub".
+    tap(&mut s, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(matches!(&s.app.ask, Some(Ask::Delete(ids)) if ids == &vec!["newer_pub".to_string()]));
+}
+
+#[test]
+fn format_window_title_formats_idle_progress_truncation_and_queued() {
+    assert_eq!(format_window_title(None, 0), "Cubiculum");
+    assert_eq!(format_window_title(None, 4), "Cubiculum");
+
+    let p = Progress { stage: "Step 8 of 20".into(), fraction: Some(0.42), ..Default::default() };
+    assert_eq!(format_window_title(Some(&p), 0), "Cubiculum · 42% · Step 8 of 20");
+    assert_eq!(format_window_title(Some(&p), 2), "Cubiculum · 42% · Step 8 of 20 · +2 queued");
+
+    let no_frac = Progress { stage: "Loading model".into(), fraction: None, ..Default::default() };
+    assert_eq!(format_window_title(Some(&no_frac), 0), "Cubiculum · Loading model");
+    assert_eq!(format_window_title(Some(&no_frac), 1), "Cubiculum · Loading model · +1 queued");
+
+    let empty_stage = Progress { stage: "   ".into(), fraction: None, ..Default::default() };
+    assert_eq!(format_window_title(Some(&empty_stage), 0), "Cubiculum · Working");
+
+    let long = Progress { stage: "Sampling very detailed cinematic frame pass step 12 of 40".into(), fraction: Some(0.5), ..Default::default() };
+    let formatted = format_window_title(Some(&long), 0);
+    assert!(formatted.starts_with("Cubiculum · 50% · ") && formatted.ends_with('…'), "{formatted}");
+
+    // App::sync_window_title only emits ViewportCommand::Title when the title changes.
+    let mut s = Screen::new();
+    s.frame(vec![]);
+    assert!(!s.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Title(_))));
+
+    s.app.running = Some((1, Cancel::default(), Progress { stage: "Step 8 of 20".into(), fraction: Some(0.42), ..Default::default() }));
+    s.frame(vec![]);
+    assert!(s.commands.contains(&egui::ViewportCommand::Title("Cubiculum · 42% · Step 8 of 20".into())));
+
+    // Same progress on next frame does NOT re-emit Title.
+    s.frame(vec![]);
+    assert!(!s.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Title(_))));
+
+    // Returning to idle restores "Cubiculum".
+    s.app.running = None;
+    s.frame(vec![]);
+    assert!(s.commands.contains(&egui::ViewportCommand::Title("Cubiculum".into())));
+}
+
+#[test]
+fn recent_prompts_skips_private_blanks_dedups_case_insensitively_and_caps() {
+    let mk = |id: &str, prompt: &str, adult: bool| {
+        Arc::new(Work {
+            id: id.into(),
+            file: PathBuf::from(format!("{id}.png")),
+            sha256: id.into(),
+            made_unix: 1,
+            task: Task::Picture(create::PictureChoices { prompt: prompt.into(), ..Default::default() }),
+            source: None,
+            group: None,
+            parents: vec![],
+            imported: false,
+            adult,
+            minor: false,
+            favourite: false,
+            width: 512,
+            height: 512,
+            seconds: None,
+            bytes: 10,
+            model: String::new(),
+            warning: None,
+            span: None,
+            place: None,
+            finish: None,
+            film: None,
+        })
+    };
+
+    let works = vec![
+        mk("1", "oldest prompt", false),
+        mk("2", "   ", false),
+        mk("3", "Sunset Bridge", false),
+        mk("4", "PRIVATE_SECRET_PROMPT", true),
+        mk("5", "Neon Alley", false),
+        mk("6", "  sunset bridge  ", false),
+        mk("7", "Alpine Cabin", false),
+    ];
+
+    let all = recent_prompts(&works, 15);
+    assert_eq!(all, vec!["Alpine Cabin", "sunset bridge", "Neon Alley", "oldest prompt"]);
+    assert!(!all.iter().any(|p| p.contains("PRIVATE")));
+
+    let capped = recent_prompts(&works, 2);
+    assert_eq!(capped, vec!["Alpine Cabin", "sunset bridge"]);
+    assert!(recent_prompts(&works, 0).is_empty());
+}
+
+#[test]
+fn active_still_image_path_and_png_decode_work() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, None);
+    app.s = Settings::default();
+
+    // Empty stage has no copyable still image.
+    assert_eq!(app.active_still_image_path(), None);
+
+    // Stage image target is copyable; Stage video target is not.
+    app.work_on_with("staged.png".into(), TargetKind::Image, StudioIntent::EditImage);
+    assert_eq!(app.active_still_image_path().as_deref(), Some(Path::new("staged.png")));
+    app.work_on_with("clip.mp4".into(), TargetKind::Video, StudioIntent::EditVideo);
+    assert_eq!(app.active_still_image_path(), None);
+
+    let mk = |id: &str, file: &str, adult: bool, is_clip: bool| {
+        Arc::new(Work {
+            id: id.into(),
+            file: PathBuf::from(file),
+            sha256: id.into(),
+            made_unix: 1,
+            task: if is_clip {
+                Task::Clip(create::ClipChoices { prompt: "motion".into(), ..Default::default() })
+            } else {
+                Task::Picture(create::PictureChoices { prompt: "still".into(), ..Default::default() })
+            },
+            source: None,
+            group: None,
+            parents: vec![],
+            imported: false,
+            adult,
+            minor: false,
+            favourite: false,
+            width: 512,
+            height: 512,
+            seconds: is_clip.then_some(3.0),
+            bytes: 10,
+            model: String::new(),
+            warning: None,
+            span: None,
+            place: None,
+            finish: None,
+            film: None,
+        })
+    };
+
+    app.s.adult = true;
+    app.works = vec![
+        mk("still1", "still1.png", false, false),
+        mk("clip1", "clip1.mp4", false, true),
+        mk("priv1", "priv1.png", true, false),
+    ];
+
+    // Stage::Work resolves visible still, ignores clip and unrevealed private work.
+    app.set_stage(Stage::Work("still1".into()));
+    assert_eq!(app.active_still_image_path().as_deref(), Some(Path::new("still1.png")));
+    app.set_stage(Stage::Work("clip1".into()));
+    assert_eq!(app.active_still_image_path(), None);
+    app.set_stage(Stage::Work("priv1".into()));
+    assert_eq!(app.active_still_image_path(), None);
+    app.revealed.insert("priv1".into());
+    assert_eq!(app.active_still_image_path().as_deref(), Some(Path::new("priv1.png")));
+
+    // Gallery selection resolves still and ignores clip.
+    app.switch_mode(Mode::Gallery);
+    app.picked = Some("still1".into());
+    assert_eq!(app.active_still_image_path().as_deref(), Some(Path::new("still1.png")));
+    app.picked = Some("clip1".into());
+    assert_eq!(app.active_still_image_path(), None);
+
+    // Native PNG decode works without FFmpeg.
+    let dir = std::env::temp_dir().join(format!("cubiculum-copy-png-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png_path = dir.join("sample.png");
+    let pixels = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
+    let encoded = upscaler::ui::encode_png_rgba(2, 2, &pixels).unwrap();
+    std::fs::write(&png_path, &encoded).unwrap();
+    let (w, h, rgba) = decode_image_rgba(&png_path, None).unwrap();
+    assert_eq!((w, h, rgba), (2, 2, pixels));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn window_geometry_and_last_mode_persist_without_dirtying_idle_frames() {
+    let mut s = Screen::new();
+    s.frame(vec![]);
+    assert_eq!(s.app.mode, Mode::Studio);
+    assert!(s.app.settings_dirty_since.is_none(), "idle startup must not mark settings dirty");
+
+    // Switching room updates last_mode and marks settings dirty on autosave poll.
+    s.app.switch_mode(Mode::Gallery);
+    assert_eq!(s.app.s.last_mode.as_deref(), Some("gallery"));
+    s.app.poll_settings_autosave(Instant::now());
+    assert!(s.app.settings_dirty_since.is_some());
+
+    // Saving clears dirty state; subsequent idle frame stays clean.
+    s.app.save_settings();
+    assert!(s.app.settings_dirty_since.is_none());
+    s.frame(vec![]);
+    assert!(s.app.settings_dirty_since.is_none());
+
+    // Mode key round-trip.
+    for m in Mode::ALL {
+        assert_eq!(Mode::from_key(m.as_key()), Some(m));
+    }
+    assert_eq!(Mode::from_key("unknown"), None);
+}
+
+#[test]
+fn readiness_issue_and_dismissible_studio_strip_behave_cleanly() {
+    let mut s = Screen::new();
+    // While scanning (models = None), no false readiness issue is shown.
+    s.app.models = None;
+    assert!(s.app.readiness_issue().is_none());
+
+    // Missing ComfyUI produces a readiness issue and renders the Studio banner.
+    s.app.models = Some(Models {
+        comfy: Err("ComfyUI is not installed.".into()),
+        picture: Err("ComfyUI is not installed.".into()),
+        picture_loras: vec![],
+        clip: vec![],
+        clip_loras: vec![],
+        wan: WanInventory::default(),
+        wan_loras: vec![],
+        v2v: V2vInventory::default(),
+        v2v_loras: vec![],
+    });
+    let (headline, detail) = s.app.readiness_issue().expect("missing ComfyUI readiness issue");
+    assert!(headline.contains("ComfyUI"), "{headline}");
+    assert!(detail.contains("ComfyUI"), "{detail}");
+
+    s.frame(vec![]);
+    assert!(s.shows("COMFYUI NOT FOUND"));
+    assert!(s.shows("MODELS & UPDATES"));
+
+    // Clicking MODELS & UPDATES opens the Models & Updates drawer.
+    s.click("MODELS & UPDATES");
+    assert!(s.app.models_drawer.open);
+    s.app.models_drawer.open = false;
+    s.frame(vec![]);
+
+    // Dismissing hides the strip for the rest of the session.
+    s.app.readiness_dismissed = true;
+    s.frame(vec![]);
+    assert!(!s.shows("COMFYUI NOT FOUND"));
+}
+
+#[test]
+fn officina_exe_for_prefers_officina_gui_and_falls_back_to_upscaler_gui() {
+    let dir = std::env::temp_dir().join(format!("cubiculum-officina-exe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cur = dir.join("cubiculum.exe");
+
+    assert_eq!(officina_exe_for(&cur), dir.join("upscaler-gui.exe"));
+    std::fs::write(dir.join("officina-gui.exe"), b"exe").unwrap();
+    assert_eq!(officina_exe_for(&cur), dir.join("officina-gui.exe"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

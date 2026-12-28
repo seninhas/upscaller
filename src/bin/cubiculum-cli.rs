@@ -24,8 +24,8 @@ use upscaler::{animate, create, edit, options, units, video_edit};
 #[derive(Parser)]
 #[command(name = "cubiculum-cli", version, about = "Create and edit pictures and short clips with the models in your own ComfyUI")]
 struct Cli {
-    /// Upscaler's settings file, for where FFmpeg and ComfyUI are (default: UPSCALER_CONFIG,
-    /// then upscaler.toml next to the app or here).
+    /// Officina's settings file, for where FFmpeg and ComfyUI are (default: OFFICINA_CONFIG /
+    /// UPSCALER_CONFIG, then officina.toml / upscaler.toml next to the app or here).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -475,7 +475,9 @@ fn film(s: &Studio, command: FilmCmd) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "warn".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_env("OFFICINA_LOG")
+        .or_else(|_| tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG"))
+        .unwrap_or_else(|_| "warn".into());
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
     let result = run(Cli::parse());
     // A ComfyUI started on the way would outlive this program.

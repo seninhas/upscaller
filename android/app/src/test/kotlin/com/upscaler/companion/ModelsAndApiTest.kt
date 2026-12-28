@@ -116,18 +116,44 @@ class ModelsAndApiTest {
 
     @Test
     fun pairingUriParsesAndRejectsNonLanHosts() {
-        val valid = PairingUri.parse(
+        val legacy = PairingUri.parse(
             "upscaler://pair?v=1&name=Tiago%20PC&host=192.168.1.50&port=7865&token=0123456789abcdef0123456789abcdef"
         )
-        assertNotNull(valid)
-        assertEquals("Tiago PC", valid!!.name)
-        assertEquals("192.168.1.50", valid.host)
-        assertEquals(7865, valid.port)
+        assertNotNull(legacy)
+        assertEquals("Tiago PC", legacy!!.name)
+        assertEquals("192.168.1.50", legacy.host)
+        assertEquals(7865, legacy.port)
+
+        val nuntius = PairingUri.parse(
+            "nuntius://pair?v=1&name=Officina%20Rig&host=192.168.1.55&port=7865&token=0123456789abcdef0123456789abcdef"
+        )
+        assertNotNull(nuntius)
+        assertEquals("Officina Rig", nuntius!!.name)
+        assertEquals("192.168.1.55", nuntius.host)
+        assertEquals(7865, nuntius.port)
+
+        val unnamed = PairingUri.parse(
+            "nuntius://pair?v=1&host=192.168.1.60&port=7865&token=0123456789abcdef0123456789abcdef"
+        )
+        assertNotNull(unnamed)
+        assertEquals("Officina PC", unnamed!!.name)
 
         assertNull(
             PairingUri.parse("upscaler://pair?v=1&name=Evil&host=8.8.8.8&port=7865&token=0123456789abcdef0123456789abcdef")
         )
+        assertNull(
+            PairingUri.parse("nuntius://pair?v=1&name=Evil&host=8.8.8.8&port=7865&token=0123456789abcdef0123456789abcdef")
+        )
         assertNull(PairingUri.parse("https://example.com"))
+    }
+
+    @Test
+    fun rebrandDefaultsUseOfficinaAndNuntius() {
+        assertEquals("Officina PC", ServerConfig().pcName)
+        assertEquals("Officina on the PC is too old", ApiClient.PcTooOldException().message)
+        val health = ApiClient.parseHealth(org.json.JSONObject("{}"))
+        assertEquals("Officina", health.app)
+        assertEquals("Officina PC", health.hostName)
     }
 
     @Test
@@ -270,10 +296,11 @@ class ModelsAndApiTest {
             // Health check
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
-                    """{"app":"Upscaler","host_name":"TestPC","gpu":"RTX 5070 Ti","has_nvenc":true,"ai_engine":"SPAN","ytdlp_ready":true,"deno_ready":true,"comfy_ready":true,"free_download_bytes":5000,"active_downloads":0,"active_upscale":false,"queued_count":0,"default_mode":"queue"}"""
+                    """{"app":"Officina","host_name":"TestPC","gpu":"RTX 5070 Ti","has_nvenc":true,"ai_engine":"SPAN","ytdlp_ready":true,"deno_ready":true,"comfy_ready":true,"free_download_bytes":5000,"active_downloads":0,"active_upscale":false,"queued_count":0,"default_mode":"queue"}"""
                 )
             )
             val h = api.health(cfg)
+            assertEquals("Officina", h.app)
             assertEquals("RTX 5070 Ti", h.gpu)
             val req1 = server.takeRequest()
             assertEquals("Bearer ${cfg.token}", req1.getHeader("Authorization"))

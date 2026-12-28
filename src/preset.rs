@@ -1,8 +1,8 @@
 //! Presets: settings saved under a name, for one file, several, the watched folder, a followed
-//! channel or `upscaler run --preset`. One preset can hold settings for videos, for pictures,
+//! channel or `officina run --preset`. One preset can hold settings for videos, for pictures,
 //! or for both. Each file takes what fits it (see [`crate::options::Offer::choices_saved`]).
 //!
-//! Kept in `%APPDATA%\Upscaler\presets.json`, which the window, the background server and the
+//! Kept in `%APPDATA%\Officina\presets.json`, which the window, the background server and the
 //! command line share.
 
 use std::path::PathBuf;
@@ -65,7 +65,7 @@ pub fn settings(prefs: &Prefs, all: &[Preset], wish: &Wish) -> (options::Saved, 
 
 impl Presets {
     pub fn open() -> Option<Self> {
-        crate::prefs::data_dir().map(|d| Self::at(d.join("presets.json")))
+        crate::app_data_file("presets.json").map(Self::at)
     }
 
     pub fn at(path: PathBuf) -> Self {

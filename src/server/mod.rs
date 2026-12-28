@@ -1,7 +1,7 @@
-//! Local Wi-Fi LAN HTTP/1.1 + SSE companion server for the Android companion app.
+//! Local Wi-Fi LAN HTTP/1.1 + SSE companion server for the Nuntius Android companion app.
 //!
-//! Runs either embedded inside `upscaler-gui` or headless inside `upscaler serve` /
-//! `upscaler-daemon`. All requests under `/api/v1/*` require a shared Bearer token paired
+//! Runs either embedded inside `officina-gui` or headless inside `officina serve` /
+//! `officina-daemon`. All requests under `/api/v1/*` require a shared Bearer token paired
 //! once via QR code (`upscaler://pair?...`). Uploads stream straight from the socket into
 //! `<download_dir>/<name>.partial.<ext>` and rename atomically on completion, using constant
 //! memory regardless of file size. Newer phones send files so that they can go on after a lost
@@ -478,7 +478,7 @@ mod tests {
         }
         fn health(&self) -> HealthSnapshot {
             HealthSnapshot {
-                app: "Upscaler".into(),
+                app: crate::APP_NAME.into(),
                 host_name: "TestPC".into(),
                 gpu: "RTX 5070 Ti".into(),
                 has_nvenc: true,

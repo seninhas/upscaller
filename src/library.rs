@@ -1,6 +1,6 @@
 //! What each phone sent and got back: the finished items of its Library page.
 //!
-//! Kept in `%APPDATA%\Upscaler\phone-library.toml`, where the window and the background server
+//! Kept in `%APPDATA%\Officina\phone-library.toml`, where the window and the background server
 //! both add to it. It holds no media, only where each finished file is: taking an item off the
 //! list leaves the file alone.
 
@@ -93,7 +93,7 @@ impl Library {
     }
 
     pub fn default_path() -> Option<PathBuf> {
-        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join("phone-library.toml"))
+        crate::app_data_file("phone-library.toml")
     }
 
     pub fn open() -> Option<Self> {

@@ -588,7 +588,7 @@ pub fn explain_error(stderr: &str, sign_in: Option<&SignIn>) -> String {
     if needs_sign_in {
         let what = if x_hidden { "X shows this video only to signed-in viewers, or it was deleted." } else { "This video needs a sign-in." };
         return match sign_in {
-            None => format!("{what} If it plays for you in your browser, pick that browser (or a cookies file) under \"Use my sign-in from\" and try again (command line: sign_in_browser in upscaler.toml). ({error})"),
+            None => format!("{what} If it plays for you in your browser, pick that browser (or a cookies file) under \"Use my sign-in from\" and try again (command line: sign_in_browser in officina.toml). ({error})"),
             Some(s) => format!("{what} The sign-in from {} didn't get it either: check that you are signed in to the site there, and that the video still plays. ({error})", s.label()),
         };
     }

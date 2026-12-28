@@ -130,7 +130,7 @@ impl Uploads {
         let mut file = File::options().create(true).truncate(false).write(true).open(&part).context("creating partial upload")?;
         // The window and the background server take turns at the port, and the other one may
         // not be through with an old connection.
-        file.try_lock().context("another Upscaler is still receiving this file")?;
+        file.try_lock().context("another Officina is still receiving this file")?;
         file.set_len(offset)?;
         file.seek(SeekFrom::Start(offset))?;
         (up.file, up.receiving) = (Some(file), Some(Receiving::begin()));

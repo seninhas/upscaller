@@ -364,7 +364,7 @@ pub fn produce(config: &Config, tools: &Tools, request: &Request, cancel: &Cance
 }
 
 pub fn store_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join("phone-pictures.json"))
+    crate::app_data_file("phone-pictures.json")
 }
 
 static BUSY: AtomicUsize = AtomicUsize::new(0);
@@ -1132,7 +1132,7 @@ impl Makes {
                 && let Some(url) = source_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
             {
                 crate::fetch::check_companion_url(crate::fetch::plain_link(url))?;
-                let tools = backend.tools().context("Upscaler is still starting up")?;
+                let tools = backend.tools().context("Officina is still starting up")?;
                 let prepared = crate::ingest::prepare(
                     &tools,
                     None,

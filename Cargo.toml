@@ -1,26 +1,26 @@
 [package]
 name = "upscaler"
-version = "0.9.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.96"
 publish = false
 license = "MIT"
-description = "GPU video and image upscaling for Windows 11, tuned for an RTX 5070 Ti: FFmpeg with NVDEC, CUDA and NVENC, and AI models in ONNX Runtime"
-default-run = "upscaler-gui"
+description = "Officina & Cubiculum — GPU video/image upscaling and local AI studio for Windows 11"
+default-run = "officina-gui"
 
 [lib]
 name = "upscaler"
 
 [[bin]]
-name = "upscaler"
+name = "officina"
 path = "src/main.rs"
 
 [[bin]]
-name = "upscaler-gui"
+name = "officina-gui"
 path = "src/bin/upscaler-gui/main.rs"
 
 [[bin]]
-name = "upscaler-daemon"
+name = "officina-daemon"
 path = "src/bin/upscaler-daemon.rs"
 
 [[bin]]

@@ -1,5 +1,5 @@
-//! `upscaler`: the command-line front end, for scripts and unattended folders. The window app
-//! (`upscaler-gui`) is the main way in; both use the same engine (`src/lib.rs`).
+//! `officina`: the command-line front end, for scripts and unattended folders. The window app
+//! (`officina-gui`) is the main way in; both use the same engine (`src/lib.rs`).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,9 +20,9 @@ use upscaler::tools::Tools;
 use upscaler::{fetch, gpu, server, share, smooth, units, watch};
 
 #[derive(Parser)]
-#[command(version, about = "GPU video and picture upscaling for the RTX 5070 Ti (FFmpeg + NVENC, AI models in ONNX Runtime)")]
+#[command(name = "officina", version, about = "Officina — GPU video and picture upscaling for Windows 11 (FFmpeg + NVENC, AI models in ONNX Runtime)")]
 struct Cli {
-    /// Settings file (default: UPSCALER_CONFIG, then upscaler.toml next to the app or here).
+    /// Settings file (default: OFFICINA_CONFIG / UPSCALER_CONFIG, then officina.toml / upscaler.toml next to the app or here).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -31,7 +31,7 @@ struct Cli {
 
 #[derive(clap::Args)]
 struct Picks {
-    /// Start from a preset saved in the window (`upscaler presets` lists them); the options here
+    /// Start from a preset saved in the window (`officina presets` lists them); the options here
     /// go on top.
     #[arg(long, value_name = "NAME")]
     preset: Option<String>,
@@ -176,7 +176,7 @@ enum Cmd {
     /// Download and verify the ONNX face restoration models (YuNet + GFPGAN 1.4).
     InstallFaceModels,
     /// Make a small copy of a video or picture for a phone, or under a size limit, e.g.
-    /// `upscaler copy movie.mkv --for 25mb`. Saves "name (under 25 MB).mp4".
+    /// `officina copy movie.mkv --for 25mb`. Saves "name (under 25 MB).mp4".
     Copy {
         input: PathBuf,
         /// phone: plays anywhere, up to 1080p. 25mb, 10mb: fits under that size.
@@ -196,14 +196,14 @@ enum Cmd {
     },
     /// List the presets saved in the window, for `--preset`.
     Presets,
-    /// Write upscaler.toml with every setting at its default.
+    /// Write officina.toml with every setting at its default.
     InitConfig {
-        #[arg(default_value = "upscaler.toml")]
+        #[arg(default_value = "officina.toml")]
         path: PathBuf,
         #[arg(long)]
         force: bool,
     },
-    /// Run the low-energy Wi-Fi LAN companion server for the Android companion app.
+    /// Run the low-energy Wi-Fi LAN companion server for the Nuntius Android companion app.
     Serve {
         /// Port to listen on (default: 7865 or [companion].port).
         #[arg(long)]
@@ -220,7 +220,7 @@ enum Cmd {
         /// Generate a fresh pairing token before starting (invalidates previous phone pairings).
         #[arg(long)]
         rotate_token: bool,
-        /// Register the windowless background daemon (`upscaler-daemon.exe`) to start on Windows login.
+        /// Register the windowless background daemon (`officina-daemon.exe`) to start on Windows login.
         #[arg(long)]
         install_startup: bool,
         /// Remove the Windows login startup entry for the background daemon.
@@ -230,7 +230,9 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "warn".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_env("OFFICINA_LOG")
+        .or_else(|_| tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG"))
+        .unwrap_or_else(|_| "warn".into());
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
     let result = run(Cli::parse());
     // A ComfyUI started on the way would outlive this program.
@@ -258,14 +260,15 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Serve { port, bind, mode, pair_only, rotate_token, install_startup, uninstall_startup } => {
             if uninstall_startup {
                 if server::uninstall_startup()? {
-                    println!("removed Upscaler Companion from Windows Startup");
+                    println!("removed Officina Companion from Windows Startup");
                 } else {
-                    println!("Upscaler Companion was not registered in Windows Startup");
+                    println!("Officina Companion was not registered in Windows Startup");
                 }
                 return Ok(());
             }
             if install_startup {
-                let exe = std::env::current_exe()?.with_file_name(if cfg!(windows) { "upscaler-daemon.exe" } else { "upscaler-daemon" });
+                let (primary, legacy) = if cfg!(windows) { ("officina-daemon.exe", "upscaler-daemon.exe") } else { ("officina-daemon", "upscaler-daemon") };
+                let exe = upscaler::sibling_exe(primary, legacy)?;
                 let link = server::install_startup(&exe)?;
                 println!("registered {} in Windows Startup ({})", exe.display(), link.display());
                 return Ok(());
@@ -277,7 +280,7 @@ fn run(cli: Cli) -> Result<()> {
             let lan_ip = server::local_lan_ip();
             let host = upscaler::queue::host_name();
             let uri = server::pairing_uri(&host, &lan_ip, port, &token);
-            println!("Upscaler Companion Server");
+            println!("Officina Companion Server (Nuntius)");
             println!("  LAN URL:   http://{lan_ip}:{port}");
             println!("  Mode:      {}", mode.as_str());
             println!("  Pair URI:  {uri}\n");
@@ -310,7 +313,7 @@ fn run(cli: Cli) -> Result<()> {
             println!(
                 "Face models: {}",
                 tools.face.as_ref().map_or_else(
-                    || "not installed (run upscaler install-face-models)".to_string(),
+                    || "not installed (run officina install-face-models)".to_string(),
                     |fm| format!("ready ({})", fm.kind.label()),
                 )
             );
@@ -479,7 +482,7 @@ fn run(cli: Cli) -> Result<()> {
             let input = input.unwrap_or_else(|| config.watch.input.clone());
             let output = output.unwrap_or_else(|| config.watch.output.clone());
             if input.as_os_str().is_empty() || output.as_os_str().is_empty() {
-                bail!("watch needs an input and an output folder (--input/--output or [watch] in upscaler.toml)");
+                bail!("watch needs an input and an output folder (--input/--output or [watch] in officina.toml / upscaler.toml)");
             }
             std::fs::create_dir_all(&output).with_context(|| format!("creating {}", output.display()))?;
             if input.canonicalize().ok() == output.canonicalize().ok() {
@@ -492,7 +495,7 @@ fn run(cli: Cli) -> Result<()> {
 
 fn find_preset(name: &str) -> Result<Preset> {
     let all = Presets::open().context("there is no settings folder")?.list()?;
-    preset::named(&all, name).cloned().with_context(|| format!("there is no preset called {name:?}; see `upscaler presets`"))
+    preset::named(&all, name).cloned().with_context(|| format!("there is no preset called {name:?}; see `officina presets`"))
 }
 
 /// Says what of a preset a file can't have.
@@ -613,7 +616,7 @@ fn run_one_file(
     }
     c.trim_start = trim_start;
     c.trim_end = trim_end;
-    let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `upscaler info`")?;
+    let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `officina info`")?;
     let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container()));
     let plan = offer.plan(&c, output)?;
     tell_missed(&missed);
@@ -632,7 +635,7 @@ fn describe_link(i: &fetch::LinkInfo) {
     if let Some(b) = i.size {
         println!("Download:    about {}", units::bytes(b));
     }
-    println!("Download it with `upscaler download <link>` (or `upscaler run <link>`) for the upscaling choices.");
+    println!("Download it with `officina download <link>` (or `officina run <link>`) for the upscaling choices.");
 }
 
 fn describe_picture(o: &picture::Offer) {
@@ -694,7 +697,7 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
         (c.method, c.sharp, c.strength) = (Method::Ai, strength > 0, strength);
     }
     if !offer.sizes.contains(&c.size) {
-        bail!("that size is not on offer for this picture; see `upscaler info`");
+        bail!("that size is not on offer for this picture; see `officina info`");
     }
     let (w, h) = c.size.of(media.video.width, media.video.height);
     let output = output.unwrap_or_else(|| picture::default_output(&media.path, w, h, c.format));

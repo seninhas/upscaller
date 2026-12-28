@@ -206,9 +206,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 
     let mut close = false;
     let mut trigger_scan = false;
+    let mut trigger_free_gpu = false;
+    let mut trigger_copy_diag = false;
+    let mut trigger_open_logs = false;
     let mut trigger_download: Option<(Slot, String)> = None;
     let mut trigger_pin: Option<(Slot, String)> = None;
     let mut trigger_cancel = false;
+    let is_busy_working = app.is_busy_working();
 
     let modal = egui::Modal::new(egui::Id::unique("models-drawer")).show(ui.ctx(), |ui| {
         ui.set_width(720.0);
@@ -256,15 +260,36 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 
         ui.add_space(6.0);
 
-        // Controls toolbar: backup toggle + Scan button + Slot filter pills
+        // Controls toolbar: backup toggle + GPU memory / diagnostics + Scan button
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut app.models_drawer.keep_backup, RichText::new("Keep previous version (.bak)").size(12.0))
                 .on_hover_text("Renames an existing weight file to .bak before atomically moving an updated download into place.");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 let scanning = app.models_drawer.scanning;
                 let btn_lbl = if scanning { "SCANNING…" } else { "SCAN LOCAL MODELS" };
                 if ui.add_enabled(!scanning, theme::micro_button(btn_lbl)).on_hover_text("Rescan ComfyUI model folders and check LoRA layer compatibility").clicked() {
                     trigger_scan = true;
+                }
+                if theme::micro_btn(ui, "OPEN LOGS")
+                    .on_hover_text("Open Cubiculum's rolling logs folder in Explorer")
+                    .clicked()
+                {
+                    trigger_open_logs = true;
+                }
+                if theme::micro_btn(ui, "COPY DIAGNOSTICS")
+                    .on_hover_text("Copy a privacy-safe system health summary (no prompts, file names, or paths) to the clipboard")
+                    .clicked()
+                {
+                    trigger_copy_diag = true;
+                }
+                if ui
+                    .add_enabled(!is_busy_working, theme::micro_button("FREE GPU MEMORY"))
+                    .on_hover_text("Unload cached ONNX sessions and ComfyUI models from VRAM")
+                    .on_disabled_hover_text("Wait until active work finishes before unloading GPU memory")
+                    .clicked()
+                {
+                    trigger_free_gpu = true;
                 }
             });
         });
@@ -390,6 +415,15 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 
     if trigger_cancel {
         app.models_drawer.cancel_download();
+    }
+    if trigger_free_gpu {
+        app.free_gpu_memory();
+    }
+    if trigger_copy_diag {
+        app.copy_diagnostics(ui.ctx());
+    }
+    if trigger_open_logs {
+        app.open_logs();
     }
     if trigger_scan {
         scan_local(app);

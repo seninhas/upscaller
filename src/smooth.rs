@@ -117,7 +117,7 @@ pub fn run(settings: &Settings, plan: &Plan, smoother: &Smoother, cancel: &Cance
         let need = bytes(plan) * 2 + if job::same_drive(&base, &plan.output) { estimate::estimate(plan).map_or(0, |e| e.bytes) } else { 0 };
         if let Some(free) = job::free_space(&base).filter(|&f| !job::scratch_fits(need, f)) {
             bail!(
-                "Smoother motion needs about {} of temporary space for this video, but only {} is free in {}. Free some space, or set work_dir in upscaler.toml to a bigger drive.",
+                "Smoother motion needs about {} of temporary space for this video, but only {} is free in {}. Free some space, or set work_dir in officina.toml to a bigger drive.",
                 units::bytes(need),
                 units::bytes(free),
                 base.display()

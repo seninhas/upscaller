@@ -1,5 +1,5 @@
-//! Bridges the LAN companion HTTP server (`upscaler::server`) to the live `upscaler-gui` queue
-//! and renders the pairing QR texture.
+//! Bridges the LAN companion HTTP server (`upscaler::server`) to the live `officina-gui` queue
+//! and renders the pairing QR texture for Nuntius.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -171,7 +171,7 @@ impl CompanionBackend for GuiBridge {
             }
             match self.tools() {
                 Some(tools) => break tools,
-                None if since.elapsed() > Duration::from_secs(60) => bail!("Upscaler hasn't found FFmpeg yet. Open it on the PC to see what is missing."),
+                None if since.elapsed() > Duration::from_secs(60) => bail!("Officina hasn't found FFmpeg yet. Open it on the PC to see what is missing."),
                 None => std::thread::sleep(Duration::from_millis(200)),
             }
         };
@@ -196,7 +196,7 @@ impl CompanionBackend for GuiBridge {
             (st.tools.clone(), st.sign_in.clone())
         };
         let Some(tools) = tools else {
-            bail!("Upscaler is still starting up");
+            bail!("Officina is still starting up");
         };
         upscaler::queue::link_info(&tools, url, sign_in.as_ref())
     }
@@ -239,7 +239,7 @@ impl CompanionBackend for GuiBridge {
             let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (st.tools.clone(), st.sign_in.clone())
         };
-        fetch::playlist(&tools.context("Upscaler is still starting up")?, url, sign_in.as_ref(), max)
+        fetch::playlist(&tools.context("Officina is still starting up")?, url, sign_in.as_ref(), max)
     }
 
     fn start_item(&self, id: u64) -> Result<ItemSnapshot> {
@@ -278,7 +278,7 @@ impl CompanionBackend for GuiBridge {
     fn update_ytdlp(&self) -> Result<String> {
         let tools = self.shared.lock().unwrap_or_else(|e| e.into_inner()).tools.clone();
         let Some(tools) = tools else {
-            bail!("Upscaler is still starting up");
+            bail!("Officina is still starting up");
         };
         fetch::update_ytdlp(&tools)
     }
