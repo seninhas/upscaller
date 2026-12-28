@@ -8,18 +8,19 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Color32, Margin, Rect, RichText, Sense, Stroke, Vec2};
 
+use upscaler::ingest::IngestSource;
 use upscaler::job::{self, Cancel, Cancelled};
 use upscaler::look::Preset;
 use upscaler::media::{Dynamic, Media};
 use upscaler::options::Codec;
-use upscaler::studio::film::{Film, Films, Fit, MAX_SHOTS, Shot, Spot, Start};
+use upscaler::studio::film::{CastKind, Film, Films, Fit, MAX_CAST_REFS, MAX_INJECTED_REFS, MAX_SHOTS, Shot, Spot, Start};
 use upscaler::studio::gallery::Work;
 use upscaler::studio::queue::State;
 use upscaler::studio::{self, Request, Studio};
-use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, DIVIDER, GOOD, RADIUS, RAISED, SIDEBAR, TEXT, WARN, WEAK};
+use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, ACCENT_SOFT, BAD, BORDER, DIVIDER, GOOD, RADIUS, RAISED, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
 use upscaler::{animate, shell, units};
 
-use crate::{App, Ask, Mode, Msg, Stage, Want, canvas, name_of, panels, works};
+use crate::{App, Ask, IngestDest, Mode, Msg, Stage, StudioIntent, TargetKind, Want, canvas, name_of, panels, works};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -72,10 +73,23 @@ pub struct Room {
     leaving: bool,
     /// Requests on their way into the queue.
     pub asking: bool,
-    /// The shot whose picture is open under EDIT, and what to call it.
+    /// The shot whose picture is open in Studio, and what to call it.
     pub for_shot: Option<(Spot, String)>,
     /// Adult content is turned on.
     adult: bool,
+    /// Quick creator fields for the Cast & Locations panel.
+    pub cast_draft_name: String,
+    pub cast_draft_kind: CastKind,
+}
+
+/// Toggles explicit binding of `cast_id` on `f.shots[shot_idx]`.
+pub fn toggle_shot_cast(f: &mut Film, shot_idx: usize, cast_id: &str) {
+    let Some(shot) = f.shots.get_mut(shot_idx) else { return };
+    if let Some(pos) = shot.cast_ids.iter().position(|id| id == cast_id) {
+        shot.cast_ids.remove(pos);
+    } else {
+        shot.cast_ids.push(cast_id.to_string());
+    }
 }
 
 impl Room {
@@ -722,10 +736,9 @@ fn shot_actions(ui: &mut egui::Ui, app: &mut App, f: &mut Film, n: usize, works:
                 app.ask_for(f, vec![f.ask_still(n, works)]);
             }
             if let Some(w) = shown {
-                if theme::micro_btn(ui, "CHANGE IT").on_hover_text("Opens it under EDIT. What comes out is another take of this picture.").clicked() {
-                    app.mode = Mode::Edit;
-                    app.work_on(w.file.clone());
+                if theme::micro_btn(ui, "CHANGE IT").on_hover_text("Opens in Studio to edit. Results become another take of this shot's picture.").clicked() {
                     app.room.for_shot = Some((spot.clone(), format!("SHOT {} OF {}", n + 1, f.name)));
+                    app.work_on_with(w.file.clone(), TargetKind::Image, StudioIntent::EditImage);
                 }
                 let approved = f.is_approved(n, works);
                 if theme::micro_btn(ui, if approved { "✔ APPROVED" } else { "APPROVE" }).on_hover_text("Its clip is made from this picture").clicked() {
@@ -755,7 +768,7 @@ fn shot_actions(ui: &mut egui::Ui, app: &mut App, f: &mut Film, n: usize, works:
         match fit {
             Fit::OutOfDate if f.start(n) == Start::CarryOn => note(ui, "The shot before was changed, so this one no longer starts where that ends.", WARN),
             Fit::OutOfDate => note(ui, "This clip was made from another picture.", WARN),
-            Fit::Changed => note(ui, "Made with other words or settings than are there now.", WARN),
+            Fit::Changed => note(ui, "Changed since this take was made (prompt, settings, or cast refs updated).", WARN),
             Fit::Missing | Fit::Good => {}
         }
     });
@@ -777,6 +790,8 @@ fn right(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
                 if let Err(why) = panels::ready(app) {
                     note(ui, &why, WARN);
                 }
+                panels::gap(ui);
+                cast_section(ui, app, f);
                 panels::gap(ui);
                 for_tabs(ui, &mut app.room.tab, app.room.shot);
                 match app.room.tab {
@@ -822,10 +837,12 @@ fn shot_panel(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
     if let Some(p) = chosen {
         app.use_own(f.spot(n), p);
     }
-    let s = &mut f.shots[n];
     if start == Start::Picture {
-        text(ui, ("picture", &s.id), "What it shows", "Who and what is there, from where it is seen, in what light", &mut s.picture, 3);
+        let s = &mut f.shots[n];
+        text(ui, ("picture", &s.id), "What it shows", "Who and what is there, from where it is seen, in what light (cite @Name for Cast)", &mut s.picture, 3);
+        shot_cast_chips(ui, f, n);
     }
+    let s = &mut f.shots[n];
     if start != Start::Own {
         text(ui, ("motion", &s.id), "What happens", "What moves, and how the camera does (\"slow push in, a gull lands\")", &mut s.motion, 3);
         let fps = app.models.as_ref().and_then(|m| m.wan.pick(None)).map_or(16.0, animate::WanBackend::fps);
@@ -1013,4 +1030,222 @@ fn make_row(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
             app.ask_for(f, vec![f.ask_film(works, app.finish.for_kind(true))]);
         }
     });
+}
+
+/// Collapsible Cast & Locations panel for reusable character, location, and prop reference sheets.
+fn cast_section(ui: &mut egui::Ui, app: &mut App, f: &mut Film) {
+    let header_title = if f.cast.is_empty() {
+        "CAST & LOCATIONS".to_string()
+    } else {
+        format!("CAST & LOCATIONS [{}]", f.cast.len())
+    };
+    egui::CollapsingHeader::new(theme::mono(header_title, 10.5, if f.cast.is_empty() { WEAK } else { TEXT }))
+        .id_salt(("film-cast-section", &f.id))
+        .default_open(!f.cast.is_empty())
+        .show(ui, |ui| {
+            // Quick creator bar
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut app.room.cast_draft_name)
+                        .id_salt("cast-draft-name")
+                        .hint_text("Name (e.g. Elena, Noir Diner)")
+                        .desired_width((ui.available_width() - 140.0).max(90.0)),
+                );
+                egui::ComboBox::from_id_salt("cast-draft-kind")
+                    .width(78.0)
+                    .selected_text(theme::mono(app.room.cast_draft_kind.label().to_uppercase(), 9.5, TEXT))
+                    .show_ui(ui, |ui| {
+                        for k in CastKind::ALL {
+                            ui.selectable_value(&mut app.room.cast_draft_kind, k, k.label());
+                        }
+                    });
+                let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let can_add = !app.room.cast_draft_name.trim().is_empty();
+                if ui.add_enabled(can_add, theme::micro_button("+ ADD")).clicked() || (entered && can_add) {
+                    let name = std::mem::take(&mut app.room.cast_draft_name);
+                    f.add_cast(&name, app.room.cast_draft_kind);
+                }
+            });
+
+            if f.cast.is_empty() {
+                ui.label(theme::weak("Add characters, locations, or props with 1–3 reference stills, then cite @Name in any shot.").size(11.0));
+                return;
+            }
+
+            // Recent image works available to pick from Gallery
+            let gallery_images: Vec<(String, PathBuf)> = app
+                .works
+                .iter()
+                .rev()
+                .filter(|w| !w.is_clip() && (app.s.adult || !w.adult) && w.file.is_file())
+                .take(12)
+                .map(|w| (works::short_title(w), w.file.clone()))
+                .collect();
+
+            ui.add_space(4.0);
+            let mut remove_member: Option<String> = None;
+            let mut ingest_ref_for: Option<(usize, PathBuf)> = None;
+
+            for idx in 0..f.cast.len() {
+                let member_id = f.cast[idx].id.clone();
+                let kind = f.cast[idx].kind;
+                let kind_col = match kind {
+                    CastKind::Character => ACCENT_HI,
+                    CastKind::Location => GOOD,
+                    CastKind::Prop => WARN,
+                };
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(RADIUS)
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        // Header row: kind badge + editable name + delete button
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            theme::pill(ui, kind.label().to_uppercase(), kind_col);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut f.cast[idx].name)
+                                    .id_salt(("cast-name", &member_id))
+                                    .hint_text("Name")
+                                    .desired_width((ui.available_width() - 32.0).max(80.0)),
+                            );
+                            if theme::micro_btn(ui, "×").on_hover_text("Remove cast member").clicked() {
+                                remove_member = Some(member_id.clone());
+                            }
+                        });
+                        ui.add_space(3.0);
+                        // Editable wardrobe / lighting notes
+                        ui.add(
+                            egui::TextEdit::multiline(&mut f.cast[idx].notes)
+                                .id_salt(("cast-notes", &member_id))
+                                .hint_text("Wardrobe, lighting, or visual notes (appended when active)…")
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(4.0);
+                        // 1..=3 Reference thumbnails + ADD REF / GALLERY buttons
+                        let mut remove_ref: Option<usize> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            let refs_snapshot = f.cast[idx].refs.clone();
+                            for (ridx, rpath) in refs_snapshot.iter().enumerate() {
+                                let (rect, r) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+                                let painter = ui.painter_at(rect);
+                                painter.rect_filled(rect, RADIUS, Color32::from_rgb(10, 11, 13));
+                                if let Some(t) = app.look(&Want::Thumb(rpath.clone())) {
+                                    let [tw, th] = t.size();
+                                    painter.image(t.id(), rect, works::cover_uv((tw as u32, th as u32), rect), Color32::WHITE);
+                                }
+                                painter.rect_stroke(rect, RADIUS, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+                                works::badge(&painter, rect.left_top() + Vec2::splat(2.0), "×", false);
+                                if r.on_hover_text(format!("{}\nClick to remove reference", rpath.display()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    remove_ref = Some(ridx);
+                                }
+                            }
+                            if f.cast[idx].refs.len() < MAX_CAST_REFS {
+                                if theme::micro_btn(ui, "+ ADD REF")
+                                    .on_hover_text(format!("Add reference still ({} of {MAX_CAST_REFS})", f.cast[idx].refs.len()))
+                                    .clicked()
+                                    && let Some(p) = panels::pick_picture("Add Cast reference image")
+                                {
+                                    ingest_ref_for = Some((idx, p));
+                                }
+                                if !gallery_images.is_empty() {
+                                    egui::ComboBox::from_id_salt(("cast-gal", &member_id))
+                                        .width(86.0)
+                                        .selected_text(theme::mono("+ GALLERY", 9.5, TEXT))
+                                        .show_ui(ui, |ui| {
+                                            for (title, path) in &gallery_images {
+                                                if ui.selectable_label(false, title).clicked()
+                                                    && !f.cast[idx].refs.contains(path)
+                                                    && f.cast[idx].refs.len() < MAX_CAST_REFS
+                                                {
+                                                    f.cast[idx].refs.push(path.clone());
+                                                }
+                                            }
+                                        });
+                                }
+                            }
+                        });
+                        if let Some(ri) = remove_ref {
+                            f.cast[idx].refs.remove(ri);
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+
+            if let Some(id) = remove_member {
+                f.remove_cast(&id);
+            }
+            if let Some((idx, path)) = ingest_ref_for {
+                app.ingest(IngestSource::File(path), IngestDest::FilmCast(idx));
+            }
+        });
+}
+
+/// Compact clickable Cast Chips rendered on each `Start::Picture` shot.
+fn shot_cast_chips(ui: &mut egui::Ui, f: &mut Film, shot_idx: usize) {
+    if f.cast.is_empty() {
+        return;
+    }
+    let detected = f.detected_cast_ids(shot_idx);
+    let injected = f.shot_cast_refs(shot_idx);
+    let readout = if injected.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{} REF{} -> GPU CACHE (MAX {})",
+            injected.len(),
+            if injected.len() == 1 { "" } else { "S" },
+            MAX_INJECTED_REFS
+        )
+    };
+    ui.add_space(4.0);
+    theme::spec_header(ui, "Active Cast", &readout);
+
+    let mut toggle_id: Option<String> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for member in &f.cast {
+            let is_detected = detected.iter().any(|id| id == &member.id);
+            let is_explicit = f.shots[shot_idx].cast_ids.iter().any(|id| id == &member.id);
+            let active = is_detected || is_explicit;
+            let display_name = if member.name.trim().is_empty() { "Unnamed" } else { member.name.trim() };
+            let label = format!("@{display_name}");
+            let (fill, stroke, text_col) = if is_detected {
+                (Color32::from_rgb(18, 44, 34), GOOD, GOOD)
+            } else if is_explicit {
+                (ACCENT_SOFT, ACCENT, Color32::WHITE)
+            } else {
+                (RAISED, BORDER, WEAK)
+            };
+            let hover = if is_detected && is_explicit {
+                format!("Auto-detected in prompt & pinned ({} ref(s)). Click to unpin.", member.refs.len())
+            } else if is_detected {
+                format!("Auto-detected in prompt ({} ref(s)). Click to also pin explicitly.", member.refs.len())
+            } else if is_explicit {
+                format!("Pinned to this shot ({} ref(s)). Click to remove.", member.refs.len())
+            } else {
+                format!("Click to bind {} ({} ref(s)) to this shot.", display_name, member.refs.len())
+            };
+            let btn = egui::Button::new(theme::mono(label, 10.5, text_col))
+                .fill(fill)
+                .stroke(Stroke::new(1.0, stroke))
+                .corner_radius(RADIUS)
+                .min_size(Vec2::new(0.0, 22.0));
+            if ui.add(btn).on_hover_text(hover).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                toggle_id = Some(member.id.clone());
+            }
+            let _ = active;
+        }
+    });
+    if let Some(cid) = toggle_id {
+        toggle_shot_cast(f, shot_idx, &cid);
+    }
 }

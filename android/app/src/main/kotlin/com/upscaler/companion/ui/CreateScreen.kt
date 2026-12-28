@@ -8,6 +8,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,6 +54,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -60,6 +62,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.AppPrefs
+import com.upscaler.companion.data.CubiculumModelChoice
+import com.upscaler.companion.data.CubiculumModelsResponse
 import com.upscaler.companion.data.FinishScale
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.MakeKind
@@ -73,6 +77,22 @@ import java.io.File
 
 /** As many characters as the PC takes (`MAX_PROMPT` in make.rs). */
 private const val MAX_PROMPT = 4000
+private const val MAX_REFS = 4
+
+private val StringListSaver = Saver<List<String>, ArrayList<String>>(
+    save = { ArrayList(it) },
+    restore = { it.toList() },
+)
+
+private val StringMapSaver = Saver<Map<String, String>, ArrayList<String>>(
+    save = { map -> ArrayList(map.entries.map { "${it.key}=${it.value}" }) },
+    restore = { list ->
+        list.mapNotNull { entry ->
+            val idx = entry.indexOf('=')
+            if (idx > 0) entry.substring(0, idx) to entry.substring(idx + 1) else null
+        }.toMap()
+    },
+)
 
 /** Asks the PC to create a picture, photo edit (with optional mask), animated photo, or video clip. */
 @Composable
@@ -85,6 +105,9 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
     val supportsMask = AppPrefs.MAKE_MASK in features
     val supportsFinish = AppPrefs.FINISH in features
     val supportsFaces = AppPrefs.FACES in features
+    val supportsModels = AppPrefs.CUBICULUM_MODELS in features
+    val supportsRefs = AppPrefs.MAKE_REFS in features
+    val supportsUrl = AppPrefs.MAKE_URL in features
 
     var kind by rememberSaveable { mutableStateOf(MakeKind.PICTURE) }
     var prompt by rememberSaveable { mutableStateOf("") }
@@ -92,10 +115,15 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
     var best by rememberSaveable { mutableStateOf(false) }
     var duration by rememberSaveable { mutableIntStateOf(3) }
     var photo by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var useSourceUrl by rememberSaveable { mutableStateOf(false) }
+    var sourceUrlText by rememberSaveable { mutableStateOf("") }
     var maskPath by rememberSaveable { mutableStateOf<String?>(null) }
     var maskStrokes by rememberSaveable(stateSaver = Saver<List<MaskStroke>, ArrayList<FloatArray>>({ packStrokes(it) }, ::unpackStrokes)) {
         mutableStateOf(emptyList())
     }
+    var refPaths by rememberSaveable(stateSaver = StringListSaver) { mutableStateOf(emptyList()) }
+    var models by remember { mutableStateOf<CubiculumModelsResponse?>(null) }
+    var modelOverrides by rememberSaveable(stateSaver = StringMapSaver) { mutableStateOf(emptyMap()) }
     var painting by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
     val screen = LocalLifecycleOwner.current.lifecycle
@@ -105,10 +133,28 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var submittedMaskPath by remember { mutableStateOf<String?>(null) }
+    var submittedRefPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     LaunchedEffect(supportsClip) {
         if (!supportsClip && kind.isVideo) {
             kind = MakeKind.PICTURE
+        }
+    }
+
+    LaunchedEffect(supportsUrl) {
+        if (!supportsUrl) {
+            useSourceUrl = false
+        }
+    }
+
+    LaunchedEffect(supportsModels) {
+        if (!supportsModels) {
+            models = null
+            return@LaunchedEffect
+        }
+        val cfg = app.vault.current()
+        if (cfg.isPaired) {
+            models = runCatching { app.api.cubiculumModels(cfg) }.getOrNull()
         }
     }
 
@@ -120,12 +166,21 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
         maskStrokes = emptyList()
     }
 
+    fun removeRef(index: Int) {
+        val path = refPaths.getOrNull(index) ?: return
+        if (path !in submittedRefPaths) runCatching { File(path).delete() }
+        refPaths = refPaths.toMutableList().apply { removeAt(index) }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
-            // Android may close the screen in the background and bring it back later, with its mask.
+            // Android may close the screen in the background and bring it back later, with its staged files.
             if (!screen.currentState.isAtLeast(Lifecycle.State.STARTED)) return@onDispose
             maskPath?.let { path ->
                 if (path != submittedMaskPath) runCatching { File(path).delete() }
+            }
+            refPaths.forEach { path ->
+                if (path !in submittedRefPaths) runCatching { File(path).delete() }
             }
         }
     }
@@ -137,24 +192,65 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
         }
     }
 
+    val pickRef = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null && refPaths.size < MAX_REFS) {
+            scope.launch {
+                try {
+                    val stagedRef = MediaStager.stageRefUri(context, uri)
+                    if (refPaths.size < MAX_REFS) {
+                        refPaths = refPaths + stagedRef.absolutePath
+                    } else {
+                        runCatching { stagedRef.delete() }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = e.message ?: "Could not add reference photo"
+                }
+            }
+        }
+    }
+
     fun choosePhoto() = pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    fun addRefPhoto() = pickRef.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+
+    val selectableModels = models?.selectableFor(kind).orEmpty()
+    val activeModelId = modelOverrides[kind.wire]?.takeIf { id -> selectableModels.any { it.id == id } }
+    val remoteUrlMode = kind.needsPhoto && supportsUrl && useSourceUrl
+    val trimmedSourceUrl = sourceUrlText.trim()
+    val hasValidSourceUrl = remoteUrlMode &&
+        (trimmedSourceUrl.startsWith("https://", ignoreCase = true) || trimmedSourceUrl.startsWith("http://", ignoreCase = true)) &&
+        trimmedSourceUrl.length > 10 &&
+        !trimmedSourceUrl.any { it.isWhitespace() }
 
     fun send() {
         // Without its mask, the whole photo would be changed.
-        if (kind == MakeKind.EDIT && maskPath?.let { File(it).isFile } == false) {
+        if (kind == MakeKind.EDIT && !remoteUrlMode && maskPath?.let { File(it).isFile } == false) {
             clearMask()
             error = "The painted mask is gone. Paint it again, or create without one to change the whole photo."
+            return
+        }
+        val refsAllowed = supportsRefs && (kind == MakeKind.PICTURE || kind == MakeKind.EDIT)
+        val activeRefFiles = if (refsAllowed) refPaths.map(::File).filter { it.isFile }.take(MAX_REFS) else emptyList()
+        if (refsAllowed && activeRefFiles.size != refPaths.size) {
+            refPaths = activeRefFiles.map { it.absolutePath }
+            error = "A staged reference photo is missing. Add it again or tap Create to continue."
             return
         }
         busy = true
         error = null
         scope.launch {
             try {
-                val staged = photo?.takeIf { kind.needsPhoto }?.let { MediaStager.stageUri(context, it, IngestMode.QUEUE, Wish()) }
+                val staged = if (kind.needsPhoto && !remoteUrlMode) {
+                    photo?.let { MediaStager.stageUri(context, it, IngestMode.QUEUE, Wish()) }
+                } else {
+                    null
+                }
                 val activeMaskFile = maskPath
                     ?.takeIf { kind == MakeKind.EDIT && supportsMask && staged != null }
                     ?.let(::File)
                     ?.takeIf { it.isFile }
+                val activeSourceUrl = trimmedSourceUrl.takeIf { remoteUrlMode && hasValidSourceUrl }
                 val request = MakeRequest(
                     prompt = prompt.trim(),
                     shape = shape,
@@ -166,15 +262,20 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                     finishScale = if (supportsFinish) finishScale else FinishScale.OFF,
                     finishSmooth = supportsFinish && kind.isVideo && finishSmooth,
                     finishFaces = supportsFinish && supportsFaces && finishFaces,
+                    sourceUrl = activeSourceUrl,
+                    refCount = activeRefFiles.size,
+                    modelOverride = activeModelId,
                 )
                 submittedMaskPath = activeMaskFile?.absolutePath
-                app.queueMake(request, staged, activeMaskFile)
+                submittedRefPaths = activeRefFiles.map { it.absolutePath }.toSet()
+                app.queueMake(request, staged, activeMaskFile, activeRefFiles)
                 Toast.makeText(context, "Sent to ${app.vault.current().pcName}", Toast.LENGTH_SHORT).show()
                 onBack()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 submittedMaskPath = null
+                submittedRefPaths = emptySet()
                 error = e.message ?: "That didn't work"
                 busy = false
             }
@@ -226,73 +327,221 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
             }
             Segments(modeChoices, kind) { kind = it }
 
+            if (supportsModels && selectableModels.isNotEmpty()) {
+                val defaultModel = selectableModels.firstOrNull { it.isDefault }
+                val chosenModel = selectableModels.firstOrNull { it.id == activeModelId }
+                val autoLabel = if (defaultModel != null) "Auto (${defaultModel.label})" else "Auto (Default)"
+                ChoiceButton(
+                    text = "MODEL · ${(chosenModel?.label ?: autoLabel).uppercase()}",
+                    all = listOf<CubiculumModelChoice?>(null) + selectableModels,
+                    chosen = chosenModel,
+                    label = { choice ->
+                        when {
+                            choice == null -> autoLabel
+                            choice.isDefault -> "${choice.label} (Default)"
+                            else -> choice.label
+                        }
+                    },
+                    usual = chosenModel == null,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { picked ->
+                    modelOverrides = if (picked == null) {
+                        modelOverrides - kind.wire
+                    } else {
+                        modelOverrides + (kind.wire to picked.id)
+                    }
+                }
+            }
+
             if (kind.needsPhoto) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 150.dp, max = 300.dp)
-                            .clip(UpscalerRadii.Sharp)
-                            .background(UpscalerColors.Panel)
-                            .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
-                            .clickable(enabled = !busy, role = Role.Button, onClickLabel = "Choose a photo") { choosePhoto() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (chosenPhoto == null) {
-                            Text(
-                                text = "CHOOSE A PHOTO",
-                                color = UpscalerColors.Text,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 12.sp,
-                            )
-                        } else {
-                            AsyncImage(
-                                model = chosenPhoto,
-                                contentDescription = "Selected photo. Tap to choose another",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
+                    if (supportsUrl) {
+                        Segments(
+                            all = listOf(false to "GALLERY PHOTO", true to "WEB URL"),
+                            selected = useSourceUrl,
+                            onSelect = { useSourceUrl = it },
+                        )
                     }
 
-                    if (kind == MakeKind.EDIT && supportsMask && chosenPhoto != null) {
-                        Row(
+                    if (remoteUrlMode) {
+                        OutlinedTextField(
+                            value = sourceUrlText,
+                            onValueChange = { sourceUrlText = it.take(2048) },
+                            enabled = !busy,
+                            singleLine = true,
+                            placeholder = {
+                                Text(
+                                    text = "https://example.com/photo.jpg",
+                                    color = UpscalerColors.Weak,
+                                    fontSize = 14.sp,
+                                )
+                            },
+                            textStyle = TextStyle(color = UpscalerColors.Text, fontFamily = FontFamily.Monospace, fontSize = 13.sp),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            shape = UpscalerRadii.Sharp,
+                            colors = upscalerTextFieldColors(containerColor = UpscalerColors.Panel),
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        )
+                        Text(
+                            text = "Your PC downloads and normalizes the URL directly before rendering.",
+                            color = UpscalerColors.Weak,
+                            fontSize = 12.sp,
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 150.dp, max = 300.dp)
+                                .clip(UpscalerRadii.Sharp)
+                                .background(UpscalerColors.Panel)
+                                .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
+                                .clickable(enabled = !busy, role = Role.Button, onClickLabel = "Choose a photo") { choosePhoto() },
+                            contentAlignment = Alignment.Center,
                         ) {
-                            CompactActionButton(
-                                label = when {
-                                    maskPath == null -> "PAINT MASK"
-                                    maskStrokes.isEmpty() -> "REPAINT MASK"
-                                    else -> "EDIT MASK"
-                                },
-                                accent = maskPath == null,
-                                enabled = !busy,
-                                onClick = { painting = true },
-                            )
-                            if (maskPath != null) {
-                                StatusTag(text = "MASK ACTIVE", color = UpscalerColors.Accent, dot = true)
-                                Box(
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(UpscalerRadii.Sharp)
-                                        .background(UpscalerColors.SurfaceAlt)
-                                        .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
-                                        .clickable(enabled = !busy, role = Role.Button, onClickLabel = "Clear mask") { clearMask() },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = "Clear mask",
-                                        tint = UpscalerColors.Text,
-                                        modifier = Modifier.size(15.dp),
-                                    )
+                            if (chosenPhoto == null) {
+                                Text(
+                                    text = "CHOOSE A PHOTO",
+                                    color = UpscalerColors.Text,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp,
+                                )
+                            } else {
+                                AsyncImage(
+                                    model = chosenPhoto,
+                                    contentDescription = "Selected photo. Tap to choose another",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+
+                        if (kind == MakeKind.EDIT && supportsMask && chosenPhoto != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CompactActionButton(
+                                    label = when {
+                                        maskPath == null -> "PAINT MASK"
+                                        maskStrokes.isEmpty() -> "REPAINT MASK"
+                                        else -> "EDIT MASK"
+                                    },
+                                    accent = maskPath == null,
+                                    enabled = !busy,
+                                    onClick = { painting = true },
+                                )
+                                if (maskPath != null) {
+                                    StatusTag(text = "MASK ACTIVE", color = UpscalerColors.Accent, dot = true)
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(UpscalerRadii.Sharp)
+                                            .background(UpscalerColors.SurfaceAlt)
+                                            .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
+                                            .clickable(enabled = !busy, role = Role.Button, onClickLabel = "Clear mask") { clearMask() },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Clear mask",
+                                            tint = UpscalerColors.Text,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
+                }
+            }
+
+            if (supportsRefs && (kind == MakeKind.PICTURE || kind == MakeKind.EDIT)) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectionHeader("REFERENCES (@1–@4)")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        refPaths.forEachIndexed { idx, path ->
+                            Box(
+                                modifier = Modifier
+                                    .size(76.dp)
+                                    .clip(UpscalerRadii.Sharp)
+                                    .background(UpscalerColors.Panel)
+                                    .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp),
+                            ) {
+                                AsyncImage(
+                                    model = File(path),
+                                    contentDescription = "Reference @${idx + 1}",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(4.dp)
+                                        .clip(UpscalerRadii.InnerSegment)
+                                        .background(UpscalerColors.Accent)
+                                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                                ) {
+                                    Text(
+                                        text = "@${idx + 1}",
+                                        color = UpscalerColors.OnAccent,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(3.dp)
+                                        .size(20.dp)
+                                        .clip(UpscalerRadii.InnerSegment)
+                                        .background(UpscalerColors.Bg.copy(alpha = 0.85f))
+                                        .border(1.dp, UpscalerColors.Border, UpscalerRadii.InnerSegment)
+                                        .clickable(enabled = !busy, role = Role.Button, onClickLabel = "Remove reference @${idx + 1}") { removeRef(idx) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Remove reference @${idx + 1}",
+                                        tint = UpscalerColors.Text,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                }
+                            }
+                        }
+                        if (refPaths.size < MAX_REFS) {
+                            Box(
+                                modifier = Modifier
+                                    .size(76.dp)
+                                    .clip(UpscalerRadii.Sharp)
+                                    .background(UpscalerColors.SurfaceAlt)
+                                    .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
+                                    .clickable(enabled = !busy, role = Role.Button, onClickLabel = "Add reference photo") { addRefPhoto() },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "+ REF",
+                                    color = UpscalerColors.Text,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Optional. Reference them in your prompt as @1, @2, @3, or @4.",
+                        color = UpscalerColors.Weak,
+                        fontSize = 12.sp,
+                    )
                 }
             }
 
@@ -408,9 +657,10 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
             }
 
             error?.let { Text(it, color = UpscalerColors.Bad, fontSize = 13.sp) }
+            val hasSource = !kind.needsPhoto || if (remoteUrlMode) hasValidSourceUrl else photo != null
             Button(
                 onClick = ::send,
-                enabled = !busy && prompt.isNotBlank() && (!kind.needsPhoto || photo != null),
+                enabled = !busy && prompt.isNotBlank() && hasSource,
                 shape = UpscalerRadii.Sharp,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = UpscalerColors.Accent,

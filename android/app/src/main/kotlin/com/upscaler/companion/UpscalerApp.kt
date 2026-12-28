@@ -232,18 +232,35 @@ class UpscalerApp : Application(), ImageLoaderFactory {
         }
     }
 
-    /** Queues a creation for the PC, with optional staged photo and staged inpainting mask PNG. */
-    suspend fun queueMake(request: MakeRequest, staged: PendingIngestEntity?, maskFile: File? = null) {
+    /** Queues a creation for the PC, with optional staged photo, mask PNG, and up to 4 reference photos. */
+    suspend fun queueMake(
+        request: MakeRequest,
+        staged: PendingIngestEntity?,
+        maskFile: File? = null,
+        refFiles: List<File> = emptyList(),
+    ) {
         val from = staged ?: PendingIngestEntity(kind = PendingIngestEntity.KIND_MAKE, displayName = "")
         val hasMask = maskFile != null
+        val cleanRefs = refFiles.take(4)
+        val cleanUrl = request.sourceUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanModel = request.modelOverride?.trim()?.takeIf { it.isNotEmpty() }
         db.dao().insert(
             from.copy(
                 kind = PendingIngestEntity.KIND_MAKE,
                 // The photo's own name says what the PC gets; this is what the user reads.
                 url = staged?.displayName,
                 maskPath = maskFile?.absolutePath,
+                refPathsJson = PendingIngestEntity.encodeRefPathsJson(cleanRefs.map { it.absolutePath }),
+                sourceUrl = cleanUrl,
+                modelOverride = cleanModel,
                 displayName = request.prompt.replace(Regex("\\s+"), " ").take(80),
-                request = request.copy(photo = staged != null, mask = hasMask).toJson(),
+                request = request.copy(
+                    photo = staged != null,
+                    mask = hasMask,
+                    sourceUrl = cleanUrl,
+                    refCount = cleanRefs.size,
+                    modelOverride = cleanModel,
+                ).toJson(),
             )
         )
         IngestWorker.enqueue(this, IngestWorker.Kind.MAKE, byUser = true)

@@ -20,9 +20,52 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 use crate::job::{Cancel, Cancelled, Progress};
+
+/// Minimum free system RAM (MiB) required before loading high-RAM models
+/// (such as FLUX.2 [klein] 9B or LTX-2.3) to avoid Windows paging stalls.
+pub const HIGH_RAM_MODEL_MIN_MB: u64 = 18 * 1024;
+
+fn memory_snapshot_mb() -> (u64, u64) {
+    let sys = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+    (sys.available_memory() / (1024 * 1024), sys.total_memory() / (1024 * 1024))
+}
+
+/// Currently available system RAM in MiB.
+pub fn available_ram_mb() -> u64 {
+    memory_snapshot_mb().0
+}
+
+/// Total installed system RAM in MiB.
+pub fn total_ram_mb() -> u64 {
+    memory_snapshot_mb().1
+}
+
+/// Pure pre-flight RAM check against explicit `(available_mb, total_mb)` readings.
+pub fn check_ram_against(available_mb: u64, total_mb: u64, model_label: &str, min_free_mb: u64) -> Result<()> {
+    if min_free_mb == 0 || available_mb >= min_free_mb {
+        return Ok(());
+    }
+    let gb = |mb: u64| mb as f64 / 1024.0;
+    bail!(
+        "{model_label} requires at least {:.1} GB of free system RAM, but only {:.1} GB of {:.0} GB is available. Close other programs or pick a lighter model to avoid Windows paging stalls.",
+        gb(min_free_mb),
+        gb(available_mb),
+        gb(total_mb)
+    );
+}
+
+/// Verifies that at least `min_free_mb` of system RAM is currently free before loading `model_label`.
+pub fn check_ram_for(model_label: &str, min_free_mb: u64) -> Result<()> {
+    if min_free_mb == 0 {
+        return Ok(());
+    }
+    let (available_mb, total_mb) = memory_snapshot_mb();
+    check_ram_against(available_mb, total_mb, model_label, min_free_mb)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workload {
@@ -445,5 +488,17 @@ mod tests {
             assert!(active() && is_busy());
         }
         assert!(!active());
+    }
+
+    #[test]
+    fn ram_preflight_checks_against_threshold() {
+        assert!(check_ram_against(HIGH_RAM_MODEL_MIN_MB, 32 * 1024, "LTX-2.3", HIGH_RAM_MODEL_MIN_MB).is_ok());
+        assert!(check_ram_against(24 * 1024, 32 * 1024, "FLUX.2 [klein] 9B", HIGH_RAM_MODEL_MIN_MB).is_ok());
+        assert!(check_ram_against(1024, 16 * 1024, "Small", 0).is_ok());
+        let err = check_ram_against(12 * 1024, 32 * 1024, "FLUX.2 [klein] 9B", HIGH_RAM_MODEL_MIN_MB).unwrap_err().to_string();
+        assert!(err.contains("FLUX.2 [klein] 9B") && err.contains("18.0 GB") && err.contains("12.0 GB"), "{err}");
+        let total = total_ram_mb();
+        let avail = available_ram_mb();
+        assert!(total > 0 && avail <= total, "total={total} avail={avail}");
     }
 }

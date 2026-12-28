@@ -446,3 +446,11 @@ apps and older PC versions keep working with the new ones.
 **What was built.** Named Upscaler presets (`presets.json`) usable across GUI multi-selection, CLI (`--preset`), watched folders, and followed channels. Live colour correction (exposure, contrast, saturation, temperature, tint, highlights/shadows, and `.cube` 3D LUTs via Oklab tetrahedral interpolation) with synchronized CPU preview and FFmpeg export paths. Native `ProRes` and `DNxHR` `.mov` export in both Upscaler and Cubiculum Film cuts.
 
 **Still open.** Exposing PC presets directly on the Android companion Share Sheet and Command Deck.
+
+## 19. Unified AI Studio, universal ingest, contextual models and Film cast sheets
+
+**Status: built** (`v0.9.0`). `src/ingest.rs`, `src/models.rs`, `src/studio/film.rs`, `src/bin/cubiculum/`, `src/make.rs`, `android/`.
+
+**What was built.** Pure-Rust universal ingest (`heif-oxide` for `.heic`/`.heif`, `jxr` + BT.2446a/Reinhard tone-mapping for `.jxr` HDR captures, FFmpeg `libplacebo`/`zscale` HDR video SDR normalization, `arboard` `Ctrl+V` clipboard paste, QuickJS-preferred `yt-dlp`/`gallery-dl` URL ingest, `10 GB`/`48 h` LRU cache, guaranteed `Lineage.imported = true`). Contextual model registry & resumable SHA-256 downloader/updater (`Qwen-Image-2.1` Turbo/Base with `QwenImage21Cache` GPU prefix caching and strict resolution guard, optional `FLUX.2 [klein]` 4B/9B, `Wan 2.2`, optional `LTX-2.3`, Tier-1 Fast `Qwen3-4B` rewriter, `>= 18 GB` free RAM & ComfyUI `>= v0.40.0` guards). Unified 3-room `STUDIO | FILM ROOM | GALLERY` canvas with `@1..@9` Reference Tray, 2D Camera Motion presets, and `Spacebar` hold-to-compare. Film Room `Cast & Locations` sheets with `@Name` auto-binding, `Fit::Changed` staleness, and transitive safety checks. LAN `/api/v1/cubiculum/models`, `/api/v1/make/ref`, `source_url`, `model_override`, and Android `CreateScreen` multi-ref/URL/model parity (Room `v8`).
+
+**Still open (`v1.0.0`).** Automated WDDM VRAM soak harness, `cargo-deny` CI gate, sequential post-`/free` AI Film audio/Foley/TTS mixer, `SFace` ONNX identity-drift scoring, and Android PC preset sync + Film draft streaming.

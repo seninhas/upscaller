@@ -26,6 +26,11 @@ pub struct Settings {
     pub animate: animate::Choices,
     pub edit_video: video_edit::Choices,
     pub finish: Finish,
+    /// Prefer the fast text-only prompt rewriter (`Qwen3 4B`) over the deep vision rewriter.
+    pub rewrite_fast: bool,
+    /// Optional selected camera motion preset for the current clip prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_motion: Option<String>,
 }
 
 impl Settings {
@@ -54,6 +59,7 @@ impl Settings {
         self.edit = edit::Choices { prompt: String::new(), mask: None, area: None, refs: Vec::new(), ..self.edit };
         self.animate = animate::Choices { prompt: String::new(), end_frame: None, ..self.animate };
         self.edit_video = video_edit::Choices { prompt: String::new(), ref_image: None, mask: None, start: 0.0, ..self.edit_video };
+        self.camera_motion = None;
         self
     }
 }

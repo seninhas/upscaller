@@ -106,6 +106,15 @@ class AppPrefs(context: Context) {
         /** Browsing Cubiculum's full local gallery from the phone. */
         const val CUBICULUM_GALLERY = "cubiculum_gallery"
 
+        /** Contextual Cubiculum model inventory per creation slot. */
+        const val CUBICULUM_MODELS = "cubiculum_models"
+
+        /** Multi-reference (@1..@4) photo uploads for Picture and Edit creation. */
+        const val MAKE_REFS = "make_refs"
+
+        /** Remote URL source ingest for Edit and Animate creation. */
+        const val MAKE_URL = "make_url"
+
         /** Post-generation face restoration pass. */
         const val FACES = "faces"
 

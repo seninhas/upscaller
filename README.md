@@ -149,7 +149,7 @@ programs aren't signed, so Windows may ask the first time: **More info**, then *
    is greyed out.
 4. **Optional, for videos from web pages** (YouTube, Vimeo, …): put `yt-dlp.exe` from
    <https://github.com/yt-dlp/yt-dlp/releases/latest> next to the app. For YouTube, put
-   `deno.exe` from <https://github.com/denoland/deno/releases/latest> there too. Direct links
+   `qjs.exe` (QuickJS, preferred) or `deno.exe` from <https://github.com/denoland/deno/releases/latest> there too. Direct links
    to video files and streams (`.mp4`, `.m3u8`, …) need neither.
    For **pages with many pictures** (albums, galleries), also put `gallery-dl.exe` (22 MB) from
    <https://codeberg.org/mikf/gallery-dl/releases> there.

@@ -208,13 +208,23 @@ impl Gallery {
 
 /// The work a file is, if it was made here and is still what it was then.
 pub fn made_here<'a>(all: &'a [Work], file: &Path) -> Option<&'a Work> {
+    made_here_in(all, file, &crate::ingest::ingest_dir())
+}
+
+/// Testable variant of [`made_here`] checking universal ingest provenance against `ingest_dir`.
+pub(crate) fn made_here_in<'a, W: AsRef<Work>>(all: &'a [W], file: &Path, ingest_dir: &Path) -> Option<&'a Work> {
+    // Anything coming from the universal ingest scratch directory or manifest is always imported,
+    // even if a gallery work happens to share identical bytes or live nearby.
+    if crate::ingest::is_ingested_in(file, ingest_dir) {
+        return None;
+    }
     // A copy elsewhere is the same picture, so the contents decide and not the place.
     let bytes = std::fs::metadata(file).ok()?.len();
-    if !all.iter().any(|w| w.bytes == bytes) {
+    if !all.iter().map(AsRef::as_ref).any(|w| w.bytes == bytes) {
         return None;
     }
     let print = fingerprint(file).ok()?;
-    all.iter().find(|w| w.sha256 == print)
+    all.iter().map(AsRef::as_ref).find(|w| w.sha256 == print)
 }
 
 /// A name for a new file from what was asked, free in `dir`. Adult ones say nothing.

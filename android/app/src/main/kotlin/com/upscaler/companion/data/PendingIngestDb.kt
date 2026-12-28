@@ -21,6 +21,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -58,17 +59,42 @@ data class PendingIngestEntity(
     val request: String? = null,
     /** For [KIND_MAKE]: optional staged PNG inpainting mask path. */
     val maskPath: String? = null,
+    /** For [KIND_MAKE]: JSON array of local staged reference photo paths (`0..3`). */
+    val refPathsJson: String? = null,
+    /** For [KIND_MAKE]: optional external https:// source URL for Edit/Animate. */
+    val sourceUrl: String? = null,
+    /** For [KIND_MAKE]: optional contextual model override ID. */
+    val modelOverride: String? = null,
 ) {
     val wish: Wish get() = Wish.fromWire(wishStyle, wishSize)
     val mode: IngestMode get() = IngestMode.fromWire(modeWire)
     val isLink: Boolean get() = kind == KIND_LINK
     val isMedia: Boolean get() = kind == KIND_MEDIA
     val isMake: Boolean get() = kind == KIND_MAKE
+    fun refPaths(): List<String> = parseRefPathsJson(refPathsJson)
 
     companion object {
         const val KIND_LINK = "link"
         const val KIND_MEDIA = "media"
         const val KIND_MAKE = "make"
+
+        fun encodeRefPathsJson(paths: List<String>): String? {
+            val clean = paths.map { it.trim() }.filter { it.isNotEmpty() }.take(4)
+            if (clean.isEmpty()) return null
+            val arr = JSONArray()
+            clean.forEach { arr.put(it) }
+            return arr.toString()
+        }
+
+        fun parseRefPathsJson(raw: String?): List<String> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return runCatching {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).mapNotNull { i ->
+                    arr.optString(i, "").trim().takeIf { it.isNotEmpty() }
+                }.take(4)
+            }.getOrDefault(emptyList())
+        }
     }
 }
 
@@ -135,7 +161,7 @@ interface PendingIngestDao {
     suspend fun deleteById(id: Long)
 }
 
-@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 7, exportSchema = false)
+@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 8, exportSchema = false)
 abstract class PendingIngestDb : RoomDatabase() {
     abstract fun dao(): PendingIngestDao
 
@@ -179,6 +205,14 @@ abstract class PendingIngestDb : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN refPathsJson TEXT")
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN sourceUrl TEXT")
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN modelOverride TEXT")
+            }
+        }
+
         @Volatile
         private var instance: PendingIngestDb? = null
 
@@ -188,7 +222,7 @@ abstract class PendingIngestDb : RoomDatabase() {
                     context.applicationContext,
                     PendingIngestDb::class.java,
                     "pending_ingest.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                     .build()
                     .also { instance = it }
             }
@@ -245,9 +279,42 @@ object MediaStager {
             }
         }
 
+    /** Copies a picked reference image URI into `filesDir/staged/ref-<uuid>.<ext>`. */
+    suspend fun stageRefUri(context: Context, uri: Uri): File =
+        withContext(Dispatchers.IO) {
+            val cr = context.contentResolver
+            val mime = cr.getType(uri)
+            val originalName = resolveDisplayName(context, uri, mime)
+            val stagedDir = File(context.filesDir, "staged").apply { mkdirs() }
+            val safeExt = originalName.substringAfterLast('.', "").take(10)
+            val stagedFile = File(stagedDir, "ref-${UUID.randomUUID()}${if (safeExt.isNotEmpty()) ".$safeExt" else ""}")
+            try {
+                var totalBytes = 0L
+                cr.openInputStream(uri)?.use { input ->
+                    FileOutputStream(stagedFile).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                            totalBytes += n
+                        }
+                        output.flush()
+                    }
+                } ?: error("Could not read reference image")
+                if (totalBytes <= 0L) error("Selected reference image is empty")
+                stagedFile
+            } catch (t: Throwable) {
+                runCatching { stagedFile.delete() }
+                throw t
+            }
+        }
+
     fun deleteStagedFile(item: PendingIngestEntity) {
         item.stagedPath?.let { runCatching { File(it).delete() } }
         item.maskPath?.let { runCatching { File(it).delete() } }
+        item.refPaths().forEach { runCatching { File(it).delete() } }
     }
 
     private fun resolveDisplayName(context: Context, uri: Uri, mime: String?): String {

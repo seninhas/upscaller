@@ -1361,7 +1361,7 @@ mod tests {
         };
 
         let f = get_features();
-        for required in ["make", "make_clip", "make_mask", "finish", "cubiculum_gallery"] {
+        for required in ["make", "make_clip", "make_mask", "make_refs", "make_url", "finish", "cubiculum_gallery", "cubiculum_models"] {
             assert!(f.iter().any(|x| x == required), "missing feature {required} in {f:?}");
         }
         assert!(!f.iter().any(|x| x == "faces"), "faces should be absent without face models: {f:?}");
@@ -1774,6 +1774,128 @@ mod tests {
         assert_eq!(code, 200);
         let health: serde_json::Value = serde_json::from_slice(&hbody).unwrap();
         assert_eq!(health["active_upscale"], true, "health must reflect active Makes job: {health}");
+
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v090_models_refs_source_url_ssrf_and_adult_enforcement_over_loopback() {
+        let dir = std::env::temp_dir().join(format!("upscaler-v090-http-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = DummyBackend::new(&dir);
+        let srv = start(backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1 << 20, false).unwrap();
+
+        // 1) GET /api/v1/cubiculum/models requires Bearer auth and returns slots.{picture,edit,animate,clip}.
+        let (code, _) = raw_http(srv.port, "GET /api/v1/cubiculum/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        assert_eq!(code, 401);
+        let (code, body) = raw_http(
+            srv.port,
+            "GET /api/v1/cubiculum/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-value\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(code, 200, "{body}");
+        let models_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        for slot in ["picture", "edit", "animate", "clip"] {
+            let arr = models_json["slots"][slot].as_array().unwrap_or_else(|| panic!("missing slot {slot} in {models_json}"));
+            assert!(!arr.is_empty(), "slot {slot} should list models: {models_json}");
+            assert!(arr[0]["id"].is_string());
+            assert!(arr[0]["label"].is_string());
+            assert!(arr[0]["installed"].is_boolean());
+            assert!(arr[0]["ram_ok"].is_boolean());
+            assert!(arr[0]["default"].is_boolean());
+            assert!(arr[0]["blurb"].is_string());
+        }
+
+        // Helpers for ref upload and make.
+        let png_bytes: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+        let jpg_bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01];
+        let post_ref = |key: &str, idx: &str, name: &str, data: &[u8]| -> (u16, String) {
+            let hdr = head(
+                "POST /api/v1/make/ref",
+                key,
+                &format!("X-Ref-Index: {idx}\r\nX-File-Name: {name}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n", data.len()),
+            );
+            let mut req = hdr.into_bytes();
+            req.extend_from_slice(data);
+            let (code, _, body) = raw_http_bytes(srv.port, &req);
+            (code, String::from_utf8_lossy(&body).into_owned())
+        };
+        let ask = |key: &str, body: &str| {
+            let (code, text) = raw_http(srv.port, &(head("POST /api/v1/make", key, &format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len())) + body));
+            (code, serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default())
+        };
+        let item = |key: &str| {
+            let all: serde_json::Value = serde_json::from_str(&raw_http(srv.port, &head("GET /api/v1/items", key, "")).1).unwrap();
+            all["items"].as_array().unwrap().iter().find(|i| i["key"] == key).cloned().unwrap_or_default()
+        };
+        let until = |key: &str, state: &str| {
+            let since = Instant::now();
+            loop {
+                let i = item(key);
+                if i["state"] == state {
+                    return i;
+                }
+                assert!(since.elapsed() < Duration::from_secs(5), "{key} is {i}, not {state}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // 2) POST /api/v1/make/ref rejects out-of-range index 4, non-image HTML payload, and empty body.
+        let k_refs = "refs-1111111111111111";
+        assert_eq!(post_ref(k_refs, "4", "bad.png", &png_bytes).0, 400);
+        assert_eq!(post_ref(k_refs, "0", "evil.png", b"<!DOCTYPE html><html>nope</html>").0, 400);
+        assert_eq!(post_ref(k_refs, "0", "empty.png", b"").0, 400);
+
+        // Stage ref 1 (JPEG) and ref 0 (PNG, displaced once) -> make with ref_count: 2 attaches both sorted [0, 1] and cleans up on completion.
+        assert_eq!(post_ref(k_refs, "1", "ref1.jpg", &jpg_bytes), (200, r#"{"index":1,"ok":true}"#.into()));
+        assert_eq!(post_ref(k_refs, "0", "ref0_old.png", &png_bytes).0, 200);
+        assert!(dir.join("ref0_old.png").is_file());
+        assert_eq!(post_ref(k_refs, "0", "ref0_new.png", &png_bytes), (200, r#"{"index":0,"ok":true}"#.into()));
+        assert!(!dir.join("ref0_old.png").exists(), "displaced ref0_old.png must be deleted");
+
+        let (code, snap) = ask(k_refs, r#"{"kind":"picture","prompt":"jacket from @1 on person @2","ref_count":2}"#);
+        assert_eq!(code, 202, "{snap}");
+        until(k_refs, "done");
+        assert!(!dir.join("ref0_new.png").exists(), "ref0 cleaned up after completion");
+        assert!(!dir.join("ref1.jpg").exists(), "ref1 cleaned up after completion");
+        {
+            let reqs = backend.requests.lock().unwrap();
+            let crate::studio::Task::Picture(c) = &reqs[0].task else { panic!("{:?}", reqs[0]) };
+            assert_eq!(c.refs.len(), 2);
+            assert!(c.refs[0].ends_with("ref0_new.png"), "refs must be ordered by index: {:?}", c.refs);
+            assert!(c.refs[1].ends_with("ref1.jpg"), "refs must be ordered by index: {:?}", c.refs);
+        }
+
+        // Cancel staged refs via DELETE /api/v1/ingest/piece removes staged files on disk.
+        let k_cancel_ref = "refs-2222222222222222";
+        assert_eq!(post_ref(k_cancel_ref, "0", "drop_ref0.png", &png_bytes).0, 200);
+        assert_eq!(post_ref(k_cancel_ref, "3", "drop_ref3.jpg", &jpg_bytes).0, 200);
+        assert!(dir.join("drop_ref0.png").is_file() && dir.join("drop_ref3.jpg").is_file());
+        assert_eq!(raw_http(srv.port, &head("DELETE /api/v1/ingest/piece", k_cancel_ref, "")).0, 200);
+        assert!(!dir.join("drop_ref0.png").exists() && !dir.join("drop_ref3.jpg").exists());
+
+        // 3) SSRF source_url is rejected immediately with 422.
+        let (code, err) = ask("ssrf-1111111111111111", r#"{"kind":"edit","prompt":"make sunny","source_url":"http://127.0.0.1:8188/x.png"}"#);
+        assert_eq!(code, 422, "{err}");
+
+        // 4) Unknown model_override is rejected immediately with 422 (and cleans up any staged refs).
+        let k_bad_model = "modl-1111111111111111";
+        assert_eq!(post_ref(k_bad_model, "0", "mod_ref.png", &png_bytes).0, 200);
+        let (code, err) = ask(k_bad_model, r#"{"kind":"picture","prompt":"a red lighthouse","ref_count":1,"model_override":"nonexistent-model"}"#);
+        assert_eq!(code, 422, "{err}");
+        assert!(!dir.join("mod_ref.png").exists(), "staged ref cleaned up when model_override is rejected");
+
+        // 5) adult = false remains strictly enforced with source_url + refs + model_override (and cleans up staged refs).
+        let k_adult = "adlt-1111111111111111";
+        assert_eq!(post_ref(k_adult, "0", "adult_ref.png", &png_bytes).0, 200);
+        let (code, err) = ask(
+            k_adult,
+            r#"{"kind":"edit","prompt":"put her in a bikini","source_url":"https://example.com/photo.jpg","ref_count":1,"model_override":"flux2-klein-4b"}"#,
+        );
+        assert_eq!(code, 422, "{err}");
+        assert_eq!(err["error"].as_str(), Some(crate::studio::content::NOT_IMPORTED));
+        assert!(!dir.join("adult_ref.png").exists(), "staged ref cleaned up on adult refusal");
 
         drop(srv);
         let _ = std::fs::remove_dir_all(&dir);

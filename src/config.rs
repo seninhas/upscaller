@@ -40,7 +40,10 @@ pub struct Config {
     pub models: PathBuf,
     /// `yt-dlp.exe`, for videos from web pages. Empty: next to the app, then `PATH`.
     pub ytdlp: PathBuf,
-    /// `deno.exe`, which yt-dlp needs for YouTube. Empty: next to yt-dlp, the app, then `PATH`.
+    /// `qjs.exe` (QuickJS), the preferred JavaScript runtime for yt-dlp. Empty: next to yt-dlp, the app, then `PATH`.
+    #[serde(default)]
+    pub qjs: PathBuf,
+    /// `deno.exe`, fallback JavaScript runtime for yt-dlp when QuickJS is absent. Empty: next to yt-dlp, the app, then `PATH`.
     pub deno: PathBuf,
     /// `gallery-dl.exe`, for pages with many pictures. Empty: next to the app, then `PATH`.
     pub gallery_dl: PathBuf,
@@ -126,6 +129,7 @@ impl Default for Config {
             models: PathBuf::new(),
             ytdlp: PathBuf::new(),
             gallery_dl: PathBuf::new(),
+            qjs: PathBuf::new(),
             deno: PathBuf::new(),
             download_dir: PathBuf::new(),
             sign_in_browser: String::new(),

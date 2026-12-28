@@ -127,6 +127,9 @@ pub struct Choices {
     /// Starting from a clip instead of a picture: where in it, in seconds. None is its last frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<f64>,
+    /// Optional model override from the contextual registry (e.g. `"ltx-2.3"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
 }
 
 impl Default for Choices {
@@ -142,8 +145,32 @@ impl Default for Choices {
             lora: None,
             backend_id: None,
             from: None,
+            model_override: None,
         }
     }
+}
+
+/// Resolved stock ComfyUI `LTX-2.3 / LTX-Video` model files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LtxFiles {
+    pub id: String,
+    pub label: String,
+    pub model: String,
+    pub is_checkpoint: bool,
+    pub text_encoder: String,
+    pub vae: Option<String>,
+}
+
+/// Whether `model_id` requests the optional LTX-2.3 / LTX-Video backend.
+pub fn is_ltx_override(model_id: &str) -> bool {
+    model_id.to_ascii_lowercase().contains("ltx")
+}
+
+/// Computes the nearest valid LTX frame count (`8n + 1`, minimum 9) for `seconds` at `fps`.
+pub fn ltx_frame_count(seconds: u32, fps: f32) -> u32 {
+    let raw = (seconds as f32 * fps).round().max(9.0) as u32;
+    let n = ((raw.saturating_sub(1)) as f32 / 8.0).round().max(1.0) as u32;
+    n * 8 + 1
 }
 
 /// A detected, runnable Wan 2.2 / Wan 2.1 backend in ComfyUI's `models/` directory.
@@ -391,6 +418,15 @@ pub fn discover_from_lists(diffusion: &[String], text_encoders: &[String], vaes:
 }
 
 impl Comfy {
+    /// Scans `models/` for an installed LTX-2.3 / LTX-Video checkpoint or diffusion model.
+    pub fn find_ltx(&self) -> Option<LtxFiles> {
+        let checkpoints = list_safetensors(&self.models.join("checkpoints"));
+        let diffusion = list_safetensors(&self.models.join("diffusion_models"));
+        let text_encoders = list_safetensors(&self.models.join("text_encoders"));
+        let vaes = list_safetensors(&self.models.join("vae"));
+        find_ltx_from_lists(&checkpoints, &diffusion, &text_encoders, &vaes)
+    }
+
     /// Scans `models/` for installed Wan 2.2 / Wan 2.1 I2V backends (official or community uncensored).
     pub fn wan_inventory(&self) -> WanInventory {
         let diff_dir = self.models.join("diffusion_models");
@@ -613,11 +649,105 @@ fn run_on_server(
     Ok(Animated { path: res.path, backend_label: backend.label().to_string(), warning })
 }
 
-/// Runs Wan 2.2 Image-to-Video on `picture` via the shared kept ComfyUI server.
+/// Pure LTX-2.3 / LTX-Video file discovery from relative listings.
+pub fn find_ltx_from_lists(checkpoints: &[String], diffusion: &[String], text_encoders: &[String], vaes: &[String]) -> Option<LtxFiles> {
+    let is_ltx = |f: &&String| {
+        let l = f.to_ascii_lowercase();
+        l.contains("ltx-2") || l.contains("ltx_2") || l.contains("ltx2") || l.contains("ltxv")
+    };
+    let text_encoder = text_encoders
+        .iter()
+        .find(|f| {
+            let l = f.to_ascii_lowercase();
+            l.contains("gemma") || l.contains("t5xxl") || l.contains("ltx")
+        })?
+        .clone();
+
+    if let Some(ckpt) = checkpoints.iter().find(|f| f.to_ascii_lowercase().contains("ltx-2.3")).or_else(|| checkpoints.iter().find(is_ltx)) {
+        return Some(LtxFiles {
+            id: "ltx-2.3".into(),
+            label: format!("LTX ({})", short_stem(ckpt)),
+            model: ckpt.clone(),
+            is_checkpoint: true,
+            text_encoder,
+            vae: None,
+        });
+    }
+    if let Some(diff) = diffusion.iter().find(|f| f.to_ascii_lowercase().contains("ltx-2.3")).or_else(|| diffusion.iter().find(is_ltx))
+        && let Some(vae) = vaes.iter().find(|f| f.to_ascii_lowercase().contains("ltx"))
+    {
+        return Some(LtxFiles {
+            id: "ltx-2.3".into(),
+            label: format!("LTX ({})", short_stem(diff)),
+            model: diff.clone(),
+            is_checkpoint: false,
+            text_encoder,
+            vae: Some(vae.clone()),
+        });
+    }
+    None
+}
+
+/// Builds a stock ComfyUI `LTX-2.3 / LTX-Video` API workflow JSON for I2V (`start_image = Some`)
+/// or T2V (`start_image = None`).
+pub fn ltx_workflow(files: &LtxFiles, start_image: Option<&str>, src_size: (u32, u32), c: &Choices, prefix: &str) -> Value {
+    let (width, height) = target_size(src_size.0, src_size.1, c.resolution.short_side(), 32);
+    let fps = 24.0_f32;
+    let length = ltx_frame_count(c.length.seconds(), fps);
+    let (steps, cfg) = match c.quality {
+        Quality::Fast => (16u32, 3.0_f32),
+        Quality::Best => (30, 3.5),
+    };
+    let mut w = json!({});
+    let (mut model_ref, vae_ref) = if files.is_checkpoint {
+        w["1"] = json!({"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": files.model}});
+        (json!(["1", 0]), json!(["1", 2]))
+    } else {
+        w["1"] = json!({"class_type": "UNETLoader", "inputs": {"unet_name": files.model, "weight_dtype": "default"}});
+        w["3"] = json!({"class_type": "VAELoader", "inputs": {"vae_name": files.vae.as_deref().unwrap_or("")}});
+        (json!(["1", 0]), json!(["3", 0]))
+    };
+    w["2"] = json!({"class_type": "CLIPLoader", "inputs": {"clip_name": files.text_encoder, "type": "ltxv"}});
+    w["5"] = json!({"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": c.prompt}});
+    w["6"] = json!({"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": c.negative_prompt}});
+    w["7"] = json!({"class_type": "LTXVConditioning", "inputs": {"positive": ["5", 0], "negative": ["6", 0], "frame_rate": fps}});
+
+    let (pos_ref, neg_ref, latent_ref) = if let Some(img) = start_image {
+        w["4"] = json!({"class_type": "LoadImage", "inputs": {"image": img}});
+        w["8"] = json!({"class_type": "LTXVImgToVideo", "inputs": {
+            "positive": ["7", 0], "negative": ["7", 1], "vae": vae_ref, "image": ["4", 0],
+            "width": width, "height": height, "length": length, "batch_size": 1, "strength": 1.0}});
+        (json!(["8", 0]), json!(["8", 1]), json!(["8", 2]))
+    } else {
+        w["8"] = json!({"class_type": "EmptyLTXVLatentVideo", "inputs": {"width": width, "height": height, "length": length, "batch_size": 1}});
+        (json!(["7", 0]), json!(["7", 1]), json!(["8", 0]))
+    };
+
+    if let Some(lora) = &c.lora {
+        w["20"] = json!({"class_type": "LoraLoaderModelOnly", "inputs": {"model": model_ref, "lora_name": lora.name, "strength_model": lora.strength}});
+        model_ref = json!(["20", 0]);
+    }
+    w["10"] = json!({"class_type": "ModelSamplingLTXV", "inputs": {"model": model_ref, "max_shift": 2.05, "base_shift": 0.95}});
+    w["11"] = json!({"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}});
+    w["12"] = json!({"class_type": "LTXVScheduler", "inputs": {"steps": steps, "max_shift": 2.05, "base_shift": 0.95, "stretch": true, "terminal": 0.1, "latent": latent_ref}});
+    w["13"] = json!({"class_type": "SamplerCustom", "inputs": {
+        "model": ["10", 0], "add_noise": true, "noise_seed": c.seed, "cfg": cfg,
+        "positive": pos_ref, "negative": neg_ref, "sampler": ["11", 0], "sigmas": ["12", 0], "latent_image": latent_ref}});
+    w["14"] = json!({"class_type": "VAEDecode", "inputs": {"samples": ["13", 0], "vae": vae_ref}});
+    w["15"] = json!({"class_type": "CreateVideo", "inputs": {"images": ["14", 0], "fps": fps}});
+    w["16"] = json!({"class_type": "SaveVideo", "inputs": {"video": ["15", 0], "filename_prefix": prefix, "format": "mp4"}});
+    w
+}
+
+/// Runs Wan 2.2 (or optional LTX-2.3) Image-to-Video on `picture` via the shared kept ComfyUI server.
 pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Animated> {
+    let wanted = choices.model_override.as_deref().or(choices.backend_id.as_deref());
+    if wanted.is_some_and(is_ltx_override) {
+        return run_ltx(tools, comfy, scratch, picture, choices, cancel, report);
+    }
     let inv = comfy.wan_inventory();
     let backend = inv
-        .pick(choices.backend_id.as_deref())
+        .pick(wanted)
         .with_context(|| format!("Wan 2.2 I2V models missing in {}: {}", comfy.models.display(), inv.missing.join("; ")))?
         .clone();
     comfy::check_lora(comfy, choices.lora.as_ref())?;
@@ -630,6 +760,30 @@ pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices
     let src_size = (media.video.width, media.video.height);
     with_server(comfy, scratch, cancel, report, |server, report| {
         run_on_server(server, tools, &backend, (picture, src_size), choices, cancel, report)
+    })
+}
+
+fn run_ltx(tools: &Tools, comfy: &Comfy, scratch: &Path, picture: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Animated> {
+    if choices.prompt.trim().is_empty() {
+        bail!("Enter a motion prompt first.");
+    }
+    crate::vram::check_ram_for("LTX-2.3", crate::vram::HIGH_RAM_MODEL_MIN_MB)?;
+    let files = comfy
+        .find_ltx()
+        .with_context(|| format!("LTX-2.3 model files missing in {} (checkpoints/ or diffusion_models/ + text_encoders/).", comfy.models.display()))?;
+    comfy::check_lora(comfy, choices.lora.as_ref())?;
+    let media = crate::media::Media::probe(tools, picture)?;
+    let src_size = (media.video.width, media.video.height);
+    let stamp = comfy::stamp();
+    with_server(comfy, scratch, cancel, report, |server, report| {
+        let mut temp = TempFiles::new();
+        let start_name = format!("ltx-start-{stamp}.png");
+        let start_in = server.input_dir().join(&start_name);
+        temp.push(start_in.clone());
+        comfy::prepare_png(tools, picture, &start_in, None, None, false)?;
+        let wf = ltx_workflow(&files, Some(&start_name), src_size, choices, &format!("animated-{stamp}"));
+        let res = server.submit_and_wait(&files.id, wf, "Loading LTX-2.3 model", "Animating", cancel, report)?;
+        Ok(Animated { path: res.path, backend_label: files.label.clone(), warning: comfy::lora_warning(choices.lora.as_ref(), res.lora_misses) })
     })
 }
 
@@ -744,4 +898,29 @@ mod tests {
         assert_eq!(w["12"]["class_type"], "SaveVideo");
     }
 
+    #[test]
+    fn ltx_workflow_wires_stock_nodes_for_i2v_and_t2v() {
+        let files = LtxFiles {
+            id: "ltx-2.3".into(),
+            label: "LTX (ltx-2-19b-dev)".into(),
+            model: "ltx-2-19b-dev.safetensors".into(),
+            is_checkpoint: true,
+            text_encoder: "t5xxl_fp8_e4m3fn.safetensors".into(),
+            vae: None,
+        };
+        let c = Choices { prompt: "ocean mist".into(), length: Length::S3, resolution: Resolution::P480, ..Choices::default() };
+        let i2v = ltx_workflow(&files, Some("start.png"), (1920, 1080), &c, "ltx-i2v");
+        assert_eq!(i2v["2"]["inputs"]["type"], "ltxv");
+        assert_eq!(i2v["7"]["class_type"], "LTXVConditioning");
+        assert_eq!(i2v["8"]["class_type"], "LTXVImgToVideo");
+        assert_eq!(i2v["10"]["class_type"], "ModelSamplingLTXV");
+        assert_eq!(i2v["12"]["class_type"], "LTXVScheduler");
+        assert_eq!(i2v["13"]["class_type"], "SamplerCustom");
+        assert_eq!(i2v["14"]["class_type"], "VAEDecode");
+        assert_eq!(i2v["8"]["inputs"]["length"], 73); // 8*9 + 1
+
+        let t2v = ltx_workflow(&files, None, (1920, 1080), &c, "ltx-t2v");
+        assert_eq!(t2v["8"]["class_type"], "EmptyLTXVLatentVideo");
+        assert!(t2v.get("4").is_none());
+    }
 }

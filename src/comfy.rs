@@ -20,6 +20,80 @@ use serde_json::{Value, json};
 use crate::job::{Cancel, Cancelled, Progress};
 use crate::tools::{self, Tools};
 
+/// Minimum recommended ComfyUI version (`0.40.0` fixes ComfyUI #16463 Windows WDDM pinned-memory leak on `/free`).
+pub const MIN_VERSION: (u32, u32, u32) = (0, 40, 0);
+
+/// Parses a ComfyUI semantic version string such as `"0.43.0"`, `"v0.40.0"`, or `"0.39.2-beta"`.
+pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = s.trim();
+    let trimmed = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')).unwrap_or(trimmed);
+    let mut parts = trimmed.split('.');
+    let parse_num = |p: &str| -> Option<u32> {
+        let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
+        (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+    };
+    let major = parse_num(parts.next()?)?;
+    let minor = parse_num(parts.next()?)?;
+    let patch = match parts.next() {
+        Some(p) => parse_num(p)?,
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
+/// Returns a warning if `version` is older than [`MIN_VERSION`].
+pub fn version_warning_for(version: &str) -> Option<String> {
+    let parsed = parse_version(version)?;
+    (parsed < MIN_VERSION).then(|| {
+        format!(
+            "ComfyUI {version} is older than {}.{}.{}. Older builds are affected by ComfyUI #16463 (a Windows WDDM pinned-memory leak on /free that grows system RAM until crash). Update ComfyUI to 0.40.0 or newer.",
+            MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2
+        )
+    })
+}
+
+/// Reads `system.comfyui_version` from a `/system_stats` JSON response.
+fn extract_version(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    v.get("system")?.get("comfyui_version")?.as_str().map(str::to_string)
+}
+
+static LAST_VERSION: Mutex<Option<String>> = Mutex::new(None);
+
+fn record_version(version: Option<&str>) {
+    if let Some(v) = version
+        && let Ok(mut slot) = LAST_VERSION.lock()
+    {
+        *slot = Some(v.to_string());
+    }
+}
+
+/// Probes `GET /system_stats` on `port` and returns `system.comfyui_version` if reachable.
+pub fn probe_version(port: u16) -> Option<String> {
+    let (status, body) = http_timeout(port, "GET", "/system_stats", None, PROBE_TIMEOUT).ok()?;
+    if status != 200 {
+        return None;
+    }
+    let ver = extract_version(&body);
+    record_version(ver.as_deref());
+    ver
+}
+
+/// Last observed ComfyUI version from the kept server or [`probe_version`].
+pub fn detected_version() -> Option<String> {
+    if let Ok(kept) = SERVER.try_lock()
+        && let Some(ver) = kept.as_ref().and_then(|s| s.comfyui_version.clone())
+    {
+        return Some(ver);
+    }
+    LAST_VERSION.lock().ok().and_then(|v| v.clone())
+}
+
+/// Warning text when the detected ComfyUI version is older than [`MIN_VERSION`].
+pub fn version_warning() -> Option<String> {
+    detected_version().and_then(|v| version_warning_for(&v))
+}
+
 /// How long ComfyUI may take to boot (importing PyTorch + built-in nodes).
 const START_TIMEOUT: Duration = Duration::from_secs(240);
 /// Default read/write timeout for ComfyUI workflow/history calls.
@@ -685,6 +759,8 @@ pub struct Server {
     loaded_family: Option<String>,
     /// Whether this server currently has models loaded in VRAM (cleared on `/free` / `free_vram`).
     models_loaded: bool,
+    /// ComfyUI version reported by `/system_stats` when the server started.
+    comfyui_version: Option<String>,
     /// When the last job on it ended.
     used: Instant,
 }
@@ -750,10 +826,15 @@ impl Server {
         if let Some(err) = child.stderr.take() {
             follow(err, console.clone());
         }
-        let mut server = Server { child, port, dir, console, loaded_family: None, models_loaded: false, used: Instant::now() };
+        let mut server = Server { child, port, dir, console, loaded_family: None, models_loaded: false, comfyui_version: None, used: Instant::now() };
         let started = Instant::now();
         loop {
-            if http(port, "GET", "/system_stats", None).is_ok_and(|(s, _)| s == 200) {
+            if let Ok((200, body)) = http(port, "GET", "/system_stats", None) {
+                server.comfyui_version = extract_version(&body);
+                record_version(server.comfyui_version.as_deref());
+                if let Some(warn) = server.comfyui_version.as_deref().and_then(version_warning_for) {
+                    tracing::warn!("{warn}");
+                }
                 return Ok(server);
             }
             if let Ok(Some(status)) = server.child.try_wait() {
@@ -780,6 +861,10 @@ impl Server {
 
     pub fn output_dir(&self) -> PathBuf {
         self.dir.join("out")
+    }
+
+    pub fn comfyui_version(&self) -> Option<&str> {
+        self.comfyui_version.as_deref()
     }
 
     fn tail(&self) -> String {
@@ -1131,5 +1216,20 @@ mod tests {
         }
         assert!(!a.exists() && !b.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_comfyui_versions_and_warns_below_min() {
+        assert_eq!(parse_version("0.43.0"), Some((0, 43, 0)));
+        assert_eq!(parse_version("v0.40.0"), Some((0, 40, 0)));
+        assert_eq!(parse_version("0.39.2-beta+cu128"), Some((0, 39, 2)));
+        assert_eq!(parse_version("0.40"), Some((0, 40, 0)));
+        assert_eq!(parse_version(""), None);
+        assert_eq!(parse_version("unknown"), None);
+
+        assert!(version_warning_for("0.43.0").is_none());
+        assert!(version_warning_for("0.40.0").is_none());
+        let warn = version_warning_for("0.39.9").unwrap();
+        assert!(warn.contains("#16463") && warn.contains("0.40.0"), "{warn}");
     }
 }
