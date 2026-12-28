@@ -3,9 +3,9 @@
 use std::path::Path;
 
 const PROGRAMS: [(&str, &str, &str, &str); 5] = [
-    ("upscaler-gui", "upscaler", "Upscaler", "Upscaler"),
-    ("upscaler", "upscaler", "Upscaler", "Upscaler, command line"),
-    ("upscaler-daemon", "upscaler", "Upscaler", "Upscaler, link to the phone app"),
+    ("officina-gui", "upscaler", "Officina", "Officina"),
+    ("officina", "upscaler", "Officina", "Officina, command line"),
+    ("officina-daemon", "upscaler", "Officina", "Officina, link to the Nuntius phone app"),
     ("cubiculum", "cubiculum", "Cubiculum", "Cubiculum"),
     ("cubiculum-cli", "cubiculum", "Cubiculum", "Cubiculum, command line"),
 ];

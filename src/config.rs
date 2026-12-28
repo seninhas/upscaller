@@ -1,7 +1,8 @@
-//! Settings: `upscaler.toml` (or the file `UPSCALER_CONFIG` names) over built-in defaults.
+//! Settings: `officina.toml` (or legacy `upscaler.toml`, or `OFFICINA_CONFIG` / `UPSCALER_CONFIG`)
+//! over built-in defaults.
 //!
 //! The window app needs none of it; it is for tool locations that are not next to the app,
-//! a scratch folder on a big disk for the AI method, and the defaults of `upscaler watch`.
+//! a scratch folder on a big disk for the AI method, and the defaults of `officina watch`.
 
 use std::path::{Path, PathBuf};
 
@@ -40,7 +41,10 @@ pub struct Config {
     pub models: PathBuf,
     /// `yt-dlp.exe`, for videos from web pages. Empty: next to the app, then `PATH`.
     pub ytdlp: PathBuf,
-    /// `deno.exe`, which yt-dlp needs for YouTube. Empty: next to yt-dlp, the app, then `PATH`.
+    /// `qjs.exe` (QuickJS), the preferred JavaScript runtime for yt-dlp. Empty: next to yt-dlp, the app, then `PATH`.
+    #[serde(default)]
+    pub qjs: PathBuf,
+    /// `deno.exe`, fallback JavaScript runtime for yt-dlp when QuickJS is absent. Empty: next to yt-dlp, the app, then `PATH`.
     pub deno: PathBuf,
     /// `gallery-dl.exe`, for pages with many pictures. Empty: next to the app, then `PATH`.
     pub gallery_dl: PathBuf,
@@ -60,8 +64,8 @@ pub struct Config {
     pub companion: Companion,
 }
 
-/// Settings for the LAN companion HTTP server (`upscaler serve`, `upscaler-daemon`, and
-/// the "Phone Companion" option in `upscaler-gui`).
+/// Settings for the LAN companion HTTP server (`officina serve`, `officina-daemon`, and
+/// the "Nuntius" companion option in `officina-gui`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Companion {
@@ -72,13 +76,13 @@ pub struct Companion {
     /// TCP port (default: 7865).
     pub port: u16,
     /// Shared secret for `Authorization: Bearer <token>`. Empty: loaded from or generated in
-    /// `%APPDATA%\Upscaler\companion.toml`.
+    /// `%APPDATA%\Officina\companion.toml`.
     pub token: String,
-    /// Default action for links and media sent from the Android companion app.
+    /// Default action for links and media sent from the Nuntius Android companion app.
     pub default_mode: IngestMode,
     /// Maximum upload size accepted in bytes (default: 20 GB).
     pub max_upload_bytes: u64,
-    /// Advertise `_upscaler._tcp.local.` over mDNS so the Android app finds the PC automatically.
+    /// Advertise `_upscaler._tcp.local.` over mDNS so Nuntius finds the PC automatically.
     pub advertise_mdns: bool,
 }
 
@@ -126,6 +130,7 @@ impl Default for Config {
             models: PathBuf::new(),
             ytdlp: PathBuf::new(),
             gallery_dl: PathBuf::new(),
+            qjs: PathBuf::new(),
             deno: PathBuf::new(),
             download_dir: PathBuf::new(),
             sign_in_browser: String::new(),
@@ -153,23 +158,55 @@ impl Default for Watch {
     }
 }
 
+/// First found wins:
+/// 1. `explicit` (`--config`)
+/// 2. `OFFICINA_CONFIG`
+/// 3. `UPSCALER_CONFIG` (legacy fallback)
+/// 4. `<exe_dir>/officina.toml`, then `<exe_dir>/upscaler.toml`
+/// 5. `./officina.toml`, then `./upscaler.toml`
+/// 6. Built-in defaults
+fn resolve_path(
+    explicit: Option<&Path>,
+    officina_env: Option<PathBuf>,
+    upscaler_env: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    if let Some(p) = officina_env.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p);
+    }
+    if let Some(p) = upscaler_env.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p);
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("officina.toml"));
+        candidates.push(dir.join("upscaler.toml"));
+    }
+    candidates.push(cwd.join("officina.toml"));
+    candidates.push(cwd.join("upscaler.toml"));
+    candidates.into_iter().find(|c| c.is_file())
+}
+
 impl Config {
-    /// First found wins: `explicit` (from `--config`), `UPSCALER_CONFIG`, `upscaler.toml`
-    /// next to the app, `upscaler.toml` in the current folder, else the defaults.
-    /// Only an explicitly named file is an error when missing.
+    /// First found wins: `explicit` (from `--config`), `OFFICINA_CONFIG`, `UPSCALER_CONFIG`,
+    /// `officina.toml` / `upscaler.toml` next to the app, `officina.toml` / `upscaler.toml` in
+    /// the current folder, else the defaults. Only an explicitly named file is an error when
+    /// missing.
     pub fn load(explicit: Option<&Path>) -> Result<Self> {
-        let named = explicit.map(Path::to_path_buf).or_else(|| std::env::var_os("UPSCALER_CONFIG").map(PathBuf::from));
-        if let Some(path) = named {
-            return Self::read(&path);
-        }
-        let mut candidates = Vec::new();
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            candidates.push(dir.join("upscaler.toml"));
-        }
-        candidates.push(PathBuf::from("upscaler.toml"));
-        match candidates.into_iter().find(|c| c.is_file()) {
+        let exe = std::env::current_exe().ok();
+        let exe_dir = exe.as_deref().and_then(Path::parent);
+        let path = resolve_path(
+            explicit,
+            std::env::var_os("OFFICINA_CONFIG").map(PathBuf::from),
+            std::env::var_os("UPSCALER_CONFIG").map(PathBuf::from),
+            exe_dir,
+            Path::new("."),
+        );
+        match path {
             Some(path) => Self::read(&path),
             None => Ok(Self::default()),
         }
@@ -206,8 +243,67 @@ mod tests {
 
     #[test]
     fn the_shipped_example_parses() {
-        let config: Config = toml::from_str(include_str!("../upscaler.example.toml")).unwrap();
-        assert_eq!(config.watch.input, PathBuf::from(r"D:\Videos\to-upscale"));
+        let officina: Config = toml::from_str(include_str!("../officina.example.toml")).unwrap();
+        assert_eq!(officina.watch.input, PathBuf::from(r"D:\Videos\to-upscale"));
+        let legacy: Config = toml::from_str(include_str!("../upscaler.example.toml")).unwrap();
+        assert_eq!(legacy.watch.input, PathBuf::from(r"D:\Videos\to-upscale"));
+    }
+
+    #[test]
+    fn config_precedence_prefers_officina_with_legacy_fallbacks() {
+        let root = std::env::temp_dir().join(format!("officina-cfg-prec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("exe");
+        let cwd = root.join("cwd");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let explicit = root.join("explicit.toml");
+        let off_env = root.join("env-officina.toml");
+        let up_env = root.join("env-upscaler.toml");
+
+        // 6. None -> defaults.
+        assert_eq!(resolve_path(None, None, None, Some(&exe_dir), &cwd), None);
+
+        // 5b. ./upscaler.toml
+        let cwd_up = cwd.join("upscaler.toml");
+        std::fs::write(&cwd_up, "").unwrap();
+        assert_eq!(resolve_path(None, None, None, Some(&exe_dir), &cwd), Some(cwd_up.clone()));
+
+        // 5a. ./officina.toml beats ./upscaler.toml
+        let cwd_off = cwd.join("officina.toml");
+        std::fs::write(&cwd_off, "").unwrap();
+        assert_eq!(resolve_path(None, None, None, Some(&exe_dir), &cwd), Some(cwd_off));
+
+        // 4b. <exe_dir>/upscaler.toml beats ./officina.toml
+        let exe_up = exe_dir.join("upscaler.toml");
+        std::fs::write(&exe_up, "").unwrap();
+        assert_eq!(resolve_path(None, None, None, Some(&exe_dir), &cwd), Some(exe_up));
+
+        // 4a. <exe_dir>/officina.toml beats <exe_dir>/upscaler.toml
+        let exe_off = exe_dir.join("officina.toml");
+        std::fs::write(&exe_off, "").unwrap();
+        assert_eq!(resolve_path(None, None, None, Some(&exe_dir), &cwd), Some(exe_off));
+
+        // 3. UPSCALER_CONFIG beats files on disk (empty OFFICINA_CONFIG ignored).
+        assert_eq!(
+            resolve_path(None, Some(PathBuf::new()), Some(up_env.clone()), Some(&exe_dir), &cwd),
+            Some(up_env.clone())
+        );
+
+        // 2. OFFICINA_CONFIG beats UPSCALER_CONFIG.
+        assert_eq!(
+            resolve_path(None, Some(off_env.clone()), Some(up_env.clone()), Some(&exe_dir), &cwd),
+            Some(off_env.clone())
+        );
+
+        // 1. Explicit --config beats everything.
+        assert_eq!(
+            resolve_path(Some(&explicit), Some(off_env), Some(up_env), Some(&exe_dir), &cwd),
+            Some(explicit)
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

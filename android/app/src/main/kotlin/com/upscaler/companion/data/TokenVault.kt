@@ -29,7 +29,7 @@ class TokenVault(context: Context) {
         prefs.edit()
             .putString(KEY_HOST, cfg.host.trim())
             .putInt(KEY_PORT, cfg.port)
-            .putString(KEY_PC_NAME, cfg.pcName.trim().ifEmpty { "Upscaler PC" })
+            .putString(KEY_PC_NAME, cfg.pcName.trim().ifEmpty { "Officina PC" })
             .putString(KEY_DEFAULT_MODE, cfg.defaultMode.wire)
             .putString(KEY_TOKEN_ENC, encrypted)
             .apply()
@@ -53,7 +53,7 @@ class TokenVault(context: Context) {
     private fun loadInternal(): ServerConfig {
         val host = prefs.getString(KEY_HOST, "").orEmpty()
         val port = prefs.getInt(KEY_PORT, 7865)
-        val pcName = prefs.getString(KEY_PC_NAME, "Upscaler PC").orEmpty()
+        val pcName = prefs.getString(KEY_PC_NAME, "Officina PC").orEmpty()
         val mode = IngestMode.fromWire(prefs.getString(KEY_DEFAULT_MODE, null))
         val enc = prefs.getString(KEY_TOKEN_ENC, "").orEmpty()
         val token = if (enc.isNotEmpty()) decrypt(enc).orEmpty() else ""

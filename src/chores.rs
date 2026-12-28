@@ -94,9 +94,9 @@ pub fn start(backend: Arc<dyn CompanionBackend>, prefs: fn() -> Prefs) -> Chores
                         folder = None;
                     }
                     if folder.is_none()
-                        && let Some(d) = dir()
+                        && let Some(watched) = crate::app_data_file("watched.toml")
                     {
-                        folder = Folder::open(&set, &d.join("watched.toml"));
+                        folder = Folder::open(&set, &watched);
                     }
                     if let Some(f) = &mut folder {
                         f.look(&*backend, &set.output_dir().unwrap_or_default(), &set.preset);

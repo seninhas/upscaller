@@ -1,4 +1,4 @@
-name: Android Companion
+name: Nuntius Android
 
 on:
   pull_request:
@@ -39,5 +39,5 @@ jobs:
         run: ./gradlew assembleRelease
       - uses: actions/upload-artifact@v4
         with:
-          name: upscaler-companion-debug-apk
+          name: nuntius-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk

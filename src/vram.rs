@@ -20,9 +20,52 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 use crate::job::{Cancel, Cancelled, Progress};
+
+/// Minimum free system RAM (MiB) required before loading high-RAM models
+/// (such as FLUX.2 [klein] 9B or LTX-2.3) to avoid Windows paging stalls.
+pub const HIGH_RAM_MODEL_MIN_MB: u64 = 18 * 1024;
+
+fn memory_snapshot_mb() -> (u64, u64) {
+    let sys = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+    (sys.available_memory() / (1024 * 1024), sys.total_memory() / (1024 * 1024))
+}
+
+/// Currently available system RAM in MiB.
+pub fn available_ram_mb() -> u64 {
+    memory_snapshot_mb().0
+}
+
+/// Total installed system RAM in MiB.
+pub fn total_ram_mb() -> u64 {
+    memory_snapshot_mb().1
+}
+
+/// Pure pre-flight RAM check against explicit `(available_mb, total_mb)` readings.
+pub fn check_ram_against(available_mb: u64, total_mb: u64, model_label: &str, min_free_mb: u64) -> Result<()> {
+    if min_free_mb == 0 || available_mb >= min_free_mb {
+        return Ok(());
+    }
+    let gb = |mb: u64| mb as f64 / 1024.0;
+    bail!(
+        "{model_label} requires at least {:.1} GB of free system RAM, but only {:.1} GB of {:.0} GB is available. Close other programs or pick a lighter model to avoid Windows paging stalls.",
+        gb(min_free_mb),
+        gb(available_mb),
+        gb(total_mb)
+    );
+}
+
+/// Verifies that at least `min_free_mb` of system RAM is currently free before loading `model_label`.
+pub fn check_ram_for(model_label: &str, min_free_mb: u64) -> Result<()> {
+    if min_free_mb == 0 {
+        return Ok(());
+    }
+    let (available_mb, total_mb) = memory_snapshot_mb();
+    check_ram_against(available_mb, total_mb, model_label, min_free_mb)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workload {
@@ -127,6 +170,68 @@ pub fn claim_edit() -> EditLease {
         crate::onnx::release_kept();
     }
     EditLease
+}
+
+/// Summary returned by [`free_all_gpu_memory`] / [`free_all`] for 1-click `"Free GPU Memory"` actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreedVram {
+    pub onnx_released: bool,
+    pub comfy_released: bool,
+    pub message: String,
+}
+
+impl FreedVram {
+    /// Whether at least one cached ONNX session or resident ComfyUI model was unloaded.
+    pub fn any(&self) -> bool {
+        self.onnx_released || self.comfy_released
+    }
+}
+
+impl std::fmt::Display for FreedVram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl AsRef<str> for FreedVram {
+    fn as_ref(&self) -> &str {
+        &self.message
+    }
+}
+
+impl From<FreedVram> for String {
+    fn from(v: FreedVram) -> Self {
+        v.message
+    }
+}
+
+/// Releases all cached ONNX sessions (`onnx::release_kept`) and unloads resident ComfyUI models
+/// (`comfy::free_vram`, plus idle sibling ComfyUI servers when no job is running).
+pub fn free_all_gpu_memory() -> FreedVram {
+    let busy = is_busy();
+    let onnx_released = crate::onnx::keeps_any();
+    crate::onnx::release_kept();
+    let own_comfy = crate::comfy::free_vram_status();
+    let other_comfy = if busy { false } else { crate::comfy::free_others_status() };
+    let comfy_released = own_comfy || other_comfy;
+    if UPSCALE_ACTIVE.load(Ordering::Acquire) == 0
+        && EDIT_ACTIVE.load(Ordering::Acquire) == 0
+        && let Ok(mut owner) = OWNER.lock()
+    {
+        *owner = Workload::Idle;
+    }
+    let message = match (onnx_released, comfy_released) {
+        (true, true) => "Freed cached ComfyUI and ONNX models from GPU memory.".into(),
+        (false, true) => "Freed cached ComfyUI models from GPU memory.".into(),
+        (true, false) => "Freed cached ONNX models from GPU memory.".into(),
+        (false, false) => "GPU memory is already clear (no cached models were loaded).".into(),
+    };
+    FreedVram { onnx_released, comfy_released, message }
+}
+
+/// Shorthand alias for [`free_all_gpu_memory`].
+pub fn free_all() -> FreedVram {
+    free_all_gpu_memory()
 }
 
 /// Whether a heavy video upscale or AI edit currently owns the GPU, here or in another of the
@@ -377,12 +482,17 @@ fn turn_on(card: Option<&'static Card>, cancel: &Cancel, report: &mut dyn FnMut(
         }
         if !told {
             told = true;
-            tracing::info!("another Upscaler program is using the graphics card; waiting");
+            tracing::info!("another Officina program is using the graphics card; waiting");
             report(Progress { stage: WAITING.into(), ..Progress::default() });
         }
         std::thread::sleep(Duration::from_millis(400));
     }
 }
+
+/// Serializes unit tests across modules (`vram`, `models`, `comfy`) that mutate or assert exact
+/// process-global `UPSCALE_ACTIVE` / `EDIT_ACTIVE` / `OWNER` counts.
+#[cfg(test)]
+pub(crate) static TEST_VRAM_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -437,6 +547,7 @@ mod tests {
 
     #[test]
     fn upscale_lease_marks_gpu_busy_until_dropped() {
+        let _guard = TEST_VRAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Not `is_busy`: the app itself may be using the card while the tests run.
         let active = || UPSCALE_ACTIVE.load(Ordering::Acquire) > 0;
         assert!(!active());
@@ -445,5 +556,211 @@ mod tests {
             assert!(active() && is_busy());
         }
         assert!(!active());
+    }
+
+    #[test]
+    fn ram_preflight_checks_against_threshold() {
+        assert!(check_ram_against(HIGH_RAM_MODEL_MIN_MB, 32 * 1024, "LTX-2.3", HIGH_RAM_MODEL_MIN_MB).is_ok());
+        assert!(check_ram_against(24 * 1024, 32 * 1024, "FLUX.2 [klein] 9B", HIGH_RAM_MODEL_MIN_MB).is_ok());
+        assert!(check_ram_against(1024, 16 * 1024, "Small", 0).is_ok());
+        let err = check_ram_against(12 * 1024, 32 * 1024, "FLUX.2 [klein] 9B", HIGH_RAM_MODEL_MIN_MB).unwrap_err().to_string();
+        assert!(err.contains("FLUX.2 [klein] 9B") && err.contains("18.0 GB") && err.contains("12.0 GB"), "{err}");
+        let total = total_ram_mb();
+        let avail = available_ram_mb();
+        assert!(total > 0 && avail <= total, "total={total} avail={avail}");
+    }
+
+    #[test]
+    fn soak_120_alternating_comfy_and_upscale_cycles_leak_nothing() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let _guard = TEST_VRAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(UPSCALE_ACTIVE.load(Ordering::Acquire), 0);
+        assert_eq!(EDIT_ACTIVE.load(Ordering::Acquire), 0);
+
+        let dir = std::env::temp_dir().join(format!("upscaler-wddm-soak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Spin up a lightweight local HTTP mock ComfyUI responding to `/system_stats` and `/free`
+        // so all 120 alternating edit -> video upscale -> picture AI cycles exercise real TCP + port-file transitions.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let free_hits = Arc::new(AtomicUsize::new(0));
+        let free_hits_bg = free_hits.clone();
+        let mock_thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::with_capacity(512);
+                let mut chunk = [0u8; 512];
+                let mut needed = None;
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&chunk[..n]);
+                            if needed.is_none()
+                                && let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let head = String::from_utf8_lossy(&raw[..end]);
+                                let body_len = head
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+                                    })
+                                    .unwrap_or(0);
+                                needed = Some(end + 4 + body_len);
+                            }
+                            if needed.is_some_and(|total| raw.len() >= total) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let body = if req.starts_with("GET /system_stats ") {
+                    r#"{"system":{"comfyui_version":"0.43.0"}}"#
+                } else if req.starts_with("POST /free ") {
+                    free_hits_bg.fetch_add(1, Ordering::AcqRel);
+                    "{}"
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        // Two isolated `Card` lock handles pointing to the same lockfile, contended across concurrent worker threads.
+        let card_path = dir.join("graphics-card.lock");
+        let cards = Arc::new([Card::at(&card_path), Card::at(&card_path)]);
+        let port_file = dir.join("comfyui-424242.port");
+        let turn_gate = Arc::new(Mutex::new(()));
+
+        const TOTAL_CYCLES: usize = 120;
+        const WORKERS: usize = 4;
+        const CYCLES_PER_WORKER: usize = TOTAL_CYCLES / WORKERS;
+
+        let mut handles = Vec::with_capacity(WORKERS);
+        for worker_idx in 0..WORKERS {
+            let cards = cards.clone();
+            let dir = dir.clone();
+            let port_file = port_file.clone();
+            let turn_gate = turn_gate.clone();
+            handles.push(std::thread::spawn(move || {
+                let cancel = Cancel::default();
+                for step in 0..CYCLES_PER_WORKER {
+                    // Serialize each full state-transition check while still handing off lock ownership across threads
+                    // and exercising `alone` / `turn` / `Card::take` + `Card::give_back` on every cycle.
+                    let _step_lock = turn_gate.lock().unwrap_or_else(|e| e.into_inner());
+                    let card_slot = &cards[(worker_idx + step) % cards.len()];
+                    let mut place = None;
+                    assert_eq!(card_slot.take(&mut place), Some(true), "worker {worker_idx} step {step} failed to acquire card lock");
+                    assert!(place.is_none(), "queue `.next` handle must be released once card lock is acquired");
+
+                    // Exercise `alone` -> nested `turn` (thread-local `ALONE` bypass) on alternating cycles.
+                    let _alone_guard = if (worker_idx + step).is_multiple_of(2) {
+                        let a = alone(&cancel, &mut |_| {}).unwrap();
+                        assert!(ALONE.get());
+                        let nested = turn(&cancel, &mut |_| {}).unwrap();
+                        drop(nested);
+                        Some(a)
+                    } else {
+                        None
+                    };
+
+                    // Phase 1: `claim_edit` -> mark ComfyUI port file `loaded`.
+                    {
+                        let _edit = claim_edit();
+                        assert_eq!(EDIT_ACTIVE.load(Ordering::Acquire), 1);
+                        assert_eq!(*OWNER.lock().unwrap(), Workload::Edit);
+                        std::fs::write(&port_file, crate::comfy::format_port_file(mock_port, true)).unwrap();
+                        assert_eq!(
+                            crate::comfy::parse_port_file(&std::fs::read_to_string(&port_file).unwrap()),
+                            Some((mock_port, true))
+                        );
+
+                        // Verify pure transition decision before switching Edit -> VideoUpscale.
+                        assert_eq!(
+                            transition(Workload::Edit, Workload::VideoUpscale),
+                            Transition { release_onnx: true, free_comfy: true }
+                        );
+                    }
+                    assert_eq!(EDIT_ACTIVE.load(Ordering::Acquire), 0);
+
+                    // Phase 2: `claim_video_upscale` -> unload resident ComfyUI models and verify port-file transitions to `free`.
+                    {
+                        let _upscale = claim_video_upscale();
+                        assert_eq!(UPSCALE_ACTIVE.load(Ordering::Acquire), 1);
+                        assert_eq!(*OWNER.lock().unwrap(), Workload::VideoUpscale);
+                        let freed = crate::comfy::free_others_in(&dir, std::process::id());
+                        assert_eq!(freed, 1);
+                        assert_eq!(
+                            crate::comfy::parse_port_file(&std::fs::read_to_string(&port_file).unwrap()),
+                            Some((mock_port, false))
+                        );
+                    }
+                    assert_eq!(UPSCALE_ACTIVE.load(Ordering::Acquire), 0);
+
+                    // Phase 3: Re-load port file, switch to `claim_picture_ai`, verify `Transition { release_onnx: false, free_comfy: true }`.
+                    std::fs::write(&port_file, crate::comfy::format_port_file(mock_port, true)).unwrap();
+                    assert_eq!(
+                        transition(Workload::Idle, Workload::PictureAi),
+                        Transition { release_onnx: false, free_comfy: true }
+                    );
+                    claim_picture_ai();
+                    assert_eq!(*OWNER.lock().unwrap(), Workload::PictureAi);
+                    assert_eq!(crate::comfy::free_others_in(&dir, std::process::id()), 1);
+                    assert_eq!(
+                        crate::comfy::parse_port_file(&std::fs::read_to_string(&port_file).unwrap()),
+                        Some((mock_port, false))
+                    );
+
+                    // Phase 4: Explicit release & `Turn` / `Alone` / `Card` drop back to `Workload::Idle`.
+                    let _ = free_all_gpu_memory();
+                    drop(_alone_guard);
+                    assert!(!ALONE.get());
+                    card_slot.give_back();
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("soak worker thread panicked");
+        }
+
+        // Wake and stop the background TCP mock listener cleanly.
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", mock_port));
+        mock_thread.join().unwrap();
+
+        // Assert exact zero reference counts, `Workload::Idle`, expected `/free` handoffs, and zero leaked file handles
+        // (on Windows, `remove_dir_all` fails with `ERROR_SHARING_VIOLATION` if any `File` handle was leaked!).
+        assert_eq!(UPSCALE_ACTIVE.load(Ordering::Acquire), 0);
+        assert_eq!(EDIT_ACTIVE.load(Ordering::Acquire), 0);
+        assert_eq!(*OWNER.lock().unwrap(), Workload::Idle);
+        assert_eq!(free_hits.load(Ordering::Acquire), TOTAL_CYCLES * 2);
+        for c in cards.iter() {
+            let held = c.held.lock().unwrap();
+            assert_eq!(held.jobs, 0);
+            assert!(held.file.is_none());
+        }
+        drop(cards);
+        std::fs::remove_dir_all(&dir).expect("leaked open file handle prevented removing soak directory on Windows");
     }
 }

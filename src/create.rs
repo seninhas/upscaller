@@ -7,9 +7,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::animate::{self, Length, Resolution, WanBackend};
+use crate::animate::{self, Length, LtxFiles, Resolution, WanBackend};
 use crate::comfy::{self, Comfy, Lora, with_server};
-use crate::edit::{DIFFUSION_MODEL, MAX_REFS, Quality};
+use crate::edit::{self, DIFFUSION_MODEL, FLUX2_TEXT_ENCODER, FLUX2_VAE, Flux2Files, MAX_REFS, Quality, TEXT_ENCODER};
 use crate::job::{Cancel, Progress};
 use crate::tools::Tools;
 use crate::video_edit::{self, V2vBackend};
@@ -68,11 +68,14 @@ pub struct PictureChoices {
     /// Pictures of who and what is in it, named in the prompt as picture 1, 2 and so on.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<PathBuf>,
+    /// Optional model override from the contextual registry (e.g. `"flux2-klein-4b"`, `"qwen-2.1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
 }
 
 impl Default for PictureChoices {
     fn default() -> Self {
-        Self { prompt: String::new(), shape: Shape::Square, side: 1024, quality: Quality::Fast, seed: 42, lora: None, refs: Vec::new() }
+        Self { prompt: String::new(), shape: Shape::Square, side: 1024, quality: Quality::Fast, seed: 42, lora: None, refs: Vec::new(), model_override: None }
     }
 }
 
@@ -88,6 +91,9 @@ pub struct ClipChoices {
     pub seed: u64,
     pub lora: Option<Lora>,
     pub model: Option<String>,
+    /// Optional model override from the contextual registry (e.g. `"ltx-2.3"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
 }
 
 impl Default for ClipChoices {
@@ -102,6 +108,7 @@ impl Default for ClipChoices {
             seed: 42,
             lora: None,
             model: None,
+            model_override: None,
         }
     }
 }
@@ -140,12 +147,51 @@ fn with_turbo(w: &mut Value) {
 }
 
 /// `refs` are the names of [`PictureChoices::refs`] in ComfyUI's input folder.
-pub fn picture_workflow(c: &PictureChoices, refs: &[String], prefix: &str) -> Value {
+pub fn picture_workflow_with_encoder(c: &PictureChoices, refs: &[String], text_encoder: &str, prefix: &str) -> Value {
     let (width, height) = c.shape.picture_size(c.side);
-    let mut w = crate::edit::base_workflow(&c.prompt, c.side, picture_steps(c.quality), c.quality.cfg(), c.seed, json!(["4", 0]), c.lora.as_ref(), prefix);
+    let prompt = if refs.is_empty() { c.prompt.clone() } else { edit::map_ref_mentions(&c.prompt, 0, refs.len()) };
+    let resolution = if !refs.is_empty() && c.side == 1024 {
+        0
+    } else {
+        edit::safe_qwen_resolution(None, c.quality, c.side, false)
+    };
+    let mut w = edit::base_workflow_with_encoder(&prompt, resolution, picture_steps(c.quality), c.quality.cfg(), c.seed, json!(["4", 0]), c.lora.as_ref(), text_encoder, prefix);
     w["4"] = json!({"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}});
-    crate::edit::with_pictures(&mut w, refs, 1);
+    edit::with_pictures(&mut w, refs, 1);
+    edit::apply_qwen_cache(&mut w, refs.len(), text_encoder);
     w
+}
+
+/// `refs` are the names of [`PictureChoices::refs`] in ComfyUI's input folder.
+pub fn picture_workflow(c: &PictureChoices, refs: &[String], prefix: &str) -> Value {
+    picture_workflow_with_encoder(c, refs, TEXT_ENCODER, prefix)
+}
+
+/// Stock ComfyUI `FLUX.2 [klein]` text-to-image (and multi-reference) workflow builder.
+pub fn flux2_workflow(files: &Flux2Files, c: &PictureChoices, refs: &[String], prefix: &str) -> Value {
+    let (width, height) = c.shape.picture_size(c.side);
+    let prompt = if refs.is_empty() { c.prompt.clone() } else { edit::map_ref_mentions(&c.prompt, 0, refs.len()) };
+    let (steps, guidance) = match c.quality {
+        Quality::Fast => (8, 3.5),
+        Quality::Best => (28, 3.5),
+    };
+    edit::build_flux2_workflow(files, &prompt, (width, height), steps, guidance, c.seed, c.lora.as_ref(), refs, prefix)
+}
+
+/// Stock ComfyUI `LTX-2.3 / LTX-Video` text-to-video workflow builder.
+pub fn ltx_workflow(files: &LtxFiles, c: &ClipChoices, prefix: &str) -> Value {
+    let (rw, rh) = c.shape.ratio();
+    let a = animate::Choices {
+        prompt: c.prompt.clone(),
+        negative_prompt: c.negative_prompt.clone(),
+        quality: c.quality,
+        resolution: c.resolution,
+        length: c.length,
+        seed: c.seed,
+        lora: c.lora.clone(),
+        ..Default::default()
+    };
+    animate::ltx_workflow(files, None, (rw * 100, rh * 100), &a, prefix)
 }
 
 /// A model that can make a clip from nothing.
@@ -266,16 +312,37 @@ fn check(comfy: &Comfy, prompt: &str, lora: Option<&Lora>) -> Result<()> {
 
 pub fn picture(tools: &Tools, comfy: &Comfy, scratch: &Path, c: &PictureChoices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Made> {
     check(comfy, &c.prompt, c.lora.as_ref())?;
+    if let Some(override_id) = c.model_override.as_deref()
+        && edit::is_flux2_override(override_id)
+    {
+        let files = comfy
+            .find_flux2(override_id)
+            .with_context(|| format!("ComfyUI is missing FLUX.2 [klein] files for {override_id} in {} (diffusion_models/, text_encoders/{FLUX2_TEXT_ENCODER}, vae/{FLUX2_VAE}).", comfy.models.display()))?;
+        if files.is_9b {
+            crate::vram::check_ram_for(&files.label, crate::vram::HIGH_RAM_MODEL_MIN_MB)?;
+        }
+        let res = with_server(comfy, scratch, cancel, report, |server, report| {
+            let (refs, _temp) = edit::put_pictures(server, tools, c.refs.iter().take(MAX_REFS).map(PathBuf::as_path))?;
+            let w = flux2_workflow(&files, c, &refs, &format!("made-{}", comfy::stamp()));
+            server.submit_and_wait(&files.unet, w, "Preparing the picture", "Making the picture", cancel, report)
+        })?;
+        return Ok(Made { path: res.path, model: files.label, warning: comfy::lora_warning(c.lora.as_ref(), res.lora_misses) });
+    }
     let missing = comfy.missing();
     if !missing.is_empty() {
         bail!("ComfyUI is missing Qwen-Image-2.1's files in {}: {}.", comfy.models.display(), missing.join(", "));
     }
-    // LoRAs are made for the usual model, so they get it.
-    let turbo = c.quality == Quality::Fast && c.lora.is_none() && comfy.has_turbo();
+    let text_encoder = comfy.qwen_text_encoder().unwrap_or_else(|| TEXT_ENCODER.to_string());
+    // LoRAs are made for the usual model, so they get it unless the user explicitly requested Turbo.
+    let turbo = match c.model_override.as_deref() {
+        Some("qwen-2.1") => false,
+        Some("qwen-2.1-turbo") => comfy.has_turbo(),
+        _ => c.quality == Quality::Fast && c.lora.is_none() && comfy.has_turbo(),
+    };
     let family = if turbo { TURBO } else { DIFFUSION_MODEL };
     let res = with_server(comfy, scratch, cancel, report, |server, report| {
-        let (refs, _temp) = crate::edit::put_pictures(server, tools, c.refs.iter().take(MAX_REFS).map(PathBuf::as_path))?;
-        let mut w = picture_workflow(c, &refs, &format!("made-{}", comfy::stamp()));
+        let (refs, _temp) = edit::put_pictures(server, tools, c.refs.iter().take(MAX_REFS).map(PathBuf::as_path))?;
+        let mut w = picture_workflow_with_encoder(c, &refs, &text_encoder, &format!("made-{}", comfy::stamp()));
         if turbo {
             with_turbo(&mut w);
         }
@@ -286,8 +353,18 @@ pub fn picture(tools: &Tools, comfy: &Comfy, scratch: &Path, c: &PictureChoices,
 
 pub fn clip(comfy: &Comfy, scratch: &Path, c: &ClipChoices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Made> {
     check(comfy, &c.prompt, c.lora.as_ref())?;
+    let wanted = c.model_override.as_deref().or(c.model.as_deref());
+    if wanted.is_some_and(animate::is_ltx_override) {
+        crate::vram::check_ram_for("LTX-2.3", crate::vram::HIGH_RAM_MODEL_MIN_MB)?;
+        let files = comfy
+            .find_ltx()
+            .with_context(|| format!("LTX-2.3 model files missing in {} (checkpoints/ or diffusion_models/ + text_encoders/).", comfy.models.display()))?;
+        let w = ltx_workflow(&files, c, &format!("clip-{}", comfy::stamp()));
+        let res = with_server(comfy, scratch, cancel, report, |server, report| server.submit_and_wait(&files.id, w, "Loading LTX-2.3 model", "Making the clip", cancel, report))?;
+        return Ok(Made { path: res.path, model: files.label, warning: comfy::lora_warning(c.lora.as_ref(), res.lora_misses) });
+    }
     let models = comfy.clip_models();
-    let model = pick(&models, c.model.as_deref()).context("None of the video models in ComfyUI can make a clip from a description alone. Wan 2.2 Fun VACE or TI2V-5B can.")?;
+    let model = pick(&models, wanted).context("None of the video models in ComfyUI can make a clip from a description alone. Wan 2.2 Fun VACE or TI2V-5B can.")?;
     let w = clip_workflow(model, c, &format!("clip-{}", comfy::stamp()));
     let res = with_server(comfy, scratch, cancel, report, |server, report| server.submit_and_wait(model.id(), w, "Loading the video model", "Making the clip", cancel, report))?;
     Ok(Made { path: res.path, model: model.label().into(), warning: comfy::lora_warning(c.lora.as_ref(), res.lora_misses) })
@@ -331,18 +408,57 @@ mod tests {
         assert_eq!(w["6"]["inputs"]["model"], json!(["9", 0]));
         whole(&picture_workflow(&PictureChoices::default(), &[], "p"));
 
-        // With pictures of who is in it, it still has its own shape.
-        let w = picture_workflow(&c, &["a.png".into(), "b.png".into()], "p");
+        // With pictures of who is in it, it still has its own shape, uses QwenImage21Cache,
+        // maps @1..@9 to picture 1..9, and avoids resolution = 1024.
+        let c_refs = PictureChoices { prompt: "@1 beside @2".into(), ..c.clone() };
+        let w = picture_workflow(&c_refs, &["a.png".into(), "b.png".into()], "p");
         whole(&w);
         assert_eq!((&w["r1"]["inputs"]["image"], &w["5"]["inputs"]["images.image_2"]), (&json!("b.png"), &json!(["r1", 0])));
+        assert_eq!(w["5"]["inputs"]["prompt"], "picture 1 beside picture 2");
+        assert_eq!(w["5"]["inputs"]["resolution"], 0);
+        assert_eq!(w["cache"]["class_type"], "QwenImage21Cache");
+        assert_eq!(w["cache"]["inputs"]["device"], "gpu");
+        assert_eq!(w["6"]["inputs"]["model"], json!(["cache", 0]));
         assert_eq!(w["6"]["inputs"]["latent_image"], json!(["4", 0]));
 
-        // The same with the model for few steps.
-        let mut w = picture_workflow(&c, &[], "p");
+        // The same with the model for few steps (and with refs, SamplerCustom keeps cache link).
+        let mut w = picture_workflow(&c_refs, &["a.png".into()], "p");
         with_turbo(&mut w);
         whole(&w);
         assert_eq!((&w["6"]["class_type"], &w["6"]["inputs"]["noise_seed"], &w["1"]["inputs"]["unet_name"]), (&json!("SamplerCustom"), &json!(c.seed), &json!(TURBO)));
-        assert_eq!((&w["6"]["inputs"]["model"], &w["6"]["inputs"]["latent_image"]), (&json!(["9", 0]), &json!(["4", 0])));
+        assert_eq!((&w["6"]["inputs"]["model"], &w["6"]["inputs"]["latent_image"]), (&json!(["cache", 0]), &json!(["4", 0])));
+
+        // FLUX.2 [klein] create workflow.
+        let files = Flux2Files {
+            id: "flux2-klein-4b".into(),
+            label: "FLUX.2 [klein] 4B".into(),
+            unet: edit::FLUX2_KLEIN_4B.into(),
+            text_encoder: FLUX2_TEXT_ENCODER.into(),
+            vae: FLUX2_VAE.into(),
+            is_9b: false,
+        };
+        let wf = flux2_workflow(&files, &c_refs, &["a.png".into()], "p");
+        whole(&wf);
+        assert_eq!(wf["4"]["class_type"], "EmptyFlux2LatentImage");
+        assert_eq!(wf["kv"]["class_type"], "FluxKVCache");
+        assert_eq!(wf["5"]["inputs"]["text"], "picture 1 beside @2");
+    }
+
+    #[test]
+    fn ltx_clip_workflow_builds_valid_graph() {
+        let files = LtxFiles {
+            id: "ltx-2.3".into(),
+            label: "LTX-2.3".into(),
+            model: "ltx-2-19b-dev.safetensors".into(),
+            is_checkpoint: true,
+            text_encoder: "t5xxl_fp8_e4m3fn.safetensors".into(),
+            vae: None,
+        };
+        let c = ClipChoices { prompt: "waves".into(), shape: Shape::Wide, ..Default::default() };
+        let w = ltx_workflow(&files, &c, "p");
+        whole(&w);
+        assert_eq!(w["8"]["class_type"], "EmptyLTXVLatentVideo");
+        assert_eq!(w["12"]["class_type"], "LTXVScheduler");
     }
 
     #[test]

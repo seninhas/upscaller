@@ -1,17 +1,28 @@
-# Upscaler
+# Officina · Cubiculum · Nuntius (`v1.0.0`)
 
-A Windows 11 desktop app that upscales videos and pictures on an NVIDIA RTX 5070 Ti. (It was
-called Video Upscaler until pictures came along.)
+A local Windows 11 media suite tuned for an NVIDIA RTX 5070 Ti:
 
-Drop in videos, pictures or a whole folder. The app reads each file (resolution, frame rate,
+- **Officina** (`officina-gui.exe`, `officina.exe`, `officina-daemon.exe`) — GPU video and picture
+  upscaling, web downloads, presets, colour grading, face restoration, and the LAN companion server
+  (formerly *Upscaler* / *Video Upscaler*).
+- **Cubiculum** (`cubiculum.exe`, `cubiculum-cli.exe`) — local AI Studio and Film Room for creating
+  and editing pictures, animations, and short films on your own ComfyUI:
+  [docs/cubiculum.md](docs/cubiculum.md).
+- **Nuntius** (`nuntius-…apk`) — native Android companion app that pairs with Officina over home
+  Wi-Fi for sharing links/media, live progress, remote AI creation, and browsing the Cubiculum
+  gallery.
+
+Drop in videos, pictures or a whole folder. Officina reads each file (resolution, frame rate,
 length, codec, HDR, audio and subtitle tracks; for a picture its size, format, transparency
 and orientation) and offers only the options that suit it, with the best one already
 selected. A before/after preview shows what you'll get, and an estimate says how big the file
-will be and how long it will take. Press **Start all** and the queue runs one item after
+will be and how long it will take. Press **Start** and the queue runs one item after
 another.
 
-Its companion, **Cubiculum**, makes and edits pictures and short clips from what you describe, on
-the AI models in your own ComfyUI: [docs/cubiculum.md](docs/cubiculum.md).
+> **Upgrading from Upscaler:** Existing config (`upscaler.toml`, `UPSCALER_CONFIG`), data files in
+> `%APPDATA%\Upscaler` (including pairing tokens, presets, queue, library, and follows), and
+> `%LOCALAPPDATA%\Upscaler\tensorrt-cache` are read and migrated automatically with zero data loss;
+> legacy files stay untouched as backups.
 
 ## The 5070 Ti and the rest of this PC
 
@@ -118,7 +129,8 @@ TensorRT-RTX. It gives crisp edges, but fine texture looks slightly painted, and
 slower: about 4 fps for 480p to 4K (2 fps on DirectML), where SPAN runs at about 70.
 It is offered for video up to 720p, and suggested up to 576p. The comparison is in [docs/ai-spike-results.md](docs/ai-spike-results.md). The first
 job at a new size spends a few seconds preparing TensorRT for it; after that it is cached in
-`%LOCALAPPDATA%\Upscaler\tensorrt-cache`.
+`%LOCALAPPDATA%\Officina\tensorrt-cache` (reusing an existing `%LOCALAPPDATA%\Upscaler\tensorrt-cache`
+if present).
 
 The AI method works in one-minute chunks. Each chunk is encoded to a segment; at the end the
 segments are joined without re-encoding, and the audio and subtitles are added. If the app
@@ -126,30 +138,30 @@ is closed or crashes, the next run of the same job carries on from the last fini
 
 ## Setup
 
-Get `upscaler-…-win64.zip` from [Releases](https://github.com/seninhas/upscaller/releases) and
+Get `officina-…-win64.zip` from [Releases](https://github.com/seninhas/upscaller/releases) and
 unpack it into a folder of its own. For Cubiculum, unpack `cubiculum-…-win64.zip` there too. The
 programs aren't signed, so Windows may ask the first time: **More info**, then **Run anyway**.
 
 1. **FFmpeg**: open the app and click **Download FFmpeg**. It gets FFmpeg 9.1 (264 MB) from
    <https://github.com/GyanD/codexffmpeg/releases>, checks it, and puts it next to the app. Or do
    it yourself: put `ffmpeg.exe` and `ffprobe.exe` from a *full* build
-   (<https://www.gyan.dev/ffmpeg/builds/>) next to `upscaler-gui.exe`, or anywhere on `PATH`.
+   (<https://www.gyan.dev/ffmpeg/builds/>) next to `officina-gui.exe`, or anywhere on `PATH`.
 2. **Optional, for faster AI upscaling on an NVIDIA RTX card**: the AI method works out of
    the box on DirectML. For twice the speed, get NVIDIA's TensorRT-RTX for ONNX Runtime: the
    Python wheel `onnxruntime-ep-nv-tensorrt-rtx-cu13` from
    <https://pypi.org/project/onnxruntime-ep-nv-tensorrt-rtx-cu13/> (a `.whl` is a zip file).
    Copy the DLLs and NVIDIA's two `TRTRTX_*.txt` files from its
    `onnxruntime_ep_nv_tensorrt_rtx` folder into a `tensorrt-rtx` folder next to the app
-   (about 220 MB). `upscaler check` shows which runtime the AI method
+   (about 220 MB). `officina check` shows which runtime the AI method
    will use.
 3. **AI models** live in the `models` folder next to the app (`span4x-tensorrt.onnx`,
    `span4x-directml.onnx`, `span4x-rgb.onnx` for Natural, and `realesrgan-x4plus.onnx` for Sharp).
    The release zip includes all of them. If you build the app yourself, copy them from
-   `assets\onnx` (or set `models` in `upscaler.toml`); without `realesrgan-x4plus.onnx`, Sharp
+   `assets\onnx` (or set `models` in `officina.toml` / `upscaler.toml`); without `realesrgan-x4plus.onnx`, Sharp
    is greyed out.
 4. **Optional, for videos from web pages** (YouTube, Vimeo, …): put `yt-dlp.exe` from
    <https://github.com/yt-dlp/yt-dlp/releases/latest> next to the app. For YouTube, put
-   `deno.exe` from <https://github.com/denoland/deno/releases/latest> there too. Direct links
+   `qjs.exe` (QuickJS, preferred) or `deno.exe` from <https://github.com/denoland/deno/releases/latest> there too. Direct links
    to video files and streams (`.mp4`, `.m3u8`, …) need neither.
    For **pages with many pictures** (albums, galleries), also put `gallery-dl.exe` (22 MB) from
    <https://codeberg.org/mikf/gallery-dl/releases> there.
@@ -157,12 +169,13 @@ programs aren't signed, so Windows may ask the first time: **More info**, then *
    ```
    cargo build --release --locked
    ```
-   This produces `target\release\upscaler-gui.exe` (the app) and `target\release\upscaler.exe`
-   (the command line), and Cubiculum's `cubiculum.exe` and `cubiculum-cli.exe`.
+   This produces `target\release\officina-gui.exe` (the app), `target\release\officina.exe`
+   (the command line), `target\release\officina-daemon.exe` (the tray daemon), and Cubiculum's
+   `cubiculum.exe` and `cubiculum-cli.exe`.
 
 ## Using the app
 
-1. Open `upscaler-gui.exe`, then drop videos, pictures or folders on the window, or click
+1. Open `officina-gui.exe`, then drop videos, pictures or folders on the window, or click
    **Add**. You can also drop them onto the `.exe`, or use "Open with".
    For a video on the web, click **Link** and paste its address, or just press Ctrl+V with
    a link copied. It downloads to `Videos\Downloaded` in your user folder, then joins the
@@ -260,7 +273,7 @@ ComfyUI's `models/frame_interpolation` folder.
 pictures and videos after upscaling using **YuNet** face detection and **GFPGAN v1.4** (or an
 optional manually installed `codeformer.onnx` in `models/`), with adjustable blend strength
 (`0.1`–`1.0`, default `0.65`). Install the verified models once via **GET FACE MODELS** in the app
-or `upscaler install-face-models`, then toggle **Restore faces** in the app or pass
+or `officina install-face-models`, then toggle **Restore faces** in the app or pass
 `--faces [STRENGTH]` on the command line.
 
 **Playlists and channels.** Paste a playlist or channel link and the app lists its videos (up
@@ -268,7 +281,7 @@ to 200) with a tick box each. If the link also names one video, **Just this vide
 only that. **Follow** looks for new videos every 6 hours, and downloads, queues or upscales
 them, as you choose for each, with your usual settings or a preset. Videos already there when you start following are left alone. It
 adds at most 10 per check, and none when less than 20 GB is free. The list is under **Auto** in
-the top bar and in `%APPDATA%\Upscaler\follows.toml`.
+the top bar and in `%APPDATA%\Officina\follows.toml`.
 
 **Gallery pages.** Paste a link to an album or a page with many pictures and the app lists them
 (up to 200): tick the ones you want, and they download and join the queue. It needs
@@ -292,15 +305,15 @@ affected.
 **yt-dlp** updates itself once a day when nothing is downloading, and when a download fails for
 an unclear reason, which is then tried once more. The switch is under **Auto**.
 
-Your last choices and folder are saved in `%APPDATA%\Upscaler\settings.toml` (read from
-the old `%APPDATA%\Video Upscaler` folder until the first save), and presets in `presets.json`
-next to it.
+Your last choices and folder are saved in `%APPDATA%\Officina\settings.toml` (automatically
+migrated from `%APPDATA%\Upscaler` or `%APPDATA%\Video Upscaler` on first run), and presets in
+`presets.json` next to it.
 
 ### New versions
 
-Upscaler and Cubiculum show a line at the top when a newer version is out, with a button to its
+Officina and Cubiculum show a line at the top when a newer version is out, with a button to its
 page. They never install anything themselves. To know, they ask GitHub for the latest release at
-most once a day, and send nothing about you or your PC. The switch is under **AUTO** in Upscaler
+most once a day, and send nothing about you or your PC. The switch is under **AUTO** in Officina
 and under **SETTINGS** in Cubiculum; it counts for both.
 
 ### Pictures
@@ -343,61 +356,61 @@ with the finished name is always a complete file.
 ## Command line
 
 ```
-upscaler check                      # card, driver and which encoders work
-upscaler info  movie.mkv            # what the app would show and recommend
-upscaler info  https://www.youtube.com/watch?v=...   # what a download would get, without downloading
-upscaler run   movie.mkv            # upscale with the recommended settings
-upscaler run   movie.mkv --resolution 2160 --codec hevc --quality maximum --container mp4
-upscaler run   movie.mkv --codec prores     # for an editing program, a .mov; or dnxhr
-upscaler run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
-upscaler run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft video (--natural for SPAN)
-upscaler run   movie.mkv --start 0:15 --end 1:30  # upscale only a trimmed clip
-upscaler run   movie.mp4 --clean 440,400,160,40  # fill in a date stamp: x,y,width,height in pixels
-upscaler run   movie.mkv --smooth   # twice the frame rate, made in your ComfyUI
-upscaler run   portrait.jpg --faces 0.7     # restore faces with ONNX (default strength 0.65)
-upscaler run   movie.mp4 --brightness 15 --temperature -20 --cube film.cube  # colours; --contrast and --saturation too
-upscaler presets                    # the presets saved in the window
-upscaler run   movie.mkv --preset "TV"   # with one of them; other options go on top (watch has it too)
-upscaler install-face-models        # download and verify YuNet + GFPGAN v1.4 face models
-upscaler run   https://www.youtube.com/watch?v=...   # download first, then upscale
-upscaler run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
-upscaler run   https://example.com/album/1 --playlist   # the first 50 pictures of a gallery page
-upscaler run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale or --long, --format
-upscaler run   photo.jpg --strength 60   # pictures: between Natural (0) and Sharp (100)
-upscaler run   https://example.com/photo.png   # a direct link to a picture works too
-upscaler download <link>            # only download, into the download folder
-upscaler copy  movie.mkv --for phone   # a small MP4: phone, 25mb or 10mb
-upscaler update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
-upscaler serve                      # run the Wi-Fi LAN companion server + print QR pairing code
-upscaler serve --install-startup    # start the windowless background daemon (upscaler-daemon.exe) on login
-# sign_in_browser = "firefox" (or a cookies.txt path) in upscaler.toml: download signed in
-upscaler watch --input D:\in --output D:\out   # upscale videos and pictures that land in a folder
+officina check                      # card, driver and which encoders work
+officina info  movie.mkv            # what the app would show and recommend
+officina info  https://www.youtube.com/watch?v=...   # what a download would get, without downloading
+officina run   movie.mkv            # upscale with the recommended settings
+officina run   movie.mkv --resolution 2160 --codec hevc --quality maximum --container mp4
+officina run   movie.mkv --codec prores     # for an editing program, a .mov; or dnxhr
+officina run   movie.mkv --smaller          # AV1: about 15-20% smaller, about 3x slower
+officina run   old-480p.mp4 --method ai --sharp   # Sharp AI style for soft video (--natural for SPAN)
+officina run   movie.mkv --start 0:15 --end 1:30  # upscale only a trimmed clip
+officina run   movie.mp4 --clean 440,400,160,40  # fill in a date stamp: x,y,width,height in pixels
+officina run   movie.mkv --smooth   # twice the frame rate, made in your ComfyUI
+officina run   portrait.jpg --faces=0.7     # restore faces with ONNX (default strength 0.65)
+officina run   movie.mp4 --brightness 15 --temperature -20 --cube film.cube  # colours; --contrast and --saturation too
+officina presets                    # the presets saved in the window
+officina run   movie.mkv --preset "TV"   # with one of them; other options go on top (watch has it too)
+officina install-face-models        # download and verify YuNet + GFPGAN v1.4 face models
+officina run   https://www.youtube.com/watch?v=...   # download first, then upscale
+officina run   https://www.youtube.com/playlist?list=... --playlist   # expand playlist (up to 50)
+officina run   https://example.com/album/1 --playlist   # the first 50 pictures of a gallery page
+officina run   photo.jpg --scale 4 --sharp --format avif   # pictures: --scale or --long, --format
+officina run   photo.jpg --strength 60   # pictures: between Natural (0) and Sharp (100)
+officina run   https://example.com/photo.png   # a direct link to a picture works too
+officina download <link>            # only download, into the download folder
+officina copy  movie.mkv --for phone   # a small MP4: phone, 25mb or 10mb
+officina update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
+officina serve                      # run the Wi-Fi LAN companion server + print QR pairing code
+officina serve --install-startup    # start the windowless background daemon (officina-daemon.exe) on login
+# sign_in_browser = "firefox" (or a cookies.txt path) in officina.toml (or upscaler.toml): download signed in
+officina watch --input D:\in --output D:\out   # upscale videos and pictures that land in a folder
 ```
 
-### Companion Android app (Wi-Fi LAN proxy)
+### Nuntius Android companion app (Wi-Fi LAN proxy)
 
-The `android/` folder contains a native Kotlin + Jetpack Compose companion app (**Upscaler Companion**) that pairs with your Windows PC over home Wi-Fi via QR code (`Phone` button in the top bar or `upscaler serve`):
+The `android/` folder contains a native Kotlin + Jetpack Compose companion app (**Nuntius**) that pairs with your Windows PC over home Wi-Fi via QR code (`LAN` button in the top bar or `officina serve`):
 
-- **Share Sheet proxy:** Share links (YouTube, X, Vimeo, direct video/image URLs) or local phone photos/videos straight to **Send to Upscaler PC** in *Queue*, *Auto-upscale*, or *Download only* mode.
+- **Share Sheet proxy:** Share links (YouTube, X, Vimeo, direct video/image URLs) or local phone photos/videos straight to **Send to Officina PC** in *Queue*, *Auto-upscale*, or *Download only* mode.
 - **Style and size:** With *Auto-upscale* you can also ask for *Natural* or *Sharp*, and for *2×* or *4K*. Left alone, the PC decides as before. What a video or picture can't have, it gets as the PC suggests. The phone remembers the choice.
 - **Lost connections:** Sending a file, saving to the gallery and sharing go on where they stopped. The PC keeps an unfinished file for 3 days. A file shows up in the gallery, or in the PC's download folder under its own name, only once it is whole.
 - **Quick Settings tile ("Send link") & Paste:** Copy a link anywhere, then either swipe down and tap the **Send link** Quick Settings tile (added from the app's PC sheet) to send it from a small translucent sheet over any app, or open the app and paste it straight from the clipboard—no overlay permission needed.
-- **Check this phone:** In the app's PC sheet. Tests the network, pairing, permissions, battery settings, queue health, and recent process exits, and sends the result to the PC, where it opens in the phone window (kept in `%APPDATA%\Upscaler\phone-reports`). No links, copied text or pairing token are included.
-- **Dual offline queue:** When you are away from home Wi-Fi or the PC is asleep, shared URLs and staged copies of local images/videos queue safely on-device in Room and flush automatically over Wi-Fi via `WorkManager` as soon as the PC (or its low-energy background `upscaler-daemon.exe`) is reachable. If the router gave the PC a new address, the phone finds it again by itself, and sends nothing until that PC has proved it knows the pairing token. Items the PC refuses, such as a file over its size limit, stay in the list with the reason and are sent again only when you tap SYNC.
-- **Background server:** `upscaler serve` and the daemon use the sign-in and preferred format and quality set in the window, and keep unfinished items in `%APPDATA%\Upscaler\server-queue.toml`, so they carry on after a restart.
-- **Live progress & Gallery round-trip:** Streams live progress over Server-Sent Events (SSE) and saves finished upscaled files straight into Android Gallery (`Pictures/Upscaler` or `Movies/Upscaler`).
+- **Check this phone:** In the app's PC sheet. Tests the network, pairing, permissions, battery settings, queue health, and recent process exits, and sends the result to the PC, where it opens in the phone window (kept in `%APPDATA%\Officina\phone-reports`). No links, copied text or pairing token are included.
+- **Dual offline queue:** When you are away from home Wi-Fi or the PC is asleep, shared URLs and staged copies of local images/videos queue safely on-device in Room and flush automatically over Wi-Fi via `WorkManager` as soon as the PC (or its low-energy background `officina-daemon.exe`) is reachable. If the router gave the PC a new address, the phone finds it again by itself, and sends nothing until that PC has proved it knows the pairing token. Items the PC refuses, such as a file over its size limit, stay in the list with the reason and are sent again only when you tap SYNC.
+- **Background server:** `officina serve` and the daemon use the sign-in and preferred format and quality set in the window, and keep unfinished items in `%APPDATA%\Officina\server-queue.toml`, so they carry on after a restart.
+- **Live progress & Gallery round-trip:** Streams live progress over Server-Sent Events (SSE) and saves finished upscaled files straight into Android Gallery (`Pictures/Officina` or `Movies/Officina`).
 - **Finished notifications:** While something you sent is unfinished, a quiet notification shows its progress, with **Cancel** to stop it, on the PC too, or to stop sending it. Then the phone says it's finished, with **Play** and **Save**, or why it failed. Android allows about 6 hours of this a day; after that the phone checks every 15 minutes. **Save finished files to this phone** in the PC sheet saves them by itself (off by default).
-- **Library:** Everything this phone sent that has finished, kept in `%APPDATA%\Upscaler\phone-library.toml`. Play it without saving it first (pictures zoom to their single pixels), save, share, or have the PC make a small copy, which also helps when the phone can't play the format. Search it by name, show only videos or pictures, sort it, or hold an item to select several to save or remove at once. **Remove** only takes it off the list; the file stays on the PC. A phone sees only what it sent.
+- **Library:** Everything this phone sent that has finished, kept in `%APPDATA%\Officina\phone-library.toml`. Play it without saving it first (pictures zoom to their single pixels), save, share, or have the PC make a small copy, which also helps when the phone can't play the format. Search it by name, show only videos or pictures, sort it, or hold an item to select several to save or remove at once. **Remove** only takes it off the list; the file stays on the PC. A phone sees only what it sent.
 - **Playlists and followed channels:** Send a playlist or channel link and choose from its videos, or tap **FOLLOW** to have the PC look for new ones. The PC sheet lists what is followed. It needs the PC version that has this.
 - **Gallery pages:** Send a link to a page with many pictures and tick the ones you want. It needs `gallery-dl` on the PC (see Setup).
-- **Create & finish from the phone:** Describe a picture, edit a photo (including a **touch mask brush** to paint exactly where changes apply), **animate** a photo into a 2–5 s clip, or create a **clip from text**, optionally chaining post-generation **AI finishing** (HD/4K upscale, 2× motion smoothing for clips, and ONNX face restoration). Cubiculum itself doesn't have to be open; the PC hands VRAM cleanly from ComfyUI to Upscaler, and the result lands in both the phone's Library and Cubiculum's gallery. Requests wait on the phone while the PC is away. Requests for adult content from a phone are always refused, whatever Cubiculum's setting.
+- **Create & finish from the phone:** Describe a picture, edit a photo (including a **touch mask brush** to paint exactly where changes apply), **animate** a photo into a 2–5 s clip, or create a **clip from text**, optionally chaining post-generation **AI finishing** (HD/4K upscale, 2× motion smoothing for clips, and ONNX face restoration). Cubiculum itself doesn't have to be open; the PC hands VRAM cleanly from ComfyUI to Officina, and the result lands in both the phone's Library and Cubiculum's gallery. Requests wait on the phone while the PC is away. Requests for adult content from a phone are always refused, whatever Cubiculum's setting.
 - **Cubiculum Gallery on the phone:** Browse, search, favourite, stream, and save works from the PC's Cubiculum gallery directly over Wi-Fi. Works in Cubiculum's `Private/` vault stay hidden (and blocked with HTTP 403) unless Cubiculum's Adult setting is enabled on the PC **and** the phone explicitly unlocks the vault behind Android device lock.
 - **Wake the PC:** A switch in the PC sheet, with a **Test** button (off by default). When you send something, tap SYNC or open the Library and the PC is asleep, the phone wakes it and waits up to 45 seconds. Automatic retries never wake it. It works from sleep, not after a shutdown, and the PC needs a wired connection and a network card that Windows allows to wake it. The PC then stays awake until your items are done, plus 5 minutes.
-- **Install:** `upscaler-companion-v….apk` is attached to each [GitHub release](https://github.com/seninhas/upscaller/releases/latest); download and open it on the phone, which asks once whether to allow it. It is a different app from a test build you may have (`com.upscaler.companion.debug`), so pair it anew and remove the old one.
+- **Install:** `nuntius-v….apk` is attached to each [GitHub release](https://github.com/seninhas/upscaller/releases/latest); download and open it on the phone, which asks once whether to allow it. It keeps the `com.upscaler.companion` package ID so upgrading from previous *Upscaler Companion* releases preserves your pairing and queue.
 - **Build:** `cd android && .\gradlew.bat testDebugUnitTest lintDebug assembleDebug` (also built automatically by `.github/workflows/android.yml`).
 
 Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
-`upscaler.toml` next to the app (see `upscaler.example.toml`). The window app works without one.
+`officina.toml` next to the app (see `officina.example.toml`; legacy `upscaler.toml` and `UPSCALER_CONFIG` are still supported). The window app works without one.
 
 ## How it is organised
 

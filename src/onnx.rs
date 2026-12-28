@@ -101,7 +101,7 @@ fn patch_size(template: &[u8], out_w: u32, out_h: u32) -> Result<Vec<u8>> {
 /// Where TensorRT-RTX keeps the engines it builds for this card, so later jobs start in
 /// about a second instead of rebuilding.
 pub fn cache_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(crate::APP_NAME).join("tensorrt-cache")
+    crate::local_cache_dir("tensorrt-cache")
 }
 
 /// One ONNX Runtime environment for the process. The TensorRT-RTX plugin can be registered

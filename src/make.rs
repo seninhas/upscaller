@@ -34,10 +34,109 @@ use crate::tools::Tools;
 pub const IDLE: Duration = Duration::from_secs(10 * 60);
 /// The longest description taken.
 pub const MAX_PROMPT: usize = 4000;
+/// Maximum number of staged reference photos per phone make request (`@1`..`@4`).
+pub const MAX_PHONE_REFS: usize = 4;
 /// Items of the server's own queue count from 1; these from here.
 const FIRST_ID: u64 = 1 << 40;
 /// How many finished ones stay listed. All of them are in the phone's library.
 const LISTED: usize = 30;
+
+/// One model option exposed to the Android companion app under `/api/v1/cubiculum/models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneModelChoice {
+    pub id: String,
+    pub label: String,
+    pub installed: bool,
+    pub ram_ok: bool,
+    pub default: bool,
+    pub blurb: String,
+}
+
+/// Phone-relevant Cubiculum model slots returned by `GET /api/v1/cubiculum/models`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneModelSlots {
+    pub picture: Vec<PhoneModelChoice>,
+    pub edit: Vec<PhoneModelChoice>,
+    pub animate: Vec<PhoneModelChoice>,
+    pub clip: Vec<PhoneModelChoice>,
+}
+
+/// Response payload for `GET /api/v1/cubiculum/models`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneModelsResponse {
+    pub slots: PhoneModelSlots,
+}
+
+/// Maps a contextual model [`crate::models::Registry`] into the phone companion response payload.
+pub fn phone_models_from_registry(reg: &crate::models::Registry) -> PhoneModelsResponse {
+    let map_slot = |slot: crate::models::Slot| -> Vec<PhoneModelChoice> {
+        reg.for_slot(slot)
+            .into_iter()
+            .map(|m| PhoneModelChoice {
+                id: m.id.clone(),
+                label: m.label.clone(),
+                installed: matches!(m.status, crate::models::ModelStatus::Installed),
+                ram_ok: !matches!(m.status, crate::models::ModelStatus::RamInsufficient { .. }),
+                default: m.is_active,
+                blurb: m.blurb.clone(),
+            })
+            .collect()
+    };
+    PhoneModelsResponse {
+        slots: PhoneModelSlots {
+            picture: map_slot(crate::models::Slot::ImageCreate),
+            edit: map_slot(crate::models::Slot::ImageEdit),
+            animate: map_slot(crate::models::Slot::VideoAnimate),
+            clip: map_slot(crate::models::Slot::VideoCreate),
+        },
+    }
+}
+
+/// Builds the phone companion model inventory for `GET /api/v1/cubiculum/models`.
+pub fn phone_models(config: &Config, tools: Option<&Tools>) -> PhoneModelsResponse {
+    let comfy = Comfy::find(&config.comfyui, &config.comfyui_models).ok();
+    let reg = crate::models::inventory(comfy.as_ref(), tools);
+    phone_models_from_registry(&reg)
+}
+
+fn task_slot(task: &Task) -> Option<crate::models::Slot> {
+    match task {
+        Task::Picture(_) => Some(crate::models::Slot::ImageCreate),
+        Task::Edit(_) => Some(crate::models::Slot::ImageEdit),
+        Task::Animate(_) => Some(crate::models::Slot::VideoAnimate),
+        Task::Clip(_) => Some(crate::models::Slot::VideoCreate),
+        _ => None,
+    }
+}
+
+fn task_model_override(task: &Task) -> Option<&str> {
+    match task {
+        Task::Picture(c) => c.model_override.as_deref(),
+        Task::Edit(c) => c.model_override.as_deref(),
+        Task::Animate(c) => c.model_override.as_deref(),
+        Task::Clip(c) => c.model_override.as_deref(),
+        _ => None,
+    }
+}
+
+/// Validates that a requested `model_override` exists in `slot`, is installed, and passes RAM gating.
+pub(crate) fn validate_model_override(reg: &crate::models::Registry, slot: crate::models::Slot, id: &str) -> Result<()> {
+    let Some(m) = reg.find(slot, id) else {
+        bail!("Unknown model '{id}' for {}.", slot.label());
+    };
+    match m.status {
+        crate::models::ModelStatus::Installed => Ok(()),
+        crate::models::ModelStatus::Available => bail!("Model '{}' is not installed on this PC.", m.label),
+        crate::models::ModelStatus::RamInsufficient { need_mb, have_mb } => {
+            bail!(
+                "Model '{}' requires at least {:.1} GB free RAM (only {:.1} GB available).",
+                m.label,
+                need_mb as f64 / 1024.0,
+                have_mb as f64 / 1024.0
+            )
+        }
+    }
+}
 
 /// What a phone asks for.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -60,23 +159,43 @@ pub struct Wanted {
     pub finish_smooth: bool,
     /// Optional ONNX face restoration pass.
     pub finish_faces: bool,
+    /// Optional external web URL to download and normalize as source for `"edit"` / `"animate"`.
+    pub source_url: Option<String>,
+    /// Optional staged reference identifiers (`"0"`..`"3"`) sent via `/api/v1/make/ref`.
+    pub refs: Vec<String>,
+    /// Optional count of staged reference photos (`0..=4`) sent via `/api/v1/make/ref`.
+    pub ref_count: usize,
+    /// Optional contextual model override ID from `/api/v1/cubiculum/models`.
+    pub model_override: Option<String>,
 }
 
 impl Wanted {
+    fn trimmed_source_url(&self) -> Option<String> {
+        self.source_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    }
+
+    fn trimmed_model_override(&self) -> Option<String> {
+        self.model_override.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    }
+
+    fn expected_ref_count(&self) -> usize {
+        self.ref_count.max(self.refs.len())
+    }
+
     fn effective_kind(&self, has_photo: bool) -> String {
         let k = self.kind.trim();
         if k.is_empty() {
-            if self.photo || has_photo { "edit".into() } else { "picture".into() }
+            if self.photo || has_photo || self.trimmed_source_url().is_some() { "edit".into() } else { "picture".into() }
         } else {
             k.to_ascii_lowercase()
         }
     }
 
     fn needs_photo(&self) -> bool {
-        matches!(self.effective_kind(false).as_str(), "edit" | "animate")
+        matches!(self.effective_kind(false).as_str(), "edit" | "animate") && self.trimmed_source_url().is_none()
     }
 
-    fn request(&self, photo: Option<PathBuf>, mask: Option<PathBuf>) -> Result<Request> {
+    fn request(&self, photo: Option<PathBuf>, mask: Option<PathBuf>, refs: Vec<PathBuf>) -> Result<Request> {
         let prompt = self.prompt.trim().to_string();
         if prompt.is_empty() {
             bail!("Say what you want to see.");
@@ -84,7 +203,28 @@ impl Wanted {
         if prompt.chars().count() > MAX_PROMPT {
             bail!("The description is too long. {MAX_PROMPT} characters fit.");
         }
+        let source_url = self.trimmed_source_url();
+        if let Some(ref url) = source_url {
+            if !crate::fetch::is_link(url) {
+                bail!("That is not a web link.");
+            }
+            crate::fetch::check_companion_url(crate::fetch::plain_link(url))?;
+        }
+        let expected_refs = self.expected_ref_count();
+        if expected_refs > MAX_PHONE_REFS {
+            bail!("At most {MAX_PHONE_REFS} reference photos are supported.");
+        }
         let kind = self.effective_kind(photo.is_some());
+        let refs: Vec<PathBuf> = if matches!(kind.as_str(), "picture" | "edit") {
+            let capped: Vec<PathBuf> = refs.into_iter().take(MAX_PHONE_REFS).collect();
+            if expected_refs > 0 && capped.len() < expected_refs {
+                bail!("A reference photo didn't arrive. Send it again.");
+            }
+            capped
+        } else {
+            Vec::new()
+        };
+        let model_override = self.trimmed_model_override();
         let pic_quality = if self.quality.trim().eq_ignore_ascii_case("best") { Quality::Best } else { Quality::Fast };
         let vid_quality = if self.quality.trim().eq_ignore_ascii_case("best") { animate::Quality::Best } else { animate::Quality::Fast };
         let length = match self.duration {
@@ -101,21 +241,41 @@ impl Wanted {
         };
         let seed = u64::from_str_radix(&library::new_key()[..8], 16).unwrap_or(42);
         let (task, source) = match kind.as_str() {
-            "picture" => (Task::Picture(PictureChoices { prompt, shape, quality: pic_quality, seed, ..Default::default() }), None),
+            "picture" => (
+                Task::Picture(PictureChoices { prompt, shape, quality: pic_quality, seed, refs, model_override, ..Default::default() }),
+                None,
+            ),
             "edit" => {
-                let src = photo.context("The photo didn't arrive. Send it again.")?;
+                let src = match photo {
+                    Some(p) => Some(p),
+                    None if source_url.is_some() => None,
+                    None => bail!("The photo didn't arrive. Send it again."),
+                };
                 let edit_mask = if self.mask {
                     Some(mask.context("The mask didn't arrive. Send it again.")?)
                 } else {
                     None
                 };
-                (Task::Edit(edit::Choices { prompt, quality: pic_quality, seed, mask: edit_mask, ..Default::default() }), Some(src))
+                (
+                    Task::Edit(edit::Choices { prompt, quality: pic_quality, seed, mask: edit_mask, refs, model_override, ..Default::default() }),
+                    src,
+                )
             }
             "animate" => {
-                let src = photo.context("The photo didn't arrive. Send it again.")?;
-                (Task::Animate(animate::Choices { prompt, length, quality: vid_quality, seed, ..Default::default() }), Some(src))
+                let src = match photo {
+                    Some(p) => Some(p),
+                    None if source_url.is_some() => None,
+                    None => bail!("The photo didn't arrive. Send it again."),
+                };
+                (
+                    Task::Animate(animate::Choices { prompt, length, quality: vid_quality, seed, model_override, ..Default::default() }),
+                    src,
+                )
             }
-            "clip" => (Task::Clip(ClipChoices { prompt, shape, length, quality: vid_quality, seed, ..Default::default() }), None),
+            "clip" => (
+                Task::Clip(ClipChoices { prompt, shape, length, quality: vid_quality, seed, model_override, ..Default::default() }),
+                None,
+            ),
             _ => bail!("Unknown creation kind '{}'. Expected picture, edit, animate, or clip.", self.kind.trim()),
         };
         let is_clip = matches!(task, Task::Animate(_) | Task::Clip(_) | Task::Storyboard(_));
@@ -127,7 +287,8 @@ impl Wanted {
         let request = Request { task, source, group: None, finish, film: None };
         // The same check comes again before it is made. This one answers the phone at once.
         // Remote phone creation is always non-adult (adult_on = false), whatever Cubiculum's setting.
-        studio::allowed(&request, &Lineage { imported: request.source.is_some(), ..Default::default() }, None, false)?;
+        let imported = request.source.is_some() || source_url.is_some() || !request.task.inputs().is_empty();
+        studio::allowed(&request, &Lineage { imported, ..Default::default() }, None, false)?;
         Ok(request)
     }
 }
@@ -149,14 +310,23 @@ pub fn why_not_task(config: &Config, task: &Task) -> Option<String> {
 }
 
 /// Whether ComfyUI is installed with at least one usable model family (pictures/edits, Wan 2.2
-/// animation, or Wan 2.2 text-to-video clips).
+/// animation, Wan 2.2 text-to-video clips, FLUX.2, or LTX-2.3).
 pub fn any_ready(config: &Config) -> bool {
-    Comfy::find(&config.comfyui, &config.comfyui_models)
-        .is_ok_and(|c| c.missing().is_empty() || c.wan_inventory().is_ready() || !c.clip_models().is_empty())
+    Comfy::find(&config.comfyui, &config.comfyui_models).is_ok_and(|c| {
+        c.missing().is_empty()
+            || c.wan_inventory().is_ready()
+            || !c.clip_models().is_empty()
+            || c.find_flux2("flux2-klein-4b").is_some()
+            || c.find_ltx().is_some()
+    })
 }
 
 /// Why a specific Cubiculum task cannot run in `comfy`, if its required models are missing.
 fn why_not_for(comfy: &Comfy, task: &Task) -> Option<String> {
+    if let (Some(id), Some(slot)) = (task_model_override(task), task_slot(task)) {
+        let reg = crate::models::inventory(Some(comfy), None);
+        return validate_model_override(&reg, slot, id).err().map(|e| format!("{e:#}"));
+    }
     match task {
         Task::Picture(_) | Task::Edit(_) => {
             let m = comfy.missing();
@@ -194,7 +364,7 @@ pub fn produce(config: &Config, tools: &Tools, request: &Request, cancel: &Cance
 }
 
 pub fn store_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join("phone-pictures.json"))
+    crate::app_data_file("phone-pictures.json")
 }
 
 static BUSY: AtomicUsize = AtomicUsize::new(0);
@@ -227,12 +397,24 @@ struct Saved {
     created_unix_ms: u64,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_url: Option<String>,
 }
 
 /// A staged photo or mask waiting for its `/api/v1/make` request.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct Staged {
     from: Origin,
+    path: PathBuf,
+    #[serde(default)]
+    staged_unix_ms: u64,
+}
+
+/// A staged reference photo (`0..4`) waiting for its `/api/v1/make` request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct StagedRef {
+    from: Origin,
+    index: u8,
     path: PathBuf,
     #[serde(default)]
     staged_unix_ms: u64,
@@ -266,12 +448,15 @@ struct File {
     photos: Vec<Staged>,
     /// Masks that arrived before the request they are for.
     masks: Vec<Staged>,
+    /// Reference photos (`0..4`) that arrived before the request they are for.
+    refs: Vec<StagedRef>,
 }
 
 struct Job {
     id: u64,
     from: Origin,
     request: Request,
+    source_url: Option<String>,
     created_unix_ms: u64,
     state: ItemState,
     progress: Progress,
@@ -286,7 +471,21 @@ struct Job {
 impl Job {
     fn new(id: u64, s: Saved) -> Self {
         let state = if s.error.is_some() { ItemState::Failed } else { ItemState::Queued };
-        Self { id, from: s.from, request: s.request, created_unix_ms: s.created_unix_ms, state, progress: Progress::default(), cancel: Cancel::default(), error: s.error, file: None, size: None, bytes: None, thumbnail: None }
+        Self {
+            id,
+            from: s.from,
+            request: s.request,
+            source_url: s.source_url,
+            created_unix_ms: s.created_unix_ms,
+            state,
+            progress: Progress::default(),
+            cancel: Cancel::default(),
+            error: s.error,
+            file: None,
+            size: None,
+            bytes: None,
+            thumbnail: None,
+        }
     }
 
     fn snapshot(&self) -> ItemSnapshot {
@@ -339,6 +538,7 @@ struct State {
     jobs: Vec<Job>,
     photos: Vec<Staged>,
     masks: Vec<Staged>,
+    refs: Vec<StagedRef>,
     cancelled_staged: Vec<(Origin, Instant)>,
     listeners: Vec<Sender<QueueEvent>>,
     next: u64,
@@ -359,7 +559,7 @@ impl Makes {
     pub fn open(file: Option<PathBuf>, upload_dir: Option<PathBuf>) -> Arc<Self> {
         let store = file.map(Store::at);
         let kept: File = store.as_ref().and_then(|s| s.read().map_err(|e| tracing::warn!("{e:#}")).ok()).unwrap_or_default();
-        let mut state = State { photos: kept.photos, masks: kept.masks, ..State::default() };
+        let mut state = State { photos: kept.photos, masks: kept.masks, refs: kept.refs, ..State::default() };
         for s in kept.jobs {
             state.jobs.push(Job::new(FIRST_ID + state.next, s));
             state.next += 1;
@@ -367,9 +567,13 @@ impl Makes {
         Arc::new(Self { store, upload_dir, state: Mutex::new(state) })
     }
 
-    /// Removes an uploaded source photo or mask if it lives inside our upload or temp directory.
+    /// Removes an uploaded source photo, mask, or ref if it lives inside our upload or temp directory
+    /// (never touching Cubiculum's managed `scratch/ingest` cache).
     fn cleanup_temp_file(&self, path: Option<&Path>) {
         let Some(p) = path else { return };
+        if crate::ingest::is_ingested_path(p) {
+            return;
+        }
         let in_upload = self.upload_dir.as_deref().is_some_and(|d| p.starts_with(d));
         let in_temp = p.starts_with(std::env::temp_dir());
         if in_upload || in_temp {
@@ -380,6 +584,9 @@ impl Makes {
     fn cleanup_request_files(&self, request: &Request) {
         self.cleanup_temp_file(request.source.as_deref());
         self.cleanup_temp_file(request.task.mask());
+        for inp in request.task.inputs() {
+            self.cleanup_temp_file(Some(inp));
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -389,9 +596,21 @@ impl Makes {
     fn save(&self, st: &State) {
         let Some(store) = &self.store else { return };
         let now = File {
-            jobs: st.jobs.iter().filter(|j| j.state != ItemState::Done).map(|j| Saved { from: j.from.clone(), request: j.request.clone(), created_unix_ms: j.created_unix_ms, error: j.error.clone() }).collect(),
+            jobs: st
+                .jobs
+                .iter()
+                .filter(|j| j.state != ItemState::Done)
+                .map(|j| Saved {
+                    from: j.from.clone(),
+                    request: j.request.clone(),
+                    created_unix_ms: j.created_unix_ms,
+                    error: j.error.clone(),
+                    source_url: j.source_url.clone(),
+                })
+                .collect(),
             photos: st.photos.clone(),
             masks: st.masks.clone(),
+            refs: st.refs.clone(),
         };
         if let Err(e) = store.change(|f: &mut File| *f = now) {
             tracing::warn!("what phones asked for was not kept: {e:#}");
@@ -561,8 +780,84 @@ impl Makes {
         let _ = std::fs::remove_file(staged.path);
     }
 
+    /// Keeps a reference photo (`0..4`) until its make request comes, deleting any displaced file
+    /// at the same `(from, index)`.
+    pub fn stage_ref(&self, from: Origin, index: u8, file: PathBuf) {
+        if usize::from(index) >= MAX_PHONE_REFS {
+            let _ = std::fs::remove_file(file);
+            return;
+        }
+        let mut displaced = Vec::new();
+        let mut st = self.lock();
+        Self::prune_cancelled_staged(&mut st);
+        if st.cancelled_staged.iter().any(|(o, _)| *o == from) {
+            drop(st);
+            let _ = std::fs::remove_file(file);
+            return;
+        }
+        st.refs.retain(|s| {
+            if s.from == from && s.index == index {
+                if s.path != file {
+                    displaced.push(s.path.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        st.refs.push(StagedRef { from, index, path: file, staged_unix_ms: crate::queue::now_unix_ms() });
+        self.save(&st);
+        drop(st);
+        for old in displaced {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+
+    /// Pops and returns staged reference photos for `from`, sorted by index (up to `MAX_PHONE_REFS`).
+    pub fn take_refs(&self, from: &Origin) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut st = self.lock();
+        let before = st.refs.len();
+        st.refs.retain(|s| {
+            if s.from == *from {
+                found.push((s.index, s.path.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        if st.refs.len() != before {
+            self.save(&st);
+        }
+        drop(st);
+        found.sort_by_key(|(idx, _)| *idx);
+        found.into_iter().map(|(_, p)| p).filter(|p| p.is_file()).take(MAX_PHONE_REFS).collect()
+    }
+
+    /// Removes all staged reference photos for `from` from state and disk.
+    pub fn forget_refs(&self, from: &Origin) {
+        let mut removed = Vec::new();
+        let mut st = self.lock();
+        let before = st.refs.len();
+        st.refs.retain(|s| {
+            if s.from == *from {
+                removed.push(s.path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if st.refs.len() != before {
+            self.save(&st);
+        }
+        drop(st);
+        for path in removed {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     /// Cancels an in-flight staged upload (`DELETE /api/v1/ingest/piece`), cleaning up any
-    /// staged photo/mask and discarding racing photo/mask uploads for the same origin.
+    /// staged photo/mask/refs and discarding racing uploads for the same origin.
     pub fn cancel_staged(&self, from: &Origin) {
         let mut removed = Vec::new();
         let mut st = self.lock();
@@ -588,6 +883,15 @@ impl Makes {
                 true
             }
         });
+        st.refs.retain(|s| {
+            if s.from == *from {
+                removed.push(s.path.clone());
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
         if changed {
             self.save(&st);
         }
@@ -597,18 +901,18 @@ impl Makes {
         }
     }
 
-    /// Sweeps staged photos and masks older than `max_age` (or missing on disk).
+    /// Sweeps staged photos, masks, and reference photos older than `max_age` (or missing on disk).
     pub fn sweep_stale(&self, max_age: Duration) {
         let now_ms = crate::queue::now_unix_ms();
         let max_ms = max_age.as_millis() as u64;
-        let is_stale = |s: &Staged| -> bool {
-            if !s.path.is_file() {
+        let is_stale_entry = |path: &Path, staged_unix_ms: u64| -> bool {
+            if !path.is_file() {
                 return true;
             }
-            if s.staged_unix_ms > 0 {
-                now_ms.saturating_sub(s.staged_unix_ms) > max_ms
+            if staged_unix_ms > 0 {
+                now_ms.saturating_sub(staged_unix_ms) > max_ms
             } else {
-                std::fs::metadata(&s.path)
+                std::fs::metadata(path)
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
@@ -617,9 +921,9 @@ impl Makes {
         };
         let mut to_delete = Vec::new();
         let mut st = self.lock();
-        let before = st.photos.len() + st.masks.len();
+        let before = st.photos.len() + st.masks.len() + st.refs.len();
         st.photos.retain(|s| {
-            if is_stale(s) {
+            if is_stale_entry(&s.path, s.staged_unix_ms) {
                 to_delete.push(s.path.clone());
                 false
             } else {
@@ -627,14 +931,22 @@ impl Makes {
             }
         });
         st.masks.retain(|s| {
-            if is_stale(s) {
+            if is_stale_entry(&s.path, s.staged_unix_ms) {
                 to_delete.push(s.path.clone());
                 false
             } else {
                 true
             }
         });
-        if st.photos.len() + st.masks.len() != before {
+        st.refs.retain(|s| {
+            if is_stale_entry(&s.path, s.staged_unix_ms) {
+                to_delete.push(s.path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if st.photos.len() + st.masks.len() + st.refs.len() != before {
             self.save(&st);
         }
         drop(st);
@@ -643,49 +955,89 @@ impl Makes {
         }
     }
 
+    fn forget_all_staged(&self, from: &Origin) {
+        self.forget_photo(from);
+        self.forget_mask(from);
+        self.forget_refs(from);
+    }
+
     /// Takes a phone's wish. The error says why not.
     pub fn ask(self: &Arc<Self>, backend: &Arc<dyn CompanionBackend>, from: Origin, wanted: &Wanted) -> Result<ItemSnapshot> {
         if let Some(j) = self.lock().jobs.iter().find(|j| j.from == from) {
             return Ok(j.snapshot());
         }
         let photo = if wanted.needs_photo() {
-            Some(
-                self.lock()
-                    .photos
-                    .iter()
-                    .find(|s| s.from == from)
-                    .map(|s| s.path.clone())
-                    .filter(|p| p.is_file())
-                    .context("The photo didn't arrive. Send it again.")?,
-            )
+            let found = self
+                .lock()
+                .photos
+                .iter()
+                .find(|s| s.from == from)
+                .map(|s| s.path.clone())
+                .filter(|p| p.is_file());
+            match found {
+                Some(p) => Some(p),
+                None => {
+                    self.forget_all_staged(&from);
+                    bail!("The photo didn't arrive. Send it again.");
+                }
+            }
         } else {
             None
         };
-        let wants_edit_mask = wanted.mask && wanted.effective_kind(photo.is_some()) == "edit";
+        let kind_hint = wanted.effective_kind(photo.is_some());
+        let wants_edit_mask = wanted.mask && kind_hint == "edit";
         let mask = if wants_edit_mask {
-            Some(
-                self.lock()
-                    .masks
-                    .iter()
-                    .find(|s| s.from == from)
-                    .map(|s| s.path.clone())
-                    .filter(|p| p.is_file())
-                    .context("The mask didn't arrive. Send it again.")?,
-            )
+            let found = self
+                .lock()
+                .masks
+                .iter()
+                .find(|s| s.from == from)
+                .map(|s| s.path.clone())
+                .filter(|p| p.is_file());
+            match found {
+                Some(p) => Some(p),
+                None => {
+                    self.forget_all_staged(&from);
+                    bail!("The mask didn't arrive. Send it again.");
+                }
+            }
         } else {
             None
         };
-        let request = match wanted.request(photo, mask) {
+        let expected_refs = wanted.expected_ref_count();
+        let refs = if expected_refs > 0 && matches!(kind_hint.as_str(), "picture" | "edit") {
+            let mut found: Vec<(u8, PathBuf)> = self
+                .lock()
+                .refs
+                .iter()
+                .filter(|s| s.from == from && s.path.is_file())
+                .map(|s| (s.index, s.path.clone()))
+                .collect();
+            found.sort_by_key(|(idx, _)| *idx);
+            found.truncate(MAX_PHONE_REFS);
+            found.into_iter().map(|(_, p)| p).collect()
+        } else {
+            Vec::new()
+        };
+        let request = match wanted.request(photo, mask, refs) {
             Ok(req) => req,
             Err(e) => {
-                self.forget_photo(&from);
-                self.forget_mask(&from);
+                self.forget_all_staged(&from);
                 return Err(e);
             }
         };
+        if let (Some(id), Some(slot)) = (wanted.trimmed_model_override(), task_slot(&request.task)) {
+            let config = Config::load(None).unwrap_or_default();
+            let comfy = Comfy::find(&config.comfyui, &config.comfyui_models).ok();
+            let tools = backend.tools();
+            let reg = crate::models::inventory(comfy.as_ref(), tools.as_ref());
+            if let Err(e) = validate_model_override(&reg, slot, &id) {
+                self.forget_all_staged(&from);
+                return Err(e);
+            }
+        }
         if let Some(why) = backend.why_not_for_task(&request.task) {
-            self.forget_photo(&from);
-            self.forget_mask(&from);
+            self.forget_all_staged(&from);
             bail!("{why}");
         }
         let mut unused_files = Vec::new();
@@ -695,9 +1047,11 @@ impl Makes {
         }
         let used_source = request.source.clone();
         let used_mask = request.task.mask().map(Path::to_path_buf);
+        let used_refs: Vec<PathBuf> = request.task.inputs().into_iter().map(Path::to_path_buf).collect();
+        let source_url = wanted.trimmed_source_url().filter(|_| used_source.is_none());
         let id = FIRST_ID + st.next;
         st.next += 1;
-        let job = Job::new(id, Saved { from: from.clone(), request, created_unix_ms: crate::queue::now_unix_ms(), error: None });
+        let job = Job::new(id, Saved { from: from.clone(), request, created_unix_ms: crate::queue::now_unix_ms(), error: None, source_url });
         let item = job.snapshot();
         st.jobs.push(job);
         st.photos.retain(|s| {
@@ -713,6 +1067,16 @@ impl Makes {
         st.masks.retain(|s| {
             if s.from == from {
                 if used_mask.as_ref() != Some(&s.path) {
+                    unused_files.push(s.path.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        st.refs.retain(|s| {
+            if s.from == from {
+                if !used_refs.contains(&s.path) {
                     unused_files.push(s.path.clone());
                 }
                 false
@@ -751,7 +1115,7 @@ impl Makes {
 
     /// Makes the oldest that waits. False when there is none.
     fn next(&self, backend: &dyn CompanionBackend) -> bool {
-        let (id, from, request, cancel) = {
+        let (id, from, mut request, source_url, cancel) = {
             let mut st = self.lock();
             let stopping = st.stopping;
             let Some(j) = st.jobs.iter_mut().find(|j| j.state == ItemState::Queued).filter(|_| !stopping) else {
@@ -759,13 +1123,33 @@ impl Makes {
                 return false;
             };
             (j.state, j.error, j.progress, j.cancel) = (ItemState::Working, None, Progress { stage: "Starting".into(), ..Progress::default() }, Cancel::default());
-            let (job, item) = ((j.id, j.from.clone(), j.request.clone(), j.cancel.clone()), Box::new(j.snapshot()));
+            let (job, item) = ((j.id, j.from.clone(), j.request.clone(), j.source_url.clone(), j.cancel.clone()), Box::new(j.snapshot()));
             Self::tell(&mut st, QueueEvent::Updated { item });
             job
         };
-        let made = backend.make_picture(&request, &cancel, &mut |p| {
-            self.change(id, |j| j.progress = p);
-        });
+        let made = (|| -> Result<PathBuf> {
+            if request.source.is_none()
+                && let Some(url) = source_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+            {
+                crate::fetch::check_companion_url(crate::fetch::plain_link(url))?;
+                let tools = backend.tools().context("Officina is still starting up")?;
+                let prepared = crate::ingest::prepare(
+                    &tools,
+                    None,
+                    crate::ingest::IngestSource::Url(url.to_string()),
+                    &cancel,
+                    &mut |stage| {
+                        self.change(id, |j| j.progress = Progress { stage, ..Progress::default() });
+                    },
+                )?;
+                request.source = Some(prepared.path);
+                // Re-enforce adult = false and imported = true before passing to ComfyUI.
+                studio::allowed(&request, &Lineage { imported: true, ..Default::default() }, None, false)?;
+            }
+            backend.make_picture(&request, &cancel, &mut |p| {
+                self.change(id, |j| j.progress = p);
+            })
+        })();
         let read = made.as_ref().ok().and_then(|file| {
             let tools = backend.tools()?;
             library::record(&from, None, file, &tools);
@@ -774,6 +1158,9 @@ impl Makes {
         });
         let stopping = self.lock().stopping;
         let finished_ok = made.is_ok();
+        if finished_ok {
+            self.cleanup_request_files(&request);
+        }
         self.change(id, |j| match made {
             Ok(file) => {
                 (j.size, j.thumbnail) = read.map_or((None, None), |(s, t)| (Some(s), t));
@@ -787,9 +1174,6 @@ impl Makes {
                 (j.state, j.progress) = (ItemState::Failed, Progress::default());
             }
         });
-        if finished_ok {
-            self.cleanup_request_files(&request);
-        }
         let evicted = {
             let mut st = self.lock();
             let evicted = Self::prune_finished(&mut st);
@@ -890,7 +1274,7 @@ mod tests {
     use super::*;
 
     fn wanted(prompt: &str, photo: Option<&str>) -> Result<Request> {
-        Wanted { prompt: prompt.into(), shape: "wide".into(), quality: "best".into(), photo: photo.is_some(), ..Default::default() }.request(photo.map(PathBuf::from), None)
+        Wanted { prompt: prompt.into(), shape: "wide".into(), quality: "best".into(), photo: photo.is_some(), ..Default::default() }.request(photo.map(PathBuf::from), None, vec![])
     }
 
     #[test]
@@ -910,7 +1294,7 @@ mod tests {
             r#"{"kind":"edit","prompt":"replace hat","photo":true,"mask":true,"finish_scale":"4k","finish_smooth":true,"finish_faces":true}"#,
         )
         .unwrap();
-        let r = w.request(Some("in.jpg".into()), Some("mask.png".into())).unwrap();
+        let r = w.request(Some("in.jpg".into()), Some("mask.png".into()), vec![]).unwrap();
         let Task::Edit(c) = &r.task else { panic!("{r:?}") };
         assert_eq!(c.mask.as_deref(), Some(Path::new("mask.png")));
         assert_eq!(r.source.as_deref(), Some(Path::new("in.jpg")));
@@ -929,30 +1313,30 @@ mod tests {
                 finish_faces: false,
                 ..Default::default()
             };
-            let r = w.request(Some("in.jpg".into()), None).unwrap();
+            let r = w.request(Some("in.jpg".into()), None, vec![]).unwrap();
             let Task::Animate(c) = &r.task else { panic!("{r:?}") };
             assert_eq!((c.length, c.quality), (expected_len, animate::Quality::Best));
             assert_eq!(r.finish, Finish { scale: FinishScale::Hd, smooth: true, faces: None });
         }
         // Animate without photo is rejected.
-        assert!(Wanted { kind: "animate".into(), prompt: "clouds drift".into(), ..Default::default() }.request(None, None).is_err());
+        assert!(Wanted { kind: "animate".into(), prompt: "clouds drift".into(), ..Default::default() }.request(None, None, vec![]).is_err());
 
         // Text-to-video clip with shape & duration.
         let w: Wanted = serde_json::from_str(r#"{"kind":"clip","prompt":"waves crashing","shape":"portrait","duration":5,"finish_scale":"1080p","finish_smooth":true}"#).unwrap();
-        let r = w.request(None, None).unwrap();
+        let r = w.request(None, None, vec![]).unwrap();
         let Task::Clip(c) = &r.task else { panic!("{r:?}") };
         assert_eq!((c.prompt.as_str(), c.shape, c.length, c.quality), ("waves crashing", Shape::Portrait, animate::Length::S5, animate::Quality::Fast));
         assert!(r.source.is_none());
         assert_eq!(r.finish, Finish { scale: FinishScale::Hd, smooth: true, faces: None });
 
         // Unknown kind fails cleanly.
-        assert!(Wanted { kind: "sculpture".into(), prompt: "marble".into(), ..Default::default() }.request(None, None).is_err());
+        assert!(Wanted { kind: "sculpture".into(), prompt: "marble".into(), ..Default::default() }.request(None, None, vec![]).is_err());
 
         // Legacy JSON without `kind` still works for both picture and edit.
         let legacy: Wanted = serde_json::from_str(r#"{"prompt":"a tree"}"#).unwrap();
-        assert!(matches!(legacy.request(None, None).unwrap().task, Task::Picture(_)));
+        assert!(matches!(legacy.request(None, None, vec![]).unwrap().task, Task::Picture(_)));
         let legacy_edit: Wanted = serde_json::from_str(r#"{"prompt":"add snow","photo":true}"#).unwrap();
-        assert!(matches!(legacy_edit.request(Some("p.jpg".into()), None).unwrap().task, Task::Edit(_)));
+        assert!(matches!(legacy_edit.request(Some("p.jpg".into()), None, vec![]).unwrap().task, Task::Edit(_)));
     }
 
     #[test]
@@ -965,8 +1349,47 @@ mod tests {
         assert_eq!(no("put her in a bikini", Some("photo.jpg")), NOT_IMPORTED);
         assert!(wanted("put a hat on her", Some("photo.jpg")).is_ok());
         // Clips and animations from a phone also block adult content.
-        assert_eq!(Wanted { kind: "clip".into(), prompt: "a nude dancer".into(), ..Default::default() }.request(None, None).unwrap_err().to_string(), TURNED_OFF);
-        assert_eq!(Wanted { kind: "animate".into(), prompt: "remove her clothes".into(), photo: true, ..Default::default() }.request(Some("p.jpg".into()), None).unwrap_err().to_string(), NOT_IMPORTED);
+        assert_eq!(Wanted { kind: "clip".into(), prompt: "a nude dancer".into(), ..Default::default() }.request(None, None, vec![]).unwrap_err().to_string(), TURNED_OFF);
+        assert_eq!(Wanted { kind: "animate".into(), prompt: "remove her clothes".into(), photo: true, ..Default::default() }.request(Some("p.jpg".into()), None, vec![]).unwrap_err().to_string(), NOT_IMPORTED);
+        // source_url, refs, and model_override also strictly enforce adult = false (and imported = true for URLs/refs).
+        assert_eq!(
+            Wanted {
+                kind: "edit".into(),
+                prompt: "put her in a bikini".into(),
+                source_url: Some("https://example.com/portrait.jpg".into()),
+                model_override: Some("flux2-klein-4b".into()),
+                ..Default::default()
+            }
+            .request(None, None, vec![])
+            .unwrap_err()
+            .to_string(),
+            NOT_IMPORTED
+        );
+        assert_eq!(
+            Wanted {
+                kind: "picture".into(),
+                prompt: "put her in a bikini".into(),
+                ref_count: 1,
+                model_override: Some("flux2-klein-4b".into()),
+                ..Default::default()
+            }
+            .request(None, None, vec![PathBuf::from("ref0.jpg")])
+            .unwrap_err()
+            .to_string(),
+            NOT_IMPORTED
+        );
+        assert_eq!(
+            Wanted {
+                kind: "picture".into(),
+                prompt: "a nude woman".into(),
+                model_override: Some("qwen-2.1-turbo".into()),
+                ..Default::default()
+            }
+            .request(None, None, vec![])
+            .unwrap_err()
+            .to_string(),
+            TURNED_OFF
+        );
     }
 
     #[test]
@@ -1067,6 +1490,7 @@ mod tests {
                         request: req,
                         created_unix_ms: i as u64,
                         error: Some("boom".into()),
+                        source_url: None,
                     },
                 ));
             }
@@ -1086,7 +1510,7 @@ mod tests {
             st.next += 1;
             st.jobs.push(Job::new(
                 id,
-                Saved { from: Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-queued000000000".into() }, request: req, created_unix_ms: 999, error: None },
+                Saved { from: Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-queued000000000".into() }, request: req, created_unix_ms: 999, error: None, source_url: None },
             ));
         }
         let queued_id = makes.items().last().unwrap().id;
@@ -1192,5 +1616,130 @@ mod tests {
             .unwrap();
         assert!(Makes::owns(clip_item.id));
         makes.stop();
+    }
+
+    #[test]
+    fn wanted_validates_source_url_ssrf_refs_and_model_override() {
+        // SSRF URLs rejected immediately in Wanted::request.
+        for bad in [
+            "http://127.0.0.1:8188/x.png",
+            "http://localhost/photo.jpg",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:7865/pic.png",
+            "not-a-url",
+        ] {
+            let w = Wanted { kind: "edit".into(), prompt: "add snow".into(), source_url: Some(bad.into()), ..Default::default() };
+            assert!(w.request(None, None, vec![]).is_err(), "must reject {bad}");
+        }
+
+        // Valid external HTTPS URL works for edit & animate without a staged local photo.
+        let w_edit: Wanted = serde_json::from_str(
+            r#"{"kind":"edit","prompt":"wear jacket from @1","source_url":"https://example.com/pic.jpg","ref_count":1,"model_override":"flux2-klein-4b"}"#,
+        )
+        .unwrap();
+        assert!(!w_edit.needs_photo());
+        let r = w_edit.request(None, None, vec![PathBuf::from("ref0.png")]).unwrap();
+        assert!(r.source.is_none());
+        let Task::Edit(c) = &r.task else { panic!("{r:?}") };
+        assert_eq!(c.refs, vec![PathBuf::from("ref0.png")]);
+        assert_eq!(c.model_override.as_deref(), Some("flux2-klein-4b"));
+
+        let w_anim: Wanted = serde_json::from_str(
+            r#"{"kind":"animate","prompt":"slow zoom","source_url":"https://example.com/frame.png","model_override":"ltx-2.3"}"#,
+        )
+        .unwrap();
+        assert!(!w_anim.needs_photo());
+        let r = w_anim.request(None, None, vec![]).unwrap();
+        let Task::Animate(c) = &r.task else { panic!("{r:?}") };
+        assert_eq!(c.model_override.as_deref(), Some("ltx-2.3"));
+
+        // More than 4 refs or missing staged refs rejected cleanly.
+        assert!(Wanted { kind: "picture".into(), prompt: "mix".into(), ref_count: 5, ..Default::default() }.request(None, None, vec![]).is_err());
+        assert!(Wanted { kind: "picture".into(), prompt: "mix".into(), ref_count: 2, ..Default::default() }.request(None, None, vec![PathBuf::from("only_one.png")]).is_err());
+    }
+
+    #[test]
+    fn staged_refs_sort_displace_cancel_and_sweep() {
+        let dir = std::env::temp_dir().join(format!("upscaler-make-refs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let makes = Makes::open(Some(dir.join("makes.json")), Some(dir.clone()));
+        let origin = Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-refs00000000001".into() };
+
+        let r2 = dir.join("r2.png");
+        let r0_old = dir.join("r0_old.png");
+        let r0_new = dir.join("r0_new.png");
+        let r_oob = dir.join("r_oob.png");
+        for p in [&r2, &r0_old, &r0_new, &r_oob] {
+            std::fs::write(p, b"img").unwrap();
+        }
+        makes.stage_ref(origin.clone(), 2, r2.clone());
+        makes.stage_ref(origin.clone(), 0, r0_old.clone());
+        makes.stage_ref(origin.clone(), 0, r0_new.clone());
+        makes.stage_ref(origin.clone(), 4, r_oob.clone());
+
+        assert!(!r0_old.exists(), "displaced ref at same index must be deleted");
+        assert!(!r_oob.exists(), "out-of-range ref index must be deleted");
+        assert_eq!(makes.take_refs(&origin), vec![r0_new.clone(), r2.clone()], "refs must return sorted by index");
+
+        // cancel_staged deletes staged refs and drops racing ref uploads.
+        makes.stage_ref(origin.clone(), 0, r0_new.clone());
+        makes.cancel_staged(&origin);
+        assert!(!r0_new.exists(), "cancel_staged must delete staged refs");
+        let late = dir.join("late_ref.png");
+        std::fs::write(&late, b"late").unwrap();
+        makes.stage_ref(origin.clone(), 1, late.clone());
+        assert!(!late.exists(), "racing ref upload after cancel_staged must be deleted");
+
+        // sweep_stale removes aged staged refs while preserving fresh ones.
+        let old_origin = Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-oldref000000001".into() };
+        let new_origin = Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-newref000000001".into() };
+        let old_ref = dir.join("old_ref.png");
+        let new_ref = dir.join("new_ref.png");
+        std::fs::write(&old_ref, b"old").unwrap();
+        std::fs::write(&new_ref, b"new").unwrap();
+        makes.stage_ref(old_origin.clone(), 0, old_ref.clone());
+        makes.stage_ref(new_origin.clone(), 0, new_ref.clone());
+        {
+            let mut st = makes.lock();
+            if let Some(s) = st.refs.iter_mut().find(|s| s.from == old_origin) {
+                s.staged_unix_ms = 1;
+            }
+        }
+        makes.sweep_stale(Duration::from_secs(60));
+        assert!(!old_ref.exists(), "stale ref must be deleted");
+        assert!(new_ref.is_file(), "fresh ref must stay");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phone_models_and_override_validation_enforce_install_and_ram_gate() {
+        let prefs = crate::models::ModelPrefs::default();
+        // Low RAM (8 GB): 9B FLUX and LTX-2.3 fail RAM gate; nothing installed yet.
+        let reg_low = crate::models::inventory_with_ram(None, None, 8_000, 16_000, &prefs);
+        let resp = phone_models_from_registry(&reg_low);
+        assert!(!resp.slots.picture.is_empty());
+        assert!(!resp.slots.edit.is_empty());
+        assert!(!resp.slots.animate.is_empty());
+        assert!(!resp.slots.clip.is_empty());
+        let flux9 = resp.slots.picture.iter().find(|m| m.id == "flux2-klein-9b").unwrap();
+        assert!(!flux9.ram_ok);
+        assert!(!flux9.installed);
+
+        // Unknown, uninstalled, and RAM-insufficient overrides are all rejected.
+        assert!(validate_model_override(&reg_low, crate::models::Slot::ImageCreate, "nonexistent-model").is_err());
+        assert!(validate_model_override(&reg_low, crate::models::Slot::ImageCreate, "qwen-2.1-turbo").is_err());
+        let ram_err = validate_model_override(&reg_low, crate::models::Slot::ImageCreate, "flux2-klein-9b").unwrap_err().to_string();
+        assert!(ram_err.contains("RAM"), "expected RAM error, got: {ram_err}");
+
+        // Installed + RAM-ok model succeeds.
+        let mut reg_installed = crate::models::inventory_with_ram(None, None, 32_000, 64_000, &prefs);
+        for m in &mut reg_installed.models {
+            if m.slot == crate::models::Slot::ImageCreate && m.id == "flux2-klein-4b" {
+                m.status = crate::models::ModelStatus::Installed;
+            }
+        }
+        assert!(validate_model_override(&reg_installed, crate::models::Slot::ImageCreate, "flux2-klein-4b").is_ok());
     }
 }

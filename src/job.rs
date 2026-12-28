@@ -751,7 +751,7 @@ fn check_scratch_space(dir: &Path, need: u64) -> Result<()> {
     match free_space(dir) {
         Some(free) if !scratch_fits(need, free) => bail!(
             "the AI method needs about {} of temporary space for this video, but only {} is free in {}. \
-             Free some space, set work_dir in upscaler.toml to a bigger drive, or use the Fast method.",
+             Free some space, set work_dir in officina.toml to a bigger drive, or use the Fast method.",
             units::bytes(need),
             units::bytes(free),
             dir.display()

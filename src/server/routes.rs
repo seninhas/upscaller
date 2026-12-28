@@ -29,8 +29,12 @@ use crate::upload::Begun;
 pub const MAX_LISTED: usize = 200;
 /// Maximum upload size for an inpainting mask PNG (20 MB).
 const MAX_MASK_BYTES: u64 = 20 * 1024 * 1024;
+/// Maximum upload size for a reference photo (25 MiB).
+const MAX_REF_BYTES: u64 = 25 * 1024 * 1024;
 /// Standard 8-byte PNG magic header.
 const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+/// Image magic extensions accepted by `POST /api/v1/make/ref`.
+const REF_IMAGE_EXTS: &[&str] = &["png", "jpg", "webp", "gif", "jxr", "tiff", "bmp", "avif", "heic"];
 
 /// Files being uploaded to this program right now.
 static RECEIVING: AtomicUsize = AtomicUsize::new(0);
@@ -185,8 +189,11 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 "make",
                 "make_clip",
                 "make_mask",
+                "make_refs",
+                "make_url",
                 "finish",
                 "cubiculum_gallery",
+                "cubiculum_models",
             ];
             if let Some(tools) = ctx.backend.tools() {
                 if tools.gallery_dl.is_some() {
@@ -332,6 +339,8 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
         (Method::Post, "/api/v1/make/photo") => handle_piece(req, ctx, true),
         // Optional grayscale PNG mask for a photo edit.
         (Method::Post, "/api/v1/make/mask") => handle_make_mask(req, ctx),
+        // Optional multi-reference image (`X-Ref-Index: 0..=3`) for picture or photo edit.
+        (Method::Post, "/api/v1/make/ref") => handle_make_ref(req, ctx),
         (Method::Post, "/api/v1/make") => {
             let (Some(from), Some(wanted)) = (origin(&req), read_json::<Wanted>(&mut req)) else {
                 let _ = req.respond(error_response(400, "Expected X-Phone-Id, X-Item-Key and { \"prompt\": \"...\" }"));
@@ -361,6 +370,7 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
             let rest = path["/api/v1/library".len()..].trim_start_matches('/').to_string();
             handle_library(req, method, &rest, ctx);
         }
+        (Method::Get, "/api/v1/cubiculum/models") => handle_cubiculum_models(req, ctx),
         (method, path) if path == "/api/v1/cubiculum/works" || path.starts_with("/api/v1/cubiculum/works/") => {
             let rest = path["/api/v1/cubiculum/works".len()..].trim_start_matches('/').to_string();
             handle_cubiculum_works(req, method, &rest, ctx);
@@ -695,6 +705,94 @@ fn handle_make_mask(mut req: Request, ctx: &ServerCtx) {
     let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true })));
 }
 
+/// Receives a single-shot reference photo (`X-Ref-Index: 0..=3`) for a pending `/api/v1/make` request.
+fn handle_make_ref(mut req: Request, ctx: &ServerCtx) {
+    let _receiving = Receiving::begin();
+    let Some(from) = origin(&req) else {
+        let _ = req.respond(error_response(400, "Expected X-Phone-Id and X-Item-Key"));
+        return;
+    };
+    let Some(idx) = header_val(&req, "X-Ref-Index").and_then(|v| v.trim().parse::<u8>().ok()).filter(|&i| usize::from(i) < crate::make::MAX_PHONE_REFS) else {
+        let _ = req.respond(error_response(400, "Expected X-Ref-Index between 0 and 3"));
+        return;
+    };
+    if sent_before(ctx, Some(&from)).is_some() {
+        req.skip_body_drain();
+        let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true, "index": idx })));
+        return;
+    }
+    let limit = ctx.max_upload_bytes.min(MAX_REF_BYTES);
+    let expected = req.body_length().map(|len| len as u64);
+    if expected.is_some_and(|len| len > limit) {
+        let _ = req.respond(error_response(413, format!("Reference upload exceeds limit of {limit} bytes")));
+        return;
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = req.as_reader().take(limit + 1).read_to_end(&mut bytes) {
+        req.skip_body_drain();
+        let _ = req.respond(error_response(500, format!("reference upload failed: {e}")));
+        return;
+    }
+    if bytes.is_empty() {
+        let _ = req.respond(error_response(400, "upload failed: the reference photo is empty"));
+        return;
+    }
+    if bytes.len() as u64 > limit {
+        req.skip_body_drain();
+        let _ = req.respond(error_response(413, format!("Reference upload exceeds limit of {limit} bytes")));
+        return;
+    }
+    if let Some(expected) = expected.filter(|&len| len != bytes.len() as u64) {
+        let _ = req.respond(error_response(500, format!("upload failed: the connection dropped after {} of {expected} bytes", bytes.len())));
+        return;
+    }
+    let Some(sniffed) = fetch::sniff_media_magic(&bytes).filter(|ext| REF_IMAGE_EXTS.contains(ext)) else {
+        let _ = req.respond(error_response(400, "Invalid reference photo: expected an image file"));
+        return;
+    };
+    let default_name = format!("ref_{idx}.{sniffed}");
+    let raw_name = header_val(&req, "X-File-Name").or_else(|| header_val(&req, "X-Filename")).unwrap_or(&default_name);
+    let dir = ctx.backend.download_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        let _ = req.respond(error_response(500, format!("creating download dir: {e}")));
+        return;
+    }
+    let (target, partial, mut file) = {
+        let _guard = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+        let target = unique_path(&dir, raw_name);
+        let partial = partial_path(&target);
+        match File::create_new(&partial) {
+            Ok(file) => (target, partial, file),
+            Err(e) => {
+                let _ = req.respond(error_response(500, format!("creating partial reference: {e}")));
+                return;
+            }
+        }
+    };
+    let written = file.write_all(&bytes).and_then(|()| file.flush());
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&partial);
+        let _ = req.respond(error_response(500, format!("writing reference: {e}")));
+        return;
+    }
+    if let Err(e) = std::fs::rename(&partial, &target) {
+        let _ = std::fs::remove_file(&partial);
+        let _ = req.respond(error_response(500, format!("finalizing reference: {e}")));
+        return;
+    }
+    ctx.makes.stage_ref(from, idx, target);
+    let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true, "index": idx })));
+}
+
+/// Returns installed and RAM-eligible Cubiculum models grouped by phone-relevant slots.
+fn handle_cubiculum_models(req: Request, ctx: &ServerCtx) {
+    let config = crate::config::Config::load(None).unwrap_or_default();
+    let tools = ctx.backend.tools();
+    let models = crate::make::phone_models(&config, tools.as_ref());
+    let _ = req.respond(json_response(200, &models));
+}
+
 /// The same as for an item of the queue, for one that is made for a phone.
 fn handle_make_route(req: Request, method: Method, id: u64, action: Option<&str>, ctx: &ServerCtx) {
     let done = |r: Result<()>| match r {
@@ -914,7 +1012,7 @@ fn handle_library(mut req: Request, method: Method, rest: &str, ctx: &ServerCtx)
                 return;
             }
             let Some(tools) = ctx.backend.tools() else {
-                let _ = req.respond(error_response(503, "Upscaler is still starting up"));
+                let _ = req.respond(error_response(503, "Officina is still starting up"));
                 return;
             };
             let _ = match ctx.copies.start(tools, lib, &record, wanted.preset) {
@@ -953,7 +1051,7 @@ fn library_thumbnail(ctx: &ServerCtx, lib: &Library, r: &Record) -> Result<Vec<u
     if let Ok(png) = std::fs::read(&path) {
         return Ok(png);
     }
-    let tools = ctx.backend.tools().context("Upscaler is still starting up")?;
+    let tools = ctx.backend.tools().context("Officina is still starting up")?;
     let png = crate::queue::make_thumbnail_png(&tools, &Media::probe(&tools, &r.file)?)?;
     if let Some(dir) = path.parent()
         && std::fs::create_dir_all(dir).is_ok()
@@ -1136,7 +1234,7 @@ fn cubiculum_thumbnail(ctx: &ServerCtx, thumbs_dir: &Path, work: &crate::studio:
     {
         raw
     } else {
-        bail!("Upscaler is still starting up");
+        bail!("Officina is still starting up");
     };
     if let Some(path) = &cache_path
         && let Some(dir) = path.parent()

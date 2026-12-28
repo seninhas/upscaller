@@ -311,7 +311,7 @@ class ApiClient(
         )
     }
 
-    /** Asks for a creation. Any [photo] is sent first (resumable), followed by an optional [mask] PNG. */
+    /** Asks for a creation. Any [photo] is sent first (resumable), followed by optional [mask] and [refs]. */
     suspend fun make(
         cfg: ServerConfig,
         key: String,
@@ -320,9 +320,13 @@ class ApiClient(
         filename: String = "",
         onProgress: (sentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
         mask: File? = null,
+        refs: List<File> = emptyList(),
     ): PcQueueItem = withContext(Dispatchers.IO) {
         if (photo != null) sendPhoto(cfg, key, photo, filename, onProgress)
         if (mask != null) sendMask(cfg, key, mask)
+        refs.take(4).forEachIndexed { idx, refFile ->
+            sendRefPhoto(cfg, key, idx, refFile, refFile.name.ifBlank { "ref_$idx.jpg" })
+        }
         val req = authedRequest(cfg, "/api/v1/make").header(KEY_HEADER, key).post(request.toRequestBody(jsonType)).build()
         client.answer(req) { parseItem(JSONObject(requireOkBody(it))) }
     }
@@ -338,6 +342,26 @@ class ApiClient(
             .header("X-File-Name", "mask.png")
             .header("X-Filename", "mask.png")
             .post(maskFile.asRequestBody(pngType))
+            .build()
+        uploadClient.answer(req) { requireOkBody(it) }
+        Unit
+    }
+
+    /** Uploads one staged reference photo (`0..3`) for a pending [make] request. */
+    suspend fun sendRefPhoto(
+        cfg: ServerConfig,
+        itemKey: String,
+        index: Int,
+        file: File,
+        fileName: String = file.name.ifBlank { "ref_$index.jpg" },
+    ) = withContext(Dispatchers.IO) {
+        require(index in 0..3) { "Reference index must be in 0..3, got $index" }
+        val req = authedRequest(cfg, "/api/v1/make/ref")
+            .header(KEY_HEADER, itemKey)
+            .header("X-Ref-Index", "$index")
+            .header("X-File-Name", fileName)
+            .header("X-Filename", fileName)
+            .post(file.asRequestBody(binaryType))
             .build()
         uploadClient.answer(req) { requireOkBody(it) }
         Unit
@@ -378,7 +402,7 @@ class ApiClient(
     }
 
     /** The PC runs a version from before phone checks. */
-    class PcTooOldException : IOException("Upscaler on the PC is too old")
+    class PcTooOldException : IOException("Officina on the PC is too old")
 
     suspend fun sendReport(cfg: ServerConfig, json: String) = withContext(Dispatchers.IO) {
         val req = authedRequest(cfg, "/api/v1/diagnostics").post(json.toRequestBody(jsonType)).build()
@@ -436,6 +460,12 @@ class ApiClient(
             val arr = JSONObject(requireOkBody(resp)).optJSONArray("items") ?: JSONArray()
             (0 until arr.length()).map { parseLibraryItem(arr.getJSONObject(it)) }
         }
+    }
+
+    /** Fetches installed and RAM-eligible Cubiculum models grouped by creation slot. */
+    suspend fun cubiculumModels(cfg: ServerConfig): CubiculumModelsResponse = withContext(Dispatchers.IO) {
+        val req = authedRequest(cfg, "/api/v1/cubiculum/models").get().build()
+        client.answer(req) { resp -> parseCubiculumModels(JSONObject(requireOkBody(resp))) }
     }
 
     /** Lists Cubiculum works on the PC; includes private works only when [includePrivate] is true. */
@@ -704,6 +734,31 @@ class ApiClient(
             error = o.text("error"),
         )
 
+        internal fun parseCubiculumModels(o: JSONObject): CubiculumModelsResponse {
+            val slotsObj = o.optJSONObject("slots") ?: return CubiculumModelsResponse()
+            val result = LinkedHashMap<String, List<CubiculumModelChoice>>()
+            val keys = slotsObj.keys()
+            while (keys.hasNext()) {
+                val slotName = keys.next()
+                val arr = slotsObj.optJSONArray(slotName) ?: continue
+                val choices = (0 until arr.length()).mapNotNull { idx ->
+                    val m = arr.optJSONObject(idx) ?: return@mapNotNull null
+                    val id = m.optString("id", "").trim()
+                    if (id.isEmpty()) return@mapNotNull null
+                    CubiculumModelChoice(
+                        id = id,
+                        label = m.optString("label", id).ifBlank { id },
+                        installed = m.optBoolean("installed", false),
+                        ramOk = m.optBoolean("ram_ok", true),
+                        isDefault = m.optBoolean("default", false),
+                        blurb = m.optString("blurb", ""),
+                    )
+                }
+                result[slotName] = choices
+            }
+            return CubiculumModelsResponse(slots = result)
+        }
+
         internal fun parseLibraryItem(o: JSONObject): LibraryItem = LibraryItem(
             key = o.getString("key"),
             name = o.optString("name", ""),
@@ -732,8 +787,8 @@ class ApiClient(
             .build()
 
         internal fun parseHealth(o: JSONObject): PcHealth = PcHealth(
-            app = o.optString("app", "Upscaler"),
-            hostName = o.optString("host_name", "Upscaler PC"),
+            app = o.optString("app", "Officina"),
+            hostName = o.optString("host_name", "Officina PC"),
             gpu = o.optString("gpu", "Unknown GPU"),
             hasNvenc = o.optBoolean("has_nvenc", false),
             aiEngine = o.optString("ai_engine").takeIf { it.isNotBlank() && it != "null" },

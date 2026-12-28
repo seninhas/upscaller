@@ -1,21 +1,137 @@
-//! The middle of the window: the picture or video that is worked on, or what came out.
+//! Primary Target Stage, `@1..@9` Reference Tray, non-destructive lineage breadcrumbs,
+//! before/after hold-to-compare, and side-by-side take viewer.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
+use upscaler::edit;
+use upscaler::ingest::IngestSource;
 use upscaler::options::Area;
 use upscaler::studio::Task;
 use upscaler::studio::brush::Mask;
 use upscaler::studio::gallery::Work;
 use upscaler::ui::compare::{self, Pair};
-use upscaler::ui::theme::{self, ACCENT, BAD, BORDER, RADIUS, SURFACE, TEXT, WARN, WEAK};
-use upscaler::units;
+use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, ACCENT_SOFT, BAD, BORDER, DIVIDER, RADIUS, RAISED, SURFACE, TEXT, WARN, WEAK};
+use upscaler::{units, video_edit};
 
-use crate::{App, Ask, CreateKind, Mode, PLAYS_HERE, Painting, Stage, Want, name_of, panels, works};
+use crate::{App, Ask, IngestDest, PLAYS_HERE, Painting, STUDIO_IMAGE_EXTENSIONS, Stage, StudioIntent, TargetKind, Want, name_of, panels, works};
 
 const CANVAS: Color32 = Color32::from_rgb(10, 11, 13);
+
+/// Always-reachable `@1..@9` Reference Tray in `STUDIO`.
+pub fn ref_tray(ui: &mut egui::Ui, app: &mut App) {
+    let has_refs = !app.refs.is_empty();
+    let height = if has_refs { 84.0 } else { 36.0 };
+    let frame = egui::Frame::new()
+        .fill(SURFACE)
+        .inner_margin(Margin::symmetric(12, 6))
+        .stroke(Stroke::new(1.0, DIVIDER));
+    egui::Panel::bottom("ref-tray").frame(frame).exact_size(height).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(theme::mono(format!("REFS [{}/{}]", app.refs.len(), edit::MAX_REFS), 10.5, TEXT));
+            let can_add = app.refs.len() < edit::MAX_REFS;
+            if ui
+                .add_enabled(can_add, theme::micro_button("+ ADD REF"))
+                .on_hover_text("Add reference images (@1..@9) for multi-reference generation or editing")
+                .clicked()
+            {
+                let more = rfd::FileDialog::new()
+                    .set_title("Add reference images")
+                    .add_filter("Images (incl. HEIC/JXR)", STUDIO_IMAGE_EXTENSIONS)
+                    .add_filter("All files", &["*"])
+                    .pick_files()
+                    .unwrap_or_default();
+                let room = edit::MAX_REFS.saturating_sub(app.refs.len());
+                for p in more.into_iter().take(room) {
+                    app.ingest(IngestSource::File(p), IngestDest::Ref);
+                }
+            }
+            if ui
+                .add_enabled(can_add, theme::micro_button("+ PASTE / URL"))
+                .on_hover_text("Paste an image URL or clipboard bitmap into the Reference Tray")
+                .clicked()
+            {
+                app.url_dest = IngestDest::Ref;
+                app.url_input_open = true;
+            }
+            if has_refs {
+                let swap_lbl = if app.target_kind() == Some(TargetKind::Image) {
+                    "⇄ SWAP @1 WITH STAGE"
+                } else {
+                    "↑ PROMOTE @1 TO STAGE"
+                };
+                if theme::micro_btn(ui, swap_lbl)
+                    .on_hover_text("Swap @1 with the Primary Target Stage image, or promote @1 onto Stage")
+                    .clicked()
+                {
+                    app.swap_ref1_with_stage();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(theme::mono("Cite refs in prompt as @1, @2…", 10.5, WEAK));
+                });
+            } else {
+                ui.label(theme::weak("Attach up to 9 reference images to cite as @1, @2… in your prompt.").size(11.0));
+            }
+        });
+
+        if has_refs {
+            ui.add_space(4.0);
+            let mut remove_idx: Option<usize> = None;
+            let mut promote_idx: Option<usize> = None;
+            let refs = app.refs.clone();
+            egui::ScrollArea::horizontal().id_salt("ref-tray-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (idx, path) in refs.iter().enumerate() {
+                        egui::Frame::new()
+                            .fill(RAISED)
+                            .stroke(Stroke::new(1.0, if idx == 0 { ACCENT } else { BORDER }))
+                            .corner_radius(RADIUS)
+                            .inner_margin(Margin::same(3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let (rect, r) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                                    let painter = ui.painter_at(rect);
+                                    painter.rect_filled(rect, RADIUS, CANVAS);
+                                    if let Some(t) = app.look(&Want::Thumb(path.clone())) {
+                                        let [tw, th] = t.size();
+                                        painter.image(t.id(), rect, works::cover_uv((tw as u32, th as u32), rect), Color32::WHITE);
+                                    }
+                                    works::badge(&painter, rect.left_top() + Vec2::splat(2.0), &format!("@{}", idx + 1), idx == 0);
+                                    if r.on_hover_text(format!("@{}: {}\nDouble-click to load onto Stage", idx + 1, path.display()))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .double_clicked()
+                                    {
+                                        promote_idx = Some(idx);
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.add(egui::Label::new(theme::mono(name_of(path), 10.0, TEXT)).truncate());
+                                        if theme::micro_btn(ui, "×").on_hover_text("Remove reference").clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                });
+            });
+            if let Some(i) = remove_idx {
+                app.refs.remove(i);
+            } else if let Some(i) = promote_idx {
+                if i == 0 {
+                    app.swap_ref1_with_stage();
+                } else if i < app.refs.len() {
+                    let chosen = app.refs.remove(i);
+                    app.work_on_with(chosen, TargetKind::Image, StudioIntent::EditImage);
+                }
+            }
+        }
+    });
+}
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     egui::CentralPanel::default_margins().frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::same(12))).show(ui, |ui| match app.stage() {
@@ -37,7 +153,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 
 fn head(ui: &mut egui::Ui, app: &mut App, title: &str, about: &str) {
     ui.horizontal(|ui| {
-        if app.stage() != Stage::Source && app.source().is_some() && theme::micro_btn(ui, "◀ ORIGINAL").on_hover_text("Back to what you work on (Esc)").clicked() {
+        if app.stage() != Stage::Source && app.source().is_some() && theme::micro_btn(ui, "◀ TARGET").on_hover_text("Back to active Stage target (Esc)").clicked() {
             app.set_stage(Stage::Source);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -57,9 +173,9 @@ pub fn frame_with(ui: &mut egui::Ui, height: f32, text: &str, color: Color32) {
 }
 
 fn source(ui: &mut egui::Ui, app: &mut App) {
-    let video = app.mode == Mode::EditVideo;
+    let video = app.target_kind() == Some(TargetKind::Video);
     if video
-        && let Some(s) = app.video.as_mut()
+        && let Some(s) = app.source_mut()
         && let Some(until) = s.scrub_until
     {
         let now = Instant::now();
@@ -75,9 +191,59 @@ fn source(ui: &mut egui::Ui, app: &mut App) {
         return;
     };
     let (path, name, media, error, at, shown_at) = (s.path.clone(), s.name(), s.media.clone(), s.error.clone(), s.at, s.shown_at);
-    let about = media.as_ref().map(|m| format!("{}×{}{}", m.video.width, m.video.height, m.duration.filter(|_| !m.is_image()).map(|d| format!(" · {}", units::duration(d))).unwrap_or_default())).unwrap_or_default();
-    head(ui, app, &name, &about);
-    let height = ui.available_height() - if video { 40.0 } else { 4.0 };
+    let about = media
+        .as_ref()
+        .map(|m| format!("{}×{}{}", m.video.width, m.video.height, m.duration.filter(|_| !m.is_image()).map(|d| format!(" · {}", units::duration(d))).unwrap_or_default()))
+        .unwrap_or_default();
+
+    // Stage target header with direct canvas tools (Mask Brush, Box Fill, Clear Target)
+    ui.horizontal(|ui| {
+        ui.add(egui::Label::new(theme::strong(&name, 14.0)).truncate()).on_hover_text(path.display().to_string());
+        if !about.is_empty() {
+            ui.label(theme::mono(&about, 11.0, WEAK));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if theme::micro_btn(ui, "× CLEAR TARGET").on_hover_text("Clear Stage back to From Scratch").clicked() {
+                app.clear_target();
+                return;
+            }
+            let ready_media = media.is_some();
+            if !video {
+                let box_lbl = if app.view.marking { "DRAWING BOX…" } else { "BOX FILL" };
+                if ui.add_enabled(ready_media, theme::micro_button(box_lbl)).on_hover_text("Draw a box to fill from surroundings").clicked() {
+                    app.set_intent(StudioIntent::EditImage);
+                    app.view.marking = !app.view.marking;
+                    app.brush.on = false;
+                    if let Some(src) = app.source_mut() {
+                        src.mask = None;
+                    }
+                    app.s.edit.mask = None;
+                }
+                let brush_lbl = if app.brush.on { "DONE BRUSH" } else { "MASK BRUSH" };
+                if ui.add_enabled(ready_media, theme::micro_button(brush_lbl)).on_hover_text("Paint an edit mask directly on the Stage (B)").clicked() {
+                    app.set_intent(StudioIntent::EditImage);
+                    app.brush.on = !app.brush.on;
+                    app.view.marking = false;
+                    app.s.edit.area = None;
+                }
+            } else if app.intent == StudioIntent::EditVideo {
+                let brush_lbl = if app.brush.on { "DONE BRUSH" } else { "FRAME-0 BRUSH" };
+                if ui.add_enabled(ready_media, theme::micro_button(brush_lbl)).on_hover_text("Paint on Frame 0 to edit or track with SAM 3.1 (B)").clicked() {
+                    app.brush.on = !app.brush.on;
+                    app.view.marking = false;
+                }
+            }
+        });
+    });
+    ui.add_space(4.0);
+
+    // Target might have been cleared above.
+    if app.target.is_none() {
+        return;
+    }
+
+    let height = (ui.available_height() - if video { 44.0 } else { 4.0 }).max(120.0);
     if let Some(why) = error {
         frame_with(ui, height, &why, BAD);
         return;
@@ -88,19 +254,25 @@ fn source(ui: &mut egui::Ui, app: &mut App) {
     };
     let size = (media.video.width, media.video.height);
     let want = Want::Full(path.clone(), if video { (shown_at * 10.0).round() as u64 * 100 } else { 0 });
-    // While scrubbing, the frame before stays until the next is there.
     let texture = app.look(&want).or_else(|| app.last_frame.as_ref().filter(|(p, _)| *p == path).map(|(_, t)| t.clone()));
     match texture {
         Some(t) => {
             let overlay = painted(ui, app, size);
             let overlay = if video && app.s.edit_video.follow { followed(ui, app, at, overlay) } else { overlay };
-            let area = app.s.edit.area.filter(|_| app.mode == Mode::Edit);
+            let area = app.s.edit.area.filter(|_| app.intent == StudioIntent::EditImage);
             app.view.brush = app.brush.on.then_some(app.brush.radius);
             if !app.view.marking {
                 let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
                 app.view.marked = area.map(|a| Rect::from_min_size(Pos2::new(a.x as f32 / w, a.y as f32 / h), Vec2::new(a.w as f32 / w, a.h as f32 / h)));
             }
-            let pair = Pair { before: None, after: t.id(), aspect: size.0 as f32 / size.1.max(1) as f32, after_px: t.size()[0] as u32, labels: ("", "ORIGINAL"), overlay };
+            let pair = Pair {
+                before: None,
+                after: t.id(),
+                aspect: size.0 as f32 / size.1.max(1) as f32,
+                after_px: t.size()[0] as u32,
+                labels: ("", "ORIGINAL"),
+                overlay,
+            };
             if compare::show(ui, &mut app.view, &pair, height)
                 && let Some(m) = app.view.marked
             {
@@ -118,11 +290,14 @@ fn source(ui: &mut egui::Ui, app: &mut App) {
 }
 
 fn scrubber(ui: &mut egui::Ui, app: &mut App, total: f64) {
+    let mut extract = false;
+    let mut set_start = None;
     ui.horizontal(|ui| {
-        let Some(s) = app.video.as_mut() else { return };
+        let Some(s) = app.source_mut() else { return };
         let path = s.path.clone();
         ui.label(theme::mono(units::duration(s.at), 11.0, TEXT));
-        ui.spacing_mut().slider_width = (ui.available_width() - 210.0).max(80.0);
+        let slider_w = (ui.available_width() - 295.0).max(80.0);
+        ui.spacing_mut().slider_width = slider_w;
         let r = ui.add(egui::Slider::new(&mut s.at, 0.0..=total.max(0.1)).show_value(false));
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
             s.shown_at = s.at;
@@ -132,16 +307,38 @@ fn scrubber(ui: &mut egui::Ui, app: &mut App, total: f64) {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
         let at = s.at;
-        if theme::micro_btn(ui, "SAVE FRAME").on_hover_text("Keep this frame as a picture, to edit and use under LOOK LIKE").clicked() {
-            app.add(vec![upscaler::studio::Request { task: Task::Frame { at }, source: Some(path.clone()), group: None, finish: Default::default(), film: None }], None);
+        let (win_start, win_len) = video_edit::clip_window(app.s.edit_video.start, app.s.edit_video.duration, (total > 0.0).then_some(total));
+        if total > 0.0 && app.intent == StudioIntent::EditVideo {
+            let sr = r.rect;
+            let x0 = sr.left() + ((win_start / total).clamp(0.0, 1.0) as f32) * sr.width();
+            let x1 = sr.left() + (((win_start + win_len) / total).clamp(0.0, 1.0) as f32) * sr.width();
+            ui.painter().rect_filled(Rect::from_min_max(Pos2::new(x0, sr.bottom() - 4.0), Pos2::new(x1.max(x0 + 3.0), sr.bottom())), 1.0, ACCENT);
+        }
+        if app.intent == StudioIntent::EditVideo
+            && theme::micro_btn(ui, "SET IN").on_hover_text("Start <= 5.0 s edit window at the current frame").clicked()
+        {
+            set_start = Some(at);
+        }
+        if theme::micro_btn(ui, "EXTRACT FRAME")
+            .on_hover_text("Extract current scrubbed frame and promote it straight onto Stage as an Image")
+            .clicked()
+        {
+            extract = true;
         }
         if theme::micro_btn(ui, "PLAY").on_hover_text("Open in your video player").clicked() {
             upscaler::shell::play(&path);
         }
     });
+    if let Some(at) = set_start {
+        let last = if total > 0.0 { (total - video_edit::MIN_CLIP_SECONDS).max(0.0) } else { 3600.0 };
+        app.s.edit_video.start = at.min(last);
+    }
+    if extract {
+        app.extract_current_frame();
+    }
 }
 
-/// Where the painted thing is at this moment. The painting itself only counts on the first frame.
+/// Overlay for SAM 3.1 tracked video mask at the scrubbed timestamp.
 fn followed(ui: &egui::Ui, app: &mut App, at: f64, painting: Option<egui::TextureId>) -> Option<egui::TextureId> {
     let into = at - app.s.edit_video.start;
     let on_first = into.abs() < 0.05;
@@ -155,7 +352,7 @@ fn followed(ui: &egui::Ui, app: &mut App, at: f64, painting: Option<egui::Textur
     f.shown.as_ref().map(|(_, t)| t.id())
 }
 
-/// Takes what the brush did, and gives what is painted as something to lay over the picture.
+/// Consumes brush strokes from `compare::View` and updates the mask overlay texture.
 fn painted(ui: &egui::Ui, app: &mut App, (w, h): (u32, u32)) -> Option<egui::TextureId> {
     let strokes = std::mem::take(&mut app.view.painted);
     let (radius, soft, erase, on) = (app.brush.radius, app.brush.soft, app.brush.erase, app.brush.on);
@@ -163,7 +360,11 @@ fn painted(ui: &egui::Ui, app: &mut App, (w, h): (u32, u32)) -> Option<egui::Tex
     if on && !strokes.is_empty() {
         let p = s.mask.get_or_insert_with(|| Painting { mask: Mask::new(w, h), shown: None });
         for (at, begins) in strokes {
-            if begins || !p.mask.can_undo() { p.mask.begin((at.x, at.y), radius, soft, erase) } else { p.mask.extend((at.x, at.y)) }
+            if begins || !p.mask.can_undo() {
+                p.mask.begin((at.x, at.y), radius, soft, erase);
+            } else {
+                p.mask.extend((at.x, at.y));
+            }
         }
         p.shown = None;
     }
@@ -176,14 +377,80 @@ fn painted(ui: &egui::Ui, app: &mut App, (w, h): (u32, u32)) -> Option<egui::Tex
     p.shown.as_ref().map(egui::TextureHandle::id)
 }
 
+/// Non-destructive lineage ancestor breadcrumbs (`Source -> Edit 1 -> Edit 2 -> Current`).
+fn lineage_breadcrumbs(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) -> bool {
+    let (root_source, chain) = app.lineage_chain(&w.id);
+    if root_source.is_none() && chain.len() <= 1 {
+        return false;
+    }
+    let mut jump_work: Option<String> = None;
+    let mut load_source: Option<std::path::PathBuf> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(theme::mono("LINEAGE", 10.0, WEAK));
+        if let Some(src) = &root_source {
+            if theme::micro_btn(ui, &format!("SOURCE: {}", name_of(src)))
+                .on_hover_text(format!("Load original source {}\n{}", src.display(), "Click to jump back to the original file"))
+                .clicked()
+            {
+                load_source = Some(src.clone());
+            }
+            ui.label(theme::mono("→", 10.0, WEAK));
+        }
+        let total = chain.len();
+        for (idx, step) in chain.iter().enumerate() {
+            let is_current = idx + 1 == total;
+            let lbl = if is_current {
+                "CURRENT".to_string()
+            } else {
+                format!("{} {}", step.task.label().to_uppercase(), idx + 1)
+            };
+            let btn = egui::Button::new(theme::mono(lbl, 10.0, if is_current { Color32::WHITE } else { TEXT }))
+                .fill(if is_current { ACCENT_SOFT } else { RAISED })
+                .stroke(Stroke::new(1.0, if is_current { ACCENT } else { BORDER }))
+                .corner_radius(RADIUS)
+                .min_size(Vec2::new(0.0, 20.0));
+            if ui
+                .add(btn)
+                .on_hover_text(if is_current { "Currently displayed step".to_string() } else { format!("Inspect step: {}", works::short_title(step)) })
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+                && !is_current
+            {
+                jump_work = Some(step.id.clone());
+            }
+            if !is_current {
+                ui.label(theme::mono("→", 10.0, WEAK));
+            }
+        }
+    });
+    if let Some(id) = jump_work {
+        app.set_stage(Stage::Work(id));
+    } else if let Some(src) = load_source {
+        app.work_on(src);
+    }
+    true
+}
+
 pub fn work(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
     let title = match w.task.prompt() {
         _ if app.hidden(w) => "Private".to_string(),
         "" => name_of(&w.file),
         p => p.to_string(),
     };
-    head(ui, app, &title, &works::about(w));
-    let height = ui.available_height() - if w.warning.is_some() { 62.0 } else { 40.0 };
+    let has_original = !w.is_clip() && !app.hidden(w) && original_source_of(app, w).is_some();
+    let about = if has_original {
+        format!("{} · HOLD SPACE / RMB FOR ORIGINAL", works::about(w))
+    } else {
+        works::about(w)
+    };
+    head(ui, app, &title, &about);
+    let has_crumbs = !app.hidden(w) && lineage_breadcrumbs(ui, app, w);
+    if has_crumbs {
+        ui.add_space(4.0);
+    }
+    let reserve = 42.0 + if w.warning.is_some() { 22.0 } else { 0.0 };
+    let height = (ui.available_height() - reserve).max(120.0);
     look_at(ui, app, w, height);
     if let Some(why) = &w.warning {
         ui.add(egui::Label::new(RichText::new(why).color(WARN).size(11.5)).truncate()).on_hover_text(why);
@@ -192,7 +459,19 @@ pub fn work(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
     works::actions(ui, app, w);
 }
 
-/// One work, large: a picture against what it was made from, or a clip going round.
+/// Finds the original source image (either `w.source` or its first parent work's file).
+fn original_source_of(app: &App, w: &Work) -> Option<std::path::PathBuf> {
+    if let Some(s) = w.source.as_ref().filter(|p| p.is_file() && crate::is_picture(p)) {
+        return Some(s.clone());
+    }
+    w.parents
+        .first()
+        .and_then(|pid| app.work(pid))
+        .filter(|p| !p.is_clip() && p.file.is_file())
+        .map(|p| p.file.clone())
+}
+
+/// Displays one work full-size, supporting Hold-Spacebar / Hold-RMB 1:1 original flash.
 pub fn look_at(ui: &mut egui::Ui, app: &mut App, w: &Work, height: f32) {
     if app.hidden(w) {
         if covered(ui, app, w, Vec2::new(ui.available_width(), height)).clicked() {
@@ -214,25 +493,54 @@ pub fn look_at(ui: &mut egui::Ui, app: &mut App, w: &Work, height: f32) {
     };
     let Some(after) = texture else {
         match app.look_failed(&want) {
-            Some(_) if !w.file.is_file() => frame_with(ui, height, "The file isn't there any more.", BAD),
+            Some(_) if !w.file.is_file() => frame_with(ui, height, "The file is no longer on disk.", BAD),
             Some(why) => frame_with(ui, height, why, BAD),
             None => frame_with(ui, height, "Opening…", WEAK),
         }
         return;
     };
-    let before = match (&w.task, &w.source) {
-        // An edit keeps the shape of its original, so they can lie on each other.
-        (Task::Edit(_), Some(s)) if s.is_file() => app.look(&Want::Sized(s.clone(), (w.width, w.height))),
-        _ => None,
-    };
-    let pair = Pair { before: before.as_ref().map(egui::TextureHandle::id), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("BEFORE", if before.is_some() { "AFTER" } else { "RESULT" }), overlay: None };
+
+    let orig_path = (!w.is_clip()).then(|| original_source_of(app, w)).flatten();
+    let orig_tex = orig_path.as_ref().and_then(|s| app.look(&Want::Sized(s.clone(), (w.width, w.height))));
+
+    // Before/After Hold-to-Compare: holding Spacebar (unfocused) or Right Mouse Button flashes original 1:1.
+    let space_held = ui.ctx().memory(|m| m.focused().is_none()) && ui.input(|i| i.key_down(egui::Key::Space));
+    let rmb_held = ui.input(|i| i.pointer.secondary_down()) && ui.rect_contains_pointer(ui.available_rect_before_wrap());
+    let flash_original = (space_held || rmb_held) && orig_tex.is_some();
+
     app.view.brush = None;
     app.view.marking = false;
     app.view.marked = None;
+
+    if flash_original && let Some(orig) = orig_tex.as_ref() {
+        let pair = Pair {
+            before: None,
+            after: orig.id(),
+            aspect,
+            after_px: orig.size()[0] as u32,
+            labels: ("", "ORIGINAL"),
+            overlay: None,
+        };
+        compare::show(ui, &mut app.view, &pair, height);
+        return;
+    }
+
+    let before = match (&w.task, &orig_tex) {
+        (Task::Edit(_), Some(t)) => Some(t.id()),
+        _ => None,
+    };
+    let pair = Pair {
+        before,
+        after: after.id(),
+        aspect,
+        after_px: after.size()[0] as u32,
+        labels: ("BEFORE", if before.is_some() { "AFTER" } else { "RESULT" }),
+        overlay: None,
+    };
     compare::show(ui, &mut app.view, &pair, height);
 }
 
-/// A private work as nothing but its colours.
+/// Blurred cover for a private work until clicked.
 fn covered(ui: &mut egui::Ui, app: &mut App, w: &Work, size: Vec2) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter_at(rect);
@@ -245,7 +553,6 @@ fn covered(ui: &mut egui::Ui, app: &mut App, w: &Work, size: Vec2) -> egui::Resp
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Whether two pictures can lie on each other.
 fn same_shape(a: &Work, b: &Work) -> bool {
     let ratio = |w: &Work| w.width as f32 / w.height.max(1) as f32;
     !a.is_clip() && !b.is_clip() && (ratio(a) / ratio(b) - 1.0).abs() < 0.02
@@ -259,12 +566,19 @@ fn side(ui: &mut egui::Ui, app: &mut App, all: &[Arc<Work>]) {
         && !app.hidden(b)
     {
         head(ui, app, "Compare", "DRAG THE LINE");
-        let height = ui.available_height() - 40.0;
+        let height = (ui.available_height() - 40.0).max(120.0);
         let (first, second) = (app.look(&Want::Sized(a.file.clone(), (b.width, b.height))), app.look(&Want::Full(b.file.clone(), 0)));
         match (first, second) {
             (Some(x), Some(y)) => {
                 let (la, lb) = (works::short_title(a), works::short_title(b));
-                let pair = Pair { before: Some(x.id()), after: y.id(), aspect: b.width as f32 / b.height.max(1) as f32, after_px: y.size()[0] as u32, labels: (&la, &lb), overlay: None };
+                let pair = Pair {
+                    before: Some(x.id()),
+                    after: y.id(),
+                    aspect: b.width as f32 / b.height.max(1) as f32,
+                    after_px: y.size()[0] as u32,
+                    labels: (&la, &lb),
+                    overlay: None,
+                };
                 app.view.brush = None;
                 compare::show(ui, &mut app.view, &pair, height);
             }
@@ -281,10 +595,9 @@ fn side(ui: &mut egui::Ui, app: &mut App, all: &[Arc<Work>]) {
         return;
     }
     head(ui, app, all.first().filter(|w| !app.hidden(w)).map_or("Side by side", |w| w.task.prompt()), &format!("{} VERSIONS", all.len()));
-    let area = Vec2::new(ui.available_width(), ui.available_height() - 40.0);
+    let area = Vec2::new(ui.available_width(), (ui.available_height() - 40.0).max(120.0));
     let aspect = all.first().map_or(1.0, |w| w.width as f32 / w.height.max(1) as f32);
     let n = all.len().max(1);
-    // As many next to each other as makes them largest.
     let columns = (1..=n).max_by(|&a, &b| cell(area, a, n, aspect).total_cmp(&cell(area, b, n, aspect))).unwrap_or(1);
     let rows = n.div_ceil(columns);
     let gap = 8.0;
@@ -301,7 +614,10 @@ fn side(ui: &mut egui::Ui, app: &mut App, all: &[Arc<Work>]) {
             }
             continue;
         }
-        let r = child.allocate_rect(rect, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to choose, double-click to open");
+        let r = child
+            .allocate_rect(rect, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Click to choose, double-click to open");
         let painter = child.painter_at(rect);
         painter.rect_filled(rect, RADIUS, CANVAS);
         let texture = match w.seconds {
@@ -323,41 +639,60 @@ fn side(ui: &mut egui::Ui, app: &mut App, all: &[Arc<Work>]) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let some = !app.chosen.is_empty() && app.chosen.len() < all.len();
-        if ui.add_enabled(some, theme::micro_button("KEEP ONLY THE CHOSEN")).on_disabled_hover_text("Click the ones you like first").on_hover_text("Moves the others to the Recycle Bin").clicked() {
+        if ui
+            .add_enabled(some, theme::micro_button("KEEP ONLY THE CHOSEN"))
+            .on_disabled_hover_text("Click the takes you want to keep first")
+            .on_hover_text("Moves the others to the Recycle Bin")
+            .clicked()
+        {
             app.ask = Some(Ask::Delete(all.iter().filter(|w| !app.chosen.contains(&w.id)).map(|w| w.id.clone()).collect()));
         }
-        ui.label(theme::weak("All of them are in your gallery already.").size(11.5));
+        ui.label(theme::weak("All takes are saved in your Gallery automatically.").size(11.5));
     });
 }
 
-/// How large one of `n` pictures gets in `columns`.
 fn cell(area: Vec2, columns: usize, n: usize, aspect: f32) -> f32 {
     let rows = n.div_ceil(columns);
     (area.x / columns as f32).min(area.y / rows as f32 * aspect)
 }
 
+/// Empty Primary Target Stage drop zone.
 fn welcome(ui: &mut egui::Ui, app: &mut App) {
-    let (title, text) = match (app.mode, app.create_kind) {
-        (Mode::Edit, _) => ("Open a picture to change", "Drop it here, or pick one of your works below. The original is never changed."),
-        (Mode::Animate, _) => ("Open a picture to bring to life", "Drop it here, or pick one of your works below."),
-        (Mode::EditVideo, _) => ("Open a video to change", "Drop it here. You change 1 to 5 seconds at a time and can put them back into the video."),
-        (Mode::Create, CreateKind::Storyboard) => ("Build a storyboard on the right", "Chain up to 8 shots seamlessly on Wan 2.2, or click EXTEND on any clip below to continue where it left off."),
-        (Mode::Create | Mode::Film | Mode::Gallery, _) => ("Describe it on the right", "A picture takes seconds, a clip a minute or two. Everything runs on this PC, and what you make shows up here and below."),
+    let (title, hint) = match app.intent {
+        StudioIntent::Storyboard => (
+            "Build a multi-shot storyboard",
+            "Chain up to 8 shots on the right — or drop / Ctrl+V a clip, image, HEIC/JXR, or URL here.",
+        ),
+        _ => (
+            "Primary Target Stage",
+            "Drop or Ctrl+V an image, video, HEIC/JXR, or URL — or type on the right to create from scratch.",
+        ),
     };
-    ui.add_space((ui.available_height() * 0.3).max(20.0));
+    ui.add_space((ui.available_height() * 0.26).max(20.0));
     ui.vertical_centered(|ui| {
-        ui.set_max_width(520.0);
-        egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(RADIUS).inner_margin(Margin::same(28)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(theme::strong(title, 18.0));
-            ui.add_space(6.0);
-            ui.label(theme::weak(text));
-            if app.mode != Mode::Create {
-                ui.add_space(12.0);
-                if theme::primary(ui, "Open…", true).clicked() {
-                    panels::pick_source(app);
-                }
-            }
-        });
+        ui.set_max_width(540.0);
+        egui::Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(RADIUS)
+            .inner_margin(Margin::same(28))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(theme::mono("STUDIO STAGE · EMPTY", 10.5, ACCENT_HI));
+                ui.add_space(4.0);
+                ui.label(theme::strong(title, 18.0));
+                ui.add_space(6.0);
+                ui.label(theme::weak(hint));
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if theme::primary(ui, "Open File…", true).on_hover_text("Ctrl+O · Accepts PNG, JPG, WebP, HEIC, JXR, MP4, MOV, MKV…").clicked() {
+                        panels::pick_source(app);
+                    }
+                    if theme::secondary(ui, "+ Paste / URL").on_hover_text("Paste a web link, file path, or clipboard bitmap (Ctrl+V)").clicked() {
+                        app.url_dest = IngestDest::Stage;
+                        app.url_input_open = true;
+                    }
+                });
+            });
     });
 }

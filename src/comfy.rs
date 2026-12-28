@@ -20,6 +20,80 @@ use serde_json::{Value, json};
 use crate::job::{Cancel, Cancelled, Progress};
 use crate::tools::{self, Tools};
 
+/// Minimum recommended ComfyUI version (`0.40.0` fixes ComfyUI #16463 Windows WDDM pinned-memory leak on `/free`).
+pub const MIN_VERSION: (u32, u32, u32) = (0, 40, 0);
+
+/// Parses a ComfyUI semantic version string such as `"0.43.0"`, `"v0.40.0"`, or `"0.39.2-beta"`.
+pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = s.trim();
+    let trimmed = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')).unwrap_or(trimmed);
+    let mut parts = trimmed.split('.');
+    let parse_num = |p: &str| -> Option<u32> {
+        let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
+        (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+    };
+    let major = parse_num(parts.next()?)?;
+    let minor = parse_num(parts.next()?)?;
+    let patch = match parts.next() {
+        Some(p) => parse_num(p)?,
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
+/// Returns a warning if `version` is older than [`MIN_VERSION`].
+pub fn version_warning_for(version: &str) -> Option<String> {
+    let parsed = parse_version(version)?;
+    (parsed < MIN_VERSION).then(|| {
+        format!(
+            "ComfyUI {version} is older than {}.{}.{}. Older builds are affected by ComfyUI #16463 (a Windows WDDM pinned-memory leak on /free that grows system RAM until crash). Update ComfyUI to 0.40.0 or newer.",
+            MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2
+        )
+    })
+}
+
+/// Reads `system.comfyui_version` from a `/system_stats` JSON response.
+fn extract_version(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    v.get("system")?.get("comfyui_version")?.as_str().map(str::to_string)
+}
+
+static LAST_VERSION: Mutex<Option<String>> = Mutex::new(None);
+
+fn record_version(version: Option<&str>) {
+    if let Some(v) = version
+        && let Ok(mut slot) = LAST_VERSION.lock()
+    {
+        *slot = Some(v.to_string());
+    }
+}
+
+/// Probes `GET /system_stats` on `port` and returns `system.comfyui_version` if reachable.
+pub fn probe_version(port: u16) -> Option<String> {
+    let (status, body) = http_timeout(port, "GET", "/system_stats", None, PROBE_TIMEOUT).ok()?;
+    if status != 200 {
+        return None;
+    }
+    let ver = extract_version(&body);
+    record_version(ver.as_deref());
+    ver
+}
+
+/// Last observed ComfyUI version from the kept server or [`probe_version`].
+pub fn detected_version() -> Option<String> {
+    if let Ok(kept) = SERVER.try_lock()
+        && let Some(ver) = kept.as_ref().and_then(|s| s.comfyui_version.clone())
+    {
+        return Some(ver);
+    }
+    LAST_VERSION.lock().ok().and_then(|v| v.clone())
+}
+
+/// Warning text when the detected ComfyUI version is older than [`MIN_VERSION`].
+pub fn version_warning() -> Option<String> {
+    detected_version().and_then(|v| version_warning_for(&v))
+}
+
 /// How long ComfyUI may take to boot (importing PyTorch + built-in nodes).
 const START_TIMEOUT: Duration = Duration::from_secs(240);
 /// Default read/write timeout for ComfyUI workflow/history calls.
@@ -502,11 +576,11 @@ fn comfy_desktop() -> Option<(PathBuf, Option<PathBuf>)> {
 }
 
 impl Comfy {
-    /// `root` and `models` from `upscaler.toml`, or (when empty) Comfy Desktop's install.
+    /// `root` and `models` from `officina.toml` (or legacy `upscaler.toml`), or Comfy Desktop's install.
     pub fn find(root: &Path, models: &Path) -> Result<Comfy> {
         let desktop = comfy_desktop();
         let root = if root.as_os_str().is_empty() {
-            desktop.as_ref().map(|d| d.0.clone()).context("ComfyUI was not found. Install Comfy Desktop, or set comfyui in upscaler.toml to the folder with ComfyUI's main.py.")?
+            desktop.as_ref().map(|d| d.0.clone()).context("ComfyUI was not found. Install Comfy Desktop, or set comfyui in officina.toml to the folder with ComfyUI's main.py.")?
         } else {
             root.to_path_buf()
         };
@@ -551,7 +625,11 @@ fn http_timeout(port: u16, method: &str, path: &str, body: Option<&Value>, read_
     stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(read_timeout))?;
     let body = body.map(Value::to_string).unwrap_or_default();
-    write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes())?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw)?;
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").context("a reply from ComfyUI without headers")?;
@@ -589,6 +667,188 @@ pub(crate) fn dechunk_bytes(mut raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Probes `GET /system_stats` on `port` with [`PROBE_TIMEOUT`] to verify a live ComfyUI HTTP listener.
+pub(crate) fn probe_healthy(port: u16) -> bool {
+    http_timeout(port, "GET", "/system_stats", None, PROBE_TIMEOUT)
+        .is_ok_and(|(s, body)| s == 200 && body.contains("comfyui_version"))
+}
+
+/// Concise daily-driver message shown when ComfyUI runs out of GPU/WDDM video memory.
+pub const COMFY_OOM_MESSAGE: &str = "The graphics card ran out of memory while running ComfyUI. Close heavy GPU apps, switch from Best to Fast, or click Free GPU Memory and try again.";
+
+/// Returns `true` when `raw` indicates a PyTorch, CUDA, or Windows WDDM out-of-memory failure.
+pub fn is_comfy_oom(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    [
+        "outofmemoryerror",
+        "cuda out of memory",
+        "cuda error: out of memory",
+        "allocation on device",
+        "cudamallocasync",
+        "cublas_status_alloc_failed",
+        "cudnn_status_alloc_failed",
+        "defaultcpuallocator: not enough memory",
+        "not enough gpu video memory",
+        "hip out of memory",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn extract_between<'a>(s: &'a str, before: &str, after: &str) -> Option<&'a str> {
+    let start = s.find(before)? + before.len();
+    let rest = &s[start..];
+    let end = rest.find(after)?;
+    let found = rest[..end].trim();
+    (!found.is_empty()).then_some(found)
+}
+
+fn first_quoted(s: &str) -> Option<&str> {
+    for quote in ['\'', '"'] {
+        if let Some((_, rest)) = s.split_once(quote)
+            && let Some((val, _)) = rest.split_once(quote)
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn explain_comfy_json(v: &Value) -> Option<String> {
+    if let Some(node_errors) = v.get("node_errors").and_then(Value::as_object) {
+        for node_val in node_errors.values() {
+            let class_type = node_val.get("class_type").and_then(Value::as_str).unwrap_or("a loader node");
+            let Some(errors) = node_val.get("errors").and_then(Value::as_array) else { continue };
+            for err in errors {
+                let err_type = err.get("type").and_then(Value::as_str).unwrap_or("");
+                let details = err.get("details").and_then(Value::as_str).unwrap_or("");
+                let received = err
+                    .get("extra_info")
+                    .and_then(|e| e.get("received_value"))
+                    .and_then(Value::as_str)
+                    .or_else(|| first_quoted(details));
+                if (err_type == "value_not_in_list" || details.contains("not in ["))
+                    && let Some(file) = received.filter(|f| !f.trim().is_empty())
+                {
+                    return Some(format!(
+                        "ComfyUI could not find the model file \"{file}\" required by {class_type}. Check your ComfyUI models folder or download the missing weights."
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(err) = v.get("error") {
+        if let Some(s) = err.as_str() {
+            return Some(explain_comfy_error(s));
+        }
+        let err_type = err.get("type").and_then(Value::as_str).unwrap_or("");
+        let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
+        let details = err.get("details").and_then(Value::as_str).unwrap_or("");
+        let class_type = err
+            .get("extra_info")
+            .and_then(|e| e.get("class_type"))
+            .and_then(Value::as_str)
+            .or_else(|| extract_between(msg, "Cannot execute because node ", " does not exist"))
+            .or_else(|| extract_between(details, "Cannot execute because node ", " does not exist"));
+        if (err_type == "missing_node_type" || msg.contains("does not exist"))
+            && let Some(node) = class_type
+        {
+            return Some(format!(
+                "ComfyUI is missing the required node \"{node}\". Update ComfyUI to 0.40.0 or newer, or install the missing custom node pack."
+            ));
+        }
+        if !msg.trim().is_empty() {
+            let combined = if details.trim().is_empty() { msg.trim().to_string() } else { format!("{}: {}", msg.trim(), details.trim()) };
+            return Some(explain_comfy_error(&combined));
+        }
+    }
+    None
+}
+
+fn strip_python_traceback(raw: &str) -> String {
+    let has_tb = raw.contains("Traceback (most recent call last):") || raw.lines().any(|l| l.trim_start().starts_with("File \"") && l.contains(", line "));
+    if !has_tb {
+        return raw.trim().to_string();
+    }
+    let mut kept = Vec::new();
+    let mut skip_code_line = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t == "Traceback (most recent call last):" {
+            skip_code_line = false;
+            continue;
+        }
+        if t.starts_with("File \"") && t.contains(", line ") {
+            skip_code_line = true;
+            continue;
+        }
+        if t.chars().all(|c| matches!(c, '~' | '^' | ' ')) {
+            continue;
+        }
+        if skip_code_line && (line.starts_with("    ") || line.starts_with('\t')) {
+            skip_code_line = false;
+            continue;
+        }
+        skip_code_line = false;
+        kept.push(t);
+    }
+    kept.last().copied().unwrap_or_else(|| raw.trim()).chars().take(300).collect()
+}
+
+/// Translates raw ComfyUI / PyTorch stack traces and HTTP error payloads into concise,
+/// actionable daily-driver error messages.
+pub fn explain_comfy_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "ComfyUI failed without an error message.".into();
+    }
+    if is_comfy_oom(trimmed) {
+        return COMFY_OOM_MESSAGE.into();
+    }
+    if let Some(json_start) = trimmed.find('{')
+        && let Ok(v) = serde_json::from_str::<Value>(&trimmed[json_start..])
+        && let Some(explained) = explain_comfy_json(&v)
+    {
+        return explained;
+    }
+    if let Some(node) = extract_between(trimmed, "Cannot execute because node ", " does not exist") {
+        return format!(
+            "ComfyUI is missing the required node \"{node}\". Update ComfyUI to 0.40.0 or newer, or install the missing custom node pack."
+        );
+    }
+    for line in trimmed.lines().rev() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("ModuleNotFoundError: No module named ")
+            && let Some(pkg) = first_quoted(rest).or_else(|| (!rest.trim().is_empty()).then_some(rest.trim()))
+        {
+            return format!(
+                "ComfyUI is missing the Python package \"{pkg}\" required by a node. Update or repair your ComfyUI installation."
+            );
+        }
+        if (t.contains("FileNotFoundError") || t.contains("No such file or directory") || t.contains("SafetensorError"))
+            && let Some(file) = first_quoted(t)
+        {
+            return format!(
+                "ComfyUI could not find the model or input file \"{file}\". Check your ComfyUI models folder and try again."
+            );
+        }
+        if (t.contains("Value not in list") || t.contains("not in ["))
+            && let Some(file) = first_quoted(t)
+            && [".safetensors", ".ckpt", ".pth", ".onnx", ".gguf", ".bin"]
+                .iter()
+                .any(|ext| file.to_ascii_lowercase().ends_with(ext))
+        {
+            return format!(
+                "ComfyUI could not find the model file \"{file}\". Check your ComfyUI models folder or download the missing weights."
+            );
+        }
+    }
+    strip_python_traceback(trimmed)
+}
+
 fn json_call(port: u16, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
     json_call_timeout(port, method, path, body, HTTP_TIMEOUT)
 }
@@ -596,7 +856,12 @@ fn json_call(port: u16, method: &str, path: &str, body: Option<&Value>) -> Resul
 fn json_call_timeout(port: u16, method: &str, path: &str, body: Option<&Value>, read_timeout: Duration) -> Result<Value> {
     let (status, text) = http_timeout(port, method, path, body, read_timeout)?;
     if !(200..300).contains(&status) {
-        bail!("ComfyUI answered {status}: {}", text.chars().take(1500).collect::<String>());
+        let snippet: String = text.chars().take(4000).collect();
+        let explained = explain_comfy_error(&snippet);
+        if explained == COMFY_OOM_MESSAGE || explained.starts_with("ComfyUI ") {
+            bail!("{explained}");
+        }
+        bail!("ComfyUI answered {status}: {}", explained.chars().take(1500).collect::<String>());
     }
     if text.trim().is_empty() {
         return Ok(Value::Null);
@@ -685,6 +950,8 @@ pub struct Server {
     loaded_family: Option<String>,
     /// Whether this server currently has models loaded in VRAM (cleared on `/free` / `free_vram`).
     models_loaded: bool,
+    /// ComfyUI version reported by `/system_stats` when the server started.
+    comfyui_version: Option<String>,
     /// When the last job on it ended.
     used: Instant,
 }
@@ -750,10 +1017,15 @@ impl Server {
         if let Some(err) = child.stderr.take() {
             follow(err, console.clone());
         }
-        let mut server = Server { child, port, dir, console, loaded_family: None, models_loaded: false, used: Instant::now() };
+        let mut server = Server { child, port, dir, console, loaded_family: None, models_loaded: false, comfyui_version: None, used: Instant::now() };
         let started = Instant::now();
         loop {
-            if http(port, "GET", "/system_stats", None).is_ok_and(|(s, _)| s == 200) {
+            if let Ok((200, body)) = http(port, "GET", "/system_stats", None) {
+                server.comfyui_version = extract_version(&body);
+                record_version(server.comfyui_version.as_deref());
+                if let Some(warn) = server.comfyui_version.as_deref().and_then(version_warning_for) {
+                    tracing::warn!("{warn}");
+                }
                 return Ok(server);
             }
             if let Ok(Some(status)) = server.child.try_wait() {
@@ -782,12 +1054,45 @@ impl Server {
         self.dir.join("out")
     }
 
+    pub fn comfyui_version(&self) -> Option<&str> {
+        self.comfyui_version.as_deref()
+    }
+
     fn tail(&self) -> String {
         self.console.lock().map(|c| c.tail.join("\n")).unwrap_or_default()
     }
 
     fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Verifies both that the ComfyUI subprocess is still alive and its `/system_stats` endpoint responds.
+    fn healthy(&mut self) -> bool {
+        self.alive() && probe_healthy(self.port)
+    }
+
+    /// Automatically sends `POST /free` after a GPU/WDDM OOM so ComfyUI is not left wedged with
+    /// half-allocated tensors; terminates the child if `/free` itself fails.
+    fn recover_from_oom(&mut self) {
+        let body = json!({ "unload_models": true, "free_memory": true });
+        match http_timeout(self.port, "POST", "/free", Some(&body), HTTP_TIMEOUT) {
+            Ok((200..300, _)) => {
+                self.loaded_family = None;
+                self.models_loaded = false;
+                announce(self.port, false);
+                tracing::warn!(port = self.port, "ComfyUI ran out of GPU memory; automatically unloaded models via /free");
+            }
+            Ok((status, _)) => {
+                tracing::warn!(port = self.port, status, "ComfyUI /free after OOM failed; stopping server");
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+            Err(e) => {
+                tracing::warn!(port = self.port, "ComfyUI /free after OOM failed ({e}); stopping server");
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
     }
 
     /// Unloads models from VRAM when switching between incompatible models.
@@ -832,7 +1137,16 @@ impl Server {
             c.step = None;
             c.lora_misses = 0;
         }
-        let reply = json_call(self.port, "POST", "/prompt", Some(&json!({ "prompt": workflow })))?;
+        let reply = match json_call(self.port, "POST", "/prompt", Some(&json!({ "prompt": workflow }))) {
+            Ok(v) => v,
+            Err(e) => {
+                if is_comfy_oom(&e.to_string()) {
+                    self.recover_from_oom();
+                    bail!("{COMFY_OOM_MESSAGE}");
+                }
+                return Err(e);
+            }
+        };
         let id = reply.get("prompt_id").and_then(Value::as_str).context("ComfyUI didn't accept the prompt")?.to_string();
         let started = Instant::now();
         loop {
@@ -842,11 +1156,33 @@ impl Server {
                 return Err(Cancelled.into());
             }
             if !self.alive() {
-                bail!("ComfyUI stopped while running:\n{}", self.tail());
+                let tail = self.tail();
+                if is_comfy_oom(&tail) {
+                    bail!("{COMFY_OOM_MESSAGE}");
+                }
+                bail!("ComfyUI stopped while running:\n{}", explain_comfy_error(&tail));
             }
-            let mut history = json_call(self.port, "GET", &format!("/history/{id}"), None)?;
+            let mut history = match json_call(self.port, "GET", &format!("/history/{id}"), None) {
+                Ok(h) => h,
+                Err(e) => {
+                    if !self.alive() {
+                        let tail = self.tail();
+                        if is_comfy_oom(&tail) {
+                            bail!("{COMFY_OOM_MESSAGE}");
+                        }
+                        bail!("ComfyUI stopped while running:\n{}", explain_comfy_error(&tail));
+                    }
+                    return Err(e);
+                }
+            };
             if let Some(entry) = history.get_mut(&id) {
-                return Ok(entry.take());
+                let entry = entry.take();
+                if let Some(raw) = raw_execution_error(&entry, &self.tail())
+                    && (is_comfy_oom(&raw) || raw.to_ascii_lowercase().contains("out of memory"))
+                {
+                    self.recover_from_oom();
+                }
+                return Ok(entry);
             }
             let step = self.console.lock().ok().and_then(|c| c.step);
             let (stage, fraction) = match step {
@@ -860,17 +1196,43 @@ impl Server {
     }
 }
 
+fn raw_execution_error(entry: &Value, tail: &str) -> Option<String> {
+    let status = &entry["status"];
+    if status["status_str"].as_str() == Some("success") {
+        return None;
+    }
+    let from_msg = status["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m[0] == "execution_error")
+        .map(|m| {
+            let info = &m[1];
+            let msg = info["exception_message"].as_str().unwrap_or("an error").trim();
+            let node = info["node_type"].as_str().unwrap_or("a node");
+            let exc_type = info["exception_type"].as_str().unwrap_or("").trim();
+            let tb = info["traceback"]
+                .as_array()
+                .map(|lines| lines.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(""))
+                .unwrap_or_default();
+            if exc_type.is_empty() && tb.is_empty() {
+                format!("{msg} in {node}")
+            } else if tb.is_empty() {
+                format!("{exc_type}: {msg} in {node}")
+            } else {
+                format!("{tb}\n{exc_type}: {msg} in {node}")
+            }
+        });
+    Some(from_msg.unwrap_or_else(|| tail.to_string()))
+}
+
 /// Why a `/history/{id}` entry says the workflow failed, if it did.
 fn succeeded(entry: &Value, tail: &str) -> Result<()> {
-    let status = &entry["status"];
-    if status["status_str"].as_str() != Some("success") {
-        let why = status["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|m| m[0] == "execution_error")
-            .map(|m| format!("{} in {}", m[1]["exception_message"].as_str().unwrap_or("an error").trim(), m[1]["node_type"].as_str().unwrap_or("a node")))
-            .unwrap_or_else(|| tail.to_string());
+    if let Some(raw) = raw_execution_error(entry, tail) {
+        let why = explain_comfy_error(&raw);
+        if why == COMFY_OOM_MESSAGE || why.starts_with("ComfyUI ") {
+            bail!("{why}");
+        }
         bail!("ComfyUI failed: {why}");
     }
     Ok(())
@@ -901,7 +1263,7 @@ pub fn finished_media(entry: &Value, out_dir: &Path, tail: &str) -> Result<PathB
 
 static SERVER: Mutex<Option<Server>> = Mutex::new(None);
 
-/// Runs `f` with the shared kept ComfyUI server, starting it if needed.
+/// Runs `f` with the shared kept ComfyUI server, starting (or restarting) it if needed.
 pub fn with_server<T>(
     comfy: &Comfy,
     scratch: &Path,
@@ -912,8 +1274,14 @@ pub fn with_server<T>(
     let _turn = crate::vram::turn(cancel, report)?;
     let _gpu = crate::vram::claim_edit();
     let mut kept = SERVER.lock().map_err(|_| anyhow::anyhow!("the ComfyUI server is in a bad state"))?;
-    if kept.as_mut().is_none_or(|s| !s.alive()) {
+    if let Some(s) = kept.as_mut()
+        && !s.healthy()
+    {
+        tracing::warn!(port = s.port, "kept ComfyUI server crashed or stopped responding; cleaning up and respawning");
         *kept = None;
+        remove_own_port_file();
+    }
+    if kept.is_none() {
         report(Progress { stage: "Starting ComfyUI".into(), ..Progress::default() });
         let server = Server::start(comfy, scratch, cancel)?;
         announce(server.port, false);
@@ -921,7 +1289,14 @@ pub fn with_server<T>(
     }
     let server = kept.as_mut().context("no ComfyUI server")?;
     let done = f(server, report);
-    server.used = Instant::now();
+    let still_up = if done.is_err() { server.healthy() } else { server.alive() };
+    if still_up {
+        server.used = Instant::now();
+    } else {
+        tracing::warn!(port = server.port, "ComfyUI exited or stopped responding during run; dropping dead server");
+        *kept = None;
+        remove_own_port_file();
+    }
     done
 }
 
@@ -939,13 +1314,19 @@ fn announced(pid: u32) -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join(format!("comfyui-{pid}.port")))
 }
 
-fn format_port_file(port: u16, loaded: bool) -> String {
+fn remove_own_port_file() {
+    if let Some(p) = announced(std::process::id()) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+pub(crate) fn format_port_file(port: u16, loaded: bool) -> String {
     format!("{port} {}", if loaded { "loaded" } else { "free" })
 }
 
 /// Parses a `.port` file into `(port, models_loaded)`. Legacy files with only a port number
 /// default to `loaded = true`.
-fn parse_port_file(text: &str) -> Option<(u16, bool)> {
+pub(crate) fn parse_port_file(text: &str) -> Option<(u16, bool)> {
     let mut parts = text.split_whitespace();
     let port = parts.next()?.parse::<u16>().ok()?;
     let loaded = parts.next() != Some("free");
@@ -970,11 +1351,28 @@ fn own_announced_loaded(port: u16) -> bool {
 /// Asks the ComfyUIs that the app's other programs keep to let go of the graphics memory.
 /// Called when this program gets its turn, so they are idle.
 pub(crate) fn free_others() {
-    for (file, info) in others() {
+    let _ = free_others_status();
+}
+
+pub(crate) fn free_others_status() -> bool {
+    let Some(own) = announced(std::process::id()) else { return false };
+    let Some(dir) = own.parent() else { return false };
+    free_others_in(dir, std::process::id()) > 0
+}
+
+/// Scans `dir` for sibling `comfyui-<pid>.port` files (excluding `own_pid`), sends `POST /free`
+/// to live ComfyUI servers, removes dead/stale `.port` files, and returns how many loaded
+/// servers were transitioned to `free`.
+pub(crate) fn free_others_in(dir: &Path, own_pid: u32) -> usize {
+    let mut freed = 0;
+    for (file, info) in others_in(dir, own_pid) {
         match info {
-            Some((p, _)) => {
+            Some((p, was_loaded)) => {
                 if http_timeout(p, "POST", "/free", Some(&json!({ "unload_models": true, "free_memory": true })), HTTP_TIMEOUT).is_ok_and(|(s, _)| (200..300).contains(&s)) {
                     let _ = std::fs::write(&file, format_port_file(p, false));
+                    if was_loaded {
+                        freed += 1;
+                    }
                 }
             }
             None => {
@@ -982,18 +1380,25 @@ pub(crate) fn free_others() {
             }
         }
     }
+    freed
 }
 
 /// The files in which the app's other programs wrote down their ComfyUI's port and load state.
 /// `None`: nothing is there any more, or something else took the port.
 fn others() -> Vec<(PathBuf, Option<(u16, bool)>)> {
     let Some(own) = announced(std::process::id()) else { return Vec::new() };
-    let Some(files) = own.parent().and_then(|d| std::fs::read_dir(d).ok()) else { return Vec::new() };
+    let Some(dir) = own.parent() else { return Vec::new() };
+    others_in(dir, std::process::id())
+}
+
+pub(crate) fn others_in(dir: &Path, own_pid: u32) -> Vec<(PathBuf, Option<(u16, bool)>)> {
+    let Ok(files) = std::fs::read_dir(dir) else { return Vec::new() };
+    let own_name = format!("comfyui-{own_pid}.port");
     let ours = |f: &PathBuf| {
         let name = f.file_name().unwrap_or_default().to_string_lossy();
-        *f != own && name.starts_with("comfyui-") && name.ends_with(".port")
+        name != own_name && name.starts_with("comfyui-") && name.ends_with(".port")
     };
-    let alive = |&(p, _): &(u16, bool)| http_timeout(p, "GET", "/system_stats", None, PROBE_TIMEOUT).is_ok_and(|(s, body)| s == 200 && body.contains("comfyui_version"));
+    let alive = |&(p, _): &(u16, bool)| probe_healthy(p);
     let info = |f: &PathBuf| std::fs::read_to_string(f).ok().and_then(|t| parse_port_file(&t)).filter(alive);
     files.flatten().map(|e| e.path()).filter(ours).map(|f| { let p = info(&f); (f, p) }).collect()
 }
@@ -1022,19 +1427,19 @@ pub fn users_comfy_busy() -> bool {
 pub fn stop_server() {
     if let Ok(mut kept) = SERVER.lock()
         && kept.take().is_some()
-        && let Some(p) = announced(std::process::id())
     {
-        let _ = std::fs::remove_file(p);
+        remove_own_port_file();
     }
 }
 
-/// Unloads models from VRAM without stopping ComfyUI (falls back to stopping if `/free` fails).
-pub fn free_vram() {
-    let Ok(mut kept) = SERVER.try_lock() else { return };
-    let Some(server) = kept.as_mut() else { return };
+pub(crate) fn free_vram_status() -> bool {
+    let Ok(mut kept) = SERVER.try_lock() else { return false };
+    let Some(server) = kept.as_mut() else { return false };
+    let had_models = server.models_loaded || own_announced_loaded(server.port);
     if !server.alive() {
         *kept = None;
-        return;
+        remove_own_port_file();
+        return had_models;
     }
     let body = json!({ "unload_models": true, "free_memory": true });
     match http(server.port, "POST", "/free", Some(&body)) {
@@ -1043,21 +1448,67 @@ pub fn free_vram() {
             server.models_loaded = false;
             announce(server.port, false);
             tracing::info!("unloaded ComfyUI models from VRAM");
+            had_models
         }
         Ok((status, _)) => {
             tracing::warn!(status, "ComfyUI /free failed; stopping server to free VRAM");
             *kept = None;
+            remove_own_port_file();
+            true
         }
         Err(e) => {
             tracing::warn!("ComfyUI /free failed ({e}); stopping server to free VRAM");
             *kept = None;
+            remove_own_port_file();
+            true
         }
     }
+}
+
+/// Unloads models from VRAM without stopping ComfyUI (falls back to stopping if `/free` fails).
+pub fn free_vram() {
+    let _ = free_vram_status();
+}
+
+/// Releases all cached ONNX sessions and unloads ComfyUI models from VRAM, returning a human-readable report.
+pub fn free_all_gpu_memory() -> crate::vram::FreedVram {
+    crate::vram::free_all_gpu_memory()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_full_http_request(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::with_capacity(512);
+        let mut chunk = [0u8; 512];
+        let mut needed = None;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if needed.is_none()
+                        && let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let head = String::from_utf8_lossy(&buf[..end]);
+                        let body_len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+                            })
+                            .unwrap_or(0);
+                        needed = Some(end + 4 + body_len);
+                    }
+                    if needed.is_some_and(|total| buf.len() >= total) {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
 
     #[test]
     fn dechunk_bytes_handles_utf8_split_across_chunks() {
@@ -1131,5 +1582,216 @@ mod tests {
         }
         assert!(!a.exists() && !b.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_comfyui_versions_and_warns_below_min() {
+        assert_eq!(parse_version("0.43.0"), Some((0, 43, 0)));
+        assert_eq!(parse_version("v0.40.0"), Some((0, 40, 0)));
+        assert_eq!(parse_version("0.39.2-beta+cu128"), Some((0, 39, 2)));
+        assert_eq!(parse_version("0.40"), Some((0, 40, 0)));
+        assert_eq!(parse_version(""), None);
+        assert_eq!(parse_version("unknown"), None);
+
+        assert!(version_warning_for("0.43.0").is_none());
+        assert!(version_warning_for("0.40.0").is_none());
+        let warn = version_warning_for("0.39.9").unwrap();
+        assert!(warn.contains("#16463") && warn.contains("0.40.0"), "{warn}");
+    }
+
+    #[test]
+    fn explain_comfy_error_translates_oom_missing_nodes_and_missing_models() {
+        let cuda_oom_tb = "\
+Traceback (most recent call last):
+  File \"C:\\ComfyUI\\execution.py\", line 328, in execute
+    output_data, output_ui, has_subgraph = get_output_data(obj, input_data_all)
+  File \"C:\\ComfyUI\\comfy\\model_management.py\", line 412, in load_models_gpu
+    cur_loaded_model = loaded_model.model_load(lowvram_model_memory)
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 1.75 GiB. GPU 0 has a total capacity of 15.92 GiB of which 0 bytes is free.";
+        assert_eq!(explain_comfy_error(cuda_oom_tb), COMFY_OOM_MESSAGE);
+
+        let wddm_async_oom = "torch.OutOfMemoryError: Allocation on device (cudaMallocAsync allocator)";
+        assert_eq!(explain_comfy_error(wddm_async_oom), COMFY_OOM_MESSAGE);
+
+        let missing_node_400 = r#"ComfyUI answered 400: {"error": {"type": "invalid_prompt", "message": "Cannot execute because node WanVideoSampler does not exist.", "details": "Node ID '#12'", "extra_info": {"class_type": "WanVideoSampler"}}, "node_errors": {}}"#;
+        let msg = explain_comfy_error(missing_node_400);
+        assert!(msg.contains("WanVideoSampler") && msg.contains("missing the required node"), "{msg}");
+
+        let missing_model_400 = r#"{"error": {"type": "prompt_outputs_failed_validation", "message": "Prompt outputs failed validation"}, "node_errors": {"1": {"class_type": "UNETLoader", "errors": [{"type": "value_not_in_list", "message": "Value not in list", "details": "unet_name: 'wan2.2_i2v_high_noise.safetensors' not in []", "extra_info": {"input_name": "unet_name", "received_value": "wan2.2_i2v_high_noise.safetensors"}}]}}}"#;
+        let msg = explain_comfy_error(missing_model_400);
+        assert!(msg.contains("wan2.2_i2v_high_noise.safetensors") && msg.contains("UNETLoader"), "{msg}");
+
+        let generic_tb = "\
+Traceback (most recent call last):
+  File \"C:\\ComfyUI\\execution.py\", line 328, in execute
+    res = fn(**inputs)
+          ^^^^^^^^^^^^
+  File \"C:\\ComfyUI\\nodes.py\", line 900, in decode
+    return (vae.decode(samples[\"samples\"]),)
+RuntimeError: expected scalar type BFloat16 but found Float";
+        let msg = explain_comfy_error(generic_tb);
+        assert_eq!(msg, "RuntimeError: expected scalar type BFloat16 but found Float");
+        assert!(!msg.contains("Traceback"));
+    }
+
+    #[test]
+    fn stale_and_live_port_files_clean_up_and_transition_on_mock_tcp_server() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("upscaler-comfy-ports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Write a stale `.port` file pointing to a closed ephemeral TCP port.
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let stale_file = dir.join("comfyui-999991.port");
+        std::fs::write(&stale_file, format_port_file(dead_port, true)).unwrap();
+        assert!(!probe_healthy(dead_port));
+
+        // 2. Spawn a live local TCP mock server that serves `/system_stats` and `/free`, then shuts down.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        let live_file = dir.join("comfyui-999992.port");
+        std::fs::write(&live_file, format_port_file(live_port, true)).unwrap();
+
+        let free_calls = Arc::new(AtomicUsize::new(0));
+        let free_calls_bg = free_calls.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let req = read_full_http_request(&mut stream);
+                let body = if req.starts_with("GET /system_stats ") {
+                    r#"{"system":{"comfyui_version":"0.43.0"}}"#
+                } else if req.starts_with("POST /free ") {
+                    assert!(req.contains("\"unload_models\":true") && req.contains("\"free_memory\":true"), "{req}");
+                    free_calls_bg.fetch_add(1, Ordering::AcqRel);
+                    "{}"
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        assert!(probe_healthy(live_port));
+        let freed = free_others_in(&dir, std::process::id());
+        assert_eq!(freed, 1);
+        assert_eq!(free_calls.load(Ordering::Acquire), 1);
+        assert!(!stale_file.exists(), "stale .port file for dead server must be deleted");
+        assert_eq!(parse_port_file(&std::fs::read_to_string(&live_file).unwrap()), Some((live_port, false)));
+
+        srv.join().unwrap();
+        // Now the mock server has closed its listener (simulating a crash): probe fails and `.port` cleans up.
+        assert!(!probe_healthy(live_port));
+        assert_eq!(free_others_in(&dir, std::process::id()), 0);
+        assert!(!live_file.exists(), "crashed server's .port file must be cleaned up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_server_recovers_from_crash_and_oom_triggers_automatic_free() {
+        let _vram_guard = crate::vram::TEST_VRAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let python = ["python", "python3"]
+            .into_iter()
+            .find(|bin| std::process::Command::new(bin).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()));
+        let Some(python_bin) = python else { return };
+        let python_path = std::process::Command::new(python_bin)
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| p.is_file());
+        let Some(python_exe) = python_path else { return };
+
+        let dir = std::env::temp_dir().join(format!("upscaler-comfy-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("ComfyUI");
+        let models = dir.join("models");
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts").join("fake_comfyui.py");
+        std::fs::copy(&script, root.join("main.py")).unwrap();
+        let comfy = Comfy { root: root.clone(), python: python_exe, models };
+        let cancel = Cancel::default();
+
+        // Ensure a clean starting singleton state.
+        stop_server();
+
+        // 1. OOM workflow translates to human-readable message AND automatically posts `/free`.
+        let oom_wf = json!({
+            "1": { "class_type": "ShowText", "inputs": { "text": "__SIMULATE_OOM_ONCE__" } }
+        });
+        let (oom_err, port_after_oom) = with_server(&comfy, &scratch, &cancel, &mut |_| {}, |server, rep| {
+            let err = server.submit_for_text("qwen", oom_wf, "1", "Testing OOM", &cancel, rep).unwrap_err().to_string();
+            Ok((err, server.port))
+        })
+        .unwrap();
+        assert_eq!(oom_err, COMFY_OOM_MESSAGE);
+        let stats = json_call_timeout(port_after_oom, "GET", "/system_stats", None, PROBE_TIMEOUT).unwrap();
+        assert_eq!(stats["system"]["comfyui_version"].as_str(), Some("0.43.0"));
+        assert_eq!(stats["system"]["free_count"].as_u64(), Some(1), "OOM must automatically POST /free: {stats}");
+        assert_eq!(stats["system"]["loaded_models"].as_array().map(Vec::len), Some(0));
+
+        // 2. Hard crash mid-flight drops the dead server and `.port` file, and the next `with_server` call
+        // transparently respawns a fresh server on a live port so the user's retry succeeds!
+        let crash_wf = json!({
+            "1": { "class_type": "ShowText", "inputs": { "text": "__SIMULATE_CRASH__" } }
+        });
+        let crash_res = with_server(&comfy, &scratch, &cancel, &mut |_| {}, |server, rep| {
+            server.submit_for_text("qwen", crash_wf, "1", "Crashing", &cancel, rep)
+        });
+        assert!(crash_res.is_err());
+        if let Some(own_port_file) = announced(std::process::id()) {
+            assert!(!own_port_file.exists(), "dead server's .port file must be removed immediately");
+        }
+
+        // 3. Also simulate an external Task Manager kill while idle between calls: start fresh, kill child, then retry.
+        let ok_wf = json!({
+            "1": { "class_type": "ShowText", "inputs": { "text": "hello after crash" } }
+        });
+        let text = with_server(&comfy, &scratch, &cancel, &mut |_| {}, |server, rep| {
+            server.submit_for_text("qwen", ok_wf.clone(), "1", "Recovered", &cancel, rep)
+        })
+        .unwrap();
+        assert_eq!(text, "hello after crash");
+
+        let killed_port = {
+            let mut kept = SERVER.lock().unwrap();
+            let s = kept.as_mut().unwrap();
+            let p = s.port;
+            let _ = s.child.kill();
+            let _ = s.child.wait();
+            p
+        };
+        let (text2, respawned_port) = with_server(&comfy, &scratch, &cancel, &mut |_| {}, |server, rep| {
+            let t = server.submit_for_text("qwen", ok_wf, "1", "Respawned", &cancel, rep)?;
+            Ok((t, server.port))
+        })
+        .unwrap();
+        assert_eq!(text2, "hello after crash");
+        assert!(probe_healthy(respawned_port));
+        let _ = killed_port;
+
+        // 4. Manual 1-click GPU memory release clears ComfyUI models and updates `.port` to `free`.
+        let report = free_all_gpu_memory();
+        assert!(report.comfy_released, "{report}");
+        assert!(report.to_string().contains("ComfyUI"), "{report}");
+
+        stop_server();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

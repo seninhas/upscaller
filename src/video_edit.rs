@@ -53,6 +53,9 @@ pub struct Choices {
     pub lora: Option<Lora>,
     pub seed: u64,
     pub backend_id: Option<String>,
+    /// Optional model override from the contextual registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
 }
 
 impl Default for Choices {
@@ -71,6 +74,7 @@ impl Default for Choices {
             lora: None,
             seed: 42,
             backend_id: None,
+            model_override: None,
         }
     }
 }
@@ -896,7 +900,7 @@ fn run_on_server(
 pub fn run(tools: &Tools, comfy: &Comfy, scratch: &Path, video: &Path, choices: &Choices, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<EditedVideo> {
     let inv = comfy.v2v_inventory();
     let backend = inv
-        .pick(choices.backend_id.as_deref())
+        .pick(choices.model_override.as_deref().or(choices.backend_id.as_deref()))
         .with_context(|| format!("AI video editing models missing in {}: {}", comfy.models.display(), inv.missing.join("; ")))?
         .clone();
     comfy::check_lora(comfy, choices.lora.as_ref())?;

@@ -41,7 +41,7 @@ data class ServerConfig(
     val host: String = "",
     val port: Int = 7865,
     val token: String = "",
-    val pcName: String = "Upscaler PC",
+    val pcName: String = "Officina PC",
     val defaultMode: IngestMode = IngestMode.QUEUE,
 ) {
     val isPaired: Boolean
@@ -148,6 +148,26 @@ data class CubiculumGalleryResponse(
     val privateLockedCount: Int,
 )
 
+/** One model option returned by `GET /api/v1/cubiculum/models`. */
+data class CubiculumModelChoice(
+    val id: String,
+    val label: String,
+    val installed: Boolean,
+    val ramOk: Boolean,
+    val isDefault: Boolean,
+    val blurb: String = "",
+) {
+    val selectable: Boolean get() = installed && ramOk
+}
+
+/** Contextual Cubiculum model options grouped by creation slot (`picture`, `edit`, `animate`, `clip`). */
+data class CubiculumModelsResponse(
+    val slots: Map<String, List<CubiculumModelChoice>> = emptyMap(),
+) {
+    fun selectableFor(kind: MakeKind): List<CubiculumModelChoice> =
+        slots[kind.wire].orEmpty().filter { it.selectable }
+}
+
 /** The small copies the PC can make. */
 enum class CopyPreset(val wire: String, val label: String) {
     PHONE("phone", "For phone and TV"),
@@ -204,6 +224,9 @@ data class MakeRequest(
     val finishScale: FinishScale = FinishScale.OFF,
     val finishSmooth: Boolean = false,
     val finishFaces: Boolean = false,
+    val sourceUrl: String? = null,
+    val refCount: Int = 0,
+    val modelOverride: String? = null,
 ) {
     fun toJson(): String = JSONObject()
         .put("kind", kind.wire)
@@ -216,6 +239,11 @@ data class MakeRequest(
         .put("finish_scale", finishScale.wire)
         .put("finish_smooth", finishSmooth)
         .put("finish_faces", finishFaces)
+        .apply {
+            sourceUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { put("source_url", it) }
+            if (refCount > 0) put("ref_count", refCount)
+            modelOverride?.trim()?.takeIf { it.isNotEmpty() }?.let { put("model_override", it) }
+        }
         .toString()
 
     companion object {
@@ -238,6 +266,9 @@ data class MakeRequest(
                 finishScale = FinishScale.fromWire(o.optString("finish_scale", FinishScale.OFF.wire)),
                 finishSmooth = o.optBoolean("finish_smooth", false),
                 finishFaces = o.optBoolean("finish_faces", false),
+                sourceUrl = if (o.isNull("source_url")) null else o.optString("source_url", "").trim().takeIf { it.isNotEmpty() },
+                refCount = o.optInt("ref_count", 0).coerceAtLeast(0),
+                modelOverride = if (o.isNull("model_override")) null else o.optString("model_override", "").trim().takeIf { it.isNotEmpty() },
             )
         }
 
@@ -262,8 +293,11 @@ data class PairingUri(
     companion object {
         fun parse(raw: String): PairingUri? {
             val trimmed = raw.trim()
-            if (!trimmed.startsWith("upscaler://pair?")) return null
-            val query = trimmed.substringAfter("upscaler://pair?")
+            val query = when {
+                trimmed.startsWith("nuntius://pair?") -> trimmed.substringAfter("nuntius://pair?")
+                trimmed.startsWith("upscaler://pair?") -> trimmed.substringAfter("upscaler://pair?")
+                else -> return null
+            }
             val params = mutableMapOf<String, String>()
             for (pair in query.split('&')) {
                 val idx = pair.indexOf('=')
@@ -275,7 +309,7 @@ data class PairingUri(
             val host = params["host"]?.trim().orEmpty()
             val port = params["port"]?.toIntOrNull() ?: return null
             val token = params["token"]?.trim().orEmpty()
-            val name = params["name"]?.trim().takeUnless { it.isNullOrEmpty() } ?: "Upscaler PC"
+            val name = params["name"]?.trim().takeUnless { it.isNullOrEmpty() } ?: "Officina PC"
             if (host.isEmpty() || port !in 1..65535 || token.length < 16) return null
             if (!LanGuard.isPrivateLanHost(host)) return null
             return PairingUri(name = name, host = host, port = port, token = token)

@@ -230,7 +230,7 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
             }
             if (!app.reachPc(wake = true) { status = "Waking your PC…" }) {
                 status = null
-                problem = "Your PC doesn't answer. Is it on, with Upscaler running?"
+                problem = "Your PC doesn't answer. Is it on, with Officina running?"
                 return@repeatOnLifecycle
             }
             while (true) {
@@ -249,9 +249,9 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
                 } catch (e: ApiClient.PcException) {
                     problem = if (e.code == 404) {
                         if (activeTab == LibraryTab.CUBICULUM) {
-                            "The Cubiculum gallery needs a newer Upscaler on your PC."
+                            "The Cubiculum gallery needs a newer Officina on your PC."
                         } else {
-                            "The library needs a newer Upscaler on your PC."
+                            "The library needs a newer Officina on your PC."
                         }
                     } else {
                         e.message

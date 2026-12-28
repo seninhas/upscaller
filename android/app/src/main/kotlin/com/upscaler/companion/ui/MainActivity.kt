@@ -646,7 +646,7 @@ private fun CompanionCommandDeck(
                                 StatusTag(text = "UNPAIRED", color = UpscalerColors.Warn, dot = true)
                             }
                             Text(
-                                text = "Scan QR in Upscaler on Windows or enter private LAN IP.",
+                                text = "Scan QR in Officina on Windows or enter private LAN IP.",
                                 color = UpscalerColors.Weak,
                                 fontSize = 12.sp,
                             )
@@ -819,7 +819,7 @@ private fun CommandDeckTopBar(
                     BrandMark()
                     Column {
                         Text(
-                            text = "UPSCALER",
+                            text = "NUNTIUS",
                             color = UpscalerColors.Text,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp,

@@ -26,10 +26,11 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Downloads a finished upscaled (or original downloaded) file from the Windows PC
- * into the Android Gallery (`Pictures/Upscaler` or `Movies/Upscaler`). It shows up there once it
+ * into the Android Gallery (`Pictures/Officina` or `Movies/Officina`). It shows up there once it
  * is whole; what has arrived of it before waits for the next try.
  */
 object GallerySaver {
+    internal const val GALLERY_FOLDER = "Officina"
     /** Result of saving a media file to the Android gallery. */
     data class SavedMedia(val summary: String, val uri: Uri?, val mime: String)
 
@@ -91,7 +92,7 @@ object GallerySaver {
             val part = File(File(context.externalCacheDir ?: context.cacheDir, "saving").apply { mkdirs() }, safeId)
             val arriving = PartFile(part)
             val gallery = Environment.getExternalStoragePublicDirectory(if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES)
-            val folder = File(gallery, "Upscaler")
+            val folder = File(gallery, GALLERY_FOLDER)
             var target = File(folder, filename)
             keepIfLost(arriving::delete) {
                 download(arriving)
@@ -193,6 +194,6 @@ private class PendingEntry(
     }
 
     companion object {
-        fun folder(isImage: Boolean) = if (isImage) "${Environment.DIRECTORY_PICTURES}/Upscaler" else "${Environment.DIRECTORY_MOVIES}/Upscaler"
+        fun folder(isImage: Boolean) = if (isImage) "${Environment.DIRECTORY_PICTURES}/${GallerySaver.GALLERY_FOLDER}" else "${Environment.DIRECTORY_MOVIES}/${GallerySaver.GALLERY_FOLDER}"
     }
 }

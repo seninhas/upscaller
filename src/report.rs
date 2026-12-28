@@ -1,5 +1,5 @@
-//! Self-check reports the Android companion app sends when a phone can't be connected for
-//! debugging. Kept as files in `%APPDATA%\Upscaler\phone-reports`, so one that arrived through
+//! Self-check reports the Nuntius Android companion app sends when a phone can't be connected for
+//! debugging. Kept as files in `%APPDATA%\Officina\phone-reports`, so one that arrived through
 //! the background daemon shows in the window app too.
 
 use std::path::{Path, PathBuf};
@@ -76,7 +76,7 @@ impl PhoneReport {
 
     /// The whole report as text, to copy.
     pub fn to_text(&self) -> String {
-        let mut out = format!("Upscaler phone check: {}\n{} | {} | app {} | {}\n\n", self.summary(), self.device, self.android, self.app_version, self.made_at);
+        let mut out = format!("Officina / Nuntius phone check: {}\n{} | {} | app {} | {}\n\n", self.summary(), self.device, self.android, self.app_version, self.made_at);
         for c in &self.checks {
             out += &format!("[{}] {}: {}\n", c.status.label(), c.title, c.detail.replace('\n', "\n       "));
         }
@@ -92,7 +92,7 @@ impl PhoneReport {
 }
 
 pub fn dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(crate::APP_NAME).join("phone-reports"))
+    crate::app_data_dir_path("phone-reports")
 }
 
 /// The report files in `dir`, oldest first.

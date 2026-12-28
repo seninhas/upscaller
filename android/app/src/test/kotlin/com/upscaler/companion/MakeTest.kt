@@ -249,4 +249,81 @@ class MakeTest {
         assertEquals("POST /api/v1/make", "${makeReq.method} ${makeReq.path}")
         assertTrue(JSONObject(makeReq.body.readUtf8()).getBoolean("mask"))
     }
+
+    @Test
+    fun makeRequestSerializesV090FieldsAndOmitsDefaultsForV080Compat() {
+        // Default request omits source_url, ref_count, and model_override for v0.8.0 PC compatibility.
+        val legacyCompatible = MakeRequest(prompt = "a lighthouse", kind = MakeKind.PICTURE)
+        val compatJson = JSONObject(legacyCompatible.toJson())
+        assertFalse(compatJson.has("source_url"))
+        assertFalse(compatJson.has("ref_count"))
+        assertFalse(compatJson.has("model_override"))
+        assertEquals(legacyCompatible, MakeRequest.fromJson(legacyCompatible.toJson()))
+
+        // Full v0.9.0 request round-trips source_url, ref_count, and model_override cleanly.
+        val v090 = MakeRequest(
+            prompt = "put the jacket from @1 on the person in @2",
+            kind = MakeKind.EDIT,
+            photo = false,
+            sourceUrl = "https://example.com/person.jpg",
+            refCount = 2,
+            modelOverride = "flux2-klein-4b",
+        )
+        val o = JSONObject(v090.toJson())
+        assertEquals("https://example.com/person.jpg", o.getString("source_url"))
+        assertEquals(2, o.getInt("ref_count"))
+        assertEquals("flux2-klein-4b", o.getString("model_override"))
+        assertEquals(v090, MakeRequest.fromJson(v090.toJson()))
+    }
+
+    @Test
+    fun refPhotosUploadWithHeadersBeforeMake() = runBlocking {
+        val ref0Bytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val ref1Bytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10)
+        val ref0 = folder.newFile("ref0.png").apply { writeBytes(ref0Bytes) }
+        val ref1 = folder.newFile("ref1.jpg").apply { writeBytes(ref1Bytes) }
+
+        // Direct sendRefPhoto check.
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true,"index":2}"""))
+        api.sendRefPhoto(cfg, "ref-key-direct", 2, ref0, "jacket.png")
+        val directReq = server.takeRequest()
+        assertEquals("POST", directReq.method)
+        assertEquals("/api/v1/make/ref", directReq.path)
+        assertEquals("phone-aaaaaaaaaaaa", directReq.getHeader("X-Phone-Id"))
+        assertEquals("ref-key-direct", directReq.getHeader("X-Item-Key"))
+        assertEquals("2", directReq.getHeader("X-Ref-Index"))
+        assertEquals("jacket.png", directReq.getHeader("X-File-Name"))
+        assertArrayEquals(ref0Bytes, directReq.body.readByteArray())
+
+        // Full make flow with 2 refs -> POST /api/v1/make/ref (0), POST /api/v1/make/ref (1), POST /api/v1/make.
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true,"index":0}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true,"index":1}"""))
+        say(202, taken)
+
+        val makeJson = MakeRequest(
+            prompt = "jacket from @1 on person @2",
+            kind = MakeKind.PICTURE,
+            refCount = 2,
+            modelOverride = "flux2-klein-4b",
+        ).toJson()
+        val item = api.make(cfg, "ref-make-key", makeJson, refs = listOf(ref0, ref1))
+        assertEquals(1L shl 40, item.id)
+
+        val r0 = server.takeRequest()
+        assertEquals("POST /api/v1/make/ref", "${r0.method} ${r0.path}")
+        assertEquals("0", r0.getHeader("X-Ref-Index"))
+        assertEquals("ref-make-key", r0.getHeader("X-Item-Key"))
+        assertArrayEquals(ref0Bytes, r0.body.readByteArray())
+
+        val r1 = server.takeRequest()
+        assertEquals("POST /api/v1/make/ref", "${r1.method} ${r1.path}")
+        assertEquals("1", r1.getHeader("X-Ref-Index"))
+        assertArrayEquals(ref1Bytes, r1.body.readByteArray())
+
+        val finalMake = server.takeRequest()
+        assertEquals("POST /api/v1/make", "${finalMake.method} ${finalMake.path}")
+        val payload = JSONObject(finalMake.body.readUtf8())
+        assertEquals(2, payload.getInt("ref_count"))
+        assertEquals("flux2-klein-4b", payload.getString("model_override"))
+    }
 }

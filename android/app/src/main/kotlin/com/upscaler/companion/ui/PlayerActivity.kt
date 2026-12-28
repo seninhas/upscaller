@@ -196,7 +196,7 @@ private fun Viewer(app: UpscalerApp, firstKey: String, name: String, image: Bool
                         Trouble.GONE -> "This file isn't on your PC any more."
                         Trouble.LOCKED -> "Private gallery is locked — unlock it in Library first."
                         Trouble.NO_ROOM -> "This phone can't store the picture. Is there enough free space?"
-                        else -> "Your PC doesn't answer. Is it on, with Upscaler running?"
+                        else -> "Your PC doesn't answer. Is it on, with Officina running?"
                     },
                     color = UpscalerColors.Text, fontSize = 15.sp, textAlign = TextAlign.Center,
                 )

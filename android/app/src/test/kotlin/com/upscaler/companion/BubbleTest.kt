@@ -18,6 +18,7 @@ class BubbleTest {
             listOf("sent HTTP://Secret.example/x"),
         )
         for (out in listOf(report.toJson(), report.toText())) assertFalse(out, out.contains("secret.example", ignoreCase = true))
+        assertEquals("Nuntius phone check", report.toText().lineSequence().first())
         val check = JSONObject(report.toJson()).getJSONArray("checks").getJSONObject(0)
         assertEquals("warn", check.getString("status"))
         assertEquals("failed for [link] twice", check.getString("detail"))

@@ -238,11 +238,27 @@ pub struct Lineage {
 }
 
 pub fn lineage(request: &Request, works: &[Work]) -> Lineage {
+    lineage_with_ingest(request, works, &crate::ingest::ingest_dir())
+}
+
+pub(crate) fn lineage_with_ingest<W: AsRef<Work>>(request: &Request, works: &[W], ingest_dir: &Path) -> Lineage {
+    lineage_for_files_in(request.source.as_deref().into_iter().chain(request.task.inputs()), works, ingest_dir)
+}
+
+pub(crate) fn lineage_for_files<'a, W: AsRef<Work>>(files: impl IntoIterator<Item = &'a Path>, works: &[W]) -> Lineage {
+    lineage_for_files_in(files, works, &crate::ingest::ingest_dir())
+}
+
+pub(crate) fn lineage_for_files_in<'a, W: AsRef<Work>>(
+    files: impl IntoIterator<Item = &'a Path>,
+    works: &[W],
+    ingest_dir: &Path,
+) -> Lineage {
     let mut l = Lineage::default();
     let mut visited = std::collections::HashSet::<&str>::new();
     let mut stack: Vec<&Work> = Vec::new();
-    for file in request.source.as_deref().into_iter().chain(request.task.inputs()) {
-        match gallery::made_here(works, file) {
+    for file in files {
+        match gallery::made_here_in(works, file, ingest_dir) {
             Some(w) => {
                 if !l.parents.contains(&w.id) {
                     l.parents.push(w.id.clone());
@@ -264,7 +280,7 @@ pub fn lineage(request: &Request, works: &[Work]) -> Lineage {
         }
         for pid in &w.parents {
             if visited.insert(pid.as_str())
-                && let Some(parent) = works.iter().find(|o| o.id == *pid)
+                && let Some(parent) = works.iter().map(AsRef::as_ref).find(|o| o.id == *pid)
             {
                 stack.push(parent);
             }
@@ -362,23 +378,53 @@ pub(crate) struct Raw {
     pub(crate) place: Option<PathBuf>,
 }
 
-/// Writes out a short request for an edit or a clip in detail. What comes back follows the content rules too.
-pub fn write_out(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<String> {
+/// Writes out a short request in detail using the requested rewriter [`crate::rewrite::Tier`].
+/// Supports pictures, edits, animations, clips, and storyboards; what comes back follows the
+/// content rules too.
+pub fn write_out_tier(
+    s: &Studio,
+    request: &Request,
+    tier: crate::rewrite::Tier,
+    cancel: &Cancel,
+    report: &mut dyn FnMut(Progress),
+) -> Result<String> {
     let source = || request.source.clone().context("Choose a picture first.");
     let (kind, pictures) = match &request.task {
+        Task::Picture(c) => (Kind::Edit, c.refs.iter().take(edit::MAX_REFS).cloned().collect()),
         Task::Edit(c) => (Kind::Edit, std::iter::once(source()?).chain(c.refs.iter().take(edit::MAX_REFS).cloned()).collect()),
         Task::Animate(c) => (Kind::Clip, std::iter::once(source()?).chain(c.end_frame.clone()).collect()),
         Task::Clip(_) => (Kind::Clip, vec![]),
-        _ => bail!("Only a request for an edit or a clip can be written out."),
+        Task::Storyboard(c) => (
+            Kind::Clip,
+            request
+                .source
+                .clone()
+                .into_iter()
+                .chain(c.shots.first().and_then(|sh| sh.end_frame.clone()))
+                .collect(),
+        ),
+        _ => bail!("Only a request for a picture, edit, clip, or storyboard can be written out."),
     };
     let comfy = s.comfy.map_err(|e| anyhow::anyhow!("{e}"))?;
     let lineage = lineage(request, &s.gallery.all()?);
     allowed(request, &lineage, Some(comfy), s.adult)?;
-    let text = crate::rewrite::run(s.tools, comfy, s.scratch, kind, &pictures, request.task.prompt(), cancel, report)?;
+    let text = crate::rewrite::run_tier(s.tools, comfy, s.scratch, tier, kind, &pictures, request.task.prompt(), cancel, report)?;
     let mut longer = request.clone();
     longer.task.set_prompt(text.clone());
     allowed(&longer, &lineage, Some(comfy), s.adult).context("What the rewriter wrote isn't allowed")?;
     Ok(text)
+}
+
+/// Writes out a short request in detail, preferring [`crate::rewrite::Tier::Deep`] and
+/// automatically falling back to [`crate::rewrite::Tier::Fast`] when Deep is not installed.
+pub fn write_out(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<String> {
+    let tier = match s.comfy {
+        Ok(comfy) if !crate::rewrite::available_tier(comfy, crate::rewrite::Tier::Deep) && crate::rewrite::available_tier(comfy, crate::rewrite::Tier::Fast) => {
+            crate::rewrite::Tier::Fast
+        }
+        _ => crate::rewrite::Tier::Deep,
+    };
+    write_out_tier(s, request, tier, cancel, report)
 }
 
 /// Makes a small, quick version of a film to look at. It stays in the scratch folder.
@@ -506,8 +552,15 @@ fn make(s: &Studio, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(P
         }
         Task::Edit(c) => {
             let c = &edit::Choices { seed: noise(c.seed)?, ..c.clone() };
-            let m = edit::run(s.tools, comfy()?, s.scratch, source()?, c, cancel, report)?;
-            raw(m.path, "Qwen-Image-2.1".into(), m.warning)
+            let comfy = comfy()?;
+            let m = edit::run(s.tools, comfy, s.scratch, source()?, c, cancel, report)?;
+            let model = c
+                .model_override
+                .as_deref()
+                .filter(|id| edit::is_flux2_override(id))
+                .and_then(|id| comfy.find_flux2(id).map(|f| f.label))
+                .unwrap_or_else(|| "Qwen-Image-2.1".into());
+            raw(m.path, model, m.warning)
         }
         Task::Animate(c) => {
             let c = &animate::Choices { seed: noise(c.seed)?, ..c.clone() };
@@ -987,6 +1040,112 @@ mod tests {
         let empty_words_film = Task::Film(cut::Cut { name: "Harbour".into(), words: String::new(), ..Default::default() });
         assert_eq!(empty_words_film.all_prompts(), "Harbour");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn universal_ingest_artifacts_propagate_imported_lineage_transitively() {
+        let root = std::env::temp_dir().join(format!("cubiculum-ingest-lineage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ingest_dir = root.join("ingest");
+        let gallery_dir = root.join("gallery");
+        std::fs::create_dir_all(&ingest_dir).unwrap();
+        std::fs::create_dir_all(&gallery_dir).unwrap();
+
+        // 1. Clipboard PNG prepared via `ingest::prepare_in`.
+        let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+        let clip_prepared = crate::ingest::prepare_in(
+            &Tools::none(),
+            None,
+            crate::ingest::IngestSource::ClipboardImage { width: 2, height: 2, rgba },
+            &ingest_dir,
+            &Cancel::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(crate::ingest::is_ingested_in(&clip_prepared.path, &ingest_dir));
+
+        // Even if a gallery Work somehow had identical bytes/sha256, `made_here_in` must return None.
+        let matching_work = Work {
+            file: clip_prepared.path.clone(),
+            sha256: gallery::fingerprint(&clip_prepared.path).unwrap(),
+            bytes: std::fs::metadata(&clip_prepared.path).unwrap().len(),
+            ..work("spoof", false, false)
+        };
+        assert!(gallery::made_here_in(std::slice::from_ref(&matching_work), &clip_prepared.path, &ingest_dir).is_none());
+
+        // 2. Normalized HEIC/JXR PNG inside `ingest_dir` and a downloaded URL entry tracked via manifest.
+        let normalized_heic_png = ingest_dir.join("heic-normalized.png");
+        let normalized_jxr_png = ingest_dir.join("jxr-normalized.png");
+        let url_downloaded = root.join("url-downloaded.png");
+        std::fs::write(&normalized_heic_png, b"heic-png-bytes").unwrap();
+        std::fs::write(&normalized_jxr_png, b"jxr-png-bytes").unwrap();
+        std::fs::write(&url_downloaded, b"url-png-bytes").unwrap();
+        store::Store::at(ingest_dir.join(crate::ingest::MANIFEST_FILE))
+            .change::<crate::ingest::IngestManifest, _>(|m| {
+                m.entries.push(crate::ingest::IngestEntry {
+                    file: url_downloaded.clone(),
+                    source_kind: "url".into(),
+                    created_unix: 1,
+                    last_used_unix: 1,
+                    bytes: 13,
+                });
+            })
+            .unwrap();
+        assert!(crate::ingest::is_ingested_in(&normalized_heic_png, &ingest_dir));
+        assert!(crate::ingest::is_ingested_in(&normalized_jxr_png, &ingest_dir));
+        assert!(crate::ingest::is_ingested_in(&url_downloaded, &ingest_dir));
+
+        // Direct edit on any ingested artifact -> imported = true, adult prompt blocked even when adult_on = true.
+        for ingested in [&clip_prepared.path, &normalized_heic_png, &normalized_jxr_png, &url_downloaded] {
+            let edit_req = Request {
+                task: Task::Edit(edit::Choices { prompt: "nude portrait".into(), ..Default::default() }),
+                source: Some(ingested.clone()),
+                group: None,
+                finish: Default::default(),
+                film: None,
+            };
+            let lin = lineage_with_ingest(&edit_req, std::slice::from_ref(&matching_work), &ingest_dir);
+            assert!(lin.imported, "expected imported=true for {}", ingested.display());
+            assert_eq!(allowed(&edit_req, &lin, None, true).unwrap_err().to_string(), content::NOT_IMPORTED);
+        }
+
+        // 3. Transitive propagation: benign edit of clipboard PNG saved to gallery -> downstream animate.
+        let edited_file = gallery_dir.join("edited-from-clipboard.png");
+        std::fs::write(&edited_file, b"edited-output-bytes").unwrap();
+        let edited_lin = lineage_with_ingest(
+            &Request {
+                task: Task::Edit(edit::Choices { prompt: "warmer lighting".into(), ..Default::default() }),
+                source: Some(clip_prepared.path.clone()),
+                group: None,
+                finish: Default::default(),
+                film: None,
+            },
+            &[] as &[Work],
+            &ingest_dir,
+        );
+        assert!(edited_lin.imported);
+        let edited_work = Work {
+            file: edited_file.clone(),
+            sha256: gallery::fingerprint(&edited_file).unwrap(),
+            bytes: std::fs::metadata(&edited_file).unwrap().len(),
+            imported: edited_lin.imported,
+            parents: edited_lin.parents,
+            ..work("w-edit", edited_lin.imported, false)
+        };
+
+        let animate_req = Request {
+            task: Task::Animate(animate::Choices { prompt: "she undresses".into(), ..Default::default() }),
+            source: Some(edited_file),
+            group: None,
+            finish: Default::default(),
+            film: None,
+        };
+        let anim_lin = lineage_with_ingest(&animate_req, &[edited_work], &ingest_dir);
+        assert!(anim_lin.imported);
+        assert_eq!(anim_lin.parents, vec!["w-edit".to_string()]);
+        assert_eq!(allowed(&animate_req, &anim_lin, None, true).unwrap_err().to_string(), content::NOT_IMPORTED);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn stand_in() -> (Tools, Comfy) {

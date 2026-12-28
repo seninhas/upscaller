@@ -22,4 +22,9 @@ class SavingTest {
         File(folder.root, "film").createNewFile()
         assertEquals("film (1)", next("film"))
     }
+
+    @Test
+    fun galleryFolderUsesOfficina() {
+        assertEquals("Officina", GallerySaver.GALLERY_FOLDER)
+    }
 }

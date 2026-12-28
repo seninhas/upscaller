@@ -1,14 +1,18 @@
 package com.upscaler.companion
 
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.IdentityProof
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.LanGuard
 import com.upscaler.companion.data.LinkRules
+import com.upscaler.companion.data.MakeKind
 import com.upscaler.companion.data.PairingUri
 import com.upscaler.companion.data.PartFile
 import com.upscaler.companion.data.PcWaker
+import com.upscaler.companion.data.PendingIngestDb
+import com.upscaler.companion.data.PendingIngestEntity
 import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.ShareTextParser
 import com.upscaler.companion.work.Outcome
@@ -23,6 +27,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.lang.reflect.Proxy
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.CompletableFuture
@@ -111,18 +116,44 @@ class ModelsAndApiTest {
 
     @Test
     fun pairingUriParsesAndRejectsNonLanHosts() {
-        val valid = PairingUri.parse(
+        val legacy = PairingUri.parse(
             "upscaler://pair?v=1&name=Tiago%20PC&host=192.168.1.50&port=7865&token=0123456789abcdef0123456789abcdef"
         )
-        assertNotNull(valid)
-        assertEquals("Tiago PC", valid!!.name)
-        assertEquals("192.168.1.50", valid.host)
-        assertEquals(7865, valid.port)
+        assertNotNull(legacy)
+        assertEquals("Tiago PC", legacy!!.name)
+        assertEquals("192.168.1.50", legacy.host)
+        assertEquals(7865, legacy.port)
+
+        val nuntius = PairingUri.parse(
+            "nuntius://pair?v=1&name=Officina%20Rig&host=192.168.1.55&port=7865&token=0123456789abcdef0123456789abcdef"
+        )
+        assertNotNull(nuntius)
+        assertEquals("Officina Rig", nuntius!!.name)
+        assertEquals("192.168.1.55", nuntius.host)
+        assertEquals(7865, nuntius.port)
+
+        val unnamed = PairingUri.parse(
+            "nuntius://pair?v=1&host=192.168.1.60&port=7865&token=0123456789abcdef0123456789abcdef"
+        )
+        assertNotNull(unnamed)
+        assertEquals("Officina PC", unnamed!!.name)
 
         assertNull(
             PairingUri.parse("upscaler://pair?v=1&name=Evil&host=8.8.8.8&port=7865&token=0123456789abcdef0123456789abcdef")
         )
+        assertNull(
+            PairingUri.parse("nuntius://pair?v=1&name=Evil&host=8.8.8.8&port=7865&token=0123456789abcdef0123456789abcdef")
+        )
         assertNull(PairingUri.parse("https://example.com"))
+    }
+
+    @Test
+    fun rebrandDefaultsUseOfficinaAndNuntius() {
+        assertEquals("Officina PC", ServerConfig().pcName)
+        assertEquals("Officina on the PC is too old", ApiClient.PcTooOldException().message)
+        val health = ApiClient.parseHealth(org.json.JSONObject("{}"))
+        assertEquals("Officina", health.app)
+        assertEquals("Officina PC", health.hostName)
     }
 
     @Test
@@ -265,10 +296,11 @@ class ModelsAndApiTest {
             // Health check
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
-                    """{"app":"Upscaler","host_name":"TestPC","gpu":"RTX 5070 Ti","has_nvenc":true,"ai_engine":"SPAN","ytdlp_ready":true,"deno_ready":true,"comfy_ready":true,"free_download_bytes":5000,"active_downloads":0,"active_upscale":false,"queued_count":0,"default_mode":"queue"}"""
+                    """{"app":"Officina","host_name":"TestPC","gpu":"RTX 5070 Ti","has_nvenc":true,"ai_engine":"SPAN","ytdlp_ready":true,"deno_ready":true,"comfy_ready":true,"free_download_bytes":5000,"active_downloads":0,"active_upscale":false,"queued_count":0,"default_mode":"queue"}"""
                 )
             )
             val h = api.health(cfg)
+            assertEquals("Officina", h.app)
             assertEquals("RTX 5070 Ti", h.gpu)
             val req1 = server.takeRequest()
             assertEquals("Bearer ${cfg.token}", req1.getHeader("Authorization"))
@@ -406,5 +438,97 @@ class ModelsAndApiTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun cubiculumModelsParsesSlotsAndFiltersSelectableModels() = runTest {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val cfg = ServerConfig("127.0.0.1", server.port, "0123456789abcdef")
+            val api = ApiClient(phoneId = "phone-models-test")
+            server.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "slots": {
+                            "picture": [
+                                {"id":"qwen-2.1-turbo","label":"Qwen-Image-2.1 Turbo","installed":true,"ram_ok":true,"default":true,"blurb":"Fast default"},
+                                {"id":"flux2-klein-4b","label":"FLUX.2 [klein] 4B","installed":true,"ram_ok":true,"default":false,"blurb":"Compact multi-ref"},
+                                {"id":"flux2-klein-9b","label":"FLUX.2 [klein] 9B","installed":false,"ram_ok":false,"default":false,"blurb":"Needs 18 GB RAM"}
+                            ],
+                            "edit": [
+                                {"id":"qwen-2.1","label":"Qwen-Image-2.1","installed":true,"ram_ok":true,"default":true,"blurb":"Default editor"}
+                            ],
+                            "animate": [
+                                {"id":"ltx-2.3","label":"LTX-2.3 (19B)","installed":true,"ram_ok":false,"default":false,"blurb":"Needs 18 GB RAM"}
+                            ],
+                            "clip": []
+                        }
+                    }"""
+                )
+            )
+            val resp = api.cubiculumModels(cfg)
+            val req = server.takeRequest()
+            assertEquals("GET", req.method)
+            assertEquals("/api/v1/cubiculum/models", req.path)
+            assertEquals("Bearer ${cfg.token}", req.getHeader("Authorization"))
+
+            val picModels = resp.slots["picture"].orEmpty()
+            assertEquals(3, picModels.size)
+            assertEquals("qwen-2.1-turbo", picModels[0].id)
+            assertTrue(picModels[0].isDefault)
+            assertTrue(picModels[0].selectable)
+            assertFalse(picModels[2].ramOk)
+            assertFalse(picModels[2].selectable)
+
+            // Only installed && ramOk models are selectable for the UI.
+            assertEquals(listOf("qwen-2.1-turbo", "flux2-klein-4b"), resp.selectableFor(MakeKind.PICTURE).map { it.id })
+            assertEquals(listOf("qwen-2.1"), resp.selectableFor(MakeKind.EDIT).map { it.id })
+            assertTrue(resp.selectableFor(MakeKind.ANIMATE).isEmpty())
+            assertTrue(resp.selectableFor(MakeKind.CLIP).isEmpty())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun roomMigration7To8AddsV090ColumnsAndEntityDefaultsAreBackwardCompatible() {
+        val executedSql = mutableListOf<String>()
+        val fakeDb = Proxy.newProxyInstance(
+            SupportSQLiteDatabase::class.java.classLoader,
+            arrayOf(SupportSQLiteDatabase::class.java),
+        ) { _, method, args ->
+            if (method.name == "execSQL" && args != null && args.isNotEmpty() && args[0] is String) {
+                executedSql.add(args[0] as String)
+                return@newProxyInstance Unit
+            }
+            null
+        } as SupportSQLiteDatabase
+
+        assertEquals(7, PendingIngestDb.MIGRATION_7_8.startVersion)
+        assertEquals(8, PendingIngestDb.MIGRATION_7_8.endVersion)
+        PendingIngestDb.MIGRATION_7_8.migrate(fakeDb)
+
+        assertEquals(
+            listOf(
+                "ALTER TABLE pending_ingest ADD COLUMN refPathsJson TEXT",
+                "ALTER TABLE pending_ingest ADD COLUMN sourceUrl TEXT",
+                "ALTER TABLE pending_ingest ADD COLUMN modelOverride TEXT",
+            ),
+            executedSql,
+        )
+
+        val defaultEntity = PendingIngestEntity(kind = PendingIngestEntity.KIND_MAKE, displayName = "A lighthouse")
+        assertNull(defaultEntity.refPathsJson)
+        assertNull(defaultEntity.sourceUrl)
+        assertNull(defaultEntity.modelOverride)
+        assertTrue(defaultEntity.refPaths().isEmpty())
+
+        val encoded = PendingIngestEntity.encodeRefPathsJson(listOf("/a/ref0.png", "/a/ref1.jpg", "/a/ref2.webp", "/a/ref3.png", "/a/extra.png"))
+        assertNotNull(encoded)
+        val parsed = PendingIngestEntity.parseRefPathsJson(encoded)
+        assertEquals(listOf("/a/ref0.png", "/a/ref1.jpg", "/a/ref2.webp", "/a/ref3.png"), parsed)
+        assertNull(PendingIngestEntity.encodeRefPathsJson(emptyList()))
+        assertEquals(emptyList<String>(), PendingIngestEntity.parseRefPathsJson("not-json"))
     }
 }

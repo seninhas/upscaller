@@ -220,7 +220,7 @@ internal fun PcTelemetrySheet(
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                 ) {
                     Text(
-                        text = "HOST UNREACHABLE · OPEN UPSCALER ON WINDOWS LAN",
+                        text = "HOST UNREACHABLE · OPEN OFFICINA ON WINDOWS LAN",
                         color = UpscalerColors.Weak,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,

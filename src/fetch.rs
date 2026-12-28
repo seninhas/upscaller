@@ -13,13 +13,15 @@
 //! cookies from the browser's profile and sends them only to the site.
 
 use std::fs::{File, TryLockError};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::job::{Cancel, Cancelled, Progress};
@@ -28,6 +30,8 @@ use crate::tools::{self, Tools};
 
 /// Where yt-dlp comes from.
 pub const YTDLP_DOWNLOAD: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest";
+/// Where QuickJS comes from.
+pub const QJS_DOWNLOAD: &str = "https://github.com/quickjs-ng/quickjs/releases/latest";
 /// Where Deno comes from.
 pub const DENO_DOWNLOAD: &str = "https://github.com/denoland/deno/releases/latest";
 
@@ -479,7 +483,9 @@ fn common_args(tools: &Tools, sign_in: Option<&SignIn>) -> Vec<String> {
         Some(SignIn::Cookies(file)) => a.extend(["--cookies".into(), file.display().to_string()]),
         None => {}
     }
-    if let Some(deno) = &tools.deno {
+    if let Some(qjs) = &tools.qjs {
+        a.extend(["--js-runtimes".into(), format!("quickjs:{}", qjs.display())]);
+    } else if let Some(deno) = &tools.deno {
         a.extend(["--js-runtimes".into(), format!("deno:{}", deno.display())]);
     }
     a.extend(["--ffmpeg-location".into(), tools.ffmpeg.display().to_string()]);
@@ -582,7 +588,7 @@ pub fn explain_error(stderr: &str, sign_in: Option<&SignIn>) -> String {
     if needs_sign_in {
         let what = if x_hidden { "X shows this video only to signed-in viewers, or it was deleted." } else { "This video needs a sign-in." };
         return match sign_in {
-            None => format!("{what} If it plays for you in your browser, pick that browser (or a cookies file) under \"Use my sign-in from\" and try again (command line: sign_in_browser in upscaler.toml). ({error})"),
+            None => format!("{what} If it plays for you in your browser, pick that browser (or a cookies file) under \"Use my sign-in from\" and try again (command line: sign_in_browser in officina.toml). ({error})"),
             Some(s) => format!("{what} The sign-in from {} didn't get it either: check that you are signed in to the site there, and that the video still plays. ({error})", s.label()),
         };
     }
@@ -1107,6 +1113,350 @@ fn stage(what: &str, fraction: Option<f32>, speed: Option<f64>, eta: Option<Dura
     Progress { stage: text, fraction, eta, ..Default::default() }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Universal ingest fetch (direct media via curl, gallery-dl pages, and yt-dlp video/social links)
+
+/// Maximum size accepted for a single direct media download during ingest (512 MB).
+pub const INGEST_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// File extensions treated as direct media URLs for universal ingest.
+const INGEST_DIRECT_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "jfif", "webp", "avif", "heic", "heif", "jxr", "wdp", "hdp", "bmp", "tif", "tiff", "gif", "mp4", "m4v", "mov", "mkv", "webm", "avi",
+];
+
+/// Checks whether a URL looks like a direct image or video file by its path extension or
+/// common CDN query parameter (`?format=jpg`, etc.).
+pub(crate) fn is_ingest_direct_url(url: &str) -> bool {
+    let ext = link_ext(url);
+    if INGEST_DIRECT_EXTS.contains(&ext.as_str()) {
+        return true;
+    }
+    let query = plain_link(url).split('#').next().unwrap_or("").split_once('?').map_or("", |(_, q)| q);
+    query.split('&').any(|pair| {
+        pair.split_once('=')
+            .filter(|(k, _)| k.eq_ignore_ascii_case("format") || k.eq_ignore_ascii_case("ext"))
+            .is_some_and(|(_, v)| INGEST_DIRECT_EXTS.contains(&v.to_ascii_lowercase().as_str()))
+    })
+}
+
+/// Identifies common image and video formats from their leading magic bytes so HTML error
+/// pages are never accepted as media.
+pub fn sniff_media_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        return Some("jpg");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" {
+        if &bytes[8..12] == b"WEBP" {
+            return Some("webp");
+        }
+        if &bytes[8..12] == b"AVI " {
+            return Some("avi");
+        }
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("gif");
+    }
+    // JPEG XR Annex-A container (`II\xBC` + version 0/1) or raw T.832 codestream (`WMPHOTO\0`).
+    if (bytes.len() >= 4 && bytes[0] == 0x49 && bytes[1] == 0x49 && bytes[2] == 0xBC && bytes[3] <= 1)
+        || (bytes.len() >= 8 && &bytes[..8] == b"WMPHOTO\0")
+    {
+        return Some("jxr");
+    }
+    // TIFF (little-endian or big-endian).
+    if bytes.len() >= 4 && (&bytes[..4] == b"II*\0" || &bytes[..4] == b"MM\0*") {
+        return Some("tiff");
+    }
+    // BMP (`BM` + 4 reserved zero bytes at offset 6..10).
+    if bytes.len() >= 14 && &bytes[..2] == b"BM" && bytes[6..10] == [0, 0, 0, 0] {
+        return Some("bmp");
+    }
+    // EBML container (Matroska / WebM).
+    if bytes.len() >= 4 && bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        if bytes.windows(4).any(|w| w == b"webm") {
+            return Some("webm");
+        }
+        return Some("mkv");
+    }
+    // ISO Base Media File Format (`....ftyp<brand>`): HEIC/HEIF, AVIF, MOV, MP4.
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let major = &bytes[8..12];
+        if matches!(major, b"avif" | b"avis") {
+            return Some("avif");
+        }
+        if matches!(major, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heim" | b"heis" | b"hevm" | b"hevs") {
+            // Check compatible brands in case a `mif1` container is actually AVIF.
+            if major == b"mif1" && bytes.len() >= 20 && bytes[16..].as_chunks::<4>().0.iter().any(|b| matches!(b, b"avif" | b"avis")) {
+                return Some("avif");
+            }
+            return Some("heic");
+        }
+        if major == b"qt  " {
+            return Some("mov");
+        }
+        return Some("mp4");
+    }
+    None
+}
+
+enum DirectFetch {
+    Saved(PathBuf),
+    NotMedia(String),
+}
+
+static CURL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn curl_download_direct(url: &str, dir: &Path, cancel: &Cancel, report: &mut dyn FnMut(String)) -> Result<DirectFetch> {
+    const MAX_REDIRECTS: usize = 5;
+    let (plain, named) = unname(url);
+    check_companion_url(plain)?;
+    let referer = named.and_then(|(_, page)| check_companion_url(&page).ok().map(|()| page));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    let mut current = plain.to_string();
+    for hop in 0..=MAX_REDIRECTS {
+        cancel.check()?;
+        check_companion_url(&current)?;
+        let seq = CURL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let partial_name = format!("ingest-dl-{}-{seq}.partial", std::process::id());
+        let partial_path = dir.join(&partial_name);
+        report(if hop == 0 { "Downloading media".into() } else { format!("Following redirect ({hop}/{MAX_REDIRECTS})") });
+
+        let mut cmd = {
+            #[cfg(windows)]
+            {
+                let mut c = crate::ffmpeg::windows_tool("curl.exe", dir);
+                c.stdout(Stdio::piped());
+                c
+            }
+            #[cfg(not(windows))]
+            {
+                let mut c = tools::command(Path::new("curl"));
+                c.current_dir(dir).stdout(Stdio::piped()).stderr(Stdio::piped());
+                c
+            }
+        };
+        cmd.args([
+            "-q",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=http,https",
+            "--ssl-revoke-best-effort",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "300",
+            "--speed-limit",
+            "1000",
+            "--speed-time",
+            "30",
+            "--max-filesize",
+            &INGEST_MAX_BYTES.to_string(),
+            "--write-out",
+            "%{http_code}\t%{redirect_url}",
+            "--output",
+            &partial_name,
+        ]);
+        if let Some(ref r) = referer {
+            cmd.args(["--referer", r]);
+        }
+        cmd.args(["--", &current]);
+
+        let mut child = cmd.spawn().context("starting curl")?;
+        let stdout = child.stdout.take().map(|e| std::thread::spawn(move || std::io::read_to_string(e).unwrap_or_default()));
+        let stderr = child.stderr.take().map(|e| std::thread::spawn(move || std::io::read_to_string(e).unwrap_or_default()));
+
+        let status = loop {
+            if cancel.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&partial_path);
+                return Err(Cancelled.into());
+            }
+            if let Ok(meta) = std::fs::metadata(&partial_path)
+                && meta.len() > INGEST_MAX_BYTES
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&partial_path);
+                bail!("Download exceeded the {} size limit.", crate::units::bytes(INGEST_MAX_BYTES));
+            }
+            if let Some(s) = child.try_wait()? {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let out = stdout.and_then(|t| t.join().ok()).unwrap_or_default();
+        let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+        if cancel.is_cancelled() {
+            let _ = std::fs::remove_file(&partial_path);
+            return Err(Cancelled.into());
+        }
+
+        let (code_str, redirect) = out.trim().split_once('\t').unwrap_or((out.trim(), ""));
+        let http_code: u16 = code_str.parse().unwrap_or(0);
+        if matches!(http_code, 301 | 302 | 303 | 307 | 308) && !redirect.trim().is_empty() {
+            let _ = std::fs::remove_file(&partial_path);
+            if hop == MAX_REDIRECTS {
+                return Ok(DirectFetch::NotMedia("Too many HTTP redirects.".into()));
+            }
+            current = redirect.trim().to_string();
+            continue;
+        }
+        if !status.success() || http_code >= 400 || !partial_path.is_file() {
+            let _ = std::fs::remove_file(&partial_path);
+            let reason = if !err.trim().is_empty() { err.trim().to_string() } else { format!("HTTP {http_code}") };
+            return Ok(DirectFetch::NotMedia(reason));
+        }
+
+        let len = std::fs::metadata(&partial_path).map_or(0, |m| m.len());
+        if len == 0 {
+            let _ = std::fs::remove_file(&partial_path);
+            return Ok(DirectFetch::NotMedia("The link returned an empty response.".into()));
+        }
+        if len > INGEST_MAX_BYTES {
+            let _ = std::fs::remove_file(&partial_path);
+            bail!("Download exceeded the {} size limit.", crate::units::bytes(INGEST_MAX_BYTES));
+        }
+
+        let mut head = [0u8; 64];
+        let n = File::open(&partial_path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+        let Some(ext) = sniff_media_magic(&head[..n]) else {
+            let _ = std::fs::remove_file(&partial_path);
+            return Ok(DirectFetch::NotMedia("The URL did not return a supported image or video file.".into()));
+        };
+
+        let digest = hash_file_prefix(&partial_path, cancel)?;
+        let target = dir.join(format!("{digest}.{ext}"));
+        if target.is_file() {
+            let _ = std::fs::remove_file(&partial_path);
+        } else {
+            std::fs::rename(&partial_path, &target).with_context(|| format!("moving downloaded media to {}", target.display()))?;
+        }
+        return Ok(DirectFetch::Saved(target));
+    }
+    Ok(DirectFetch::NotMedia("Too many HTTP redirects.".into()))
+}
+
+fn hash_file_prefix(path: &Path, cancel: &Cancel) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        cancel.check()?;
+        let n = file.read(&mut buf).with_context(|| format!("reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let sum = hasher.finalize();
+    Ok(sum[..8].iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn try_gallery_dl_ingest(tools: &Tools, url: &str, dir: &Path, sign_in: Option<&SignIn>, cancel: &Cancel, report: &mut dyn FnMut(String)) -> Result<Option<PathBuf>> {
+    if tools.gallery_dl.is_none() {
+        return Ok(None);
+    }
+    cancel.check()?;
+    report("Inspecting gallery page".into());
+    let list = match crate::gallery_page::list(tools, url, sign_in, 1) {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::debug!("gallery-dl could not inspect {url}: {e:#}");
+            return Ok(None);
+        }
+    };
+    let Some(first) = list.entries.into_iter().next() else {
+        return Ok(None);
+    };
+    check_companion_url(plain_link(&first.url))?;
+    if (is_ingest_direct_url(&first.url) || is_picture_link(&first.url))
+        && let DirectFetch::Saved(path) = curl_download_direct(&first.url, dir, cancel, report)?
+    {
+        return Ok(Some(path));
+    }
+    if tools.ytdlp.is_some() || is_direct(&first.url) {
+        let saved = download(tools, &first.url, dir, sign_in, cancel, &mut |p| report(p.stage))?;
+        return Ok(Some(saved));
+    }
+    Ok(None)
+}
+
+/// Fetches a web URL for universal ingest into `dir`:
+/// 1. Always enforces [`check_companion_url`] SSRF protection.
+/// 2. Direct image/media links download via `curl.exe` with magic-byte validation and a 512 MB cap.
+/// 3. Gallery/image post pages fall back to `gallery-dl` when installed.
+/// 4. Video and social links download via `yt-dlp` (preferring QuickJS, falling back to Deno).
+pub fn fetch_for_ingest(tools: &Tools, url: &str, dir: &Path, sign_in: Option<&SignIn>, cancel: &Cancel, report: &mut dyn FnMut(String)) -> Result<PathBuf> {
+    let url = url.trim();
+    check_companion_url(plain_link(url))?;
+    cancel.check()?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    // 1. Direct media URLs (by extension or ?format= parameter): fetch with curl and verify magic bytes.
+    if is_ingest_direct_url(url) {
+        match curl_download_direct(url, dir, cancel, report)? {
+            DirectFetch::Saved(path) => return Ok(path),
+            DirectFetch::NotMedia(reason) => {
+                tracing::debug!("direct ingest fetch fell back for {url}: {reason}");
+                if let Some(path) = try_gallery_dl_ingest(tools, url, dir, sign_in, cancel, report)? {
+                    return Ok(path);
+                }
+                if tools.ytdlp.is_some() {
+                    return download(tools, url, dir, sign_in, cancel, &mut |p| report(p.stage));
+                }
+                bail!("Could not download media from that link: {reason}");
+            }
+        }
+    }
+
+    // 2. Gallery/image post pages handled by gallery-dl (when yt-dlp does not claim the site).
+    if crate::gallery_page::is_one(tools, url)
+        && let Some(path) = try_gallery_dl_ingest(tools, url, dir, sign_in, cancel, report)?
+    {
+        return Ok(path);
+    }
+
+    // 3. Video/social links via yt-dlp (or FFmpeg for direct HLS/DASH streams like .m3u8/.mpd).
+    if tools.ytdlp.is_some() || is_direct(url) {
+        match download(tools, url, dir, sign_in, cancel, &mut |p| report(p.stage)) {
+            Ok(path) => return Ok(path),
+            Err(e) => {
+                if e.is::<Cancelled>() {
+                    return Err(e);
+                }
+                // Extensionless CDN image URLs (e.g. Twitter/Imgur/Discord proxies) fail yt-dlp;
+                // try direct curl with magic-byte validation, then gallery-dl.
+                if let DirectFetch::Saved(path) = curl_download_direct(url, dir, cancel, report)? {
+                    return Ok(path);
+                }
+                if let Some(path) = try_gallery_dl_ingest(tools, url, dir, sign_in, cancel, report)? {
+                    return Ok(path);
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    // 4. yt-dlp is absent: still allow extensionless direct media URLs or gallery-dl pages.
+    match curl_download_direct(url, dir, cancel, report)? {
+        DirectFetch::Saved(path) => Ok(path),
+        DirectFetch::NotMedia(reason) => {
+            if let Some(path) = try_gallery_dl_ingest(tools, url, dir, sign_in, cancel, report)? {
+                return Ok(path);
+            }
+            if let Some(why) = why_not(tools, url) {
+                bail!("{why}");
+            }
+            bail!("Could not download media from that link: {reason}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1397,5 +1747,54 @@ mod tests {
         }
         assert!(update_due(None, 100, UPDATE_AGAIN) && update_due(Some(200), 100, UPDATE_AGAIN));
         assert!(!update_due(Some(1000), 1100, UPDATE_AGAIN) && update_due(Some(1000), 4600, UPDATE_AGAIN));
+    }
+
+    #[test]
+    fn quickjs_is_preferred_over_deno_with_automatic_fallback() {
+        let mut tools = test_tools();
+        // Only Deno present -> uses deno:<path>.
+        let deno_only = ytdlp_args(&tools, "https://www.youtube.com/watch?v=x", Path::new(r"D:\dl"), None);
+        fn after<'a>(a: &'a [String], flag: &str) -> Option<&'a str> {
+            a.iter().position(|x| x == flag).map(|i| a[i + 1].as_str())
+        }
+        assert_eq!(after(&deno_only, "--js-runtimes"), Some(r"deno:C:\app\deno.exe"));
+
+        // Both QuickJS and Deno present -> prefers quickjs:<path>.
+        tools.qjs = Some(PathBuf::from(r"C:\app\qjs.exe"));
+        let both = ytdlp_args(&tools, "https://www.youtube.com/watch?v=x", Path::new(r"D:\dl"), None);
+        assert_eq!(after(&both, "--js-runtimes"), Some(r"quickjs:C:\app\qjs.exe"));
+
+        // QuickJS only -> uses quickjs:<path>.
+        tools.deno = None;
+        let qjs_only = ytdlp_args(&tools, "https://www.youtube.com/watch?v=x", Path::new(r"D:\dl"), None);
+        assert_eq!(after(&qjs_only, "--js-runtimes"), Some(r"quickjs:C:\app\qjs.exe"));
+
+        // Neither present -> omits --js-runtimes.
+        tools.qjs = None;
+        let neither = ytdlp_args(&tools, "https://www.youtube.com/watch?v=x", Path::new(r"D:\dl"), None);
+        assert_eq!(after(&neither, "--js-runtimes"), None);
+    }
+
+    #[test]
+    fn sniff_media_magic_identifies_formats_and_rejects_html() {
+        assert_eq!(sniff_media_magic(b"\x89PNG\r\n\x1a\nxxxx"), Some("png"));
+        assert_eq!(sniff_media_magic(b"\xFF\xD8\xFF\xE0xxxx"), Some("jpg"));
+        assert_eq!(sniff_media_magic(b"RIFF\x00\x00\x00\x00WEBP"), Some("webp"));
+        assert_eq!(sniff_media_magic(b"GIF89a\x01\x00"), Some("gif"));
+        assert_eq!(sniff_media_magic(&[0x49, 0x49, 0xBC, 0x01, 0, 0, 0, 0]), Some("jxr"));
+        assert_eq!(sniff_media_magic(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00"), Some("heic"));
+        assert_eq!(sniff_media_magic(b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00"), Some("mp4"));
+        assert_eq!(sniff_media_magic(&[0x1A, 0x45, 0xDF, 0xA3, 0, 0, b'w', b'e', b'b', b'm']), Some("webm"));
+        assert_eq!(sniff_media_magic(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42]), Some("mkv"));
+        assert_eq!(sniff_media_magic(b"<!DOCTYPE html><html><body>404</body></html>"), None);
+        assert_eq!(sniff_media_magic(b"{\"error\":\"not found\"}"), None);
+    }
+
+    #[test]
+    fn fetch_for_ingest_rejects_ssrf_urls() {
+        let tools = Tools::none();
+        let dir = std::env::temp_dir().join(format!("upscaler-fetch-ssrf-{}", std::process::id()));
+        let err = fetch_for_ingest(&tools, "http://127.0.0.1:8188/prompt", &dir, None, &Cancel::default(), &mut |_| {}).unwrap_err();
+        assert!(err.to_string().contains("Loopback"), "{err:#}");
     }
 }

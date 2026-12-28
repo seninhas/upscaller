@@ -292,6 +292,7 @@ pub fn run(
                 lora: choices.lora.clone(),
                 backend_id: choices.backend_id.clone(),
                 from: None,
+                ..Default::default()
             };
             let made = animate::run(tools, comfy, scratch, start_img, &anim, cancel, &mut shot_report)?;
             model_label = made.backend_label;
@@ -310,6 +311,7 @@ pub fn run(
                 seed: shot_seed,
                 lora: choices.lora.clone(),
                 model: choices.backend_id.clone(),
+                ..Default::default()
             };
             let made = create::clip(comfy, scratch, &clip, cancel, &mut shot_report)?;
             model_label = made.model;

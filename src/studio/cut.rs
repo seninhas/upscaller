@@ -309,7 +309,7 @@ fn join(tools: &Tools, work: &Path, cut: &Cut, output: Output, out: &Path, cance
     let media = cut.pieces.iter().enumerate().map(|(n, p)| Media::probe(tools, &p.file).with_context(|| format!("Shot {}", n + 1))).collect::<Result<Vec<_>>>()?;
     let pieces: Vec<(&Piece, &Media)> = cut.pieces.iter().zip(&media).collect();
     if let Some(n) = media.iter().position(|m| m.dynamic() != Dynamic::Sdr) {
-        bail!("Shot {} is an HDR video, and films are made in SDR. Turn it into SDR in Upscaler first.", n + 1);
+        bail!("Shot {} is an HDR video, and films are made in SDR. Turn it into SDR in Officina first.", n + 1);
     }
     let rate = cut.rate.map_or_else(|| common_rate(&pieces), |r| (u64::from(r.clamp(1, 120)), 1));
     let editing = matches!(output, Output::Editing(_));

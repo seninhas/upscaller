@@ -1,4 +1,4 @@
-//! What was made: the strip along the bottom, the gallery, and what can be done with one.
+//! Recent works strip, Gallery provenance browser, and 1-click actions.
 
 use std::sync::Arc;
 
@@ -6,12 +6,13 @@ use eframe::egui::{self, Color32, Margin, Pos2, Rect, RichText, Sense, Stroke, V
 
 use upscaler::edit;
 use upscaler::shell;
+use upscaler::studio::film::MAX_CAST_REFS;
 use upscaler::studio::gallery::Work;
 use upscaler::studio::{Request, Task};
 use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, BORDER, DIVIDER, RADIUS, SIDEBAR, TEXT, WEAK};
 use upscaler::units;
 
-use crate::{App, Ask, CreateKind, Mode, Stage, Want, canvas, name_of};
+use crate::{App, Ask, Mode, Stage, StudioIntent, TargetKind, Want, canvas, name_of};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Filter {
@@ -45,7 +46,7 @@ pub fn short_title(w: &Work) -> String {
     if text.chars().count() > 28 { text.chars().take(27).chain(['…']).collect() } else { text }
 }
 
-/// Where a work goes to be seen whole in `rect`.
+/// Fits a work's aspect ratio inside `rect`.
 pub fn fit(rect: Rect, w: &Work) -> Rect {
     let k = (rect.width() / w.width.max(1) as f32).min(rect.height() / w.height.max(1) as f32);
     Rect::from_center_size(rect.center(), Vec2::new(w.width as f32, w.height as f32) * k)
@@ -68,8 +69,8 @@ pub fn badge(painter: &egui::Painter, at: Pos2, text: &str, accent: bool) {
     painter.galley(r.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
 }
 
-/// The newest first. Private ones only show up in their own part.
-fn shown(app: &mut App) -> Vec<Arc<Work>> {
+/// Newest first. Private works only show up in their dedicated filter while adult mode is enabled.
+pub fn shown(app: &mut App) -> Vec<Arc<Work>> {
     if app.shown_cache.initialized
         && app.shown_cache.works_version == app.works_version
         && app.shown_cache.filter == app.filter
@@ -99,8 +100,7 @@ fn shown(app: &mut App) -> Vec<Arc<Work>> {
 
 fn filters(ui: &mut egui::Ui, app: &mut App) {
     let private = app.works.iter().filter(|w| w.adult).count();
-    let mut options = vec![(Filter::All, "ALL".to_string()), (Filter::Favourites, "★ FAVOURITES".into())];
-    // Turned off, there is no trace of them.
+    let mut options = vec![(Filter::All, "ALL".to_string()), (Filter::Favourites, "★ FAVORITES".into())];
     if app.s.adult {
         options.push((Filter::Private, format!("PRIVATE [{private}]")));
     } else if app.filter == Filter::Private {
@@ -124,7 +124,6 @@ fn thumb(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>, size: Vec2, on: bool) 
     let hidden = app.hidden(w);
     let want = if hidden { Want::Blur(w.file.clone()) } else { Want::Thumb(w.file.clone()) };
     if let Some(t) = app.look(&want) {
-        // Filled, with what sticks out cut off evenly.
         painter.image(t.id(), rect, cover_uv((w.width, w.height), rect), if hidden { Color32::from_gray(130) } else { Color32::WHITE });
     } else if app.look_failed(&want).is_some() {
         painter.text(rect.center(), egui::Align2::CENTER_CENTER, "GONE", egui::FontId::monospace(11.0), WEAK);
@@ -140,19 +139,31 @@ fn thumb(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>, size: Vec2, on: bool) 
         painter.text(rect.right_top() + Vec2::new(-6.0, 4.0), egui::Align2::RIGHT_TOP, "★", egui::FontId::proportional(15.0), theme::WARN);
     }
     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if hidden { r } else { r.on_hover_text(format!("{}\n{} · {}", match w.task.prompt() { "" => name_of(&w.file), p => p.into() }, w.task.label(), upscaler::ui::ago(w.made_unix))) }
+    if hidden {
+        r
+    } else {
+        r.on_hover_text(format!(
+            "{}\n{} · {}",
+            match w.task.prompt() {
+                "" => name_of(&w.file),
+                p => p.into(),
+            },
+            w.task.label(),
+            upscaler::ui::ago(w.made_unix)
+        ))
+    }
 }
 
 pub fn strip(ui: &mut egui::Ui, app: &mut App) {
     let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(12, 8)).stroke(Stroke::new(1.0, DIVIDER));
-    egui::Panel::bottom("strip").frame(frame).exact_size(148.0).show(ui, |ui| {
+    egui::Panel::bottom("strip").frame(frame).exact_size(142.0).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(theme::mono("MADE HERE", 11.5, TEXT));
             filters(ui, app);
         });
         let works = shown(app);
         if works.is_empty() {
-            ui.label(theme::weak(if app.works.is_empty() { "What you make shows up here, with its settings." } else { "Nothing like that." }));
+            ui.label(theme::weak(if app.works.is_empty() { "What you create shows up here with full provenance." } else { "No matching works." }));
             return;
         }
         let stage = app.stage();
@@ -165,7 +176,7 @@ pub fn strip(ui: &mut egui::Ui, app: &mut App) {
                         Stage::Source => false,
                     };
                     let k = (w.width as f32 / w.height.max(1) as f32).clamp(0.6, 1.8);
-                    let r = thumb(ui, app, w, Vec2::new(88.0 * k, 88.0), on);
+                    let r = thumb(ui, app, w, Vec2::new(82.0 * k, 82.0), on);
                     if r.clicked() {
                         app.set_stage(Stage::Work(w.id.clone()));
                     }
@@ -176,9 +187,16 @@ pub fn strip(ui: &mut egui::Ui, app: &mut App) {
     });
 }
 
-/// What the buttons under a work do, and more, on a right click.
+fn go_studio(app: &mut App, kind: TargetKind, intent: StudioIntent, w: &Work) {
+    if w.adult {
+        app.revealed.insert(w.id.clone());
+    }
+    app.work_on_with(w.file.clone(), kind, intent);
+}
+
+/// Context menu for works in the strip and Gallery.
 fn menu(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
-    ui.set_min_width(190.0);
+    ui.set_min_width(205.0);
     let mut done = false;
     let mut item = |ui: &mut egui::Ui, text: &str| {
         let hit = ui.button(text).clicked();
@@ -186,32 +204,55 @@ fn menu(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
         hit
     };
     if w.is_clip() {
+        if item(ui, "Load as Target (Edit Video)") {
+            go_studio(app, TargetKind::Video, StudioIntent::EditVideo, w);
+        }
         if item(ui, "Extend this clip…") {
             app.extend_work(w);
         }
-        if item(ui, "Edit this clip") {
-            go(app, Mode::EditVideo, w);
-        }
     } else {
-        if item(ui, "Edit this") {
-            go(app, Mode::Edit, w);
+        if item(ui, "Load as Target (Edit Image)") {
+            go_studio(app, TargetKind::Image, StudioIntent::EditImage, w);
         }
-        if item(ui, "Animate this") {
-            go(app, Mode::Animate, w);
+        if item(ui, "Animate to Video") {
+            go_studio(app, TargetKind::Image, StudioIntent::Animate, w);
+        }
+        if app.refs.len() < edit::MAX_REFS && item(ui, "Add as Reference (@1..@9)") {
+            if w.adult {
+                app.revealed.insert(w.id.clone());
+            }
+            app.add_ref(w.file.clone());
+            app.mode = Mode::Studio;
         }
         ui.separator();
-        if app.mode == Mode::Create && app.create_kind == CreateKind::Storyboard && item(ui, "Start storyboard from this") {
+        if app.mode == Mode::Studio && app.intent == StudioIntent::Storyboard && item(ui, "Start storyboard from this") {
             app.storyboard_source = Some(w.file.clone());
             app.s.storyboard.prepend_clip = None;
         }
-        if app.mode == Mode::Edit && app.s.edit.refs.len() < edit::MAX_REFS && item(ui, "Take something from this") {
-            app.s.edit.refs.push(w.file.clone());
-        }
-        if app.mode == Mode::Animate && item(ui, "End the clip on this") {
+        if app.mode == Mode::Studio && app.intent == StudioIntent::Animate && item(ui, "Use as End Frame") {
             app.s.animate.end_frame = Some(w.file.clone());
         }
-        if app.mode == Mode::EditVideo && item(ui, "Make the video look like this") {
+        if app.mode == Mode::Studio && app.intent == StudioIntent::EditVideo && item(ui, "Use as Video Reference") {
             app.s.edit_video.ref_image = Some(w.file.clone());
+        }
+        if let Some(film) = &app.room.open {
+            let cast_targets: Vec<(usize, String)> = film
+                .cast
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.refs.len() < MAX_CAST_REFS)
+                .map(|(i, m)| (i, if m.name.is_empty() { format!("Cast #{}", i + 1) } else { m.name.clone() }))
+                .collect();
+            for (idx, cname) in cast_targets {
+                if item(ui, &format!("Add ref to Cast \"@{cname}\""))
+                    && let Some(f) = &mut app.room.open
+                    && let Some(m) = f.cast.get_mut(idx)
+                    && m.refs.len() < MAX_CAST_REFS
+                    && !m.refs.contains(&w.file)
+                {
+                    m.refs.push(w.file.clone());
+                }
+            }
         }
     }
     let other = match (app.mode, app.stage()) {
@@ -220,15 +261,13 @@ fn menu(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
         _ => None,
     };
     if let Some(other) = other.filter(|o| *o != w.id)
-        && item(ui, "Compare with the open one")
+        && item(ui, "Compare with open work")
     {
-        if app.mode == Mode::Gallery {
-            app.mode = if w.is_clip() { Mode::EditVideo } else { Mode::Edit };
-        }
+        app.mode = Mode::Studio;
         app.set_stage(Stage::Side(vec![other, w.id.clone()]));
     }
     if let Some(name) = app.room.open.as_ref().map(|f| f.name.clone())
-        && item(ui, &format!("Put it in the film \"{name}\""))
+        && item(ui, &format!("Put in film \"{name}\""))
     {
         app.put_in_film(w);
     }
@@ -241,11 +280,14 @@ fn menu(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
             app.use_settings(w);
         }
     }
-    if item(ui, if w.favourite { "Not a favourite" } else { "Favourite" }) {
+    if item(ui, if w.favourite { "Remove favorite" } else { "Favorite" }) {
         app.update_work(&w.id, |w| w.favourite = !w.favourite);
     }
-    if item(ui, "Send to Upscaler") {
-        app.send_to_upscaler(&w.file);
+    if !w.is_clip() && item(ui, "Copy image") {
+        app.copy_image_file(&w.file);
+    }
+    if item(ui, "Send to Officina") {
+        app.send_to_officina(&w.file);
     }
     if item(ui, "Show in folder") {
         shell::reveal(&w.file);
@@ -258,15 +300,6 @@ fn menu(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
     }
 }
 
-/// Works on `w` in another mode.
-fn go(app: &mut App, mode: Mode, w: &Work) {
-    app.mode = mode;
-    if w.adult {
-        app.revealed.insert(w.id.clone());
-    }
-    app.work_on(w.file.clone());
-}
-
 pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
     ui.horizontal_wrapped(|ui| {
         if w.is_clip() {
@@ -276,41 +309,65 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
             if theme::micro_btn(ui, "EXTEND").on_hover_text("Continue this clip seamlessly with Wan 2.2").clicked() {
                 app.extend_work(w);
             }
-            if theme::micro_btn(ui, "EDIT THIS").on_hover_text("Go on from this version").clicked() {
-                go(app, Mode::EditVideo, w);
+            if theme::micro_btn(ui, "EDIT THIS").on_hover_text("Load as Stage target to edit this video").clicked() {
+                go_studio(app, TargetKind::Video, StudioIntent::EditVideo, w);
             }
         } else {
-            if theme::micro_btn(ui, "EDIT THIS").on_hover_text("Go on from this version").clicked() {
-                go(app, Mode::Edit, w);
+            if theme::micro_btn(ui, "EDIT THIS").on_hover_text("Load as Stage target to edit this image").clicked() {
+                go_studio(app, TargetKind::Image, StudioIntent::EditImage, w);
             }
-            if theme::micro_btn(ui, "ANIMATE").on_hover_text("Turn it into a clip").clicked() {
-                go(app, Mode::Animate, w);
+            if theme::micro_btn(ui, "ANIMATE").on_hover_text("Load on Stage and animate to video").clicked() {
+                go_studio(app, TargetKind::Image, StudioIntent::Animate, w);
+            }
+            if ui
+                .add_enabled(app.refs.len() < edit::MAX_REFS, theme::micro_button("+ REF"))
+                .on_hover_text("Add as a reference (@1..@9) in Studio")
+                .clicked()
+            {
+                if w.adult {
+                    app.revealed.insert(w.id.clone());
+                }
+                app.add_ref(w.file.clone());
+            }
+            if theme::micro_btn(ui, "COPY").on_hover_text("Copy image to clipboard (Ctrl+C)").clicked() {
+                app.copy_image_file(&w.file);
             }
         }
         if let (Some((start, duration)), Some(source)) = (w.span, &w.source)
             && source.is_file()
-            && theme::micro_btn(ui, "PUT BACK INTO THE VIDEO").on_hover_text("Makes a new video with this piece in place. The original isn't changed.").clicked()
+            && theme::micro_btn(ui, "PUT BACK INTO THE VIDEO")
+                .on_hover_text("Creates a new video with this edited window spliced back in. The original is never modified.")
+                .clicked()
         {
-            app.add(vec![Request { task: Task::Splice { clip: w.file.clone(), start, duration, mask: w.changed_in().map(Into::into) }, source: Some(source.clone()), group: None, finish: Default::default(), film: None }], None);
+            app.add(
+                vec![Request {
+                    task: Task::Splice { clip: w.file.clone(), start, duration, mask: w.changed_in().map(Into::into) },
+                    source: Some(source.clone()),
+                    group: None,
+                    finish: Default::default(),
+                    film: None,
+                }],
+                None,
+            );
         }
         if w.task.seed().is_some() {
-            if theme::micro_btn(ui, "ANOTHER TAKE").on_hover_text("The same again with another seed").clicked() {
+            if theme::micro_btn(ui, "ANOTHER TAKE").on_hover_text("Run the same settings with the next seed").clicked() {
                 app.another_take(w);
             }
-            if theme::micro_btn(ui, "USE ITS SETTINGS").on_hover_text("Puts the text and settings back on the right, to change them").clicked() {
+            if theme::micro_btn(ui, "USE ITS SETTINGS").on_hover_text("Restore prompt and settings into Studio").clicked() {
                 app.use_settings(w);
             }
         }
-        if theme::micro_btn(ui, if w.favourite { "★" } else { "☆" }).on_hover_text("Favourite").clicked() {
+        if theme::micro_btn(ui, if w.favourite { "★" } else { "☆" }).on_hover_text("Toggle favorite (F)").clicked() {
             app.update_work(&w.id, |w| w.favourite = !w.favourite);
         }
-        if theme::micro_btn(ui, "UPSCALE").on_hover_text("Opens it in Upscaler, to make it larger").clicked() {
-            app.send_to_upscaler(&w.file);
+        if theme::micro_btn(ui, "UPSCALE").on_hover_text("Send to Officina").clicked() {
+            app.send_to_officina(&w.file);
         }
         if theme::micro_btn(ui, "FOLDER").on_hover_text(w.file.display().to_string()).clicked() {
             shell::reveal(&w.file);
         }
-        if theme::micro_btn(ui, "DELETE").clicked() {
+        if theme::micro_btn(ui, "DELETE").on_hover_text("Move to Recycle Bin (Delete)").clicked() {
             app.ask = Some(Ask::Delete(vec![w.id.clone()]));
         }
     });
@@ -322,7 +379,7 @@ pub fn grid(ui: &mut egui::Ui, app: &mut App) {
         ui.add_space(6.0);
         let works = shown(app);
         if works.is_empty() {
-            ui.label(theme::weak(if app.works.is_empty() { "What you make shows up here, with its settings." } else { "Nothing like that." }));
+            ui.label(theme::weak(if app.works.is_empty() { "What you create shows up here with full provenance." } else { "No matching works." }));
             return;
         }
         let gap = 8.0;
@@ -347,10 +404,10 @@ pub fn grid(ui: &mut egui::Ui, app: &mut App) {
     });
 }
 
-/// How a work was made, as names and values.
+/// Provenance key-value pairs for the Gallery inspector.
 fn settings_of(w: &Work) -> Vec<(&'static str, String)> {
     let lora = |l: &Option<upscaler::comfy::Lora>| l.as_ref().map(|l| ("LoRA", format!("{} at {:.2}", l.name, l.strength)));
-    let refs = |all: &[std::path::PathBuf]| (!all.is_empty()).then(|| ("Also used", all.iter().map(|p| name_of(p)).collect::<Vec<_>>().join(", ")));
+    let refs = |all: &[std::path::PathBuf]| (!all.is_empty()).then(|| ("References", all.iter().map(|p| name_of(p)).collect::<Vec<_>>().join(", ")));
     let mut out = vec![("Kind", w.task.label().to_string()), ("Size", about(w))];
     match &w.task {
         Task::Picture(c) => {
@@ -372,7 +429,7 @@ fn settings_of(w: &Work) -> Vec<(&'static str, String)> {
         }
         Task::Animate(c) => {
             out.extend([("Quality", c.quality.label().into()), ("Seed", c.seed.to_string())]);
-            out.extend(c.end_frame.as_ref().map(|p| ("Ends on", name_of(p))));
+            out.extend(c.end_frame.as_ref().map(|p| ("End frame", name_of(p))));
             out.extend(lora(&c.lora));
         }
         Task::EditVideo(c) => {
@@ -421,7 +478,7 @@ pub fn details(ui: &mut egui::Ui, app: &mut App) {
             ui.add_space(8.0);
             let asked = w.task.all_prompts();
             if !asked.is_empty() {
-                theme::spec_header(ui, "Asked for", "");
+                theme::spec_header(ui, "Prompt", "");
                 ui.add(egui::Label::new(asked).selectable(true).wrap());
                 ui.add_space(6.0);
             }
@@ -455,7 +512,6 @@ pub fn details(ui: &mut egui::Ui, app: &mut App) {
 fn family(ui: &mut egui::Ui, app: &mut App, all: &[Arc<Work>]) {
     ui.horizontal_wrapped(|ui| {
         for w in all {
-            // A private relative shows up only where private ones do.
             if w.adult && !app.s.adult {
                 continue;
             }

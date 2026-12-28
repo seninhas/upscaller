@@ -76,7 +76,7 @@ pub fn summary(done: usize, failed: usize) -> Option<(String, String)> {
     match (done, failed) {
         (0, 0) => None,
         (d, 0) => Some(("Finished".into(), format!("{} ready", items(d)))),
-        (0, f) => Some(("Something failed".into(), format!("{} failed. Open Upscaler to see why.", items(f)))),
+        (0, f) => Some(("Something failed".into(), format!("{} failed. Open Officina to see why.", items(f)))),
         (d, f) => Some(("Finished, with problems".into(), format!("{} ready, {} failed", items(d), items(f)))),
     }
 }
@@ -103,6 +103,7 @@ mod tests {
     fn a_run_is_summed_up() {
         assert_eq!(summary(0, 0), None);
         assert_eq!(summary(1, 0).unwrap().1, "1 item ready");
+        assert_eq!(summary(0, 2).unwrap().1, "2 items failed. Open Officina to see why.");
         assert_eq!(summary(3, 1).unwrap().1, "3 items ready, 1 item failed");
     }
 }

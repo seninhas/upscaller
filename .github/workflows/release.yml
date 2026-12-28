@@ -55,7 +55,7 @@ jobs:
         with:
           name: windows-zips
           path: |
-            upscaler-${{ github.ref_name }}-win64.zip
+            officina-${{ github.ref_name }}-win64.zip
             cubiculum-${{ github.ref_name }}-win64.zip
           if-no-files-found: error
 
@@ -102,7 +102,7 @@ jobs:
         run: |
           set -euo pipefail
           UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
-          OUT_APK="../upscaler-companion-${TAG}.apk"
+          OUT_APK="../nuntius-${TAG}.apk"
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             KEYSTORE="$(mktemp --suffix=.jks)"
             ALIGNED_APK="$(mktemp --suffix=.apk)"
@@ -127,7 +127,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: upscaler-companion-${{ github.ref_name }}.apk
+          path: nuntius-${{ github.ref_name }}.apk
           if-no-files-found: ignore
 
   publish:
@@ -143,7 +143,7 @@ jobs:
           merge-multiple: true
       # The phone app may be missing, but nothing else.
       - name: Check the packages
-        run: test -s "dist/upscaler-$TAG-win64.zip" && test -s "dist/cubiculum-$TAG-win64.zip"
+        run: test -s "dist/officina-$TAG-win64.zip" && test -s "dist/cubiculum-$TAG-win64.zip"
         env:
           TAG: ${{ github.ref_name }}
       - name: Create GitHub Release

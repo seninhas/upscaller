@@ -10,6 +10,8 @@ use crate::tools::Tools;
 
 /// The longest side a mask is painted at; it is scaled to the picture when used.
 const LONGEST: u32 = 1024;
+/// Maximum number of undone strokes kept on the bounded redo stack.
+const MAX_REDO: usize = 64;
 
 #[derive(Debug, Clone)]
 struct Stroke {
@@ -29,6 +31,7 @@ pub struct Mask {
     /// How much each pixel may change, by row.
     pub amount: Vec<u8>,
     strokes: Vec<Stroke>,
+    redo: Vec<Stroke>,
 }
 
 impl Mask {
@@ -37,7 +40,13 @@ impl Mask {
         let k = (f64::from(LONGEST) / f64::from(width.max(height).max(1))).min(1.0);
         let side = |v: u32| ((f64::from(v) * k).round() as u32).max(1);
         let (width, height) = (side(width), side(height));
-        Self { width, height, amount: vec![0; (width * height) as usize], strokes: Vec::new() }
+        Self {
+            width,
+            height,
+            amount: vec![0; (width * height) as usize],
+            strokes: Vec::new(),
+            redo: Vec::new(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -45,6 +54,7 @@ impl Mask {
     }
 
     pub fn begin(&mut self, at: (f32, f32), radius: f32, soft: f32, erase: bool) {
+        self.redo.clear();
         self.strokes.push(Stroke { points: Vec::new(), radius, soft: soft.clamp(0.0, 1.0), erase });
         self.extend(at);
     }
@@ -62,20 +72,40 @@ impl Mask {
         !self.strokes.is_empty()
     }
 
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     pub fn undo(&mut self) {
-        self.strokes.pop();
+        let Some(undone) = self.strokes.pop() else { return };
+        if self.redo.len() >= MAX_REDO {
+            self.redo.remove(0);
+        }
+        self.redo.push(undone);
         self.amount.fill(0);
         for s in std::mem::take(&mut self.strokes) {
-            for (i, &p) in s.points.iter().enumerate() {
-                self.line(s.points[i.saturating_sub(1)], p, s.radius, s.soft, s.erase);
-            }
+            self.paint_stroke(&s);
             self.strokes.push(s);
         }
     }
 
+    pub fn redo(&mut self) -> bool {
+        let Some(s) = self.redo.pop() else { return false };
+        self.paint_stroke(&s);
+        self.strokes.push(s);
+        true
+    }
+
     pub fn clear(&mut self) {
         self.strokes.clear();
+        self.redo.clear();
         self.amount.fill(0);
+    }
+
+    fn paint_stroke(&mut self, s: &Stroke) {
+        for (i, &p) in s.points.iter().enumerate() {
+            self.line(s.points[i.saturating_sub(1)], p, s.radius, s.soft, s.erase);
+        }
     }
 
     fn line(&mut self, a: (f32, f32), b: (f32, f32), radius: f32, soft: f32, erase: bool) {
@@ -167,5 +197,60 @@ mod tests {
         assert!(across.windows(2).all(|w| w[0] > w[1]) && across[0] > 240 && across[4] < 40, "{across:?}");
         // Off the picture is fine.
         m.begin((-1.0, 3.0), 0.1, 0.5, false);
+    }
+
+    #[test]
+    fn redo_replays_strokes_and_clears_on_new_stroke_or_clear() {
+        let mut m = Mask::new(512, 512);
+        assert!(!m.can_undo() && !m.can_redo() && !m.redo());
+
+        // Paint stroke 1, then erase center in stroke 2.
+        m.begin((0.2, 0.5), 0.06, 0.0, false);
+        m.extend((0.8, 0.5));
+        let after_first = m.amount.clone();
+        assert!(m.can_undo() && !m.can_redo());
+
+        m.begin((0.5, 0.5), 0.04, 0.0, true);
+        let after_second = m.amount.clone();
+        assert_eq!(at(&m, 0.5, 0.5), 0);
+
+        // Undo stroke 2 -> redo becomes available and replays stroke 2 accurately.
+        m.undo();
+        assert!(m.can_redo());
+        assert_eq!(m.amount, after_first);
+        assert!(m.redo());
+        assert!(!m.can_redo());
+        assert_eq!(m.amount, after_second);
+
+        // Undo both strokes -> redo one -> start a new stroke -> redo stack is cleared!
+        m.undo();
+        m.undo();
+        assert!(m.is_empty() && !m.can_undo() && m.can_redo());
+        assert!(m.redo());
+        assert_eq!(m.amount, after_first);
+        assert!(m.can_redo());
+
+        m.begin((0.1, 0.1), 0.05, 0.0, false);
+        assert!(!m.can_redo() && !m.redo());
+
+        // Undo once so redo is non-empty, then verify clear() wipes both undo and redo.
+        m.undo();
+        assert!(m.can_redo());
+        m.clear();
+        assert!(m.is_empty() && !m.can_undo() && !m.can_redo() && !m.redo());
+
+        // Bounded redo stack caps retained strokes at MAX_REDO.
+        for i in 0..(MAX_REDO + 8) {
+            let x = (i as f32 % 10.0) * 0.08 + 0.1;
+            m.begin((x, 0.5), 0.02, 0.0, false);
+        }
+        while m.can_undo() {
+            m.undo();
+        }
+        let mut redone = 0;
+        while m.redo() {
+            redone += 1;
+        }
+        assert_eq!(redone, MAX_REDO);
     }
 }

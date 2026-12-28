@@ -9,7 +9,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use upscaler::comfy::{Comfy, Lora, LoraFile};
 use upscaler::config::Config;
+use upscaler::fetch;
+use upscaler::ingest::{self, IngestSource};
 use upscaler::job::{self, Cancel};
+use upscaler::models::{self, ModelStatus, Slot};
+use upscaler::rewrite::Tier as RewriteTier;
 use upscaler::studio::film::{Fit, Start};
 use upscaler::studio::finish::{Finish, FinishScale};
 use upscaler::studio::storyboard::{self, Shot, StoryboardChoices};
@@ -20,8 +24,8 @@ use upscaler::{animate, create, edit, options, units, video_edit};
 #[derive(Parser)]
 #[command(name = "cubiculum-cli", version, about = "Create and edit pictures and short clips with the models in your own ComfyUI")]
 struct Cli {
-    /// Upscaler's settings file, for where FFmpeg and ComfyUI are (default: UPSCALER_CONFIG,
-    /// then upscaler.toml next to the app or here).
+    /// Officina's settings file, for where FFmpeg and ComfyUI are (default: OFFICINA_CONFIG /
+    /// UPSCALER_CONFIG, then officina.toml / upscaler.toml next to the app or here).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -54,6 +58,9 @@ struct Common {
     /// Restore faces using ONNX face restoration (use `--faces` or `--faces=0.65`, strength 0.1..=1.0).
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "0.65", value_name = "STRENGTH")]
     faces: Option<f32>,
+    /// Override the active model id from the contextual registry (see `cubiculum-cli models list`).
+    #[arg(long, value_name = "ID")]
+    model: Option<String>,
 }
 
 fn parse_finish(scale_str: &str, is_clip: bool, smooth: bool, faces: Option<f32>) -> Result<Finish> {
@@ -77,6 +84,27 @@ fn abs(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
 
+/// Resolves a local file path (normalizing HEIC, JXR HDR, or HDR video as needed) or an `http(s)://`
+/// web URL through the universal ingest pipeline.
+fn resolve_input(tools: &Tools, raw: &str, cancel: &Cancel) -> Result<PathBuf> {
+    let source = if fetch::is_link(raw) {
+        IngestSource::Url(raw.trim().to_string())
+    } else {
+        IngestSource::File(abs(PathBuf::from(raw)))
+    };
+    let mut last = String::new();
+    let prepared = ingest::prepare(tools, None, source, cancel, &mut |stage| {
+        if stage != last {
+            eprintln!("{stage}");
+            last = stage;
+        }
+    })?;
+    if let Some(note) = prepared.origin_note {
+        eprintln!("ingested: {note}");
+    }
+    Ok(prepared.path)
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Make a picture from a description, e.g. `cubiculum-cli create "a lighthouse at dusk"`.
@@ -89,10 +117,16 @@ enum Cmd {
         size: u32,
         #[arg(long, value_enum, default_value_t = edit::Quality::Fast)]
         quality: edit::Quality,
-        /// A picture of who or what is in it ("the woman from picture 1 rows a boat"). Repeat it
-        /// for more.
-        #[arg(long = "ref", value_name = "FILE")]
-        refs: Vec<PathBuf>,
+        /// A picture (file path or URL) of who or what is in it ("the woman from picture 1 rows a boat").
+        /// Repeat it for more.
+        #[arg(long = "ref", value_name = "PATH_OR_URL")]
+        refs: Vec<String>,
+        /// First expand the prompt in detail using the prompt rewriter.
+        #[arg(long)]
+        write_out: bool,
+        /// Use the fast Tier-1 (`Qwen3 4B`) text-only prompt rewriter (< 2.5 s).
+        #[arg(long)]
+        rewrite_fast: bool,
         #[command(flatten)]
         common: Common,
     },
@@ -113,12 +147,17 @@ enum Cmd {
         /// minute and a half.
         #[arg(long)]
         write_out: bool,
+        /// Use the fast Tier-1 (`Qwen3 4B`) text-only prompt rewriter (< 2.5 s).
+        #[arg(long)]
+        rewrite_fast: bool,
         #[command(flatten)]
         common: Common,
     },
     /// Change a picture by saying what to change.
     Edit {
-        input: PathBuf,
+        /// Source picture (local path or web URL).
+        #[arg(value_name = "INPUT_OR_URL")]
+        input: String,
         prompt: String,
         #[arg(long, value_enum, default_value_t = edit::Quality::Fast)]
         quality: edit::Quality,
@@ -131,20 +170,25 @@ enum Cmd {
         /// then be empty ("").
         #[arg(long, value_name = "X,Y,W,H", conflicts_with = "mask")]
         area: Option<options::Area>,
-        /// Another picture to take something from ("the hat from the second picture"). Repeat it
-        /// for more.
-        #[arg(long = "ref", value_name = "FILE")]
-        refs: Vec<PathBuf>,
+        /// Another picture (file path or URL) to take something from ("the hat from the second picture").
+        /// Repeat it for more.
+        #[arg(long = "ref", value_name = "PATH_OR_URL")]
+        refs: Vec<String>,
         /// First have the prompt written out in detail, by Qwen-Image-2.1's prompt rewriter. Helps
-        /// with text in a picture, "only one of these" and new colours. Takes up to a minute.
+        /// with text in a picture, "only one of these" and new colors. Takes up to a minute.
         #[arg(long, conflicts_with_all = ["mask", "area"])]
         write_out: bool,
+        /// Use the fast Tier-1 (`Qwen3 4B`) text-only prompt rewriter (< 2.5 s).
+        #[arg(long, conflicts_with_all = ["mask", "area"])]
+        rewrite_fast: bool,
         #[command(flatten)]
         common: Common,
     },
     /// Turn a picture into a clip.
     Animate {
-        input: PathBuf,
+        /// Source picture or video (local path or web URL).
+        #[arg(value_name = "INPUT_OR_URL")]
+        input: String,
         /// What should move, and how.
         prompt: String,
         #[arg(long, default_value = animate::DEFAULT_NEGATIVE)]
@@ -155,19 +199,24 @@ enum Cmd {
         size: animate::Resolution,
         #[arg(long, value_enum, default_value_t = animate::Quality::Fast)]
         quality: animate::Quality,
-        /// The picture to end on.
-        #[arg(long, value_name = "FILE")]
-        end_frame: Option<PathBuf>,
+        /// The picture to end on (local path or web URL).
+        #[arg(long, value_name = "PATH_OR_URL")]
+        end_frame: Option<String>,
         /// First have it written out in detail: what moves and how the camera does. Takes up to a
         /// minute and a half.
         #[arg(long)]
         write_out: bool,
+        /// Use the fast Tier-1 (`Qwen3 4B`) text-only prompt rewriter (< 2.5 s).
+        #[arg(long)]
+        rewrite_fast: bool,
         #[command(flatten)]
         common: Common,
     },
     /// Change 1 to 5 seconds of a video by saying what to change.
     EditVideo {
-        input: PathBuf,
+        /// Source video (local path or web URL).
+        #[arg(value_name = "INPUT_OR_URL")]
+        input: String,
         prompt: String,
         #[arg(long, default_value = animate::DEFAULT_NEGATIVE)]
         negative: String,
@@ -184,9 +233,9 @@ enum Cmd {
         /// How closely to follow the original movement, 0.2 to 1.
         #[arg(long, default_value_t = 1.0)]
         strength: f32,
-        /// A picture of what things should look like.
-        #[arg(long = "ref", value_name = "FILE")]
-        ref_image: Option<PathBuf>,
+        /// A picture (local path or web URL) of what things should look like.
+        #[arg(long = "ref", visible_alias = "ref-image", value_name = "PATH_OR_URL")]
+        ref_image: Option<String>,
         /// Only change what is white in this picture.
         #[arg(long, value_name = "FILE")]
         mask: Option<PathBuf>,
@@ -206,9 +255,9 @@ enum Cmd {
         shots: Vec<String>,
         #[arg(long, value_enum, default_value_t = animate::Length::S3)]
         duration: animate::Length,
-        /// Optional starting picture for Shot 1.
-        #[arg(long, value_name = "FILE")]
-        start_image: Option<PathBuf>,
+        /// Optional starting picture for Shot 1 (local path or web URL).
+        #[arg(long, value_name = "PATH_OR_URL")]
+        start_image: Option<String>,
         #[arg(long, value_enum, default_value_t = create::Shape::Landscape)]
         shape: create::Shape,
         #[arg(long, value_enum, default_value_t = animate::Resolution::P480)]
@@ -217,13 +266,20 @@ enum Cmd {
         quality: animate::Quality,
         #[arg(long, default_value = animate::DEFAULT_NEGATIVE)]
         negative: String,
+        /// First expand Shot 1's prompt in detail using the prompt rewriter.
+        #[arg(long)]
+        write_out: bool,
+        /// Use the fast Tier-1 (`Qwen3 4B`) text-only prompt rewriter (< 2.5 s).
+        #[arg(long)]
+        rewrite_fast: bool,
         #[command(flatten)]
         common: Common,
     },
     /// Seamlessly continue an existing clip with Wan 2.2 and join the result.
     Extend {
-        /// Existing video clip to extend.
-        input: PathBuf,
+        /// Existing video clip to extend (local path or web URL).
+        #[arg(value_name = "INPUT_OR_URL")]
+        input: String,
         /// What happens next after the clip.
         prompt: String,
         #[arg(long, value_enum, default_value_t = animate::Length::S3)]
@@ -242,12 +298,33 @@ enum Cmd {
         #[command(subcommand)]
         command: FilmCmd,
     },
+    /// Inspect, scan, or download curated models across all contextual slots.
+    Models {
+        #[command(subcommand)]
+        action: ModelsCmd,
+    },
     /// Show what was found: ComfyUI and its models.
     Check,
     /// Download and verify the ONNX face restoration models (YuNet + GFPGAN 1.4).
     InstallFaceModels,
     /// List the LoRAs in ComfyUI's loras folder, and whether each fits the picture model.
     Loras,
+}
+
+#[derive(Subcommand)]
+enum ModelsCmd {
+    /// Show contextual slots, installed status, RAM eligibility, license badge, and active default.
+    List,
+    /// Scan ComfyUI's local models folder for checkpoints, diffusion models, text encoders, and LoRAs.
+    Scan,
+    /// Download or update a curated model by id into ComfyUI's models folder.
+    Pull {
+        /// Curated model id (see `cubiculum-cli models list`).
+        id: String,
+        /// Keep a `.bak` copy of any existing file before replacing it.
+        #[arg(long)]
+        keep_backup: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -398,7 +475,9 @@ fn film(s: &Studio, command: FilmCmd) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "warn".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_env("OFFICINA_LOG")
+        .or_else(|_| tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG"))
+        .unwrap_or_else(|_| "warn".into());
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
     let result = run(Cli::parse());
     // A ComfyUI started on the way would outlive this program.
@@ -426,37 +505,194 @@ fn pick_lora(all: impl FnOnce() -> Vec<LoraFile>, common: &Common, picture_model
     Ok(Some(Lora { name: found.name.clone(), strength: common.lora_strength }))
 }
 
+fn format_mb(mb: u64) -> String {
+    if mb >= 1024 {
+        format!("{:.1} GB", mb as f64 / 1024.0)
+    } else {
+        format!("{mb} MB")
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * MB;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else {
+        format!("{:.1} MB", b / MB)
+    }
+}
+
+fn run_models(config: &Config, action: ModelsCmd) -> Result<()> {
+    match action {
+        ModelsCmd::List => {
+            let comfy = Comfy::find(&config.comfyui, &config.comfyui_models).ok();
+            let tools = Tools::find(config).ok();
+            let reg = models::inventory(comfy.as_ref(), tools.as_ref());
+            println!(
+                "System RAM: {} free / {} total",
+                format_mb(reg.available_ram_mb),
+                format_mb(reg.total_ram_mb)
+            );
+            if let Some(ver) = &reg.comfyui_version {
+                println!("ComfyUI:    {ver}");
+            }
+            if let Some(warn) = &reg.comfyui_warning {
+                eprintln!("warning: {warn}");
+            }
+            for slot in Slot::ALL {
+                let items = reg.for_slot(slot);
+                if items.is_empty() {
+                    continue;
+                }
+                println!("\n[{}]", slot.label());
+                for m in items {
+                    let active = if m.is_active { "*" } else { " " };
+                    let default_tag = if m.is_default { " (default)" } else { "" };
+                    let status = match m.status {
+                        ModelStatus::Installed => "Installed".to_string(),
+                        ModelStatus::Available => "Available".to_string(),
+                        ModelStatus::RamInsufficient { need_mb, have_mb } => {
+                            format!("RAM needed (>= {}, have {})", format_mb(need_mb), format_mb(have_mb))
+                        }
+                    };
+                    let size = m.size_mb.map(|s| format!(" · {}", format_mb(s))).unwrap_or_default();
+                    println!(" {active} {:<22} {:<32} [{}] · {}{size}{default_tag}", m.id, m.label, m.license, status);
+                }
+            }
+            Ok(())
+        }
+        ModelsCmd::Scan => {
+            let comfy = Comfy::find(&config.comfyui, &config.comfyui_models)?;
+            let active_diff = models::inventory(Some(&comfy), None)
+                .active_for(Slot::ImageEdit)
+                .map(|m| m.filename.clone());
+            let scan = models::scan_local(&comfy, active_diff.as_deref());
+            println!("ComfyUI models folder: {}", comfy.models.display());
+            let print_section = |title: &str, files: &[models::ScannedFile]| {
+                println!("\n{title} ({}):", files.len());
+                if files.is_empty() {
+                    println!("  (none)");
+                    return;
+                }
+                for f in files {
+                    let tag = f.recognized_id.as_deref().map(|id| format!(" [{id}]")).unwrap_or_default();
+                    println!("  {} ({}){tag}", f.relative_path, format_bytes(f.size_bytes));
+                }
+            };
+            print_section("Diffusion models", &scan.diffusion_models);
+            print_section("Checkpoints", &scan.checkpoints);
+            print_section("Text encoders", &scan.text_encoders);
+            println!("\nLoRAs ({}):", scan.loras.len());
+            if scan.loras.is_empty() {
+                println!("  (none)");
+            } else {
+                for l in &scan.loras {
+                    let fit = if l.layers == 0 {
+                        "not checked".to_string()
+                    } else if l.usable {
+                        format!("fits ({}/{} layers)", l.fits, l.layers)
+                    } else {
+                        format!("incompatible ({}/{} layers)", l.fits, l.layers)
+                    };
+                    println!("  {} ({}) — {fit}", l.name, format_bytes(l.size_bytes));
+                }
+            }
+            Ok(())
+        }
+        ModelsCmd::Pull { id, keep_backup } => {
+            let entry = models::CURATED
+                .iter()
+                .find(|e| e.id.eq_ignore_ascii_case(id.trim()))
+                .with_context(|| format!("unknown curated model id {id:?} (run `cubiculum-cli models list` to see available ids)"))?;
+            let cancel = Cancel::default();
+            if entry.id == "yunet+gfpgan-1.4" {
+                let dir = upscaler::face::models_dir_for(&config.models)?;
+                eprintln!("Installing {} into {}...", entry.label, dir.display());
+                let mut last = (String::new(), -1i32);
+                upscaler::face::install(&dir, &cancel, &mut |p| {
+                    let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
+                    if p.stage != last.0 || pct / 5 != last.1 / 5 {
+                        if pct >= 0 {
+                            eprintln!("{}: {pct}%", p.stage);
+                        } else {
+                            eprintln!("{}", p.stage);
+                        }
+                        last = (p.stage.clone(), pct);
+                    }
+                })?;
+                println!("{} ready in {}", entry.label, dir.display());
+                return Ok(());
+            }
+            if entry.url.is_empty() {
+                bail!("{} ({}) is bundled or manually installed and has no download URL.", entry.label, entry.id);
+            }
+            let comfy = Comfy::find(&config.comfyui, &config.comfyui_models)?;
+            let mut last_stage = String::new();
+            let mut last_bucket = 0u64;
+            let mut report_dl = |p: models::DownloadProgress| {
+                const STEP: u64 = 16 * 1024 * 1024;
+                let bucket = p.bytes_done / STEP;
+                if p.stage != last_stage || bucket != last_bucket {
+                    if let Some(total) = p.bytes_total.filter(|&t| t > 0) {
+                        let pct = ((p.bytes_done as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                        eprintln!("{} ({pct:.0}% · {})", p.stage, format_bytes(p.bytes_done));
+                    } else if p.bytes_done > 0 {
+                        eprintln!("{} ({})", p.stage, format_bytes(p.bytes_done));
+                    } else {
+                        eprintln!("{}", p.stage);
+                    }
+                    last_stage = p.stage;
+                    last_bucket = bucket;
+                }
+            };
+            let installed = models::download(&comfy, entry, keep_backup, &cancel, &mut report_dl)?;
+            println!("{}", installed.display());
+            for comp in models::companion_files(entry.id) {
+                let comp_dest = comfy.models.join(comp.subfolder).join(comp.filename);
+                if !comp_dest.is_file() {
+                    let comp_path = models::download_to(comp.url, &comp_dest, None, keep_backup, &cancel, &mut report_dl)?;
+                    println!("{}", comp_path.display());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     let config = Config::load(cli.config.as_deref())?;
-    if matches!(cli.command, Cmd::InstallFaceModels) {
-        let dir = upscaler::face::models_dir_for(&config.models)?;
-        eprintln!("Installing face models into {}...", dir.display());
-        let mut last = (String::new(), -1i32);
-        upscaler::face::install(&dir, &Cancel::default(), &mut |p| {
-            let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
-            if p.stage != last.0 || pct / 5 != last.1 / 5 {
-                if pct >= 0 {
-                    eprintln!("{}: {pct}%", p.stage);
-                } else {
-                    eprintln!("{}", p.stage);
+    match cli.command {
+        Cmd::InstallFaceModels => {
+            let dir = upscaler::face::models_dir_for(&config.models)?;
+            eprintln!("Installing face models into {}...", dir.display());
+            let mut last = (String::new(), -1i32);
+            upscaler::face::install(&dir, &Cancel::default(), &mut |p| {
+                let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
+                if p.stage != last.0 || pct / 5 != last.1 / 5 {
+                    if pct >= 0 {
+                        eprintln!("{}: {pct}%", p.stage);
+                    } else {
+                        eprintln!("{}", p.stage);
+                    }
+                    last = (p.stage.clone(), pct);
                 }
-                last = (p.stage.clone(), pct);
-            }
-        })?;
-        println!("Face models ready in {}", dir.display());
-        return Ok(());
+            })?;
+            println!("Face models ready in {}", dir.display());
+            return Ok(());
+        }
+        Cmd::Models { action } => return run_models(&config, action),
+        _ => {}
     }
     let comfy = Comfy::find(&config.comfyui, &config.comfyui_models)?;
-    let side = |s: u32| if edit::SIZES.contains(&s) { Ok(s) } else { Err(anyhow::anyhow!("--size must be one of {:?}", edit::SIZES)) };
-    let mut splice = false;
-    let mut rewrite = false;
-    let (mut task, source, is_clip, common) = match cli.command {
-        Cmd::InstallFaceModels => unreachable!("handled before Comfy::find"),
+    match cli.command {
+        Cmd::InstallFaceModels | Cmd::Models { .. } => unreachable!("handled before Comfy::find"),
         Cmd::Film { command } => {
             let (settings, tools) = (Settings::load()?, Tools::find(&config)?);
             let gallery = Gallery::open().context("APPDATA isn't set")?;
             let (scratch, folder) = (job::scratch_dir(&config.work_dir), settings.folder());
-            return film(&Studio { tools: &tools, comfy: Ok(&comfy), scratch: &scratch, gallery: &gallery, folder: &folder, adult: settings.adult }, command);
+            film(&Studio { tools: &tools, comfy: Ok(&comfy), scratch: &scratch, gallery: &gallery, folder: &folder, adult: settings.adult }, command)
         }
         Cmd::Check => {
             println!("Pictures:   {}", comfy.describe());
@@ -469,7 +705,7 @@ fn run(cli: Cli) -> Result<()> {
                 let smooth = upscaler::smooth::find(&comfy.root, &comfy.models).map_or_else(|e| e, |_| "RIFE ready".into());
                 println!("Finish AI:  {ai} · faces: {face} · smooth: {smooth}");
             }
-            return Ok(());
+            Ok(())
         }
         Cmd::Loras => {
             for f in comfy.loras() {
@@ -480,55 +716,161 @@ fn run(cli: Cli) -> Result<()> {
                 };
                 println!("{}  ({how})", f.name);
             }
-            return Ok(());
+            Ok(())
         }
-        Cmd::Create { prompt, shape, size, quality, refs, common } => {
+        other => run_generation(&config, &comfy, other),
+    }
+}
+
+fn run_generation(config: &Config, comfy: &Comfy, command: Cmd) -> Result<()> {
+    let settings = Settings::load()?;
+    let tools = Tools::find(config)?;
+    let gallery = Gallery::open().context("APPDATA isn't set")?;
+    let (scratch, folder) = (job::scratch_dir(&config.work_dir), settings.folder());
+    let cancel = Cancel::default();
+    let side = |s: u32| if edit::SIZES.contains(&s) { Ok(s) } else { Err(anyhow::anyhow!("--size must be one of {:?}", edit::SIZES)) };
+    let mut splice = false;
+    let mut rewrite_mode: Option<Option<RewriteTier>> = None;
+    let pick_rewrite = |write_out: bool, rewrite_fast: bool| -> Option<Option<RewriteTier>> {
+        if rewrite_fast {
+            Some(Some(RewriteTier::Fast))
+        } else if write_out {
+            Some(None)
+        } else {
+            None
+        }
+    };
+
+    let (mut task, source, is_clip, common) = match command {
+        Cmd::InstallFaceModels | Cmd::Models { .. } | Cmd::Film { .. } | Cmd::Check | Cmd::Loras => {
+            unreachable!("handled before run_generation")
+        }
+        Cmd::Create { prompt, shape, size, quality, refs, write_out, rewrite_fast, common } => {
+            rewrite_mode = pick_rewrite(write_out, rewrite_fast);
             if refs.len() > edit::MAX_REFS {
                 bail!("at most {} --ref pictures", edit::MAX_REFS);
             }
-            let refs = refs.into_iter().map(abs).collect();
+            let refs = refs
+                .iter()
+                .map(|r| resolve_input(&tools, r, &cancel))
+                .collect::<Result<Vec<_>>>()?;
             let lora = pick_lora(|| comfy.loras(), &common, true)?;
-            (Task::Picture(create::PictureChoices { prompt, shape, side: side(size)?, quality, seed: common.seed, lora, refs }), None, false, common)
+            (
+                Task::Picture(create::PictureChoices {
+                    prompt,
+                    shape,
+                    side: side(size)?,
+                    quality,
+                    seed: common.seed,
+                    lora,
+                    refs,
+                    model_override: common.model.clone(),
+                }),
+                None,
+                false,
+                common,
+            )
         }
-        Cmd::CreateClip { prompt, negative, shape, duration, size, quality, write_out, common } => {
-            rewrite = write_out;
+        Cmd::CreateClip { prompt, negative, shape, duration, size, quality, write_out, rewrite_fast, common } => {
+            rewrite_mode = pick_rewrite(write_out, rewrite_fast);
             let models = comfy.clip_models();
             let lora = pick_lora(|| models.first().map(|m| comfy.loras_for(m.diffusion_model())).unwrap_or_default(), &common, false)?;
-            let c = create::ClipChoices { prompt, negative_prompt: negative, shape, length: duration, resolution: size, quality, seed: common.seed, lora, model: None };
+            let c = create::ClipChoices {
+                prompt,
+                negative_prompt: negative,
+                shape,
+                length: duration,
+                resolution: size,
+                quality,
+                seed: common.seed,
+                lora,
+                model: None,
+                model_override: common.model.clone(),
+            };
             (Task::Clip(c), None, true, common)
         }
-        Cmd::Edit { input, prompt, quality, size, mask, area, refs, write_out, common } => {
-            rewrite = write_out;
+        Cmd::Edit { input, prompt, quality, size, mask, area, refs, write_out, rewrite_fast, common } => {
+            rewrite_mode = pick_rewrite(write_out, rewrite_fast);
             if refs.len() > edit::MAX_REFS {
                 bail!("at most {} --ref pictures", edit::MAX_REFS);
             }
+            let input = resolve_input(&tools, &input, &cancel)?;
             let mask = mask.map(abs);
-            let refs = refs.into_iter().map(abs).collect();
+            let refs = refs
+                .iter()
+                .map(|r| resolve_input(&tools, r, &cancel))
+                .collect::<Result<Vec<_>>>()?;
             let lora = pick_lora(|| comfy.loras(), &common, true)?;
-            (Task::Edit(edit::Choices { prompt, quality, side: side(size)?, seed: common.seed, lora, mask, area, refs }), Some(input), false, common)
+            (
+                Task::Edit(edit::Choices {
+                    prompt,
+                    quality,
+                    side: side(size)?,
+                    seed: common.seed,
+                    lora,
+                    mask,
+                    area,
+                    refs,
+                    model_override: common.model.clone(),
+                }),
+                Some(input),
+                false,
+                common,
+            )
         }
-        Cmd::Animate { input, prompt, negative, duration, size, quality, end_frame, write_out, common } => {
-            rewrite = write_out;
-            let end_frame = end_frame.map(abs);
+        Cmd::Animate { input, prompt, negative, duration, size, quality, end_frame, write_out, rewrite_fast, common } => {
+            rewrite_mode = pick_rewrite(write_out, rewrite_fast);
+            let input = resolve_input(&tools, &input, &cancel)?;
+            let end_frame = end_frame.as_deref().map(|f| resolve_input(&tools, f, &cancel)).transpose()?;
             let inv = comfy.wan_inventory();
             let lora = pick_lora(|| inv.backends.first().map(|b| comfy.wan_loras(b)).unwrap_or_default(), &common, false)?;
-            let c = animate::Choices { prompt, negative_prompt: negative, length: duration, resolution: size, quality, seed: common.seed, end_frame, lora, backend_id: None, from: None };
+            let c = animate::Choices {
+                prompt,
+                negative_prompt: negative,
+                length: duration,
+                resolution: size,
+                quality,
+                seed: common.seed,
+                end_frame,
+                lora,
+                backend_id: None,
+                from: None,
+                model_override: common.model.clone(),
+            };
             (Task::Animate(c), Some(input), true, common)
         }
         Cmd::EditVideo { input, prompt, negative, start, duration, size, quality, strength, ref_image, mask, follow, splice: back, common } => {
             splice = back;
             let start = units::parse_timestamp(&start).map_err(|e| anyhow::anyhow!("invalid --start {start}: {e}"))?;
-            let ref_image = ref_image.map(abs);
+            let input = resolve_input(&tools, &input, &cancel)?;
+            let ref_image = ref_image.as_deref().map(|r| resolve_input(&tools, r, &cancel)).transpose()?;
             let mask = mask.map(abs);
             let inv = comfy.v2v_inventory();
             let lora = pick_lora(|| inv.backends.first().map(|b| comfy.v2v_loras(b)).unwrap_or_default(), &common, false)?;
-            let c = video_edit::Choices { prompt, negative_prompt: negative, start, duration, resolution: size, quality, strength, ref_image, mask, follow, lora, seed: common.seed, backend_id: None };
+            let c = video_edit::Choices {
+                prompt,
+                negative_prompt: negative,
+                start,
+                duration,
+                resolution: size,
+                quality,
+                strength,
+                ref_image,
+                mask,
+                follow,
+                lora,
+                seed: common.seed,
+                backend_id: None,
+                model_override: common.model.clone(),
+            };
             (Task::EditVideo(c), Some(input), true, common)
         }
-        Cmd::Storyboard { shots, duration, start_image, shape, size, quality, negative, common } => {
+        Cmd::Storyboard { shots, duration, start_image, shape, size, quality, negative, write_out, rewrite_fast, common } => {
+            rewrite_mode = pick_rewrite(write_out, rewrite_fast);
             if shots.is_empty() || shots.len() > storyboard::MAX_SHOTS {
                 bail!("storyboard requires between 1 and {} --shot prompts", storyboard::MAX_SHOTS);
             }
+            let start_image = start_image.as_deref().map(|s| resolve_input(&tools, s, &cancel)).transpose()?;
             let inv = comfy.wan_inventory();
             let lora = pick_lora(|| inv.backends.first().map(|b| comfy.wan_loras(b)).unwrap_or_default(), &common, false)?;
             let c = StoryboardChoices {
@@ -546,7 +888,7 @@ fn run(cli: Cli) -> Result<()> {
             (Task::Storyboard(c), start_image, true, common)
         }
         Cmd::Extend { input, prompt, duration, size, quality, negative, common } => {
-            let input = std::path::absolute(&input).unwrap_or(input);
+            let input = resolve_input(&tools, &input, &cancel)?;
             let inv = comfy.wan_inventory();
             let lora = pick_lora(|| inv.backends.first().map(|b| comfy.wan_loras(b)).unwrap_or_default(), &common, false)?;
             let c = StoryboardChoices {
@@ -565,23 +907,21 @@ fn run(cli: Cli) -> Result<()> {
         }
     };
     let finish = common.finish(is_clip)?;
-    // The gallery remembers where things came from, also when this folder isn't the current one.
-    let source = source.map(|s| std::path::absolute(&s).unwrap_or(s));
-    let settings = Settings::load()?;
-    let tools = Tools::find(&config)?;
-    let gallery = Gallery::open().context("APPDATA isn't set")?;
-    let (scratch, folder) = (job::scratch_dir(&config.work_dir), settings.folder());
-    let s = Studio { tools: &tools, comfy: Ok(&comfy), scratch: &scratch, gallery: &gallery, folder: &folder, adult: settings.adult };
+    let s = Studio { tools: &tools, comfy: Ok(comfy), scratch: &scratch, gallery: &gallery, folder: &folder, adult: settings.adult };
 
-    if rewrite {
+    if let Some(explicit_tier) = rewrite_mode {
         let mut last = String::new();
         let request = Request { task: task.clone(), source: source.clone(), group: None, finish: Default::default(), film: None };
-        let text = studio::write_out(&s, &request, &Cancel::default(), &mut |p| {
+        let mut report_rw = |p: job::Progress| {
             if p.stage != last {
                 eprintln!("{}", p.stage);
                 last = p.stage;
             }
-        })?;
+        };
+        let text = match explicit_tier {
+            Some(tier) => studio::write_out_tier(&s, &request, tier, &cancel, &mut report_rw)?,
+            None => studio::write_out(&s, &request, &cancel, &mut report_rw)?,
+        };
         eprintln!("written out: {text}");
         task.set_prompt(text);
     }
@@ -689,7 +1029,7 @@ mod tests {
         .unwrap();
         match cli.command {
             Cmd::Extend { input, prompt, common, .. } => {
-                assert_eq!(input, PathBuf::from("clip.mp4"));
+                assert_eq!(input, "clip.mp4");
                 assert_eq!(prompt, "the door opens slowly");
                 assert_eq!(common.finish(true).unwrap(), Finish { scale: FinishScale::Hd, smooth: false, faces: Some(0.8) });
             }
@@ -700,7 +1040,7 @@ mod tests {
         let cli = Cli::try_parse_from(["cubiculum-cli", "extend", "--faces", "clip.mp4", "next"]).unwrap();
         match cli.command {
             Cmd::Extend { input, prompt, common, .. } => {
-                assert_eq!(input, PathBuf::from("clip.mp4"));
+                assert_eq!(input, "clip.mp4");
                 assert_eq!(prompt, "next");
                 assert_eq!(common.finish(true).unwrap().faces, Some(0.65));
             }
@@ -726,6 +1066,145 @@ mod tests {
         let bad_faces = Cli::try_parse_from(["cubiculum-cli", "create", "sky", "--faces=1.5"]).unwrap();
         if let Cmd::Create { common, .. } = bad_faces.command {
             assert!(common.finish(false).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_url_sources_model_override_rewrite_fast_and_models_subcommands() {
+        // create --ref URL + --model + --rewrite-fast
+        let cli = Cli::try_parse_from([
+            "cubiculum-cli",
+            "create",
+            "Elena by the pier",
+            "--ref",
+            "https://example.com/elena.heic",
+            "--model",
+            "flux2-klein-4b",
+            "--rewrite-fast",
+        ])
+        .unwrap();
+        match cli.command {
+            Cmd::Create { refs, write_out, rewrite_fast, common, .. } => {
+                assert_eq!(refs, vec!["https://example.com/elena.heic"]);
+                assert!(!write_out && rewrite_fast);
+                assert_eq!(common.model.as_deref(), Some("flux2-klein-4b"));
+            }
+            _ => panic!("expected Create"),
+        }
+
+        // edit URL + --ref URL + --write-out --rewrite-fast + --model
+        let cli = Cli::try_parse_from([
+            "cubiculum-cli",
+            "edit",
+            "https://example.com/photo.jxr",
+            "make it dusk",
+            "--ref",
+            "https://example.com/style.png",
+            "--write-out",
+            "--rewrite-fast",
+            "--model",
+            "flux2-klein-9b",
+        ])
+        .unwrap();
+        match cli.command {
+            Cmd::Edit { input, refs, write_out, rewrite_fast, common, .. } => {
+                assert_eq!(input, "https://example.com/photo.jxr");
+                assert_eq!(refs, vec!["https://example.com/style.png"]);
+                assert!(write_out && rewrite_fast);
+                assert_eq!(common.model.as_deref(), Some("flux2-klein-9b"));
+            }
+            _ => panic!("expected Edit"),
+        }
+
+        // animate URL + --end-frame URL + --model ltx-2.3
+        let cli = Cli::try_parse_from([
+            "cubiculum-cli",
+            "animate",
+            "https://example.com/start.png",
+            "camera pushes in",
+            "--end-frame",
+            "https://example.com/end.png",
+            "--model",
+            "ltx-2.3",
+            "--rewrite-fast",
+        ])
+        .unwrap();
+        match cli.command {
+            Cmd::Animate { input, end_frame, rewrite_fast, common, .. } => {
+                assert_eq!(input, "https://example.com/start.png");
+                assert_eq!(end_frame.as_deref(), Some("https://example.com/end.png"));
+                assert!(rewrite_fast);
+                assert_eq!(common.model.as_deref(), Some("ltx-2.3"));
+            }
+            _ => panic!("expected Animate"),
+        }
+
+        // storyboard --start-image URL + --write-out
+        let cli = Cli::try_parse_from([
+            "cubiculum-cli",
+            "storyboard",
+            "-s",
+            "clouds drift",
+            "--start-image",
+            "https://example.com/first.heic",
+            "--write-out",
+        ])
+        .unwrap();
+        match cli.command {
+            Cmd::Storyboard { start_image, write_out, .. } => {
+                assert_eq!(start_image.as_deref(), Some("https://example.com/first.heic"));
+                assert!(write_out);
+            }
+            _ => panic!("expected Storyboard"),
+        }
+
+        // extend URL
+        let cli = Cli::try_parse_from(["cubiculum-cli", "extend", "https://example.com/clip.mp4", "waves subside"]).unwrap();
+        match cli.command {
+            Cmd::Extend { input, prompt, .. } => {
+                assert_eq!(input, "https://example.com/clip.mp4");
+                assert_eq!(prompt, "waves subside");
+            }
+            _ => panic!("expected Extend"),
+        }
+
+        // edit-video URL + --ref-image URL (alias of --ref)
+        let cli = Cli::try_parse_from([
+            "cubiculum-cli",
+            "edit-video",
+            "https://example.com/hdr.mkv",
+            "cyberpunk neon",
+            "--ref-image",
+            "https://example.com/ref.png",
+            "--model",
+            "wan2.2-fun-vace-14b",
+        ])
+        .unwrap();
+        match cli.command {
+            Cmd::EditVideo { input, ref_image, common, .. } => {
+                assert_eq!(input, "https://example.com/hdr.mkv");
+                assert_eq!(ref_image.as_deref(), Some("https://example.com/ref.png"));
+                assert_eq!(common.model.as_deref(), Some("wan2.2-fun-vace-14b"));
+            }
+            _ => panic!("expected EditVideo"),
+        }
+
+        // models list / scan / pull
+        assert!(matches!(
+            Cli::try_parse_from(["cubiculum-cli", "models", "list"]).unwrap().command,
+            Cmd::Models { action: ModelsCmd::List }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["cubiculum-cli", "models", "scan"]).unwrap().command,
+            Cmd::Models { action: ModelsCmd::Scan }
+        ));
+        let pull = Cli::try_parse_from(["cubiculum-cli", "models", "pull", "flux2-klein-4b", "--keep-backup"]).unwrap();
+        match pull.command {
+            Cmd::Models { action: ModelsCmd::Pull { id, keep_backup } } => {
+                assert_eq!(id, "flux2-klein-4b");
+                assert!(keep_backup);
+            }
+            _ => panic!("expected Models Pull"),
         }
     }
 }

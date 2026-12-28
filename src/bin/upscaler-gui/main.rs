@@ -5,7 +5,7 @@
 //! - **Add videos and pictures** by dropping files or folders anywhere, with "Add…", or by
 //!   opening one with the app. Each is read in the background and gets a thumbnail and
 //!   options that fit it: the recommendation, with the choices made last time carried over
-//!   where they fit (remembered in `%APPDATA%\Upscaler\settings.toml`, videos and pictures
+//!   where they fit (remembered in `%APPDATA%\Officina\settings.toml`, videos and pictures
 //!   apart).
 //! - **Preview** a frame before and after, with the method and size chosen. For a picture
 //!   the preview is the finished result, and Start saves it without doing the work again.
@@ -15,7 +15,7 @@
 //!   changed until its turn comes. Cancel stops the current one; Stop all also unqueues the
 //!   rest.
 //!
-//! - **The background server's items** (`upscaler-daemon`, mostly from a phone) are shown under
+//! - **The background server's items** (`officina-daemon`, mostly from Nuntius) are shown under
 //!   the window's own, with controls (`auto.rs`, which also has playlists, followed channels,
 //!   the watched folder, and sleep when done).
 //!
@@ -59,8 +59,7 @@ use upscaler::share;
 use upscaler::tools::{self, Tools};
 
 fn main() -> eframe::Result {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG").unwrap_or_else(|_| "info".into());
-    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+    upscaler::logging::init(upscaler::APP_NAME);
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(|a| std::path::absolute(&a).unwrap_or_else(|_| a.into())).filter(|p| p.exists()).collect();
     let window = match prefs::data_dir().map(|d| Window::claim(&d).map(|w| (d, w))) {
         // There is a window already: it gets the files, and comes to the front.
@@ -522,7 +521,7 @@ pub enum Action {
     SetCompanionEnabled(bool),
     /// Rotates the shared pairing Bearer token.
     RotateCompanionToken,
-    /// Registers and starts the background `upscaler-daemon.exe` on Windows login.
+    /// Registers and starts the background `officina-daemon.exe` on Windows login.
     InstallCompanionDaemon,
     /// Makes a small copy of a finished item.
     Copy(u64, share::Preset),
@@ -1775,7 +1774,8 @@ impl App {
                 self.companion.rotate(&self.config, &self.ctx);
             }
             Action::InstallCompanionDaemon => {
-                match std::env::current_exe().map(|e| e.with_file_name(if cfg!(windows) { "upscaler-daemon.exe" } else { "upscaler-daemon" })) {
+                let (primary, legacy) = if cfg!(windows) { ("officina-daemon.exe", "upscaler-daemon.exe") } else { ("officina-daemon", "upscaler-daemon") };
+                match upscaler::sibling_exe(primary, legacy) {
                     Ok(exe) => match upscaler::server::install_startup(&exe) {
                         Ok(link) => {
                             if exe.is_file() {

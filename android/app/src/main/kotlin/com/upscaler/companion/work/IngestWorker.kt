@@ -114,9 +114,11 @@ class IngestWorker(
                     val file = if (path != null) File(path) else null
                     val maskFile = item.maskPath?.let(::File)
                     val request = item.request?.takeIf { item.isMake }
+                    val refFiles = if (request != null) item.refPaths().map(::File) else emptyList()
                     if (
                         (if (request == null) file == null || !file.isFile else file?.isFile == false) ||
-                        (request != null && maskFile != null && !maskFile.isFile)
+                        (request != null && maskFile != null && !maskFile.isFile) ||
+                        (request != null && refFiles.any { !it.isFile })
                     ) {
                         MediaStager.deleteStagedFile(item)
                         dao.deleteById(item.id)
@@ -138,7 +140,7 @@ class IngestWorker(
                     }
                     val taken = unlessRemoved(dao, item.id) {
                         if (request != null) {
-                            app.api.make(cfg, item.itemKey, request, file, item.url.orEmpty(), progress, mask = maskFile)
+                            app.api.make(cfg, item.itemKey, request, file, item.url.orEmpty(), progress, mask = maskFile, refs = refFiles)
                         } else {
                             app.api.ingestFile(cfg, file!!, item.displayName, item.mode, item.itemKey, item.wish, resume, progress)
                         }
@@ -159,6 +161,7 @@ class IngestWorker(
                     follow(app, taken, item)
                 }
             } catch (sec: SecurityException) {
+                MediaStager.deleteStagedFile(item)
                 dao.recordFailure(item.id, sec.message ?: "Blocked non-LAN host")
                 return Result.failure()
             } catch (e: CancellationException) {
@@ -173,7 +176,7 @@ class IngestWorker(
                 if (e.isFinal) {
                     dao.recordRefusal(item.id, e.message ?: "Refused by the PC")
                 } else if (item.isMake && e.code == 404) {
-                    dao.recordRefusal(item.id, "This needs a newer Upscaler on your PC.")
+                    dao.recordRefusal(item.id, "This needs a newer Officina on your PC.")
                 } else {
                     dao.recordFailure(item.id, e.message ?: "The PC could not take it")
                     hadTransientFailure = true
@@ -201,6 +204,7 @@ class IngestWorker(
                 for (row in dao.getAll()) {
                     row.stagedPath?.let(::add)
                     row.maskPath?.let(::add)
+                    addAll(row.refPaths())
                 }
             }
             val cutoff = System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(5)
@@ -255,7 +259,7 @@ class IngestWorker(
     private fun buildNotification(text: String, percent: Int, item: PendingIngestEntity? = null): Notification =
         NotificationCompat.Builder(applicationContext, UpscalerApp.CHANNEL_SYNC)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle(item?.displayName ?: "Upscaler Companion")
+            .setContentTitle(item?.displayName ?: "Nuntius")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

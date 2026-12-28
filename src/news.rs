@@ -2,7 +2,7 @@
 //!
 //! At most once a day the window asks GitHub which release is the latest, with the `curl` that is
 //! part of Windows. The question says nothing about the user or the PC. What was found is kept in
-//! `%APPDATA%\Upscaler\news.json`, for Upscaler and Cubiculum together, with the switch to turn
+//! `%APPDATA%\Officina\news.json`, for Officina and Cubiculum together, with the switch to turn
 //! it off.
 
 use std::path::Path;
@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::ffmpeg;
 use crate::studio::store::Store;
-use crate::{ffmpeg, prefs};
 
 const LATEST: &str = "https://api.github.com/repos/seninhas/upscaller/releases/latest";
 const PAGE: &str = "https://github.com/seninhas/upscaller/releases/tag/v";
@@ -59,7 +59,7 @@ pub struct News {
 }
 
 fn store() -> Option<Store> {
-    prefs::data_dir().map(|d| Store::at(d.join("news.json")))
+    crate::app_data_file("news.json").map(Store::at)
 }
 
 impl News {

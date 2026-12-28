@@ -1,4 +1,4 @@
-//! Finding the external programs: FFmpeg, ffprobe, yt-dlp, Deno, and gallery-dl.
+//! Finding the external programs: FFmpeg, ffprobe, yt-dlp, QuickJS, Deno, and gallery-dl.
 //!
 //! Each is looked for in this order: the path set in `upscaler.toml`, the folder the app is in,
 //! then `PATH`. Putting `ffmpeg.exe` and `ffprobe.exe` next to the app is the simplest setup.
@@ -42,8 +42,9 @@ pub struct Tools {
     pub face: Option<crate::face::FaceModels>,
     /// What runs the AI method on this PC, if anything.
     pub ai: Option<AiEngine>,
-    /// yt-dlp, for videos from web pages, and Deno, which it needs for YouTube.
+    /// yt-dlp, for videos from web pages, and its JavaScript runtime (QuickJS preferred, Deno fallback).
     pub ytdlp: Option<PathBuf>,
+    pub qjs: Option<PathBuf>,
     pub deno: Option<PathBuf>,
     /// gallery-dl, for pages with many pictures.
     pub gallery_dl: Option<PathBuf>,
@@ -126,9 +127,10 @@ impl Tools {
         };
         let face = crate::face::find(&config.models);
         let ytdlp = locate(&config.ytdlp, "yt-dlp", None);
+        let qjs = locate(&config.qjs, "qjs", ytdlp.as_deref()).or_else(|| locate(&config.qjs, "quickjs", ytdlp.as_deref()));
         let deno = locate(&config.deno, "deno", ytdlp.as_deref());
         let gallery_dl = locate(&config.gallery_dl, "gallery-dl", None);
-        Ok(Self { ffmpeg, ffprobe, tensorrt_rtx, x4plus, span4x, span4x_rgb, span2x, face, ai, ytdlp, deno, gallery_dl })
+        Ok(Self { ffmpeg, ffprobe, tensorrt_rtx, x4plus, span4x, span4x_rgb, span2x, face, ai, ytdlp, qjs, deno, gallery_dl })
     }
 
     /// With nothing there.
@@ -145,6 +147,7 @@ impl Tools {
             face: None,
             ai: None,
             ytdlp: None,
+            qjs: None,
             deno: None,
             gallery_dl: None,
         }

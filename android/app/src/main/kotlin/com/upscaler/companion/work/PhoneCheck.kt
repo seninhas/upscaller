@@ -72,15 +72,15 @@ class PhoneCheck(private val app: UpscalerApp) {
             check(cfg.isPaired) { "This phone isn't paired" }
             app.api.sendReport(cfg, report.toJson())
             ReportWorker.forget(app)
-            "Sent. It now shows in Upscaler on ${cfg.pcName}." to true
+            "Sent. It now shows in Officina on ${cfg.pcName}." to true
         } catch (e: CancellationException) {
             throw e
         } catch (e: ApiClient.PcTooOldException) {
-            "Upscaler on the PC is too old to receive this. Update it and run the check again, or use Share." to false
+            "Officina on the PC is too old to receive this. Update it and run the check again, or use Share." to false
         } catch (e: Exception) {
             if (cfg.isPaired) {
                 ReportWorker.sendLater(app, report)
-                "Could not reach the PC (${e.message ?: e.javaClass.simpleName}). It will be sent when Upscaler is open there, or use Share." to false
+                "Could not reach the PC (${e.message ?: e.javaClass.simpleName}). It will be sent when Officina is open there, or use Share." to false
             } else {
                 "This phone isn't paired with a PC, so nothing was sent. Pair it, or use Share." to false
             }
@@ -115,12 +115,12 @@ class PhoneCheck(private val app: UpscalerApp) {
 
     private suspend fun pc(): List<Check> {
         var cfg = app.vault.current()
-        if (!cfg.isPaired) return listOf(Check("Pairing", CheckStatus.FAIL, "Not paired. Scan the code in Upscaler on the PC."))
+        if (!cfg.isPaired) return listOf(Check("Pairing", CheckStatus.FAIL, "Not paired. Scan the code in Officina on the PC."))
         if (!LanGuard.isPrivateLanHost(cfg.host)) return listOf(Check("Pairing", CheckStatus.FAIL, "The PC's address isn't on a home network."))
         if (!app.api.ping(cfg) && app.finder.find()) cfg = app.vault.current()
         val start = System.nanoTime()
         if (!app.api.ping(cfg)) {
-            return listOf(Check("PC", CheckStatus.FAIL, "No answer from ${cfg.host}:${cfg.port}. Is Upscaler open there, with its LAN switch on, and allowed through the Windows firewall?"))
+            return listOf(Check("PC", CheckStatus.FAIL, "No answer from ${cfg.host}:${cfg.port}. Is Officina open there, with its LAN switch on, and allowed through the Windows firewall?"))
         }
         val ms = (System.nanoTime() - start) / 1_000_000
         return listOf(
