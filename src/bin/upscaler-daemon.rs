@@ -165,6 +165,11 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        upscaler::update::sweep_previous(dir);
+    }
     let lp = lock_path();
     if let Some(dir) = lp.parent() {
         std::fs::create_dir_all(dir)?;
@@ -207,12 +212,18 @@ fn run_loop(queue: Arc<Queue>, srv: server::RunningServer) -> Result<()> {
 
     enum DaemonEvent {
         QueueChanged,
+        PrepareUpdate,
         Tray(TrayIconEvent),
         Menu(MenuEvent),
     }
 
     let event_loop = EventLoop::<DaemonEvent>::with_user_event().build().context("creating Windows tray message loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
+
+    let update_proxy = event_loop.create_proxy();
+    srv.on_update_shutdown(move || {
+        let _ = update_proxy.send_event(DaemonEvent::PrepareUpdate);
+    });
 
     let tray_proxy = event_loop.create_proxy();
     TrayIconEvent::set_event_handler(Some(move |ev| {
@@ -338,6 +349,11 @@ fn run_loop(queue: Arc<Queue>, srv: server::RunningServer) -> Result<()> {
         fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DaemonEvent) {
             match event {
                 DaemonEvent::QueueChanged => self.refresh(),
+                DaemonEvent::PrepareUpdate => {
+                    tracing::info!("prepare-update drain requested; exiting cleanly for binary swap");
+                    self.tray.take();
+                    event_loop.exit();
+                }
                 DaemonEvent::Tray(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. })
                 | DaemonEvent::Tray(TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }) => {
                     Self::launch_gui(None);
@@ -412,10 +428,13 @@ fn run_loop(queue: Arc<Queue>, srv: server::RunningServer) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn run_loop(_queue: Arc<Queue>, _srv: server::RunningServer) -> Result<()> {
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(60));
+fn run_loop(_queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
+    let flag = srv.update_shutdown_flag();
+    while !flag.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
+    srv.stop();
+    Ok(())
 }
 
 #[cfg(test)]

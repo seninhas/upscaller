@@ -175,6 +175,24 @@ enum Cmd {
     UpdateYtdlp,
     /// Download and verify the ONNX face restoration models (YuNet + GFPGAN 1.4).
     InstallFaceModels,
+    /// Install the TensorRT-RTX runtime and report the v1.0 ONNX model inventory.
+    SetupAi {
+        /// Skip downloading TensorRT-RTX and only inspect the ONNX model inventory.
+        #[arg(long)]
+        models_only: bool,
+    },
+    /// Check for or apply a signed Ed25519 + Zstandard atomic self-update.
+    Update {
+        /// Optional manifest URL or local file path (default: official GitHub release manifest).
+        #[arg(long, value_name = "URL_OR_PATH")]
+        manifest: Option<String>,
+        /// Verify signature and report availability without modifying installed binaries.
+        #[arg(long)]
+        check_only: bool,
+        /// Internal CI hook: sign a manifest.json file with ED25519_UPDATE_KEY to manifest.json.sig.
+        #[arg(long, hide = true, value_name = "PATH")]
+        sign_manifest: Option<PathBuf>,
+    },
     /// Make a small copy of a video or picture for a phone, or under a size limit, e.g.
     /// `officina copy movie.mkv --for 25mb`. Saves "name (under 25 MB).mp4".
     Copy {
@@ -322,7 +340,20 @@ fn run(cli: Cli) -> Result<()> {
                 fetch::ytdlp_version(&tools).map_or_else(|| "not installed (only direct links to video files can be downloaded)".to_string(), |v| format!("{v}, Deno {}", if tools.deno.is_some() { "found" } else { "not found (needed for YouTube)" }))
             );
             println!("gallery-dl:  {}", tools.gallery_dl.as_ref().map_or("not installed (needed for pages with many pictures)".into(), |p| p.display().to_string()));
-            println!("Smoother:    {}", smooth::find(&config.comfyui, &config.comfyui_models).map_or_else(|e| format!("unavailable ({e})"), |_| "ready".into()));
+            println!(
+                "Smoother:    {}",
+                smooth::find_preferred(&tools, &config.comfyui, &config.comfyui_models)
+                    .map_or_else(|e| format!("unavailable ({e})"), |s| s.availability_label().into())
+            );
+            let model_tag = |p: &Option<PathBuf>| if p.is_some() { "ready" } else { "not installed" };
+            println!(
+                "v1.0 ONNX:   PLKSR-tiny: {} · RealPLKSR: {} · SRVGG: {} · 1x preclean: {} · RIFE v4.25: {}",
+                model_tag(&tools.plksr_tiny),
+                model_tag(&tools.realplksr_photo),
+                model_tag(&tools.srvgg_balanced),
+                model_tag(&tools.preclean_sd),
+                model_tag(&tools.rife_onnx),
+            );
             let g = gpu::detect(&tools);
             println!("Card:        {}", g.summary());
             if g.has_nvenc() {
@@ -352,7 +383,7 @@ fn run(cli: Cli) -> Result<()> {
                 describe_picture(&tools.picture_offer(&media)?);
                 return Ok(());
             }
-            describe(&tools.video_offer(&media, &gpu::detect(&tools), smooth::find(&config.comfyui, &config.comfyui_models))?);
+            describe(&tools.video_offer(&media, &gpu::detect(&tools), smooth::find_preferred(&tools, &config.comfyui, &config.comfyui_models))?);
             Ok(())
         }
         Cmd::Presets => {
@@ -432,6 +463,55 @@ fn run(cli: Cli) -> Result<()> {
                 }
             })?;
             println!("Face models ready in {}", dir.display());
+            Ok(())
+        }
+        Cmd::SetupAi { models_only } => {
+            let mut last = (String::new(), -1i32);
+            let report = upscaler::tools::setup_ai(models_only, &Cancel::default(), &mut |p| {
+                let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
+                if p.stage != last.0 || pct / 5 != last.1 / 5 {
+                    if pct >= 0 {
+                        eprintln!("{}: {pct}%", p.stage);
+                    } else {
+                        eprintln!("{}", p.stage);
+                    }
+                    last = (p.stage.clone(), pct);
+                }
+            })?;
+            match (&report.tensorrt_rtx_dir, &report.tensorrt_rtx_version) {
+                (Some(dir), Some(ver)) => println!("TensorRT-RTX: {ver} installed in {}", dir.display()),
+                (Some(dir), None) => println!("TensorRT-RTX: ready in {}", dir.display()),
+                (None, _) => println!("TensorRT-RTX: not installed (DirectML fallback active)"),
+            }
+            println!("Models dir:   {}", report.models_dir.display());
+            for m in &report.models {
+                match &m.installed {
+                    Some(path) => println!("  [ready]   {:<30} ({})", m.name, path.display()),
+                    None => println!("  [missing] {:<30} ({}) — build: {}", m.name, m.file, m.build_hint),
+                }
+            }
+            Ok(())
+        }
+        Cmd::Update { manifest, check_only, sign_manifest } => {
+            if let Some(path) = sign_manifest {
+                let key = std::env::var("ED25519_UPDATE_KEY").context("ED25519_UPDATE_KEY environment variable is not set")?;
+                let sig_path = upscaler::update::sign_manifest_file(&path, &key)?;
+                println!("{}", sig_path.display());
+                return Ok(());
+            }
+            let mut last = (String::new(), -1i32);
+            let msg = upscaler::update::run_cli_update(manifest.as_deref(), check_only, &Cancel::default(), &mut |p| {
+                let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
+                if p.stage != last.0 || pct / 10 != last.1 / 10 {
+                    if pct >= 0 {
+                        eprintln!("{}: {pct}%", p.stage);
+                    } else {
+                        eprintln!("{}", p.stage);
+                    }
+                    last = (p.stage.clone(), pct);
+                }
+            })?;
+            println!("{msg}");
             Ok(())
         }
         Cmd::Run { input, output, start, end, playlist, picks } => {
@@ -567,7 +647,7 @@ fn run_one_file(
         eprintln!("warning: preset {:?} has no video settings; using recommended settings", p.name);
     }
     let saved = preset.and_then(|p| p.video);
-    let smoother = if picks.smooth || saved.is_some_and(|s| s.smooth) { smooth::find(&config.comfyui, &config.comfyui_models) } else { Err(String::new()) };
+    let smoother = if picks.smooth || saved.is_some_and(|s| s.smooth) { smooth::find_preferred(tools, &config.comfyui, &config.comfyui_models) } else { Err(String::new()) };
     let offer = tools.video_offer(&media, g, smoother)?;
     let mut c = offer.recommended;
     let mut missed = Vec::new();
@@ -852,7 +932,7 @@ fn watch_loop(config: &Config, input: &Path, output: &Path, preset: Option<&Pres
                 // The configured size and codec when this file allows them, else the recommendation.
                 let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None };
                 let saved = preset.and_then(|p| p.video).unwrap_or(Saved { method: Some(w.method), ..preferred.into() });
-                let smoother = if saved.smooth { smooth::find(&config.comfyui, &config.comfyui_models) } else { Err(String::new()) };
+                let smoother = if saved.smooth { smooth::find_preferred(&tools, &config.comfyui, &config.comfyui_models) } else { Err(String::new()) };
                 let offer = tools.video_offer(&media, &g, smoother)?;
                 let c = offer.choices_saved(&saved);
                 let res = offer.resolution(c.resolution).context("no size on offer")?.clone();
@@ -909,5 +989,23 @@ mod tests {
         let Cmd::Run { picks, .. } = parsed.command else { panic!("expected Run") };
         let missed = filter_picture_missed(vec!["the size", "the Sharp style", "restored faces"], &picks);
         assert_eq!(missed, vec!["restored faces"]);
+    }
+
+    #[test]
+    fn parses_setup_ai_and_update_subcommands() {
+        let setup = Cli::try_parse_from(["officina", "setup-ai", "--models-only"]).unwrap();
+        assert!(matches!(setup.command, Cmd::SetupAi { models_only: true }));
+        let setup_full = Cli::try_parse_from(["officina", "setup-ai"]).unwrap();
+        assert!(matches!(setup_full.command, Cmd::SetupAi { models_only: false }));
+
+        let upd = Cli::try_parse_from(["officina", "update", "--manifest", "manifest.json", "--check-only"]).unwrap();
+        match upd.command {
+            Cmd::Update { manifest, check_only, sign_manifest } => {
+                assert_eq!(manifest.as_deref(), Some("manifest.json"));
+                assert!(check_only);
+                assert!(sign_manifest.is_none());
+            }
+            _ => panic!("expected Update"),
+        }
     }
 }

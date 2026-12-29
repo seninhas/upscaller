@@ -1,8 +1,6 @@
 package com.upscaler.companion.data
 
 import android.content.Context
-import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
@@ -16,14 +14,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.withContext
 import org.json.JSONArray
-import java.io.File
-import java.io.FileOutputStream
 import java.util.UUID
 
 /**
@@ -65,6 +57,16 @@ data class PendingIngestEntity(
     val sourceUrl: String? = null,
     /** For [KIND_MAKE]: optional contextual model override ID. */
     val modelOverride: String? = null,
+    /** v1.0: optional upscale/export preset identifier. */
+    val presetId: String? = null,
+    /** v1.0: optional video trim start timestamp in milliseconds. */
+    val trimStartMs: Long? = null,
+    /** v1.0: optional video trim end timestamp in milliseconds. */
+    val trimEndMs: Long? = null,
+    /** v1.0: optional source Cubiculum work ID for derivations/re-edits. */
+    val sourceWorkId: String? = null,
+    /** v1.0: optional Film Spot JSON metadata payload. */
+    val filmSpotJson: String? = null,
 ) {
     val wish: Wish get() = Wish.fromWire(wishStyle, wishSize)
     val mode: IngestMode get() = IngestMode.fromWire(modeWire)
@@ -154,14 +156,14 @@ interface PendingIngestDao {
     @Query("UPDATE pending_ingest SET refused = 0, lastError = NULL WHERE refused = 1")
     suspend fun clearRefusals()
 
-    @Query("UPDATE pending_ingest SET modeWire = :mode, wishStyle = :style, wishSize = :size, refused = 0, lastError = NULL WHERE id = :id")
-    suspend fun askAgain(id: Long, mode: String, style: String?, size: String?)
+    @Query("UPDATE pending_ingest SET modeWire = :mode, wishStyle = :style, wishSize = :size, presetId = :presetId, refused = 0, lastError = NULL WHERE id = :id")
+    suspend fun askAgain(id: Long, mode: String, style: String?, size: String?, presetId: String? = null)
 
     @Query("DELETE FROM pending_ingest WHERE id = :id")
     suspend fun deleteById(id: Long)
 }
 
-@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 8, exportSchema = false)
+@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 9, exportSchema = false)
 abstract class PendingIngestDb : RoomDatabase() {
     abstract fun dao(): PendingIngestDao
 
@@ -213,6 +215,16 @@ abstract class PendingIngestDb : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN presetId TEXT")
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN trimStartMs INTEGER")
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN trimEndMs INTEGER")
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN sourceWorkId TEXT")
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN filmSpotJson TEXT")
+            }
+        }
+
         @Volatile
         private var instance: PendingIngestDb? = null
 
@@ -222,124 +234,18 @@ abstract class PendingIngestDb : RoomDatabase() {
                     context.applicationContext,
                     PendingIngestDb::class.java,
                     "pending_ingest.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+                ).addMigrations(
+                    MIGRATION_1_2,
+                    MIGRATION_2_3,
+                    MIGRATION_3_4,
+                    MIGRATION_4_5,
+                    MIGRATION_5_6,
+                    MIGRATION_6_7,
+                    MIGRATION_7_8,
+                    MIGRATION_8_9,
+                )
                     .build()
                     .also { instance = it }
             }
-    }
-}
-
-/**
- * Safely copies shared `content://` URIs into app-private `filesDir/staged/` so the bytes remain
- * readable until the phone connects to home Wi-Fi and uploads them to the Windows PC.
- */
-object MediaStager {
-    suspend fun stageUri(context: Context, uri: Uri, mode: IngestMode, wish: Wish): PendingIngestEntity =
-        withContext(Dispatchers.IO) {
-            val cr = context.contentResolver
-            val mime = cr.getType(uri)
-            val originalName = resolveDisplayName(context, uri, mime)
-            val stagedDir = File(context.filesDir, "staged").apply { mkdirs() }
-            val safeExt = originalName.substringAfterLast('.', "").take(10)
-            val stagedFile = File(stagedDir, "${UUID.randomUUID()}${if (safeExt.isNotEmpty()) ".$safeExt" else ""}")
-
-            try {
-                var totalBytes = 0L
-                cr.openInputStream(uri)?.use { input ->
-                    FileOutputStream(stagedFile).use { output ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            totalBytes += n
-                        }
-                        output.flush()
-                    }
-                } ?: error("Could not read selected file")
-
-                if (totalBytes <= 0L) {
-                    error("Selected file is empty")
-                }
-
-                PendingIngestEntity(
-                    kind = PendingIngestEntity.KIND_MEDIA,
-                    stagedPath = stagedFile.absolutePath,
-                    displayName = originalName,
-                    mimeType = mime,
-                    sizeBytes = totalBytes,
-                    modeWire = mode.wire,
-                    wishStyle = wish.style?.wire,
-                    wishSize = wish.size?.wire,
-                )
-            } catch (t: Throwable) {
-                runCatching { stagedFile.delete() }
-                throw t
-            }
-        }
-
-    /** Copies a picked reference image URI into `filesDir/staged/ref-<uuid>.<ext>`. */
-    suspend fun stageRefUri(context: Context, uri: Uri): File =
-        withContext(Dispatchers.IO) {
-            val cr = context.contentResolver
-            val mime = cr.getType(uri)
-            val originalName = resolveDisplayName(context, uri, mime)
-            val stagedDir = File(context.filesDir, "staged").apply { mkdirs() }
-            val safeExt = originalName.substringAfterLast('.', "").take(10)
-            val stagedFile = File(stagedDir, "ref-${UUID.randomUUID()}${if (safeExt.isNotEmpty()) ".$safeExt" else ""}")
-            try {
-                var totalBytes = 0L
-                cr.openInputStream(uri)?.use { input ->
-                    FileOutputStream(stagedFile).use { output ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            totalBytes += n
-                        }
-                        output.flush()
-                    }
-                } ?: error("Could not read reference image")
-                if (totalBytes <= 0L) error("Selected reference image is empty")
-                stagedFile
-            } catch (t: Throwable) {
-                runCatching { stagedFile.delete() }
-                throw t
-            }
-        }
-
-    fun deleteStagedFile(item: PendingIngestEntity) {
-        item.stagedPath?.let { runCatching { File(it).delete() } }
-        item.maskPath?.let { runCatching { File(it).delete() } }
-        item.refPaths().forEach { runCatching { File(it).delete() } }
-    }
-
-    private fun resolveDisplayName(context: Context, uri: Uri, mime: String?): String {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) {
-                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) {
-                    val name = c.getString(idx)
-                    if (!name.isNullOrBlank()) return name
-                }
-            }
-        }
-        val ext = when {
-            mime == null -> "bin"
-            mime.contains("jpeg") || mime.contains("jpg") -> "jpg"
-            mime.contains("png") -> "png"
-            mime.contains("webp") -> "webp"
-            mime.contains("avif") -> "avif"
-            mime.contains("gif") -> "gif"
-            mime.contains("mp4") -> "mp4"
-            mime.contains("webm") -> "webm"
-            mime.contains("quicktime") -> "mov"
-            mime.contains("matroska") -> "mkv"
-            else -> "bin"
-        }
-        return "shared_${System.currentTimeMillis()}.$ext"
     }
 }

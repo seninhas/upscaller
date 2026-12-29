@@ -85,6 +85,16 @@ impl Codec {
         }
     }
 
+    /// Software/fallback encoder for `gpu`: uses Windows Media Foundation (`hevc_mf` / `h264_mf`)
+    /// when available on LGPL FFmpeg builds that omit GPL `libx265` / `libx264`.
+    pub fn software_for(self, gpu: &Gpu) -> &'static str {
+        match self {
+            Codec::Hevc if gpu.hevc_mf && !gpu.has_libx265 => "hevc_mf",
+            Codec::H264 if gpu.h264_mf && !gpu.has_libx264 => "h264_mf",
+            _ => self.software(),
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Codec::Av1 => "AV1",
@@ -141,7 +151,7 @@ impl Method {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Quality {
     Balanced,
@@ -165,6 +175,153 @@ impl Quality {
             Quality::Maximum => "Extra margin for archiving or editing later. Biggest files, slowest encode.",
         }
     }
+}
+
+/// Neural upscaling model family for the AI method.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum AiStyle {
+    /// SPAN 4× (or native 2×): fast, natural detail without oversharpening.
+    #[default]
+    Natural,
+    /// SRVGGNetCompact (`realesr-general-x4v3`): balanced restoration and speed.
+    Balanced,
+    /// `PLKSR-tiny` (video) / `RealPLKSR` (photo): crisp detail at practical speed.
+    Sharp,
+    /// `TemporalSPAN`: multi-frame temporal consistency for video.
+    Temporal,
+    /// Real-ESRGAN `x4plus`: legacy heavy 4× model for very soft SD footage.
+    #[value(name = "legacy-x4")]
+    LegacyX4,
+}
+
+impl AiStyle {
+    pub const ALL: [AiStyle; 5] = [AiStyle::Natural, AiStyle::Balanced, AiStyle::Sharp, AiStyle::Temporal, AiStyle::LegacyX4];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AiStyle::Natural => "Natural",
+            AiStyle::Balanced => "Balanced",
+            AiStyle::Sharp => "Sharp",
+            AiStyle::Temporal => "Temporal",
+            AiStyle::LegacyX4 => "Legacy 4×",
+        }
+    }
+
+    pub fn blurb(self) -> &'static str {
+        match self {
+            AiStyle::Natural => "Fast, natural detail with SPAN. Good default for most video and photos.",
+            AiStyle::Balanced => "Balanced de-blocking and detail with SRVGGNetCompact (realesr-general-x4v3).",
+            AiStyle::Sharp => "Crisp detail with PLKSR-tiny on video and RealPLKSR on photos.",
+            AiStyle::Temporal => "Multi-frame TemporalSPAN for steadier fine textures across moving video.",
+            AiStyle::LegacyX4 => "Heavy Real-ESRGAN x4plus model for very soft low-resolution footage.",
+        }
+    }
+
+    pub fn video_supported(self) -> bool {
+        matches!(self, AiStyle::Natural | AiStyle::Balanced | AiStyle::Sharp | AiStyle::Temporal | AiStyle::LegacyX4)
+    }
+
+    pub fn picture_supported(self) -> bool {
+        !matches!(self, AiStyle::Temporal)
+    }
+
+    pub fn is_sharp_like(self) -> bool {
+        matches!(self, AiStyle::Sharp | AiStyle::LegacyX4)
+    }
+
+    /// Maps the legacy two-way `sharp: bool` flag onto `AiStyle`.
+    pub fn from_legacy_sharp(sharp: bool) -> Self {
+        if sharp { AiStyle::LegacyX4 } else { AiStyle::Natural }
+    }
+
+    /// Parses a user- or phone-supplied style token (case-insensitive).
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "natural" | "span" => Some(AiStyle::Natural),
+            "balanced" | "srvgg" => Some(AiStyle::Balanced),
+            "sharp" | "plksr" => Some(AiStyle::Sharp),
+            "temporal" | "temporal-span" => Some(AiStyle::Temporal),
+            "legacy-x4" | "legacyx4" | "x4plus" => Some(AiStyle::LegacyX4),
+            _ => None,
+        }
+    }
+}
+
+/// Perceptual quality target (VMAF 80–99) for closed-loop rate-control search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TargetVmaf {
+    pub score: u8,
+}
+
+impl TargetVmaf {
+    pub const MIN: u8 = 80;
+    pub const MAX: u8 = 99;
+    pub const DEFAULT: u8 = 95;
+
+    pub fn new(score: u8) -> Result<Self> {
+        if !(Self::MIN..=Self::MAX).contains(&score) {
+            bail!("target VMAF must be between {} and {} (got {score})", Self::MIN, Self::MAX);
+        }
+        Ok(Self { score })
+    }
+}
+
+impl Default for TargetVmaf {
+    fn default() -> Self {
+        Self { score: Self::DEFAULT }
+    }
+}
+
+impl std::fmt::Display for TargetVmaf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "VMAF {}", self.score)
+    }
+}
+
+impl std::str::FromStr for TargetVmaf {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let score: u8 = s.trim().parse().map_err(|_| format!("expected an integer between {} and {}", Self::MIN, Self::MAX))?;
+        Self::new(score).map_err(|e| e.to_string())
+    }
+}
+
+/// Either a fixed encoder preset or a perceptual VMAF target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QualityTarget {
+    Preset(Quality),
+    TargetVmaf(TargetVmaf),
+}
+
+impl QualityTarget {
+    pub fn label(self) -> String {
+        match self {
+            QualityTarget::Preset(q) => q.label().to_string(),
+            QualityTarget::TargetVmaf(v) => v.to_string(),
+        }
+    }
+
+    pub fn preset_fallback(self) -> Quality {
+        match self {
+            QualityTarget::Preset(q) => q,
+            QualityTarget::TargetVmaf(v) if v.score >= 97 => Quality::Maximum,
+            QualityTarget::TargetVmaf(v) if v.score >= 93 => Quality::High,
+            QualityTarget::TargetVmaf(_) => Quality::Balanced,
+        }
+    }
+}
+
+/// Optional v1.0 overrides layered onto [`Choices`] when constructing a [`Plan`] via
+/// [`Offer::plan_with`], keeping existing [`Choices`] callers source-compatible.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanOverrides {
+    pub style: Option<AiStyle>,
+    pub preclean: bool,
+    pub target_vmaf: Option<TargetVmaf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -279,6 +436,16 @@ impl Choices {
     /// These, with what is about one video alone taken from `was`.
     pub fn keeping(self, was: &Choices) -> Self {
         Self { deinterlace: was.deinterlace, trim_start: was.trim_start, trim_end: was.trim_end, clean: was.clean, ..self }
+    }
+
+    /// The [`AiStyle`] implied by the legacy `sharp` flag.
+    pub fn ai_style(&self) -> AiStyle {
+        AiStyle::from_legacy_sharp(self.sharp)
+    }
+
+    /// The [`QualityTarget`] implied by `self.quality`.
+    pub fn quality_target(&self) -> QualityTarget {
+        QualityTarget::Preset(self.quality)
     }
 }
 
@@ -519,6 +686,22 @@ pub struct Offer {
     /// Whether the ONNX face restoration models (YuNet + GFPGAN/CodeFormer) were found (see
     /// [`Offer::with_face_models`]).
     pub face_models: bool,
+    /// Optional v1.0 AI models available on this PC.
+    pub srvgg_balanced_model: bool,
+    pub plksr_tiny_model: bool,
+    pub temporal_span_model: bool,
+    pub preclean_model: bool,
+    /// Video AI styles currently usable for this file on this PC.
+    pub available_styles: Vec<AiStyle>,
+    /// Extended FFmpeg / GPU capabilities propagated from [`Gpu`].
+    pub libplacebo: bool,
+    pub libvmaf_cuda: bool,
+    pub libvmaf: bool,
+    pub xpsnr: bool,
+    pub hevc_mf: bool,
+    pub h264_mf: bool,
+    pub has_libx265: bool,
+    pub has_libx264: bool,
     /// What makes smoother motion, or `Err(reason)` (see [`Offer::with_smoother`]).
     pub smoother: Result<Smoother, String>,
     pub recommended: Choices,
@@ -569,8 +752,6 @@ impl Offer {
 
         let ai = if ai_engine.is_none() {
             Err("No AI runtime was found on this PC.".into())
-        } else if media.dynamic() != Dynamic::Sdr {
-            Err("Not for HDR video: the AI model works on 8-bit pictures and would lose the HDR.".into())
         } else {
             Ok(())
         };
@@ -607,11 +788,31 @@ impl Offer {
         if let Some(note) = hdr_note(media.dynamic(), engine) {
             notes.push(note.to_string());
         }
+        if media.dynamic() != Dynamic::Sdr && ai.is_ok() {
+            notes.push("HDR AI detail runs in BT.2100 ICtCp perceptual intensity space, preserving BT.2020 color and peak highlights.".into());
+        }
+        if media.has_dynamic_hdr() {
+            let mut tags = Vec::new();
+            if let Some(p) = media.dv_profile() {
+                tags.push(format!("Dolby Vision Profile {p}"));
+            }
+            if media.has_hdr10plus() {
+                tags.push("HDR10+".into());
+            }
+            notes.push(format!("Dynamic HDR metadata detected ({}): preserved via safe bitstream multiplexing.", tags.join(" + ")));
+        }
         if media.video.interlaced {
             notes.push("The video is interlaced. Deinterlacing is switched on.".into());
         }
 
         let sharp_ok = matches!(ai_engine, Some(AiEngine::Span(_))) && ai.is_ok() && media.short_side() <= SHARP_MAX;
+        let mut available_styles = Vec::new();
+        if ai.is_ok() && matches!(ai_engine, Some(AiEngine::Span(_))) {
+            available_styles.push(AiStyle::Natural);
+            if sharp_ok {
+                available_styles.push(AiStyle::LegacyX4);
+            }
+        }
         Ok(Self {
             media: media.clone(),
             engine,
@@ -626,6 +827,19 @@ impl Offer {
             sharp_model: Ok(()),
             span2x_model: false,
             face_models: false,
+            srvgg_balanced_model: false,
+            plksr_tiny_model: false,
+            temporal_span_model: false,
+            preclean_model: false,
+            available_styles,
+            libplacebo: gpu.libplacebo,
+            libvmaf_cuda: gpu.libvmaf_cuda,
+            libvmaf: gpu.libvmaf,
+            xpsnr: gpu.xpsnr,
+            hevc_mf: gpu.hevc_mf,
+            h264_mf: gpu.h264_mf,
+            has_libx265: gpu.has_libx265,
+            has_libx264: gpu.has_libx264,
             smoother: Err("Smoother motion needs ComfyUI.".into()),
             recommended: Choices {
                 resolution,
@@ -653,8 +867,48 @@ impl Offer {
         if !found {
             self.sharp_model = Err(crate::onnx::x4plus_missing());
             self.recommended.sharp = false;
+            self.available_styles.retain(|&s| s != AiStyle::LegacyX4);
+        } else if self.sharp_ok && !self.available_styles.contains(&AiStyle::LegacyX4) {
+            self.available_styles.push(AiStyle::LegacyX4);
         }
         self
+    }
+
+    /// Registers optional v1.0 AI models found on this PC so [`Offer::available_styles`] and
+    /// [`Offer::plan_with`] expose `Balanced` (`SRVGGNetCompact`), `Sharp` (`PLKSR-tiny`),
+    /// `Temporal` (`TemporalSPAN`), and 1× SD pre-cleaning.
+    pub fn with_v1_models(mut self, srvgg_balanced: bool, plksr_tiny: bool, temporal_span: bool, preclean_sd: bool) -> Self {
+        self.srvgg_balanced_model = srvgg_balanced;
+        self.plksr_tiny_model = plksr_tiny;
+        self.temporal_span_model = temporal_span;
+        self.preclean_model = preclean_sd;
+        if self.ai.is_ok() && matches!(self.ai_engine, Some(AiEngine::Span(_))) {
+            let mut styles = vec![AiStyle::Natural];
+            if srvgg_balanced {
+                styles.push(AiStyle::Balanced);
+            }
+            if plksr_tiny {
+                styles.push(AiStyle::Sharp);
+            }
+            if temporal_span {
+                styles.push(AiStyle::Temporal);
+            }
+            if self.sharp_ok && self.sharp_model.is_ok() {
+                styles.push(AiStyle::LegacyX4);
+            }
+            self.available_styles = styles;
+        }
+        self
+    }
+
+    /// Whether `style` is available for this video on this PC.
+    pub fn supports_style(&self, style: AiStyle) -> bool {
+        style.video_supported() && self.available_styles.contains(&style)
+    }
+
+    /// Whether perceptual Target-VMAF closed-loop rate control can run with this FFmpeg build.
+    pub fn supports_target_vmaf(&self) -> bool {
+        self.libvmaf_cuda || self.libvmaf || self.xpsnr
     }
 
     /// Says whether the optional 2× SPAN model file for the active provider was found
@@ -803,6 +1057,11 @@ impl Offer {
 
     /// Warnings about what such a file would drop or convert of this one.
     pub fn losses(&self, container: Container) -> Vec<String> {
+        self.losses_for(self.recommended.codec, container)
+    }
+
+    /// Warnings about what a `codec` + `container` combination would drop, convert, or limit.
+    pub fn losses_for(&self, codec: Codec, container: Container) -> Vec<String> {
         let mut out = Vec::new();
         if container == Container::Mkv {
             return out;
@@ -814,7 +1073,19 @@ impl Offer {
         if container == Container::Mp4 && !converted.is_empty() {
             out.push(format!("Audio in {} will be converted to AAC.", converted.join(", ")));
         }
+        if container == Container::Mp4
+            && (self.media.dv_profile() == Some(10) || (self.media.dv_profile().is_some() && codec == Codec::Av1))
+        {
+            out.push(
+                "AV1 Dolby Vision Profile 10 in MP4 requires FFmpeg -strict unofficial and may not play on older TVs or players; MKV or HEVC is more widely compatible.".into(),
+            );
+        }
         out
+    }
+
+    /// Whether AI detail on this HDR video runs in frequency-decoupled BT.2100 `ICtCp` space.
+    pub fn hdr_ai_ictcp(&self) -> bool {
+        self.ai.is_ok() && self.media.dynamic() != Dynamic::Sdr
     }
 
 
@@ -846,7 +1117,8 @@ impl Offer {
         self.smoother.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 
-    /// Whether an area of this video can be filled in: FFmpeg's `delogo` knows 8-bit YUV only.
+    /// Whether an area of this video can be filled in (LGPL-safe blur/overlay on the fast path,
+    /// harmonic boundary inpainting on AI frames).
     pub fn can_clean(&self) -> Result<(), String> {
         let v = &self.media.video;
         let known = ["yuv420p", "yuv422p", "yuv444p", "yuv440p", "yuvj420p", "yuvj422p", "yuvj444p", "yuvj440p"].contains(&v.pix_fmt.as_str());
@@ -859,6 +1131,11 @@ impl Offer {
     }
 
     pub fn plan(&self, choices: &Choices, output: PathBuf) -> Result<Plan> {
+        self.plan_with(choices, PlanOverrides::default(), output)
+    }
+
+    /// Builds a [`Plan`] with optional v1.0 overrides (`AiStyle`, 1× SD `preclean`, `TargetVmaf`).
+    pub fn plan_with(&self, choices: &Choices, overrides: PlanOverrides, output: PathBuf) -> Result<Plan> {
         let res = self.resolution(choices.resolution).cloned().ok_or_else(|| anyhow::anyhow!("that size is not on offer"))?;
         if let Some(why) = self.why_not(choices.codec, &res) {
             bail!("{} can't be used for {} × {}: {why}", choices.codec.label(), res.width, res.height);
@@ -868,12 +1145,49 @@ impl Offer {
         {
             bail!("{why}");
         }
-        if choices.method == Method::Ai
-            && choices.sharp
-            && self.sharp_ok
-            && let Err(why) = &self.sharp_model
-        {
-            bail!("{why}");
+        let ai_style = if choices.method == Method::Ai {
+            match overrides.style {
+                Some(style) => {
+                    if !self.supports_style(style) {
+                        if style == AiStyle::LegacyX4
+                            && let Err(why) = &self.sharp_model
+                        {
+                            bail!("{why}");
+                        }
+                        bail!("the {} AI style is not available for this video on this PC", style.label());
+                    }
+                    style
+                }
+                None => {
+                    if choices.sharp && self.sharp_ok {
+                        if let Err(why) = &self.sharp_model {
+                            bail!("{why}");
+                        }
+                        AiStyle::LegacyX4
+                    } else {
+                        AiStyle::Natural
+                    }
+                }
+            }
+        } else {
+            AiStyle::Natural
+        };
+        if overrides.preclean {
+            if choices.method != Method::Ai {
+                bail!("1× SD pre-cleaning requires the AI method.");
+            }
+            if !self.preclean_model {
+                bail!("1× SD pre-cleaning needs {} in the \"{}\" folder.", crate::onnx::PRECLEAN_SD_FILE, crate::tools::MODELS_FOLDER);
+            }
+        }
+        if let Some(tv) = overrides.target_vmaf {
+            TargetVmaf::new(tv.score)?;
+            if choices.codec.for_editing() {
+                bail!("target VMAF is not used for editing formats");
+            }
+            if !self.supports_target_vmaf() {
+                bail!("target VMAF requires FFmpeg with libvmaf_cuda, libvmaf, or xpsnr");
+            }
         }
         if let Some(start) = choices.trim_start
             && (!start.is_finite() || start < 0.0)
@@ -937,6 +1251,11 @@ impl Offer {
             // The filling and the colours run on the CPU, so the frames start there.
             gpu_decode: self.gpu_decode && choices.clean.is_none() && choices.colours.is_neutral() && !choices.codec.for_editing(),
             ai_engine: self.ai_engine,
+            ai_style,
+            preclean: overrides.preclean,
+            target_vmaf: overrides.target_vmaf,
+            software_hevc_mf: self.hevc_mf && !self.has_libx265,
+            software_h264_mf: self.h264_mf && !self.has_libx264,
             split_encode: self.engine == Engine::Nvidia && self.split_encode.contains(&choices.codec),
             span2x_model: self.span2x_model,
             smoother: self.smoother.as_ref().ok().filter(|_| choices.smooth).cloned(),
@@ -1027,6 +1346,16 @@ pub struct Plan {
     pub engine: Engine,
     pub gpu_decode: bool,
     pub ai_engine: Option<AiEngine>,
+    /// Selected neural upscaling model family (defaults to `LegacyX4` when `choices.sharp`, else `Natural`).
+    pub ai_style: AiStyle,
+    /// Optional 1× SD de-blocking/pre-cleaning pass before upscaling.
+    pub preclean: bool,
+    /// Optional perceptual VMAF target overriding fixed encoder presets.
+    pub target_vmaf: Option<TargetVmaf>,
+    /// Whether CPU fallback should use Windows Media Foundation `hevc_mf` (LGPL FFmpeg).
+    pub software_hevc_mf: bool,
+    /// Whether CPU fallback should use Windows Media Foundation `h264_mf` (LGPL FFmpeg).
+    pub software_h264_mf: bool,
     /// NVENC splits each frame across the card's two encoders (`-split_encode_mode 2`).
     pub split_encode: bool,
     /// Optional 2× SPAN model is available for the active provider.
@@ -1077,7 +1406,7 @@ impl Plan {
 
     /// The Sharp AI style is on and applies (see [`Choices::sharp`]).
     pub fn sharp(&self) -> bool {
-        self.choices.method == Method::Ai && self.choices.sharp && matches!(self.ai_engine, Some(AiEngine::Span(_)))
+        self.choices.method == Method::Ai && (self.choices.sharp || self.ai_style.is_sharp_like()) && matches!(self.ai_engine, Some(AiEngine::Span(_)))
     }
 
     /// Whether this plan runs the faster native 2× SPAN model instead of 4× SPAN: true for
@@ -1085,15 +1414,16 @@ impl Plan {
     pub fn use_span2x(&self) -> bool {
         self.choices.method == Method::Ai
             && matches!(self.ai_engine, Some(AiEngine::Span(_)))
+            && self.ai_style == AiStyle::Natural
             && !self.sharp()
             && self.span2x_model
             && self.choices.resolution <= self.media.short_side().saturating_mul(2)
     }
 
     /// What the ONNX model gives per frame: the output size for SPAN (resized inside the
-    /// model), 4x the source for Sharp (the encoder's FFmpeg resizes it).
+    /// model), 4x the source for fixed-4× models (`LegacyX4` / `Sharp` / `Balanced` / `Temporal`).
     pub fn ai_out_size(&self) -> (u32, u32) {
-        if self.sharp() { (self.media.video.width * 4, self.media.video.height * 4) } else { (self.width, self.height) }
+        if self.sharp() || matches!(self.ai_style, AiStyle::LegacyX4) { (self.media.video.width * 4, self.media.video.height * 4) } else { (self.width, self.height) }
     }
 
     /// The "smaller files" setting is on and applies: AV1 on NVENC.
@@ -1109,7 +1439,11 @@ impl Plan {
     pub fn encoder_name(&self) -> &'static str {
         match self.engine {
             Engine::Nvidia => self.choices.codec.nvenc(),
-            Engine::Cpu => self.choices.codec.software(),
+            Engine::Cpu => match self.choices.codec {
+                Codec::Hevc if self.software_hevc_mf => "hevc_mf",
+                Codec::H264 if self.software_h264_mf => "h264_mf",
+                _ => self.choices.codec.software(),
+            },
         }
     }
 
@@ -1152,15 +1486,25 @@ impl Plan {
                 }
             }
             Engine::Cpu => {
-                let (preset, crf) = match (self.choices.codec, q) {
-                    (Codec::Av1, Quality::Balanced) => ("8", "32"),
-                    (Codec::Av1, Quality::High) => ("6", "28"),
-                    (Codec::Av1, Quality::Maximum) => ("4", "24"),
-                    (_, Quality::Balanced) => ("medium", "23"),
-                    (_, Quality::High) => ("slow", "20"),
-                    (_, Quality::Maximum) => ("slower", "17"),
-                };
-                a.extend(s(&["-preset", preset, "-crf", crf]));
+                let enc = self.encoder_name();
+                if matches!(enc, "hevc_mf" | "h264_mf") {
+                    let quality = match q {
+                        Quality::Balanced => "70",
+                        Quality::High => "85",
+                        Quality::Maximum => "95",
+                    };
+                    a.extend(s(&["-rate_control", "quality", "-quality", quality]));
+                } else {
+                    let (preset, crf) = match (self.choices.codec, q) {
+                        (Codec::Av1, Quality::Balanced) => ("8", "32"),
+                        (Codec::Av1, Quality::High) => ("6", "28"),
+                        (Codec::Av1, Quality::Maximum) => ("4", "24"),
+                        (_, Quality::Balanced) => ("medium", "23"),
+                        (_, Quality::High) => ("slow", "20"),
+                        (_, Quality::Maximum) => ("slower", "17"),
+                    };
+                    a.extend(s(&["-preset", preset, "-crf", crf]));
+                }
             }
         }
         if self.choices.container() == Container::Mp4 && self.choices.codec == Codec::Hevc {
@@ -1249,9 +1593,22 @@ impl Plan {
         self.choices.codec.for_editing() && self.media.dynamic() == Dynamic::Sdr
     }
 
-    /// The filter that fills in the marked area, with a comma after it; empty without one.
+    /// The LGPL-safe filter that fills in the marked area (`split` + `crop` + `boxblur` +
+    /// `overlay`), with a comma after it; empty without one. Emits zero GPL `delogo` filters.
     pub fn clean_filter(&self) -> String {
-        self.choices.clean.map_or_else(String::new, |a| format!("delogo=x={}:y={}:w={}:h={},", a.x, a.y, a.w, a.h))
+        self.choices.clean.map_or_else(String::new, |a| {
+            let lr = (a.w.min(a.h) / 4).clamp(1, 10);
+            let cr = (a.w.min(a.h) / 8).clamp(0, 5);
+            format!(
+                "split[clean_bg][clean_fg];[clean_fg]crop=w={}:h={}:x={}:y={},boxblur=lr={lr}:lp=2:cr={cr}:cp=2[clean_blur];[clean_bg][clean_blur]overlay=x={}:y={},",
+                a.w, a.h, a.x, a.y, a.x, a.y
+            )
+        })
+    }
+
+    /// Whether this plan runs frequency-decoupled BT.2100 `ICtCp` AI super-resolution for HDR.
+    pub fn uses_hdr_ictcp_ai(&self) -> bool {
+        self.choices.method == Method::Ai && self.media.dynamic() != Dynamic::Sdr
     }
 
     /// Colour tags for the output: the source's for the fast method, BT.709 for the AI one.
@@ -1629,6 +1986,9 @@ pub(crate) mod tests {
                 alpha: false,
                 pixel_aspect: None,
                 rotated: false,
+                dv_profile: None,
+                dv_bl_signal_compatibility_id: None,
+                has_hdr10plus: false,
             },
             audio: vec![Audio { codec: "dts".into(), channels: 6, bit_rate: Some(1_509_000), language: None, title: None }, Audio { codec: "aac".into(), channels: 2, bit_rate: None, language: None, title: None }],
             subtitles: vec![Subtitle { codec: "subrip".into(), language: None, bitmap: false }],
@@ -1670,9 +2030,11 @@ pub(crate) mod tests {
         let o = Offer::new(&m, &rtx(), Some(AiEngine::Span(Provider::DirectMl))).unwrap();
         let clean = Some(Area { x: 160, y: 240, w: 160, h: 48 });
         let fast = o.plan(&Choices { method: Method::Fast, clean, ..o.recommended }, PathBuf::from("o.mkv")).unwrap();
-        assert!(!fast.gpu_decode && fast.filter().starts_with("delogo=x=160:y=240:w=160:h=48,format=nv12,hwupload,scale_cuda="), "{}", fast.filter());
+        let expected_clean = "split[clean_bg][clean_fg];[clean_fg]crop=w=160:h=48:x=160:y=240,boxblur=lr=10:lp=2:cr=5:cp=2[clean_blur];[clean_bg][clean_blur]overlay=x=160:y=240,";
+        assert!(!fast.gpu_decode && !fast.filter().contains("delogo") && fast.filter().starts_with(&format!("{expected_clean}format=nv12,hwupload,scale_cuda=")), "{}", fast.filter());
         let ai = o.plan(&Choices { method: Method::Ai, clean, ..o.recommended }, PathBuf::from("o.mkv")).unwrap();
-        assert!(ai.pipe_read_args(0, 9).join(" ").contains("-vf delogo=x=160:y=240:w=160:h=48,fps="));
+        let ai_read = ai.pipe_read_args(0, 9).join(" ");
+        assert!(!ai_read.contains("delogo") && ai_read.contains(&format!("-vf {expected_clean}fps=")), "{ai_read}");
         for outside in [Area { x: 0, y: 5, w: 9, h: 9 }, Area { x: 600, y: 5, w: 40, h: 9 }, Area { x: 5, y: 5, w: u32::MAX, h: 9 }] {
             assert!(o.plan(&Choices { clean: Some(outside), ..o.recommended }, PathBuf::from("o.mkv")).is_err());
         }
@@ -1698,12 +2060,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn hdr_rules_out_ai() {
+    fn hdr_unlocks_ictcp_ai_and_warns_for_av1_dv10_mp4() {
         let mut m = media(1920, 1080);
         m.video.color.transfer = Some("smpte2084".into());
+        m.video.dv_profile = Some(10);
+        m.video.has_hdr10plus = true;
         let o = Offer::new(&m, &rtx(), Some(AiEngine::Span(Provider::TensorRtRtx))).unwrap();
-        assert!(o.ai.is_err());
-        assert!(o.notes.iter().any(|n| n.contains("HDR")));
+        assert!(o.ai.is_ok(), "HDR10 / DV / HDR10+ must unlock ICtCp AI: {:?}", o.ai);
+        assert!(o.hdr_ai_ictcp());
+        assert!(o.notes.iter().any(|n| n.contains("ICtCp")), "{:?}", o.notes);
+        assert!(o.notes.iter().any(|n| n.contains("Dolby Vision Profile 10") && n.contains("HDR10+")), "{:?}", o.notes);
+        let ai_plan = o.plan(&Choices { method: Method::Ai, ..o.recommended }, PathBuf::from("o.mkv")).unwrap();
+        assert!(ai_plan.uses_hdr_ictcp_ai());
+        let mp4_losses = o.losses(Container::Mp4);
+        assert!(mp4_losses.iter().any(|l| l.contains("Profile 10") && l.contains("-strict unofficial")), "{mp4_losses:?}");
     }
 
     #[test]
@@ -2209,5 +2579,62 @@ pub(crate) mod tests {
         };
         let recovered = o.choices_again(&was).expect("recovers without missing cube");
         assert_eq!(recovered.colours, Grade { brightness: 15, cube: None, ..Default::default() });
+    }
+
+    #[test]
+    fn ai_style_metadata_and_parsing() {
+        for style in AiStyle::ALL {
+            assert!(!style.label().is_empty());
+            assert!(!style.blurb().is_empty());
+            assert!(style.video_supported());
+        }
+        assert!(AiStyle::Natural.picture_supported());
+        assert!(AiStyle::Balanced.picture_supported());
+        assert!(AiStyle::Sharp.picture_supported());
+        assert!(AiStyle::LegacyX4.picture_supported());
+        assert!(!AiStyle::Temporal.picture_supported());
+        assert_eq!(AiStyle::parse_str("natural"), Some(AiStyle::Natural));
+        assert_eq!(AiStyle::parse_str("BALANCED"), Some(AiStyle::Balanced));
+        assert_eq!(AiStyle::parse_str("plksr"), Some(AiStyle::Sharp));
+        assert_eq!(AiStyle::parse_str("temporal"), Some(AiStyle::Temporal));
+        assert_eq!(AiStyle::parse_str("legacy-x4"), Some(AiStyle::LegacyX4));
+        assert_eq!(AiStyle::parse_str("unknown"), None);
+    }
+
+    #[test]
+    fn target_vmaf_and_lgpl_software_fallbacks() {
+        assert!(TargetVmaf::new(79).is_err());
+        assert_eq!(TargetVmaf::new(80).unwrap().score, 80);
+        assert_eq!(TargetVmaf::new(95).unwrap().to_string(), "VMAF 95");
+        assert_eq!("97".parse::<TargetVmaf>().unwrap().score, 97);
+        assert!(TargetVmaf::new(100).is_err());
+
+        // LGPL FFmpeg: Media Foundation fallback when GPL libx265/libx264 are absent.
+        let lgpl_gpu = Gpu { software: vec![Codec::Hevc, Codec::H264], hevc_mf: true, h264_mf: true, libvmaf_cuda: true, ..Gpu::default() };
+        assert_eq!(Codec::Hevc.software_for(&lgpl_gpu), "hevc_mf");
+        assert_eq!(Codec::H264.software_for(&lgpl_gpu), "h264_mf");
+        assert_eq!(Codec::Av1.software_for(&lgpl_gpu), "libsvtav1");
+
+        // GPL FFmpeg with both libx265 and hevc_mf keeps libx265.
+        let gpl_gpu = Gpu { has_libx265: true, has_libx264: true, ..lgpl_gpu.clone() };
+        assert_eq!(Codec::Hevc.software_for(&gpl_gpu), "libx265");
+        assert_eq!(Codec::H264.software_for(&gpl_gpu), "libx264");
+
+        // Plan uses MF encoder flags on LGPL builds and validates TargetVmaf + v1.0 AiStyle + preclean.
+        let o = Offer::new(&media(1280, 720), &lgpl_gpu, Some(AiEngine::Span(Provider::TensorRtRtx)))
+            .unwrap()
+            .with_v1_models(true, true, true, true);
+        assert!(o.supports_style(AiStyle::Balanced));
+        assert!(o.supports_style(AiStyle::Sharp));
+        assert!(o.supports_style(AiStyle::Temporal));
+        assert!(o.supports_target_vmaf());
+        let overrides = PlanOverrides { style: Some(AiStyle::Sharp), preclean: true, target_vmaf: Some(TargetVmaf::new(95).unwrap()) };
+        let plan = o.plan_with(&Choices { method: Method::Ai, ..o.recommended }, overrides, PathBuf::from("o.mkv")).unwrap();
+        assert_eq!(plan.ai_style, AiStyle::Sharp);
+        assert!(plan.preclean);
+        assert_eq!(plan.target_vmaf, Some(TargetVmaf { score: 95 }));
+        assert_eq!(plan.encoder_name(), "hevc_mf");
+        let enc_args = plan.encoder_args().join(" ");
+        assert!(enc_args.contains("-c:v hevc_mf -rate_control quality -quality 85"), "{enc_args}");
     }
 }

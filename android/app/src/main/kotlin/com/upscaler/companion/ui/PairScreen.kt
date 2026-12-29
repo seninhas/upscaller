@@ -43,9 +43,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BinaryBitmap
-import com.google.zxing.MultiFormatReader
+import com.google.zxing.DecodeHintType
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import com.upscaler.companion.data.PairingUri
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -161,7 +162,7 @@ private fun QrCameraPreview(onQr: (String) -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
-    val reader = remember { MultiFormatReader() }
+    val reader = remember { QRCodeReader() }
     var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
     DisposableEffect(Unit) {
@@ -199,11 +200,22 @@ private fun QrCameraPreview(onQr: (String) -> Unit) {
     )
 }
 
-private fun decodeQr(reader: MultiFormatReader, image: ImageProxy): String? {
+private val QR_DECODE_HINTS: Map<DecodeHintType, Any> = mapOf(
+    DecodeHintType.TRY_HARDER to true,
+    DecodeHintType.CHARACTER_SET to "UTF-8",
+)
+
+private fun decodeQr(reader: QRCodeReader, image: ImageProxy): String? {
     val plane = image.planes.firstOrNull() ?: return null
     val buf = plane.buffer
     val data = ByteArray(buf.remaining())
     buf.get(data)
     val source = PlanarYUVLuminanceSource(data, image.width, image.height, 0, 0, image.width, image.height, false)
-    return runCatching { reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text }.getOrNull()
+    return try {
+        reader.decode(BinaryBitmap(HybridBinarizer(source)), QR_DECODE_HINTS).text
+    } catch (_: Exception) {
+        null
+    } finally {
+        reader.reset()
+    }
 }

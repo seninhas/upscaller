@@ -69,6 +69,8 @@ pub struct Cut {
 enum Output {
     /// Small and quick, to look at the cut.
     Draft,
+    /// 720p hardware-accelerated `+faststart` draft for LAN companion preview.
+    PhoneDraft { nvenc: bool },
     Watch,
     Editing(Codec),
 }
@@ -83,12 +85,23 @@ impl Output {
     }
 
     fn video(self) -> Vec<String> {
-        let quality = match self {
-            Output::Editing(codec) => return codec.editing_args(),
-            Output::Draft => ["-preset", "ultrafast", "-crf", "26"],
-            Output::Watch => ["-preset", "medium", "-crf", "16"],
-        };
-        ["-c:v", "libx264", "-pix_fmt", "yuv420p"].into_iter().chain(quality).map(String::from).collect()
+        match self {
+            Output::Editing(codec) => codec.editing_args(),
+            Output::PhoneDraft { nvenc: true } => {
+                ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "24", "-b:v", "0", "-pix_fmt", "yuv420p"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            }
+            Output::PhoneDraft { nvenc: false } => {
+                ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            }
+            Output::Draft => ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-crf", "26"].into_iter().map(String::from).collect(),
+            Output::Watch => ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-crf", "16"].into_iter().map(String::from).collect(),
+        }
     }
 
     fn sound(self) -> &'static [&'static str] {
@@ -283,6 +296,73 @@ pub struct Made {
     pub warning: Option<String>,
 }
 
+/// Scales `(w, h)` down to at most 720p on the short side (even dimensions) for LAN draft cuts.
+pub fn draft_720p_size((w, h): (u32, u32)) -> (u32, u32) {
+    let k = (720.0 / f64::from(w.min(h).max(1))).min(1.0);
+    let even = |v: u32| ((f64::from(v) * k / 2.0).round() as u32 * 2).max(2);
+    (even(w), even(h))
+}
+
+/// Builds FFmpeg arguments for a 720p `h264_nvenc` (or `libx264` fallback) `+faststart` Oklab/LUT
+/// draft cut segment.
+#[allow(clippy::too_many_arguments)]
+pub fn draft_cut_args(
+    piece: &Piece,
+    media: &Media,
+    rate: (u64, u64),
+    size: (u32, u32),
+    space: &str,
+    lut: Option<&str>,
+    use_nvenc: bool,
+    out: &Path,
+) -> Result<Vec<String>> {
+    let sp = span(piece, media, rate).context("Nothing is left of the shot after trimming it.")?;
+    let mut args = piece_args(piece, media, sp, rate, draft_720p_size(size), space, lut, Output::PhoneDraft { nvenc: use_nvenc }, out);
+    // Insert -movflags +faststart right before the output path so single-segment drafts stream immediately.
+    let insert_at = args.len().saturating_sub(1);
+    args.splice(insert_at..insert_at, ["-movflags".to_string(), "+faststart".to_string()]);
+    Ok(args)
+}
+
+/// Renders a 720p `h264_nvenc` (or `libx264` fallback) `+faststart` Oklab/LUT draft MP4 for LAN
+/// streaming and atomically places it at `dest`.
+pub fn build_draft_cut(
+    tools: &Tools,
+    scratch: &Path,
+    cut: &Cut,
+    use_nvenc: bool,
+    dest: &Path,
+    cancel: &Cancel,
+    report: &mut dyn FnMut(Progress),
+) -> Result<Made> {
+    if cut.pieces.is_empty() {
+        bail!("There is nothing in this film yet.");
+    }
+    let key = crate::library::new_key();
+    let work = scratch.join(format!("film-draft-{key}"));
+    std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
+    let output = Output::PhoneDraft { nvenc: use_nvenc };
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let partial = dest.with_extension(format!("partial-{key}.mp4"));
+    let result = join(tools, &work, cut, output, &partial, cancel, report);
+    let _ = std::fs::remove_dir_all(&work);
+    match result {
+        Ok(warning) => {
+            if let Err(e) = std::fs::rename(&partial, dest) {
+                let _ = std::fs::remove_file(&partial);
+                return Err(e).with_context(|| format!("moving draft cut into {}", dest.display()));
+            }
+            Ok(Made { path: dest.to_path_buf(), warning })
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(e)
+        }
+    }
+}
+
 /// Puts the film together. A `draft` is small and quick, to look at the cut.
 pub fn run(tools: &Tools, scratch: &Path, cut: &Cut, draft: bool, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<Made> {
     if cut.pieces.is_empty() {
@@ -315,7 +395,11 @@ fn join(tools: &Tools, work: &Path, cut: &Cut, output: Output, out: &Path, cance
     let editing = matches!(output, Output::Editing(_));
     let rate = if editing { parse_rate(&standard_rate(&format!("{}/{}", rate.0, rate.1))).unwrap_or(rate) } else { rate };
     let size = film_size(cut, &pieces);
-    let size = if output == Output::Draft { shrunk(size) } else { size };
+    let size = match output {
+        Output::Draft => shrunk(size),
+        Output::PhoneDraft { .. } => draft_720p_size(size),
+        Output::Watch | Output::Editing(_) => size,
+    };
     let spans = pieces.iter().enumerate().map(|(n, (p, m))| span(p, m, rate).with_context(|| format!("Nothing is left of shot {} after trimming it.", n + 1))).collect::<Result<Vec<_>>>()?;
     let total: u64 = spans.iter().map(|s| s.len()).sum();
 
@@ -483,6 +567,24 @@ mod tests {
     fn a_cut_comes_back_as_it_was() {
         let c = Cut { name: "Harbour".into(), pieces: vec![Piece { file: "a.mp4".into(), follows: true, ..Default::default() }], look: Look { preset: Preset::Film, ..Default::default() }, match_to: Some(0), ..Default::default() };
         assert_eq!(serde_json::from_str::<Cut>(&serde_json::to_string(&c).unwrap()).unwrap(), c);
+    }
+
+    #[test]
+    fn phone_draft_cut_uses_720p_nvenc_faststart_and_oklab_lut() {
+        assert_eq!(draft_720p_size((1920, 1080)), (1280, 720));
+        assert_eq!(draft_720p_size((1080, 1920)), (720, 1280));
+        assert_eq!(draft_720p_size((848, 480)), (848, 480));
+
+        let m = clip(1920, 1080, "24/1", 72);
+        let p = Piece { file: "shot1.mp4".into(), ..Default::default() };
+        let nvenc = draft_cut_args(&p, &m, (24, 1), (1920, 1080), "bt709", Some("look-000.cube"), true, Path::new("draft.mp4")).unwrap().join(" ");
+        assert!(nvenc.contains("-c:v h264_nvenc"), "{nvenc}");
+        assert!(nvenc.contains("-movflags +faststart"), "{nvenc}");
+        assert!(nvenc.contains("lut3d=file=look-000.cube"), "{nvenc}");
+        assert!(nvenc.contains("1280:720"), "{nvenc}");
+
+        let cpu = draft_cut_args(&p, &m, (24, 1), (1920, 1080), "bt709", None, false, Path::new("draft.mp4")).unwrap().join(" ");
+        assert!(cpu.contains("-c:v libx264") && cpu.contains("-movflags +faststart"), "{cpu}");
     }
 
     /// Real files, made here: `UPSCALER_RELEASE=<folder with ffmpeg.exe> cargo test --lib films_are -- --ignored`

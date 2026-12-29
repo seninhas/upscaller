@@ -1,0 +1,23 @@
+# Startup & Baseline Profile rules for Nuntius (com.upscaler.companion)
+# Pre-compiles critical launch, share, Quick Settings bubble, player, mask brush, and API hot paths.
+Landroidx/profileinstaller/ProfileInstaller;
+Lcom/upscaler/companion/UpscalerApp;
+HSPLcom/upscaler/companion/UpscalerApp;->**(**)**
+Lcom/upscaler/companion/ui/MainActivity;
+HSPLcom/upscaler/companion/ui/MainActivity;->**(**)**
+Lcom/upscaler/companion/ui/ShareActivity;
+HSPLcom/upscaler/companion/ui/ShareActivity;->**(**)**
+Lcom/upscaler/companion/ui/BubbleActivity;
+HSPLcom/upscaler/companion/ui/BubbleActivity;->**(**)**
+Lcom/upscaler/companion/ui/MaskBrushDialogKt;
+HSPLcom/upscaler/companion/ui/MaskBrushDialogKt;->**(**)**
+Lcom/upscaler/companion/ui/PlayerActivity;
+HSPLcom/upscaler/companion/ui/PlayerActivity;->**(**)**
+Lcom/upscaler/companion/data/ApiClient;
+HSPLcom/upscaler/companion/data/ApiClient;->**(**)**
+Lcom/upscaler/companion/data/TokenVault;
+HSPLcom/upscaler/companion/data/TokenVault;->**(**)**
+Lcom/upscaler/companion/data/EndpointRouter;
+HSPLcom/upscaler/companion/data/EndpointRouter;->**(**)**
+Lcom/upscaler/companion/data/PinnedSpkiTrustManager;
+HSPLcom/upscaler/companion/data/PinnedSpkiTrustManager;->**(**)**

@@ -4,23 +4,25 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
 use super::ServerCtx;
-use super::auth::{identity_proof, parse_range, token_matches, unique_path};
+use super::auth::{identity_proof, identity_proof_v2, parse_range, token_matches, unique_path};
 use crate::fetch;
 use crate::job::partial_path;
 use crate::library::{self, Library, Origin, Record};
-use crate::make::{Makes, Wanted};
+use crate::make::{Makes, PrivateVaultLocked, Wanted};
 use crate::media::Media;
-use crate::options::Wish;
-use crate::queue::{IngestMode, ItemSnapshot, ItemState, QueueEvent};
+use crate::options::{Codec, Wish};
+use crate::queue::{IngestMode, IngestTrim, ItemSnapshot, ItemState, QueueEvent};
 use crate::report::{self, PhoneReport};
 use crate::share;
 use crate::upload::Begun;
@@ -35,6 +37,11 @@ const MAX_REF_BYTES: u64 = 25 * 1024 * 1024;
 const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 /// Image magic extensions accepted by `POST /api/v1/make/ref`.
 const REF_IMAGE_EXTS: &[&str] = &["png", "jpg", "webp", "gif", "jxr", "tiff", "bmp", "avif", "heic"];
+
+/// Maximum upload size for a single-frame SAM auto-mask image (10 MiB).
+const MAX_AUTO_MASK_BYTES: u64 = 10 * 1024 * 1024;
+/// Prevents overlapping concurrent SAM 3.1 auto-mask runs.
+static AUTO_MASK_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Files being uploaded to this program right now.
 static RECEIVING: AtomicUsize = AtomicUsize::new(0);
@@ -132,11 +139,24 @@ struct LinkReq {
     mode: Option<IngestMode>,
     style: Option<String>,
     size: Option<String>,
+    preset: Option<String>,
+    trim_start_ms: Option<u64>,
+    trim_end_ms: Option<u64>,
 }
 
 impl LinkReq {
     fn wish(&self) -> Wish {
-        Wish::parse(self.style.as_deref(), self.size.as_deref())
+        let mut w = Wish::parse(self.style.as_deref(), self.size.as_deref());
+        w.preset = self.preset.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        w
+    }
+
+    fn trim(&self, req: &Request) -> IngestTrim {
+        let hdr = IngestTrim::from_headers(header_val(req, "X-Trim-Start-Ms"), header_val(req, "X-Trim-End-Ms"));
+        IngestTrim {
+            trim_start_ms: hdr.trim_start_ms.or(self.trim_start_ms),
+            trim_end_ms: hdr.trim_end_ms.or(self.trim_end_ms),
+        }
     }
 }
 
@@ -152,9 +172,15 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
     }
 
     if method == Method::Get && path == "/api/v1/verify" {
-        let nonce = raw_url.split_once("?nonce=").map_or("", |(_, n)| n);
+        let nonce = raw_url.split_once("?nonce=").map_or("", |(_, n)| n.split('&').next().unwrap_or(n));
         let _ = if (32..=128).contains(&nonce.len()) && nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
-            req.respond(json_response(200, &serde_json::json!({ "proof": identity_proof(&ctx.token, nonce) })))
+            req.respond(json_response(
+                200,
+                &serde_json::json!({
+                    "proof": identity_proof(&ctx.token, nonce),
+                    "proof_v2": identity_proof_v2(&ctx.token, nonce, &ctx.spki_b64url),
+                }),
+            ))
         } else {
             req.respond(error_response(400, "Expected ?nonce= with 32 to 128 hex digits"))
         };
@@ -167,6 +193,9 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
     }
 
     *ctx.last_request.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    if let Some(phone_id) = header_val(&req, "X-Phone-Id").filter(|p| library::is_id(p)) {
+        ctx.remember_phone(phone_id);
+    }
 
     match (method, path) {
         (Method::Get, "/api/v1/health") => {
@@ -177,6 +206,12 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
             }
             snap.queued_count += makes.iter().filter(|i| i.state == ItemState::Queued).count();
             let mut health = serde_json::to_value(snap).unwrap_or_default();
+            health["spki"] = serde_json::json!(ctx.spki_b64url);
+            health["vapid_public_key"] = serde_json::json!(ctx.push.vapid_public_key_b64url());
+            health["endpoints"] = serde_json::json!({
+                "lan": ctx.lan_ip.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                "tailscale": ctx.tailscale_ip.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            });
             health["wake"] = serde_json::to_value(ctx.wake.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
             // What an app can count on here, as it may be newer than this program.
             let mut features = vec![
@@ -186,6 +221,8 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 "follow",
                 "resume",
                 "wishes",
+                "presets",
+                "trim",
                 "make",
                 "make_clip",
                 "make_mask",
@@ -194,6 +231,11 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 "finish",
                 "cubiculum_gallery",
                 "cubiculum_models",
+                "cubiculum_films",
+                "tls_spki",
+                "ultrahdr",
+                "push_wakeup",
+                "heic_native",
             ];
             if let Some(tools) = ctx.backend.tools() {
                 if tools.gallery_dl.is_some() {
@@ -203,9 +245,15 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
                     features.push("faces");
                 }
             }
+            if resolve_comfy(ctx).is_some_and(|c| crate::track::available(&c)) {
+                features.push("sam_mask");
+            }
             health["features"] = serde_json::json!(features);
             let _ = req.respond(json_response(200, &health));
         }
+        (Method::Get, "/api/v1/presets") => handle_presets(req, ctx),
+        (Method::Post, "/api/v1/push/register") => handle_push_register(req, ctx),
+        (Method::Post, "/api/v1/admin/prepare-update") => handle_prepare_update(req, ctx),
         (Method::Get, "/api/v1/items") => {
             let _ = req.respond(json_response(200, &serde_json::json!({ "items": ctx.items(), "receiving": receiving() })));
         }
@@ -266,10 +314,10 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 }
             };
             let mode = parsed.mode.unwrap_or(ctx.default_mode);
-            let (from, wish) = (origin(&req), parsed.wish());
+            let (from, wish, trim) = (origin(&req), parsed.wish(), parsed.trim(&req));
             let result = match sent_before(ctx, from.as_ref()) {
                 Some(item) => Ok(item),
-                None => ctx.backend.ingest_link(url, mode, wish, from),
+                None => ctx.backend.ingest_link_trimmed(url, mode, wish, trim, from),
             };
             match result {
                 Ok(item) => {
@@ -339,16 +387,21 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
         (Method::Post, "/api/v1/make/photo") => handle_piece(req, ctx, true),
         // Optional grayscale PNG mask for a photo edit.
         (Method::Post, "/api/v1/make/mask") => handle_make_mask(req, ctx),
+        // Non-blocking SAM 3.1 single-frame auto-mask segmentation.
+        (Method::Post, "/api/v1/make/auto-mask") => handle_make_auto_mask(req, ctx),
         // Optional multi-reference image (`X-Ref-Index: 0..=3`) for picture or photo edit.
         (Method::Post, "/api/v1/make/ref") => handle_make_ref(req, ctx),
         (Method::Post, "/api/v1/make") => {
+            let allow_private = cubiculum_private_unlocked(&req, ctx);
             let (Some(from), Some(wanted)) = (origin(&req), read_json::<Wanted>(&mut req)) else {
                 let _ = req.respond(error_response(400, "Expected X-Phone-Id, X-Item-Key and { \"prompt\": \"...\" }"));
                 return;
             };
-            let item = sent_before(ctx, Some(&from)).map_or_else(|| ctx.makes.ask(&ctx.backend, from, &wanted), Ok);
+            let item = sent_before(ctx, Some(&from))
+                .map_or_else(|| ctx.makes.ask_with_context(&ctx.backend, from, &wanted, cubiculum_dir(ctx).as_deref(), allow_private), Ok);
             let _ = match item {
                 Ok(item) => req.respond(json_response(202, &item)),
+                Err(e) if e.is::<PrivateVaultLocked>() => req.respond(error_response(403, format!("{e:#}"))),
                 Err(e) => req.respond(error_response(422, format!("{e:#}"))),
             };
         }
@@ -374,6 +427,10 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
         (method, path) if path == "/api/v1/cubiculum/works" || path.starts_with("/api/v1/cubiculum/works/") => {
             let rest = path["/api/v1/cubiculum/works".len()..].trim_start_matches('/').to_string();
             handle_cubiculum_works(req, method, &rest, ctx);
+        }
+        (method, path) if path == "/api/v1/cubiculum/films" || path.starts_with("/api/v1/cubiculum/films/") => {
+            let rest = path["/api/v1/cubiculum/films".len()..].trim_start_matches('/').to_string();
+            handle_cubiculum_films(req, method, &rest, ctx);
         }
         (method, path) if path.starts_with("/api/v1/items/") => handle_item_route(req, method, &path["/api/v1/items/".len()..], ctx),
         _ => {
@@ -428,14 +485,18 @@ struct Sent {
     filename: String,
     mode: IngestMode,
     wish: Wish,
+    trim: IngestTrim,
 }
 
 impl Sent {
     fn of(req: &Request, ctx: &ServerCtx) -> Self {
+        let mut wish = Wish::parse(header_val(req, "X-Style"), header_val(req, "X-Size"));
+        wish.preset = header_val(req, "X-Preset").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         Self {
             filename: header_val(req, "X-Filename").unwrap_or("upload.bin").to_string(),
             mode: header_val(req, "X-Mode").and_then(IngestMode::parse).unwrap_or(ctx.default_mode),
-            wish: Wish::parse(header_val(req, "X-Style"), header_val(req, "X-Size")),
+            wish,
+            trim: IngestTrim::from_headers(header_val(req, "X-Trim-Start-Ms"), header_val(req, "X-Trim-End-Ms")),
         }
     }
 }
@@ -528,7 +589,11 @@ fn handle_piece(mut req: Request, ctx: &ServerCtx, photo: bool) {
                 };
                 named = true;
                 *MORE_TO_COME.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                if photo { Ok(ctx.makes.photo_arrived(from, target)) } else { ctx.backend.ingest_file(target, sent.mode, sent.wish, Some(from)) }
+                if photo {
+                    Ok(ctx.makes.photo_arrived(from, target))
+                } else {
+                    ctx.backend.ingest_file_trimmed(target, sent.mode, sent.wish, sent.trim, Some(from))
+                }
             });
             match item {
                 Some(Ok(item)) => req.respond(json_response(202, &item)),
@@ -620,7 +685,7 @@ fn handle_upload(mut req: Request, ctx: &ServerCtx) {
         let _ = req.respond(error_response(500, format!("finalizing upload: {e}")));
         return;
     }
-    match ctx.backend.ingest_file(target, sent.mode, sent.wish, from) {
+    match ctx.backend.ingest_file_trimmed(target, sent.mode, sent.wish, sent.trim, from) {
         Ok(item) => {
             let _ = req.respond(json_response(202, &item));
         }
@@ -961,6 +1026,13 @@ fn handle_library(mut req: Request, method: Method, rest: &str, ctx: &ServerCtx)
         };
         return;
     }
+    if method == Method::Get
+        && action == Some("source")
+        && let Some(work_id) = key.strip_prefix("cub:")
+    {
+        handle_cubiculum_source_by_id(req, work_id, ctx);
+        return;
+    }
     if method == Method::Delete && action.is_none() {
         ctx.copies.remove(&phone, key);
         let _ = match lib.remove(&phone, key) {
@@ -982,6 +1054,7 @@ fn handle_library(mut req: Request, method: Method, rest: &str, ctx: &ServerCtx)
     };
     match (method, action) {
         (Method::Get, Some("file")) => send_file(req, &record.file, false),
+        (Method::Get, Some("source")) => handle_library_source(req, ctx, &lib, &phone, &record),
         (Method::Get, Some("thumbnail")) => {
             let _ = match library_thumbnail(ctx, &lib, &record) {
                 Ok(png) => {
@@ -1072,6 +1145,660 @@ fn cubiculum_adult_enabled(ctx: &ServerCtx) -> bool {
             .map(|s| s.adult)
             .unwrap_or(false),
         None => crate::studio::settings::Settings::load().map(|s| s.adult).unwrap_or(false),
+    }
+}
+
+fn cubiculum_private_unlocked(req: &Request, ctx: &ServerCtx) -> bool {
+    cubiculum_adult_enabled(ctx) && header_val(req, "X-Cubiculum-Private").is_some_and(|v| v.trim() == "1")
+}
+
+fn resolve_comfy(ctx: &ServerCtx) -> Option<crate::comfy::Comfy> {
+    if let Some(c) = ctx.comfy_override.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Some(c);
+    }
+    let cfg = crate::config::Config::load(None).ok()?;
+    crate::comfy::Comfy::find(&cfg.comfyui, &cfg.comfyui_models).ok()
+}
+
+fn json_response_no_store(status: u16, value: &impl Serialize, no_store: bool) -> Response<io::Cursor<Vec<u8>>> {
+    let mut resp = json_response(status, value);
+    if no_store && let Ok(h) = Header::from_bytes("Cache-Control", "no-store") {
+        resp = resp.with_header(h);
+    }
+    resp
+}
+
+/// Lists saved Officina presets from `%APPDATA%\Officina\presets.json`.
+fn handle_presets(req: Request, ctx: &ServerCtx) {
+    let store = ctx
+        .presets_path
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .map(crate::preset::Presets::at)
+        .or_else(crate::preset::Presets::open);
+    let list = store.and_then(|p| p.list().ok()).unwrap_or_default();
+    let presets: Vec<serde_json::Value> = list
+        .into_iter()
+        .map(|p| {
+            let media = match (&p.video, &p.picture) {
+                (Some(_), Some(_)) => "both",
+                (Some(_), None) => "video",
+                (None, Some(_)) => "picture",
+                (None, None) => "both",
+            };
+            let blurb = match (&p.video, &p.picture) {
+                (Some(v), Some(pic)) => format!("Video: {} · Picture: {}", v.describe(), pic.describe()),
+                (Some(v), None) => v.describe(),
+                (None, Some(pic)) => pic.describe(),
+                (None, None) => String::new(),
+            };
+            let hdr_compatible = p
+                .video
+                .as_ref()
+                .is_none_or(|v| v.preferred.codec != Some(Codec::H264) && v.colours.is_neutral())
+                && p.picture.as_ref().is_none_or(|pic| pic.colours.is_neutral());
+            serde_json::json!({
+                "id": p.name,
+                "name": p.name,
+                "media": media,
+                "blurb": blurb,
+                "hdr_compatible": hdr_compatible,
+            })
+        })
+        .collect();
+    let _ = req.respond(json_response(200, &serde_json::json!({ "presets": presets })));
+}
+
+/// Registers a phone's RFC 8291 + VAPID UnifiedPush subscription.
+fn handle_push_register(mut req: Request, ctx: &ServerCtx) {
+    let Some(phone_id) = header_val(&req, "X-Phone-Id").filter(|p| library::is_id(p)).map(str::to_string) else {
+        let _ = req.respond(error_response(400, "Expected a valid phone id in X-Phone-Id"));
+        return;
+    };
+    let Some(sub) = read_json::<super::push::PushSubscription>(&mut req) else {
+        let _ = req.respond(error_response(400, "Invalid JSON: expected { \"endpoint\", \"p256dh\", \"auth\" }"));
+        return;
+    };
+    ctx.remember_phone(&phone_id);
+    let _ = match ctx.push.register(&phone_id, sub) {
+        Ok(()) => req.respond(json_response(200, &serde_json::json!({ "ok": true }))),
+        Err(e) => req.respond(error_response(422, format!("{e:#}"))),
+    };
+}
+
+/// Loopback-only administrative drain hook invoked by `officina update` before atomic swap.
+fn handle_prepare_update(req: Request, ctx: &ServerCtx) {
+    if !req.remote_addr().is_some_and(|a| a.ip().is_loopback()) {
+        let _ = req.respond(error_response(403, "Loopback access only"));
+        return;
+    }
+    let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true, "draining": true })));
+    ctx.trigger_update_shutdown();
+}
+
+/// Serves `Work.source` for `GET /api/v1/library/cub:{work_id}/source` with Dual-Vault `403`.
+fn handle_cubiculum_source_by_id(req: Request, work_id: &str, ctx: &ServerCtx) {
+    if work_id.is_empty() || work_id.contains('/') || work_id.contains('\\') || work_id.contains("..") {
+        let _ = req.respond(error_response(404, "Work not found"));
+        return;
+    }
+    let Some(data_dir) = cubiculum_dir(ctx) else {
+        let _ = req.respond(error_response(404, "Cubiculum gallery not available"));
+        return;
+    };
+    let gallery = crate::studio::gallery::Gallery::at(data_dir.join("gallery.json"));
+    let works = match gallery.all() {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = req.respond(error_response(500, format!("{e:#}")));
+            return;
+        }
+    };
+    let Some(work) = works.into_iter().find(|w| w.id == work_id) else {
+        let _ = req.respond(error_response(404, "Work not found"));
+        return;
+    };
+    let allow_private = cubiculum_private_unlocked(&req, ctx);
+    if work.adult && !allow_private {
+        let _ = req.respond(error_response(403, "Private Cubiculum works are locked"));
+        return;
+    }
+    let Some(src) = work.source.filter(|p| p.is_file()) else {
+        let _ = req.respond(error_response(404, "Pre-upscale source file is not available"));
+        return;
+    };
+    send_file(req, &src, work.adult);
+}
+
+/// Locates the sibling pre-upscale source file for an upscaled output (`name (upscaled ...).ext`).
+fn sibling_pre_upscale_source(upscaled: &Path) -> Option<PathBuf> {
+    let dir = upscaled.parent()?;
+    let stem = upscaled.file_stem()?.to_str()?;
+    let (orig_stem, _) = stem.split_once(crate::options::UPSCALED_MARK)?;
+    if orig_stem.is_empty() {
+        return None;
+    }
+    let mut exts: Vec<String> = Vec::new();
+    if let Some(ext) = upscaled.extension().and_then(|e| e.to_str()) {
+        exts.push(ext.to_ascii_lowercase());
+    }
+    for &e in crate::media::IMAGE_EXTENSIONS.iter().chain(crate::media::VIDEO_EXTENSIONS.iter()) {
+        if !exts.iter().any(|x| x == e) {
+            exts.push(e.to_string());
+        }
+    }
+    for ext in exts {
+        let cand = dir.join(format!("{orig_stem}.{ext}"));
+        if cand != upscaled && cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Serves the pre-upscale source file for a phone-library item (`GET /api/v1/library/{key}/source`).
+fn handle_library_source(req: Request, ctx: &ServerCtx, lib: &Library, phone: &str, record: &Record) {
+    let phone_tag = library::phone_tag(phone);
+    // 1) Check Cubiculum gallery match first so private works enforce Dual-Vault 403.
+    if let Some(data_dir) = cubiculum_dir(ctx)
+        && let Ok(works) = crate::studio::gallery::Gallery::at(data_dir.join("gallery.json")).all()
+        && let Some(work) = works.into_iter().find(|w| w.file == record.file)
+    {
+        let allow_private = cubiculum_private_unlocked(&req, ctx);
+        if work.adult && !allow_private {
+            let _ = req.respond(error_response(403, "Private Cubiculum works are locked"));
+            return;
+        }
+        if let Some(src) = work.source.filter(|p| p.is_file()) {
+            send_file(req, &src, work.adult);
+            return;
+        }
+    }
+    // 2) Live in-memory queue item still holds the original pre-upscale `path`.
+    if let Some(src) = ctx
+        .items()
+        .into_iter()
+        .find(|i| i.key.as_deref() == Some(&record.key) && i.phone.as_deref() == Some(phone_tag.as_str()))
+        .and_then(|i| i.path)
+        .filter(|p| p.is_file() && p != &record.file)
+    {
+        send_file(req, &src, false);
+        return;
+    }
+    // 3) Small share copy: resolve original record.
+    if let Some(orig_key) = &record.copy_of
+        && let Ok(Some(parent)) = lib.get(phone, orig_key)
+    {
+        if let Some(src) = sibling_pre_upscale_source(&parent.file) {
+            send_file(req, &src, false);
+            return;
+        }
+        if parent.file.is_file() && parent.file != record.file {
+            send_file(req, &parent.file, false);
+            return;
+        }
+    }
+    // 4) Sibling original matching `<stem> (upscaled ...)` in the same folder.
+    if let Some(src) = sibling_pre_upscale_source(&record.file) {
+        send_file(req, &src, false);
+        return;
+    }
+    let _ = req.respond(error_response(404, "Pre-upscale source file is not available"));
+}
+
+#[derive(Deserialize)]
+struct AutoMaskReq {
+    source_work_id: Option<String>,
+    image_b64: Option<String>,
+    point: Option<[f32; 2]>,
+    #[serde(rename = "box")]
+    bbox: Option<[f32; 4]>,
+}
+
+fn parse_point_header(val: Option<&str>) -> Option<[f32; 2]> {
+    let mut parts = val?.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
+    Some([parts.next()?, parts.next()?])
+}
+
+fn parse_box_header(val: Option<&str>) -> Option<[f32; 4]> {
+    let mut parts = val?.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
+    Some([parts.next()?, parts.next()?, parts.next()?, parts.next()?])
+}
+
+/// Non-blocking single-frame SAM 3.1 auto-mask segmentation (`POST /api/v1/make/auto-mask`).
+/// Returns `409 {"error": "gpu_busy"}` immediately if any GPU workload is active.
+fn handle_make_auto_mask(mut req: Request, ctx: &ServerCtx) {
+    let content_type = header_val(&req, "Content-Type").unwrap_or("").to_ascii_lowercase();
+    let allow_private = cubiculum_private_unlocked(&req, ctx);
+
+    let (source_work_id, raw_image_bytes, point, bbox) = if content_type.starts_with("image/") {
+        let mut bytes = Vec::new();
+        if req.as_reader().take(MAX_AUTO_MASK_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.is_empty() {
+            let _ = req.respond(error_response(400, "Could not read image body"));
+            return;
+        }
+        if bytes.len() as u64 > MAX_AUTO_MASK_BYTES {
+            let _ = req.respond(error_response(413, "Image exceeds 10 MiB limit"));
+            return;
+        }
+        (
+            None,
+            Some(bytes),
+            parse_point_header(header_val(&req, "X-Point")),
+            parse_box_header(header_val(&req, "X-Box")),
+        )
+    } else {
+        let mut body = String::new();
+        if req.as_reader().take(MAX_AUTO_MASK_BYTES + 64 * 1024).read_to_string(&mut body).is_err() {
+            let _ = req.respond(error_response(400, "Could not read request body"));
+            return;
+        }
+        let Ok(parsed) = serde_json::from_str::<AutoMaskReq>(&body) else {
+            let _ = req.respond(error_response(400, "Invalid JSON for auto-mask"));
+            return;
+        };
+        let decoded = match parsed.image_b64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(b64) => match B64_STANDARD.decode(b64) {
+                Ok(b) if !b.is_empty() && (b.len() as u64) <= MAX_AUTO_MASK_BYTES => Some(b),
+                _ => {
+                    let _ = req.respond(error_response(400, "Invalid base64 image_b64"));
+                    return;
+                }
+            },
+            None => None,
+        };
+        (parsed.source_work_id, decoded, parsed.point, parsed.bbox)
+    };
+
+    if point.is_none() && bbox.is_none() {
+        let _ = req.respond(error_response(400, "Expected point or box coordinates"));
+        return;
+    }
+
+    // Resolve `source_work_id` first so unauthorized Private Cubiculum probes always get 403.
+    let mut is_private = false;
+    let mut temp_file: Option<PathBuf> = None;
+    let image_path = if let Some(raw_id) = source_work_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let id = raw_id.strip_prefix("cub:").unwrap_or(raw_id);
+        if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+            let _ = req.respond(error_response(404, "Work not found"));
+            return;
+        }
+        let Some(data_dir) = cubiculum_dir(ctx) else {
+            let _ = req.respond(error_response(404, "Cubiculum gallery not available"));
+            return;
+        };
+        let works = match crate::studio::gallery::Gallery::at(data_dir.join("gallery.json")).all() {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = req.respond(error_response(500, format!("{e:#}")));
+                return;
+            }
+        };
+        let Some(work) = works.into_iter().find(|w| w.id == id) else {
+            let _ = req.respond(error_response(404, "Work not found"));
+            return;
+        };
+        if work.adult && !allow_private {
+            let _ = req.respond(error_response(403, "Private Cubiculum works are locked"));
+            return;
+        }
+        if !work.file.is_file() {
+            let _ = req.respond(error_response(404, "Source file no longer exists"));
+            return;
+        }
+        is_private = work.adult;
+        work.file
+    } else if let Some(bytes) = raw_image_bytes {
+        let ext = fetch::sniff_media_magic(&bytes).filter(|e| REF_IMAGE_EXTS.contains(e)).unwrap_or("jpg");
+        let tmp = std::env::temp_dir().join(format!("officina-automask-{}.{ext}", library::new_key()));
+        if let Err(e) = std::fs::write(&tmp, &bytes) {
+            let _ = req.respond(error_response(500, format!("writing temp image: {e}")));
+            return;
+        }
+        temp_file = Some(tmp.clone());
+        tmp
+    } else {
+        let _ = req.respond(error_response(400, "Expected source_work_id or image_b64"));
+        return;
+    };
+
+    struct CleanupTemp(Option<PathBuf>);
+    impl Drop for CleanupTemp {
+        fn drop(&mut self) {
+            if let Some(p) = &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let _cleanup = CleanupTemp(temp_file);
+
+    // Strictly non-blocking GPU busy check: return 409 immediately if busy.
+    let gpu_busy = crate::vram::is_busy()
+        || ctx.backend.health().active_upscale
+        || ctx.items().iter().any(|i| i.state == ItemState::Working)
+        || AUTO_MASK_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err();
+    if gpu_busy {
+        let _ = req.respond(error_response(409, "gpu_busy"));
+        return;
+    }
+    struct AutoMaskGuard;
+    impl Drop for AutoMaskGuard {
+        fn drop(&mut self) {
+            AUTO_MASK_BUSY.store(false, Ordering::Release);
+        }
+    }
+    let _mask_guard = AutoMaskGuard;
+
+    let Some(comfy) = resolve_comfy(ctx).filter(crate::track::available) else {
+        let _ = req.respond(error_response(503, "SAM 3.1 auto-mask model is not installed"));
+        return;
+    };
+    let Some(tools) = ctx.backend.tools() else {
+        let _ = req.respond(error_response(503, "Officina is still starting up"));
+        return;
+    };
+    let scratch = crate::job::scratch_dir(&crate::config::Config::load(None).unwrap_or_default().work_dir);
+    match crate::track::segment_image_mask(&tools, &comfy, &scratch, &image_path, point, bbox, &crate::job::Cancel::default()) {
+        Ok(png) => {
+            let mut resp = Response::from_data(png).with_status_code(StatusCode(200));
+            if let Ok(h) = Header::from_bytes("Content-Type", "image/png") {
+                resp = resp.with_header(h);
+            }
+            if is_private && let Ok(h) = Header::from_bytes("Cache-Control", "no-store") {
+                resp = resp.with_header(h);
+            }
+            let _ = req.respond(resp);
+        }
+        Err(e) => {
+            let _ = req.respond(error_response(422, format!("{e:#}")));
+        }
+    }
+}
+
+/// Origin for headless Film Supervision Deck actions (reusing `X-Phone-Id`/`X-Item-Key` when sent).
+fn film_action_origin(req: &Request) -> Origin {
+    if let Some(o) = origin(req) {
+        return o;
+    }
+    let phone = header_val(req, "X-Phone-Id")
+        .filter(|p| library::is_id(p))
+        .unwrap_or("cubiculum-film-deck")
+        .to_string();
+    Origin { phone, key: library::new_key() }
+}
+
+/// Cubiculum Film Supervision Deck routes (`/api/v1/cubiculum/films/*`) with Dual-Vault `403`,
+/// `Cache-Control: no-store` on private responses, and hardcoded `adult_on = false` (`422`) for
+/// every generation route.
+fn handle_cubiculum_films(req: Request, method: Method, rest: &str, ctx: &ServerCtx) {
+    let pc_adult_on = cubiculum_adult_enabled(ctx);
+    let unlock_hdr = header_val(&req, "X-Cubiculum-Private").is_some_and(|v| v.trim() == "1");
+    let allow_private = pc_adult_on && unlock_hdr;
+
+    let Some(data_dir) = cubiculum_dir(ctx) else {
+        if rest.is_empty() && method == Method::Get {
+            let _ = req.respond(json_response(200, &serde_json::json!({ "films": [], "private_locked_count": 0 })));
+        } else {
+            let _ = req.respond(error_response(404, "Cubiculum films not available"));
+        }
+        return;
+    };
+    let gallery = crate::studio::gallery::Gallery::at(data_dir.join("gallery.json"));
+    let films = crate::studio::film::Films::at(data_dir.join("films"));
+    let drafts_dir = data_dir.join("drafts");
+
+    let works = match gallery.all() {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = req.respond(error_response(500, format!("{e:#}")));
+            return;
+        }
+    };
+
+    if rest.is_empty() {
+        if method != Method::Get {
+            let _ = req.respond(error_response(404, "Not found"));
+            return;
+        }
+        let (all_films, _) = films.all();
+        let mut items = Vec::new();
+        let mut private_locked_count: usize = 0;
+        let mut any_private = false;
+        for f in all_films {
+            let is_private = f.is_adult(&works);
+            if is_private && !allow_private {
+                if pc_adult_on {
+                    private_locked_count += 1;
+                }
+                continue;
+            }
+            any_private |= is_private;
+            let seconds: f64 = (0..f.shots.len()).map(|n| f.seconds(n, &works)).sum();
+            let approved_count = (0..f.shots.len()).filter(|&n| f.is_approved(n, &works)).count();
+            let clips_ready_count = (0..f.shots.len()).filter(|&n| f.clip_fit(n, &works) == crate::studio::film::Fit::Good).count();
+            let outdated_count = (0..f.shots.len()).filter(|&n| f.clip_fit(n, &works) == crate::studio::film::Fit::OutOfDate).count();
+            let has_draft = drafts_dir.join(format!("{}.mp4", f.id)).is_file();
+            items.push(serde_json::json!({
+                "id": f.id,
+                "name": f.name,
+                "made_unix": f.made_unix,
+                "shot_count": f.shots.len(),
+                "seconds": seconds,
+                "approved_count": approved_count,
+                "clips_ready_count": clips_ready_count,
+                "outdated_count": outdated_count,
+                "has_draft": has_draft,
+                "is_private": is_private,
+            }));
+        }
+        let _ = req.respond(json_response_no_store(
+            200,
+            &serde_json::json!({ "films": items, "private_locked_count": private_locked_count }),
+            any_private || allow_private,
+        ));
+        return;
+    }
+
+    let segments: Vec<&str> = rest.split('/').collect();
+    let film_id = segments[0];
+    if film_id.is_empty() || film_id.contains('\\') || film_id.contains("..") {
+        let _ = req.respond(error_response(404, "Not found"));
+        return;
+    }
+    let Ok(film) = films.load(film_id) else {
+        let _ = req.respond(error_response(404, "Film not found"));
+        return;
+    };
+    let is_private = film.is_adult(&works);
+    if is_private && !allow_private {
+        let _ = req.respond(error_response(403, "Private Cubiculum films are locked"));
+        return;
+    }
+
+    match (method, segments.as_slice()) {
+        (Method::Get, [_]) => {
+            let shots: Vec<serde_json::Value> = film
+                .shots
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| {
+                    let still = film.still(idx, &works);
+                    let clip = film.clip(idx, &works);
+                    let prompt = match (s.picture.trim().is_empty(), s.motion.trim().is_empty()) {
+                        (false, false) => format!("{} — {}", s.picture.trim(), s.motion.trim()),
+                        (false, true) => s.picture.trim().to_string(),
+                        (true, false) => s.motion.trim().to_string(),
+                        (true, true) => String::new(),
+                    };
+                    let shot_private = is_private
+                        || still.is_some_and(|w| w.adult)
+                        || clip.is_some_and(|w| w.adult);
+                    serde_json::json!({
+                        "shot_id": s.id,
+                        "index": idx,
+                        "start": film.start(idx).as_str(),
+                        "prompt": prompt,
+                        "picture": s.picture,
+                        "motion": s.motion,
+                        "still_fit": film.still_fit(idx, &works).as_str(),
+                        "clip_fit": film.clip_fit(idx, &works).as_str(),
+                        "still_approved": film.is_approved(idx, &works),
+                        "still_work_id": still.map(|w| w.id.as_str()),
+                        "clip_work_id": clip.map(|w| w.id.as_str()),
+                        "is_private": shot_private,
+                    })
+                })
+                .collect();
+            let has_draft = drafts_dir.join(format!("{}.mp4", film.id)).is_file();
+            let _ = req.respond(json_response_no_store(
+                200,
+                &serde_json::json!({
+                    "id": film.id,
+                    "name": film.name,
+                    "made_unix": film.made_unix,
+                    "is_private": is_private,
+                    "has_draft": has_draft,
+                    "shots": shots,
+                }),
+                is_private,
+            ));
+        }
+        (Method::Post, [_, "shots", shot_id, "approve"]) => {
+            let Some(idx) = film.at(shot_id) else {
+                let _ = req.respond(error_response(404, "Shot not found"));
+                return;
+            };
+            let Some(still_id) = film.still(idx, &works).map(|w| w.id.clone()) else {
+                let _ = req.respond(error_response(422, "Shot has no picture to approve yet"));
+                return;
+            };
+            let approved_id = still_id.clone();
+            match films.change(film_id, move |f| {
+                if let Some(i) = f.at(shot_id) {
+                    f.shots[i].approved = Some(approved_id);
+                }
+            }) {
+                Ok(()) => {
+                    let _ = req.respond(json_response_no_store(
+                        200,
+                        &serde_json::json!({ "ok": true, "shot_id": shot_id, "approved_work_id": still_id }),
+                        is_private,
+                    ));
+                }
+                Err(e) => {
+                    let _ = req.respond(error_response(500, format!("{e:#}")));
+                }
+            }
+        }
+        (Method::Post, [_, "shots", shot_id, "reroll-still"]) => {
+            let Some(idx) = film.at(shot_id) else {
+                let _ = req.respond(error_response(404, "Shot not found"));
+                return;
+            };
+            if let Err(e) = film.check_shot_safety_with_adult(idx, &works, false) {
+                let _ = req.respond(error_response(422, format!("{e:#}")));
+                return;
+            }
+            let request = match film.ask_still(idx, &works) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = req.respond(error_response(422, format!("{e:#}")));
+                    return;
+                }
+            };
+            let from = film_action_origin(&req);
+            let _ = match ctx.makes.enqueue_request(&ctx.backend, from, request, &works) {
+                Ok(item) => req.respond(json_response_no_store(202, &item, is_private)),
+                Err(e) => req.respond(error_response(422, format!("{e:#}"))),
+            };
+        }
+        (Method::Post, [_, "shots", shot_id, "render-clip"]) => {
+            let Some(idx) = film.at(shot_id) else {
+                let _ = req.respond(error_response(404, "Shot not found"));
+                return;
+            };
+            if let Err(e) = film.check_shot_safety_with_adult(idx, &works, false) {
+                let _ = req.respond(error_response(422, format!("{e:#}")));
+                return;
+            }
+            let request = match film.ask_clip(idx, &works) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = req.respond(error_response(422, format!("{e:#}")));
+                    return;
+                }
+            };
+            let from = film_action_origin(&req);
+            let _ = match ctx.makes.enqueue_request(&ctx.backend, from, request, &works) {
+                Ok(item) => req.respond(json_response_no_store(202, &item, is_private)),
+                Err(e) => req.respond(error_response(422, format!("{e:#}"))),
+            };
+        }
+        (Method::Post, [_, "remake-outdated"]) => {
+            let indices = film.clips_to_make(&works, true);
+            if indices.is_empty() {
+                let _ = req.respond(json_response_no_store(202, &serde_json::json!({ "items": [] }), is_private));
+                return;
+            }
+            let mut requests = Vec::with_capacity(indices.len());
+            for idx in indices {
+                if let Err(e) = film.check_shot_safety_with_adult(idx, &works, false) {
+                    let _ = req.respond(error_response(422, format!("{e:#}")));
+                    return;
+                }
+                match film.ask_clip(idx, &works) {
+                    Ok(r) => requests.push(r),
+                    Err(e) => {
+                        let _ = req.respond(error_response(422, format!("{e:#}")));
+                        return;
+                    }
+                }
+            }
+            let phone = header_val(&req, "X-Phone-Id")
+                .filter(|p| library::is_id(p))
+                .unwrap_or("cubiculum-film-deck")
+                .to_string();
+            let mut items = Vec::with_capacity(requests.len());
+            for r in requests {
+                let from = Origin { phone: phone.clone(), key: library::new_key() };
+                match ctx.makes.enqueue_request(&ctx.backend, from, r, &works) {
+                    Ok(item) => items.push(item),
+                    Err(e) => {
+                        let _ = req.respond(error_response(422, format!("{e:#}")));
+                        return;
+                    }
+                }
+            }
+            let _ = req.respond(json_response_no_store(202, &serde_json::json!({ "items": items }), is_private));
+        }
+        (Method::Post, [_, "draft"]) => {
+            let cut = match film.cut(&works, true) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = req.respond(error_response(422, format!("{e:#}")));
+                    return;
+                }
+            };
+            let dest = drafts_dir.join(format!("{}.mp4", film.id));
+            let from = film_action_origin(&req);
+            let _ = match ctx.makes.enqueue_draft(&ctx.backend, from, film.id.clone(), cut, dest, &works) {
+                Ok(item) => req.respond(json_response_no_store(202, &item, is_private)),
+                Err(e) => req.respond(error_response(422, format!("{e:#}"))),
+            };
+        }
+        (Method::Get, [_, "draft"]) => {
+            let draft_path = drafts_dir.join(format!("{}.mp4", film.id));
+            if !draft_path.is_file() {
+                let _ = req.respond(error_response(404, "No draft cut rendered yet"));
+                return;
+            }
+            send_file(req, &draft_path, is_private);
+        }
+        _ => {
+            let _ = req.respond(error_response(404, "Not found"));
+        }
     }
 }
 

@@ -50,11 +50,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -78,6 +80,24 @@ import java.io.File
 /** As many characters as the PC takes (`MAX_PROMPT` in make.rs). */
 private const val MAX_PROMPT = 4000
 private const val MAX_REFS = 4
+
+private enum class CreateModeTab { PICTURE, EDIT, ANIMATE, CLIP, FILMS }
+
+/** Inserts `@N ` directly at the current [TextFieldValue] cursor position (bounded by [maxLength]). */
+internal fun insertRefChipAtCursor(
+    current: TextFieldValue,
+    refIndex: Int,
+    maxLength: Int = MAX_PROMPT,
+): TextFieldValue {
+    val token = "@$refIndex "
+    val start = current.selection.min.coerceIn(0, current.text.length)
+    val end = current.selection.max.coerceIn(start, current.text.length)
+    val prefix = current.text.substring(0, start)
+    val suffix = current.text.substring(end)
+    val combined = (prefix + token + suffix).take(maxLength)
+    val cursor = (start + token.length).coerceAtMost(combined.length)
+    return TextFieldValue(text = combined, selection = TextRange(cursor))
+}
 
 private val StringListSaver = Saver<List<String>, ArrayList<String>>(
     save = { ArrayList(it) },
@@ -108,9 +128,18 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
     val supportsModels = AppPrefs.CUBICULUM_MODELS in features
     val supportsRefs = AppPrefs.MAKE_REFS in features
     val supportsUrl = AppPrefs.MAKE_URL in features
+    val supportsFilms = AppPrefs.CUBICULUM_FILMS in features
 
-    var kind by rememberSaveable { mutableStateOf(MakeKind.PICTURE) }
-    var prompt by rememberSaveable { mutableStateOf("") }
+    var activeTab by rememberSaveable { mutableStateOf(CreateModeTab.PICTURE) }
+    val kind = when (activeTab) {
+        CreateModeTab.PICTURE -> MakeKind.PICTURE
+        CreateModeTab.EDIT -> MakeKind.EDIT
+        CreateModeTab.ANIMATE -> MakeKind.ANIMATE
+        CreateModeTab.CLIP -> MakeKind.CLIP
+        CreateModeTab.FILMS -> MakeKind.PICTURE
+    }
+    var promptField by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
+    var pcOnline by remember { mutableStateOf(false) }
     var shape by rememberSaveable { mutableStateOf(PictureShape.SQUARE) }
     var best by rememberSaveable { mutableStateOf(false) }
     var duration by rememberSaveable { mutableIntStateOf(3) }
@@ -135,10 +164,18 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
     var submittedMaskPath by remember { mutableStateOf<String?>(null) }
     var submittedRefPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    LaunchedEffect(supportsClip) {
-        if (!supportsClip && kind.isVideo) {
-            kind = MakeKind.PICTURE
+    LaunchedEffect(supportsClip, supportsFilms) {
+        if (!supportsClip && (activeTab == CreateModeTab.ANIMATE || activeTab == CreateModeTab.CLIP)) {
+            activeTab = CreateModeTab.PICTURE
         }
+        if (!supportsFilms && activeTab == CreateModeTab.FILMS) {
+            activeTab = CreateModeTab.PICTURE
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val cfg = app.vault.current()
+        pcOnline = cfg.isPaired && app.api.ping(cfg)
     }
 
     LaunchedEffect(supportsUrl) {
@@ -252,7 +289,7 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                     ?.takeIf { it.isFile }
                 val activeSourceUrl = trimmedSourceUrl.takeIf { remoteUrlMode && hasValidSourceUrl }
                 val request = MakeRequest(
-                    prompt = prompt.trim(),
+                    prompt = promptField.text.trim(),
                     shape = shape,
                     best = best,
                     photo = staged != null,
@@ -287,6 +324,8 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
         MaskBrushScreen(
             photoUri = chosenPhoto,
             initialStrokes = maskStrokes,
+            app = app,
+            online = pcOnline,
             onDismiss = { painting = false },
             onApply = { file, strokes ->
                 maskPath?.let { old -> if (old != file.absolutePath) runCatching { File(old).delete() } }
@@ -302,6 +341,35 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
         containerColor = UpscalerColors.Bg,
         topBar = { UpscalerTopBar(title = "Create", onBack = onBack) },
     ) { pad ->
+        val modeChoices = buildList {
+            add(CreateModeTab.PICTURE to "PICTURE")
+            add(CreateModeTab.EDIT to "EDIT")
+            if (supportsClip) {
+                add(CreateModeTab.ANIMATE to "ANIMATE")
+                add(CreateModeTab.CLIP to "CLIP")
+            }
+            if (supportsFilms) {
+                add(CreateModeTab.FILMS to "FILMS")
+            }
+        }
+
+        if (activeTab == CreateModeTab.FILMS && supportsFilms) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(pad),
+            ) {
+                Box(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 14.dp)) {
+                    Segments(modeChoices, activeTab) { activeTab = it }
+                }
+                FilmDeck(
+                    app = app,
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                )
+            }
+            return@Scaffold
+        }
+
         Column(
             Modifier
                 .fillMaxSize()
@@ -312,20 +380,7 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                 .navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            val modeChoices = if (supportsClip) {
-                listOf(
-                    MakeKind.PICTURE to "PICTURE",
-                    MakeKind.EDIT to "EDIT",
-                    MakeKind.ANIMATE to "ANIMATE",
-                    MakeKind.CLIP to "CLIP",
-                )
-            } else {
-                listOf(
-                    MakeKind.PICTURE to "PICTURE",
-                    MakeKind.EDIT to "EDIT",
-                )
-            }
-            Segments(modeChoices, kind) { kind = it }
+            Segments(modeChoices, activeTab) { activeTab = it }
 
             if (supportsModels && selectableModels.isNotEmpty()) {
                 val defaultModel = selectableModels.firstOrNull { it.isDefault }
@@ -554,9 +609,54 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                         MakeKind.CLIP -> "DESCRIBE THE CLIP"
                     }
                 )
+                if (supportsRefs && (kind == MakeKind.PICTURE || kind == MakeKind.EDIT) && refPaths.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        refPaths.indices.forEach { idx ->
+                            val refNum = idx + 1
+                            Box(
+                                modifier = Modifier
+                                    .height(26.dp)
+                                    .clip(UpscalerRadii.Sharp)
+                                    .background(UpscalerColors.SurfaceAlt)
+                                    .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
+                                    .clickable(enabled = !busy, role = Role.Button, onClickLabel = "Insert @$refNum") {
+                                        promptField = insertRefChipAtCursor(promptField, refNum)
+                                    }
+                                    .padding(horizontal = 9.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "[@$refNum]",
+                                    color = UpscalerColors.Accent,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    }
+                }
                 OutlinedTextField(
-                    value = prompt,
-                    onValueChange = { prompt = it.take(MAX_PROMPT) },
+                    value = promptField,
+                    onValueChange = { updated ->
+                        promptField = if (updated.text.length <= MAX_PROMPT) {
+                            updated
+                        } else {
+                            updated.copy(
+                                text = updated.text.take(MAX_PROMPT),
+                                selection = TextRange(
+                                    updated.selection.start.coerceAtMost(MAX_PROMPT),
+                                    updated.selection.end.coerceAtMost(MAX_PROMPT),
+                                ),
+                            )
+                        }
+                    },
                     enabled = !busy,
                     minLines = 4,
                     maxLines = 10,
@@ -660,7 +760,7 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
             val hasSource = !kind.needsPhoto || if (remoteUrlMode) hasValidSourceUrl else photo != null
             Button(
                 onClick = ::send,
-                enabled = !busy && prompt.isNotBlank() && hasSource,
+                enabled = !busy && promptField.text.isNotBlank() && hasSource,
                 shape = UpscalerRadii.Sharp,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = UpscalerColors.Accent,

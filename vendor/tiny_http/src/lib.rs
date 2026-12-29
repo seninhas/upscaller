@@ -201,6 +201,40 @@ impl Server {
         Self::listen(listener, limits)
     }
 
+    /// Not in 0.12.0: a server on `addr` that accepts TLS (`0x16` ClientHello) on any interface
+    /// while permitting cleartext HTTP on loopback (or everywhere when `!require_tls_non_loopback`
+    /// or `tls.is_none()`). Cleartext HTTP on non-loopback interfaces when `tls.is_some()` and
+    /// `require_tls_non_loopback` is rejected with `426 Upgrade Required` without draining body.
+    #[cfg(feature = "ssl-rustls")]
+    pub fn https_or_loopback_within<A>(
+        addr: A,
+        limits: Limits,
+        tls: Option<Arc<rustls::ServerConfig>>,
+        require_tls_non_loopback: bool,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>>
+    where
+        A: ToSocketAddrs,
+    {
+        let listener = ConfigListenAddr::from_socket_addrs(addr)?.bind()?;
+        Self::listen_with_tls(listener, limits, tls, require_tls_non_loopback, true)
+    }
+
+    /// Not in 0.12.0: same as [`Server::https_or_loopback_within`] with cleartext loopback HTTP
+    /// disabled so tests can exercise the `426 Upgrade Required` non-loopback rejection path over
+    /// `127.0.0.1` on the same port as TLS.
+    #[cfg(feature = "ssl-rustls")]
+    pub fn https_strict_within<A>(
+        addr: A,
+        limits: Limits,
+        tls: Arc<rustls::ServerConfig>,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>>
+    where
+        A: ToSocketAddrs,
+    {
+        let listener = ConfigListenAddr::from_socket_addrs(addr)?.bind()?;
+        Self::listen_with_tls(listener, limits, Some(tls), true, false)
+    }
+
     /// Builds a new server using the specified TCP listener.
     pub fn from_listener<L: Into<Listener>>(
         listener: L,
@@ -209,6 +243,21 @@ impl Server {
     }
 
     fn listen(
+        listener: Listener,
+        limits: Limits,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
+        #[cfg(feature = "ssl-rustls")]
+        {
+            Self::listen_with_tls(listener, limits, None, false, true)
+        }
+        #[cfg(not(feature = "ssl-rustls"))]
+        {
+            Self::listen_plain(listener, limits)
+        }
+    }
+
+    #[cfg(not(feature = "ssl-rustls"))]
+    fn listen_plain(
         listener: Listener,
         limits: Limits,
     ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
@@ -279,6 +328,70 @@ impl Server {
         });
 
         // result
+        Ok(Server {
+            messages,
+            close: close_trigger,
+            listening_addr: local_addr,
+        })
+    }
+
+    #[cfg(feature = "ssl-rustls")]
+    fn listen_with_tls(
+        listener: Listener,
+        limits: Limits,
+        tls: Option<Arc<rustls::ServerConfig>>,
+        require_tls_non_loopback: bool,
+        allow_loopback_http: bool,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
+        let close_trigger = Arc::new(AtomicBool::new(false));
+        let (server, local_addr) = {
+            let local_addr = listener.local_addr()?;
+            log::debug!("Server listening on {}", local_addr);
+            (listener, local_addr)
+        };
+        let messages = MessagesQueue::with_capacity(8);
+
+        let inside_close_trigger = close_trigger.clone();
+        let inside_messages = messages.clone();
+        thread::spawn(move || {
+            let tasks_pool = util::TaskPool::new();
+            let seats = Seats::default();
+
+            log::debug!("Running accept thread");
+            while !inside_close_trigger.load(Relaxed) {
+                match server.accept() {
+                    Ok((sock, from)) => {
+                        let seat = match seats.take(from.map(|a| a.ip()), &limits) {
+                            Some(seat) => seat,
+                            None => continue,
+                        };
+                        let messages = inside_messages.clone();
+                        let tls = tls.clone();
+                        let mut job = Some((sock, from, seat, tls, messages));
+                        tasks_pool.spawn(Box::new(move || {
+                            if let Some((sock, from, seat, tls, messages)) = job.take() {
+                                handle_accepted_connection(
+                                    sock,
+                                    from,
+                                    limits,
+                                    tls,
+                                    require_tls_non_loopback,
+                                    allow_loopback_http,
+                                    seat,
+                                    messages,
+                                );
+                            }
+                        }));
+                    }
+                    Err(e) => {
+                        log::error!("Error accepting new client: {}", e);
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+            log::debug!("Terminating accept thread");
+        });
+
         Ok(Server {
             messages,
             close: close_trigger,
@@ -358,5 +471,179 @@ impl Drop for Server {
         if let Ok(stream) = maybe_stream {
             let _ = stream.shutdown(Shutdown::Both);
         }
+    }
+}
+
+#[cfg(feature = "ssl-rustls")]
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(feature = "ssl-rustls")]
+const TLS_REQUIRED_426: &[u8] = b"HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"error\":\"tls_required\"}";
+
+#[cfg(feature = "ssl-rustls")]
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().map_or(false, |v4| v4.is_loopback())
+        }
+    }
+}
+
+#[cfg(feature = "ssl-rustls")]
+fn peek_first_byte(sock: &Connection) -> IoResult<Option<u8>> {
+    let mut byte = [0u8; 1];
+    loop {
+        match sock.peek(&mut byte) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(byte[0])),
+            Err(e) if e.kind() == IoErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(feature = "ssl-rustls")]
+fn complete_tls_handshake(
+    conn: &mut rustls::ServerConnection,
+    sock: &mut Connection,
+) -> IoResult<()> {
+    loop {
+        match conn.complete_io(sock) {
+            Ok((r, w)) => {
+                if !conn.is_handshaking() && !conn.wants_write() {
+                    return Ok(());
+                }
+                if r == 0 && w == 0 {
+                    return Err(IoError::new(
+                        IoErrorKind::UnexpectedEof,
+                        "TLS handshake closed early",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == IoErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(feature = "ssl-rustls")]
+#[allow(clippy::too_many_arguments)]
+fn handle_accepted_connection(
+    mut sock: Connection,
+    from: Option<std::net::SocketAddr>,
+    limits: Limits,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    require_tls_non_loopback: bool,
+    allow_loopback_http: bool,
+    seat: Arc<util::seats::Seat>,
+    messages: Arc<MessagesQueue<Message>>,
+) {
+    use std::io::Write;
+    use util::refined_tcp_stream::Stream;
+    use util::RefinedTcpStream;
+
+    let stream = match tls {
+        None => {
+            if sock.set_read_timeout(limits.silence).is_err() {
+                return;
+            }
+            Stream::from(sock)
+        }
+        Some(tls_cfg) => {
+            let handshake_timeout = TLS_HANDSHAKE_TIMEOUT.min(limits.silence);
+            if sock.set_read_timeout(handshake_timeout).is_err()
+                || sock.set_write_timeout(Some(handshake_timeout)).is_err()
+            {
+                return;
+            }
+            let first = match peek_first_byte(&sock) {
+                Ok(Some(b)) => b,
+                _ => return,
+            };
+            let is_loopback = allow_loopback_http && from.map_or(false, |a| is_loopback_ip(a.ip()));
+            if first == 0x16 {
+                // TLS ClientHello on any interface (loopback, LAN, or Tailscale).
+                let mut tls_conn = match rustls::ServerConnection::new(tls_cfg) {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+                if complete_tls_handshake(&mut tls_conn, &mut sock).is_err() {
+                    let _ = sock.shutdown(Shutdown::Both);
+                    return;
+                }
+                if sock.set_read_timeout(limits.silence).is_err()
+                    || sock.set_write_timeout(None).is_err()
+                {
+                    return;
+                }
+                match Stream::https(tls_conn, sock) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                }
+            } else if matches!(first, b'G' | b'P' | b'D' | b'H' | b'O') {
+                if is_loopback || !require_tls_non_loopback {
+                    if sock.set_read_timeout(limits.silence).is_err()
+                        || sock.set_write_timeout(None).is_err()
+                    {
+                        return;
+                    }
+                    Stream::from(sock)
+                } else {
+                    use std::io::Read;
+                    let _ = sock.write_all(TLS_REQUIRED_426);
+                    let _ = sock.flush();
+                    let _ = sock.shutdown(Shutdown::Write);
+                    // Drain already-buffered request bytes (bounded to 16 KiB / 50 ms) so Windows
+                    // Winsock delivers the 426 response cleanly with FIN instead of aborting with RST.
+                    let _ = sock.set_read_timeout(Duration::from_millis(50));
+                    let mut discard = [0u8; 4096];
+                    let mut drained = 0usize;
+                    while drained < 16 * 1024 {
+                        match sock.read(&mut discard) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => drained += n,
+                        }
+                    }
+                    return;
+                }
+            } else if is_loopback || !require_tls_non_loopback {
+                if sock.set_read_timeout(limits.silence).is_err()
+                    || sock.set_write_timeout(None).is_err()
+                {
+                    return;
+                }
+                Stream::from(sock)
+            } else {
+                let _ = sock.shutdown(Shutdown::Both);
+                return;
+            }
+        }
+    };
+
+    let client = match RefinedTcpStream::new(stream, seat) {
+        Ok((read, write)) => ClientConnection::new(write, read),
+        Err(_) => return,
+    };
+    for rq in client {
+        messages.push(rq.into());
+    }
+}
+
+#[cfg(all(test, feature = "ssl-rustls"))]
+mod tls_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_ip_helper_handles_v4_v6_and_mapped() {
+        assert!(is_loopback_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_loopback_ip("::1".parse().unwrap()));
+        assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_loopback_ip("192.168.1.10".parse().unwrap()));
+        assert!(!is_loopback_ip("100.64.0.1".parse().unwrap()));
+        assert_eq!(
+            TLS_REQUIRED_426,
+            b"HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"error\":\"tls_required\"}"
+        );
     }
 }

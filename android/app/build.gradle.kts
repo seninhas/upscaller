@@ -7,25 +7,25 @@ plugins {
 
 android {
     namespace = "com.upscaler.companion"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.upscaler.companion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
+        versionCode = 12
         versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         resourceConfigurations += "en"
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            ndk {
-                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -48,6 +48,20 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    packaging {
+        resources {
+            excludes += setOf(
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json",
+                "kotlin/**/*.kotlin_builtins",
+                "okhttp3/internal/publicsuffix/publicsuffixes.gz",
+                "META-INF/*.version",
+                "META-INF/androidx/**",
+                "META-INF/kotlinx/**",
+            )
+        }
     }
 
     lint {
@@ -73,15 +87,27 @@ dependencies {
     implementation(libs.room.ktx)
     ksp(libs.room.compiler)
     implementation(libs.work.runtime.ktx)
-    implementation(libs.coil.compose)
-    implementation(libs.camerax.core)
-    implementation(libs.camerax.camera2)
-    implementation(libs.camerax.lifecycle)
-    implementation(libs.camerax.view)
+    implementation(libs.coil.compose) {
+        exclude(group = "androidx.appcompat", module = "appcompat")
+    }
+    implementation(libs.camerax.core) {
+        exclude(group = "androidx.camera", module = "camera-video")
+    }
+    implementation(libs.camerax.camera2) {
+        exclude(group = "androidx.camera", module = "camera-video")
+    }
+    implementation(libs.camerax.lifecycle) {
+        exclude(group = "androidx.camera", module = "camera-video")
+    }
+    implementation(libs.camerax.view) {
+        exclude(group = "androidx.appcompat", module = "appcompat")
+        exclude(group = "androidx.camera", module = "camera-video")
+    }
     implementation(libs.zxing.core)
     implementation(libs.media3.exoplayer)
-    implementation(libs.media3.ui)
+    implementation(libs.media3.ui.compose)
     implementation(libs.media3.datasource.okhttp)
+    implementation(libs.androidx.profileinstaller)
 
     debugImplementation(libs.androidx.ui.tooling)
 

@@ -84,6 +84,8 @@ pub struct Companion {
     pub max_upload_bytes: u64,
     /// Advertise `_upscaler._tcp.local.` over mDNS so Nuntius finds the PC automatically.
     pub advertise_mdns: bool,
+    /// Require TLS 1.3 on non-loopback LAN/Tailscale connections (loopback `127.0.0.1` always allows HTTP).
+    pub require_tls: bool,
 }
 
 impl Default for Companion {
@@ -96,6 +98,7 @@ impl Default for Companion {
             default_mode: IngestMode::Queue,
             max_upload_bytes: 20 * 1024 * 1024 * 1024,
             advertise_mdns: true,
+            require_tls: true,
         }
     }
 }

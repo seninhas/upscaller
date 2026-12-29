@@ -15,12 +15,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+#[cfg(windows)]
+use ort::ep;
+use ort::session::Session;
+use ort::value::TensorRef;
 use sha2::{Digest, Sha256};
 
 use crate::estimate;
 use crate::image;
 use crate::onnx::{self, Upscaler};
-use crate::options::{AiEngine, Method, Plan, Provider};
+use crate::options::{AiEngine, AiStyle, Container, Engine, Method, Plan, Provider};
 use crate::picture::{self, AiPicture};
 use crate::smooth;
 use crate::tools::Tools;
@@ -105,9 +109,10 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
     let partial = partial_path(&plan.output);
     let started = Instant::now();
     tracing::info!(input = %plan.input.display(), output = %plan.output.display(), encoder = plan.encoder_name(), "starting");
-    // Smoother motion comes first, into a video of its own that is then upscaled.
+    // Legacy ComfyUI RIFE writes an intermediate `smoothed.mkv` first; native ONNX RIFE runs
+    // in-memory in a single fused pass (`0 GB` of `smoothed.mkv` on disk).
     let smoothed = match &plan.smoother {
-        Some(smoother) => {
+        Some(smoother @ smooth::Smoother::Comfy { .. }) => {
             let upscale = plan.smoothed(plan.smoothed_media());
             let (first, then) = (smooth::time(plan), estimate::estimate(&upscale).map_or(Duration::ZERO, |e| e.time));
             let share = first.as_secs_f32() / (first + then).as_secs_f32();
@@ -116,17 +121,22 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
             });
             Some((made?, share))
         }
-        None => None,
+        Some(smooth::Smoother::Native { .. }) | None => None,
     };
     let upscale = smoothed.as_ref().map(|(made, _)| plan.smoothed(made.media.clone()));
     let done = smoothed.as_ref().map_or(0.0, |(_, share)| *share);
     let plan = upscale.as_ref().unwrap_or(plan);
     let report: &mut dyn FnMut(Progress) = &mut |p: Progress| report(Progress { fraction: p.fraction.map(|f| done + f * (1.0 - done)), ..p });
     let result = match plan.choices.method {
-        Method::Fast => {
-            let total = plan.out_frames();
-            ffmpeg(settings.tools.ffmpeg().args(plan.fast_args(&partial)), "Upscaling", total, cancel, report)
-        }
+        Method::Fast => match &plan.smoother {
+            Some(smooth::Smoother::Native { model, provider, tensorrt_rtx }) => {
+                fast_native_smooth(settings.tools, plan, model, *provider, tensorrt_rtx.as_deref(), &partial, cancel, report)
+            }
+            _ => {
+                let total = plan.out_frames();
+                ffmpeg(settings.tools.ffmpeg().args(plan.fast_args(&partial)), "Upscaling", total, cancel, report)
+            }
+        },
         Method::Ai => match plan.ai_engine {
             Some(AiEngine::Span(provider)) => ai_span(settings, plan, provider, &partial, cancel, report),
             None => Err(anyhow::anyhow!("no AI runtime was found on this PC")),
@@ -443,23 +453,473 @@ pub(crate) fn join_segments(settings: &Settings, plan: &Plan, work: &Path, chunk
     ffmpeg(settings.tools.ffmpeg().args(plan.mux_args(&list, output)), "Finishing", None, cancel, report)
 }
 
-/// The AI method with SPAN in ONNX Runtime ([`crate::onnx`]): per chunk, one FFmpeg decodes
-/// frames onto a pipe as rgb24 on a constant-rate grid, the model turns each into the
-/// final-size yuv444p frame on the graphics card, and a second FFmpeg encodes them from a pipe
-/// to a segment. No frames touch the disk, so the scratch space is only the finished segments.
-/// Finished segments are named for the job (source and settings), so a restarted job carries on
-/// from the last completed chunk.
+/// Frame message handed to the encoder pipe thread: `Duplicate` writes the exact same buffer
+/// twice without cloning or re-allocating multi-megabyte 4K frames on scene cuts / static frames.
+enum OutMsg {
+    Single(Vec<u8>),
+    Duplicate(Vec<u8>),
+}
+
+/// Optional 1× SD pre-cleaner (`preclean-sd-1x.onnx`: `rgb24` -> `rgb24` at source size).
+struct Precleaner {
+    session: Session,
+    in_len: usize,
+    in_shape: [usize; 3],
+    out_name: String,
+    scratch: Vec<u8>,
+}
+
+impl Precleaner {
+    fn open(path: &Path, provider: Provider, tensorrt_rtx: Option<&Path>, (w, h): (u32, u32)) -> Result<Self> {
+        let env = onnx::environment()?;
+        let err = |e: ort::Error<_>| anyhow::anyhow!("{e}");
+        let mut builder = Session::builder(&env).map_err(|e| anyhow::anyhow!("{e}"))?;
+        builder = match provider {
+            Provider::TensorRtRtx => {
+                let dir = tensorrt_rtx.context("TensorRT-RTX's files were not found")?;
+                onnx::register_tensorrt(&env, dir)?;
+                let devices: Vec<_> = env.devices().filter(|d| d.ep().is_ok_and(|e| e == "NvTensorRtRtx")).collect();
+                if devices.is_empty() {
+                    bail!("TensorRT-RTX found no usable graphics card");
+                }
+                let cache = onnx::cache_dir();
+                let _ = std::fs::create_dir_all(&cache);
+                let opts = onnx::nvrtx_options(&cache, "rgb", (w, h), false);
+                builder.with_devices(devices, Some(&opts)).map_err(err)?
+            }
+            #[cfg(windows)]
+            Provider::DirectMl => builder.with_execution_providers([ep::DirectML::default().build().error_on_failure()]).map_err(err)?,
+            #[cfg(not(windows))]
+            Provider::DirectMl => bail!("DirectML is only on Windows"),
+        };
+        let session = builder
+            .commit_from_file(path)
+            .map_err(|e| anyhow::anyhow!("loading 1× SD pre-cleaner {} on {}: {e}", path.display(), provider.label()))?;
+        let out_name = session
+            .outputs()
+            .iter()
+            .find(|o| o.name() == onnx::Output::Rgb.name())
+            .or_else(|| session.outputs().first())
+            .map(|o| o.name().to_string())
+            .context("1× SD pre-cleaner model has no outputs")?;
+        let (wu, hu) = (w as usize, h as usize);
+        let in_len = wu * hu * 3;
+        Ok(Self { session, in_len, in_shape: [hu, wu, 3], out_name, scratch: Vec::with_capacity(in_len) })
+    }
+
+    fn clean_in_place(&mut self, rgb: &mut Vec<u8>) -> Result<()> {
+        if rgb.len() != self.in_len {
+            bail!("pre-cleaner frame length mismatch: got {}, expected {}", rgb.len(), self.in_len);
+        }
+        let input = TensorRef::from_array_view((self.in_shape, rgb.as_slice())).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let outputs = self.session.run(ort::inputs![input]).map_err(|e| anyhow::anyhow!("running 1× SD pre-cleaner: {e}"))?;
+        let val = outputs.get(self.out_name.as_str()).with_context(|| format!("pre-cleaner output `{}` missing", self.out_name))?;
+        let (_, data) = val.try_extract_tensor::<u8>().map_err(|e| anyhow::anyhow!("extracting pre-cleaner output: {e}"))?;
+        if data.len() != self.in_len {
+            bail!("1× SD pre-cleaner gave {} bytes, expected {}", data.len(), self.in_len);
+        }
+        self.scratch.clear();
+        self.scratch.extend_from_slice(data);
+        std::mem::swap(rgb, &mut self.scratch);
+        Ok(())
+    }
+}
+
+fn preclean_enabled(plan: &Plan, tools: &Tools) -> bool {
+    plan.preclean && plan.media.short_side() <= 576 && tools.preclean_sd.is_some()
+}
+
+fn model_has_sentinel(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read(path) else { return false };
+    let find: Vec<u8> = onnx::OUT_SIZE_SENTINEL.iter().flat_map(|v| v.to_le_bytes()).collect();
+    raw.windows(find.len()).any(|w| w == find.as_slice())
+}
+
+/// Resolves the output dimensions produced directly by the ONNX super-resolution model
+/// (accounting for fixed-4× models without an internal resize node).
+fn resolve_model_out_size(plan: &Plan, files: onnx::Files) -> (u32, u32) {
+    let (in_w, in_h) = (plan.media.video.width, plan.media.video.height);
+    match plan.ai_style {
+        AiStyle::Natural => (plan.width, plan.height),
+        AiStyle::Sharp | AiStyle::LegacyX4 => (in_w * 4, in_h * 4),
+        AiStyle::Balanced => {
+            if files.srvgg_balanced.is_some_and(model_has_sentinel) {
+                (plan.width, plan.height)
+            } else {
+                (in_w * 4, in_h * 4)
+            }
+        }
+        AiStyle::Temporal => {
+            if files.temporal_span.is_some_and(model_has_sentinel) {
+                (plan.width, plan.height)
+            } else {
+                (in_w * 4, in_h * 4)
+            }
+        }
+    }
+}
+
+fn model_style_tag(plan: &Plan, files: onnx::Files) -> &'static str {
+    match plan.ai_style {
+        AiStyle::Natural if plan.use_span2x() => "span2x-nomos",
+        AiStyle::Natural => "span4x-nomos",
+        AiStyle::Balanced => "srvgg-balanced",
+        AiStyle::Sharp if files.plksr_tiny.is_some() => "plksr-tiny",
+        AiStyle::Sharp | AiStyle::LegacyX4 => "realesrgan-x4plus",
+        AiStyle::Temporal => "temporal-span",
+    }
+}
+
+/// Adjusts [`Plan::pipe_segment_args`] for the resolved ONNX output pixel format (`nv12` / `p010le`
+/// / `yuv444p`), actual model output dimensions, and doubled framerate when native RIFE is fused.
+fn segment_encode_args(plan: &Plan, segment: &Path, active_output: onnx::Output, model_out: (u32, u32), doubled_fps: bool) -> Vec<String> {
+    let mut args = plan.pipe_segment_args(segment);
+    let input_end = args.iter().position(|a| a == "-i").unwrap_or(args.len());
+    let pix_fmt = active_output.pix_fmt();
+    if pix_fmt != "yuv444p"
+        && let Some(pos) = args[..input_end].windows(2).position(|w| w[0] == "-pix_fmt" && w[1] == "yuv444p")
+    {
+        args[pos + 1] = pix_fmt.to_string();
+    }
+    if doubled_fps
+        && let Some(pos) = args[..input_end].windows(2).position(|w| w[0] == "-framerate")
+    {
+        args[pos + 1] = smooth::doubled_rate(&args[pos + 1]);
+    }
+    if model_out != plan.ai_out_size() {
+        let size = format!("{}x{}", model_out.0, model_out.1);
+        if let Some(pos) = args[..input_end].windows(2).position(|w| w[0] == "-s") {
+            args[pos + 1] = size;
+        }
+        let resize = model_out != (plan.width, plan.height);
+        if resize && let Some(vf_pos) = args.windows(2).position(|w| w[0] == "-vf") {
+            let vf = &args[vf_pos + 1];
+            if vf.contains("scale_cuda=format=") {
+                args[vf_pos + 1] = vf.replace(
+                    "scale_cuda=format=",
+                    &format!("scale_cuda=w={}:h={}:interp_algo=lanczos:format=", plan.width, plan.height),
+                );
+            } else if !vf.contains("scale=") {
+                args[vf_pos + 1] = vf.replace("format=", &format!("scale={}:{}:flags=lanczos,format=", plan.width, plan.height));
+            }
+        }
+    }
+    args
+}
+
+fn fast_native_smooth_decode_args(plan: &Plan) -> Vec<String> {
+    if plan.trimmed_duration().is_some() || plan.out_frames().is_some() {
+        return plan.pipe_read_args(0, plan.ai_frame_slots());
+    }
+    let mut args = plan.pipe_read_args(0, 1);
+    if let Some(vf_pos) = args.windows(2).position(|w| w[0] == "-vf") {
+        let vf = args[vf_pos + 1].clone();
+        if let Some(sel) = vf.find("select='")
+            && let Some(end) = vf[sel..].find("',")
+        {
+            args[vf_pos + 1] = format!("{}{}", &vf[..sel], &vf[sel + end + 2..]);
+        }
+    }
+    if let Some(pos) = args.windows(2).position(|w| w[0] == "-frames:v") {
+        args.drain(pos..=pos + 1);
+    }
+    args
+}
+
+/// Encoder arguments for standalone native ONNX RIFE + `Method::Fast`: streams doubled RGB24
+/// frames directly into GPU `scale_cuda` + Dual NVENC (or CPU Lanczos) with zero `smoothed.mkv`.
+fn fast_native_smooth_encode_args(plan: &Plan, output: &Path) -> Vec<String> {
+    let (src_w, src_h) = (plan.media.video.width, plan.media.video.height);
+    let out_fmt = if plan.choices.codec.for_editing() {
+        "yuv422p10le"
+    } else {
+        match (plan.engine, plan.choices.codec.ten_bit()) {
+            (Engine::Nvidia, true) => "p010le",
+            (Engine::Nvidia, false) => "nv12",
+            (Engine::Cpu, true) => "yuv420p10le",
+            (Engine::Cpu, false) => "yuv420p",
+        }
+    };
+    let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats"].iter().map(|s| (*s).into()).collect();
+    if plan.engine == Engine::Nvidia {
+        a.extend(["-init_hw_device", "cuda=gpu", "-filter_hw_device", "gpu"].iter().map(|s| (*s).into()));
+    }
+    let size = format!("{src_w}x{src_h}");
+    let rate = smooth::doubled_rate(&plan.out_frame_rate());
+    a.extend(["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &size, "-framerate", &rate, "-i", "pipe:0"].iter().map(|s| (*s).into()));
+    if let Some(start) = plan.choices.trim_start.filter(|&s| s > 0.0) {
+        a.push("-ss".into());
+        a.push(format!("{start:.3}"));
+    }
+    if let Some(end) = plan.choices.trim_end {
+        a.push("-to".into());
+        a.push(format!("{end:.3}"));
+    }
+    a.push("-i".into());
+    a.push(plan.input.display().to_string());
+    a.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a?".into()]);
+    match plan.choices.container() {
+        Container::Mov => {
+            a.extend(["-c:a", "pcm_s24le", "-af", "aresample=async=1:first_pts=0"].iter().map(|s| (*s).into()));
+        }
+        Container::Mkv => {
+            a.extend(["-map", "1:s?", "-map", "1:t?", "-c:a", "copy", "-c:s", "copy", "-c:t", "copy"].iter().map(|s| (*s).into()));
+            if plan.choices.trim_start.is_some_and(|s| s > 0.0) {
+                a.extend(["-copypriorss:a", "0", "-copypriorss:s", "0"].iter().map(|s| (*s).into()));
+            }
+            for (i, sub) in plan.media.subtitles.iter().enumerate() {
+                if sub.codec == "mov_text" {
+                    a.extend([format!("-c:s:{i}"), "srt".into()]);
+                }
+            }
+        }
+        Container::Mp4 => {
+            a.extend(["-c:a".into(), "copy".into()]);
+            for i in 0..plan.media.audio.len() {
+                if let Some(rate) = plan.audio_reencoded(i) {
+                    a.extend([format!("-c:a:{i}"), "aac".into(), format!("-b:a:{i}"), format!("{}k", rate / 1000)]);
+                }
+            }
+            a.extend(["-movflags".into(), "+faststart".into()]);
+        }
+    }
+    let vf = match plan.engine {
+        Engine::Nvidia => format!(
+            "scale=out_color_matrix=bt709:out_range=limited,format=nv12,hwupload,scale_cuda=w={}:h={}:interp_algo=lanczos:format={out_fmt}",
+            plan.width, plan.height
+        ),
+        Engine::Cpu if plan.choices.codec.for_editing() => format!(
+            "scale={}:{}:flags=lanczos:out_color_matrix=bt709:out_range=limited,{},format={out_fmt}",
+            plan.width,
+            plan.height,
+            crate::options::BT709_TAGS
+        ),
+        Engine::Cpu => format!("scale={}:{}:flags=lanczos:out_color_matrix=bt709:out_range=limited,format={out_fmt}", plan.width, plan.height),
+    };
+    a.extend(["-vf".into(), vf]);
+    a.extend(plan.encoder_args());
+    a.extend(["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"].iter().map(|s| (*s).into()));
+    a.push("-shortest".into());
+    a.push(output.display().to_string());
+    a
+}
+
+/// Standalone native ONNX RIFE + `Method::Fast`: streams source `rgb24` frames through
+/// `NativeRife` (with `is_cut` bypass) directly into GPU `scale_cuda` + Dual NVENC (`0 GB` of
+/// `smoothed.mkv` on disk).
+#[allow(clippy::too_many_arguments)]
+fn fast_native_smooth(
+    tools: &Tools,
+    plan: &Plan,
+    model_path: &Path,
+    provider: Provider,
+    tensorrt_rtx: Option<&Path>,
+    output: &Path,
+    cancel: &Cancel,
+    report: &mut dyn FnMut(Progress),
+) -> Result<()> {
+    let (src_w, src_h) = (plan.media.video.width, plan.media.video.height);
+    let total = plan.out_frames().or_else(|| plan.trimmed_duration().map(|_| plan.ai_frame_slots()));
+    report(estimate("Loading RIFE model", 0, total, None, None));
+    let mut rife = smooth::NativeRife::open(model_path, provider, tensorrt_rtx, (src_w, src_h))?;
+    let mut dec = tools
+        .ffmpeg()
+        .args(fast_native_smooth_decode_args(plan))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting FFmpeg decoder for native RIFE")?;
+    let mut enc = match tools
+        .ffmpeg()
+        .args(fast_native_smooth_encode_args(plan, output))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            kill(&mut dec);
+            return Err(e).context("starting FFmpeg encoder for native RIFE");
+        }
+    };
+
+    let frame_len = src_w as usize * src_h as usize * 3;
+    let (dec_out, dec_err, enc_in, enc_err) = (dec.stdout.take(), dec.stderr.take(), enc.stdin.take(), enc.stderr.take());
+    let started = Instant::now();
+    std::thread::scope(|scope| -> Result<()> {
+        let dec_err = scope.spawn(move || dec_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
+        let enc_err = scope.spawn(move || enc_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
+        const FRAME_POOL: usize = 4;
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_POOL);
+        for _ in 0..FRAME_POOL {
+            let _ = free_tx.send(vec![0u8; frame_len]);
+        }
+        let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_POOL);
+        let (out_free_tx, out_free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_POOL);
+        for _ in 0..FRAME_POOL {
+            let _ = out_free_tx.send(Vec::with_capacity(frame_len));
+        }
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<OutMsg>(FRAME_POOL);
+        scope.spawn(move || {
+            let Some(mut r) = dec_out else { return };
+            while let Ok(mut buf) = free_rx.recv() {
+                if r.read_exact(&mut buf).is_err() || in_tx.send(buf).is_err() {
+                    return;
+                }
+            }
+        });
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            let Some(mut w) = enc_in else { return Ok(()) };
+            for msg in out_rx {
+                match msg {
+                    OutMsg::Single(frame) => {
+                        w.write_all(&frame)?;
+                        let _ = out_free_tx.send(frame);
+                    }
+                    OutMsg::Duplicate(frame) => {
+                        w.write_all(&frame)?;
+                        w.write_all(&frame)?;
+                        let _ = out_free_tx.send(frame);
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let mut failed: Option<anyhow::Error> = None;
+        let mut n = 0u64;
+        if let Ok(mut curr) = in_rx.recv() {
+            let mut prev_moves = 0.0f32;
+            loop {
+                if cancel.is_cancelled() {
+                    failed = Some(Cancelled.into());
+                    break;
+                }
+                let next_opt = in_rx.recv().ok();
+                match next_opt {
+                    Some(next) => {
+                        let cut = smooth::is_cut(&curr, &next, src_w as usize, src_h as usize, &mut prev_moves);
+                        let mut out0 = match recv_out_buf(&out_free_rx, cancel) {
+                            Ok(Some(b)) => b,
+                            Ok(None) => break,
+                            Err(e) => {
+                                failed = Some(e);
+                                break;
+                            }
+                        };
+                        out0.clear();
+                        out0.extend_from_slice(&curr);
+                        if cut {
+                            let _ = free_tx.send(curr);
+                            if out_tx.send(OutMsg::Duplicate(out0)).is_err() {
+                                break;
+                            }
+                        } else {
+                            if out_tx.send(OutMsg::Single(out0)).is_err() {
+                                break;
+                            }
+                            let mut mid = match recv_out_buf(&out_free_rx, cancel) {
+                                Ok(Some(b)) => b,
+                                Ok(None) => break,
+                                Err(e) => {
+                                    failed = Some(e);
+                                    break;
+                                }
+                            };
+                            match rife.interpolate_into(&curr, &next, src_w, src_h, &mut mid) {
+                                Ok(()) => {
+                                    let _ = free_tx.send(curr);
+                                }
+                                Err(e) => {
+                                    failed = Some(e);
+                                    break;
+                                }
+                            }
+                            if out_tx.send(OutMsg::Single(mid)).is_err() {
+                                break;
+                            }
+                        }
+                        curr = next;
+                        n += 1;
+                    }
+                    None => {
+                        let mut out0 = match recv_out_buf(&out_free_rx, cancel) {
+                            Ok(Some(b)) => b,
+                            Ok(None) => break,
+                            Err(e) => {
+                                failed = Some(e);
+                                break;
+                            }
+                        };
+                        out0.clear();
+                        out0.extend_from_slice(&curr);
+                        let _ = free_tx.send(curr);
+                        let _ = out_tx.send(OutMsg::Duplicate(out0));
+                        n += 1;
+                        break;
+                    }
+                }
+                if n.is_multiple_of(15) {
+                    let fps = (n > 0).then(|| n as f32 / started.elapsed().as_secs_f32().max(0.001));
+                    report(estimate("Smoothing & upscaling", n, total, fps, None));
+                }
+            }
+        }
+        drop(out_free_rx);
+        drop(free_tx);
+        drop(out_tx);
+        if failed.is_some() {
+            kill(&mut dec);
+            kill(&mut enc);
+        }
+        let wrote = writer.join().unwrap_or(Ok(()));
+        let dec_status = dec.wait();
+        let enc_status = enc.wait();
+        let (dec_err, enc_err) = (dec_err.join().unwrap_or_default(), enc_err.join().unwrap_or_default());
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if !dec_status.as_ref().is_ok_and(|s| s.success()) {
+            bail!("FFmpeg could not read the video: {}", dec_err.trim());
+        }
+        if n == 0 {
+            bail!("no frames came out of the video");
+        }
+        if wrote.is_err() || !enc_status.as_ref().is_ok_and(|s| s.success()) {
+            bail!("FFmpeg could not encode the smoothed frames: {}", enc_err.trim());
+        }
+        let fps = Some(n as f32 / started.elapsed().as_secs_f32().max(0.001));
+        report(estimate("Smoothing & upscaling", n, total.or(Some(n)), fps, None));
+        Ok(())
+    })
+}
+
+fn recv_out_buf(rx: &std::sync::mpsc::Receiver<Vec<u8>>, cancel: &Cancel) -> Result<Option<Vec<u8>>> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(buf) => return Ok(Some(buf)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
+}
+
+/// The AI method with ONNX Runtime ([`crate::onnx`]): per chunk, one FFmpeg decodes frames onto
+/// a pipe as `rgb24` on a constant-rate grid, optional 1× SD pre-cleaning + native ONNX RIFE v4.25
+/// 2× interpolation + AI SR (`SPAN` / `SRVGG` / `PLKSR-tiny` / `TemporalSPAN` / `LegacyX4`) +
+/// optional face restoration all run in one in-memory streaming pass (`0 GB` of `smoothed.mkv`),
+/// and a second FFmpeg encodes them directly to a resumable segment.
 fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
     let base = ai_work_base(settings.work_dir, plan);
     check_scratch_space(&base, ai_space_needed(&base, plan))?;
-    let model = if plan.sharp() {
-        "realesrgan-x4plus"
-    } else if plan.use_span2x() {
-        "span2x-nomos"
-    } else {
-        "span4x-nomos"
-    };
-    let name = format!("{SEGMENTS_PREFIX}{:016x}", job_key(plan, &format!("{model}/{}", provider.label())));
+    let files = onnx::Files::of(settings.tools);
+    let model_tag = model_style_tag(plan, files);
+    let preclean = preclean_enabled(plan, settings.tools);
+    let name = format!("{SEGMENTS_PREFIX}{:016x}", job_key(plan, &format!("{model_tag}/{}", provider.label())));
     remove_stale_work_dirs(&base, &name);
     let tmp = std::env::temp_dir();
     if base != tmp {
@@ -487,13 +947,43 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
     report(estimate("Loading the AI model", 0, None, None, None));
     let size = (plan.media.video.width, plan.media.video.height);
     let scale = if plan.use_span2x() { onnx::SpanScale::X2 } else { onnx::SpanScale::X4 };
-    let mut model = Upscaler::open(provider, plan.sharp(), scale, onnx::Output::Yuv, onnx::Files::of(settings.tools), size, plan.ai_out_size())?;
-    tracing::info!(provider = provider.label(), scale = ?scale, "AI model loaded");
+    let want_faces = plan.choices.faces.is_some() && settings.tools.face.is_some();
+    let requested_output = if !want_faces && !plan.choices.codec.for_editing() {
+        onnx::Output::Nv12
+    } else {
+        onnx::Output::Yuv
+    };
+    let model_out_size = resolve_model_out_size(plan, files);
+    let mut model = Upscaler::open_style(provider, plan.ai_style, scale, requested_output, files, size, model_out_size)?;
+    tracing::info!(
+        provider = provider.label(),
+        style = ?plan.ai_style,
+        scale = ?scale,
+        output = ?model.active_output(),
+        preclean,
+        native_rife = plan.smoother.as_ref().is_some_and(smooth::Smoother::is_native),
+        "AI model loaded"
+    );
+    let mut precleaner = if preclean && !todo.is_empty() {
+        match settings.tools.preclean_sd.as_deref() {
+            Some(path) => Some(Precleaner::open(path, provider, settings.tools.tensorrt_rtx.as_deref(), size)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let mut native_rife = match (&plan.smoother, todo.is_empty()) {
+        (Some(smooth::Smoother::Native { model: rife_path, provider: rife_provider, tensorrt_rtx }), false) => {
+            Some(smooth::NativeRife::open(rife_path, *rife_provider, tensorrt_rtx.as_deref(), size)?)
+        }
+        _ => None,
+    };
     let mut faces = match (plan.choices.faces, settings.tools.face.as_ref()) {
         (Some(strength), Some(fm)) if !todo.is_empty() => Some((crate::face::Restorer::open(fm, Some(model.provider), settings.tools.tensorrt_rtx.as_deref())?, strength)),
         _ => None,
     };
 
+    let stage_name = if native_rife.is_some() { "AI upscaling & smoothing" } else { "AI upscaling" };
     let started = Instant::now();
     let mut upscaled = 0u64; // in this run
     for &k in &todo {
@@ -501,11 +991,24 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
             return Err(Cancelled.into());
         }
         let part = work.join(format!("seg-{k:05}.partial.{ext}"));
-        let made = span_chunk(settings.tools, plan, &mut model, &mut faces, k * chunk, chunk, &part, cancel, &mut |n| {
-            let done = upscaled + n;
-            let fps = (done > 0).then(|| done as f32 / started.elapsed().as_secs_f32());
-            report(estimate("AI upscaling", (resumed + done).min(total), Some(total), fps, None));
-        })?;
+        let made = span_chunk(
+            settings.tools,
+            plan,
+            &mut model,
+            model_out_size,
+            &mut precleaner,
+            &mut native_rife,
+            &mut faces,
+            k * chunk,
+            chunk,
+            &part,
+            cancel,
+            &mut |n| {
+                let done = upscaled + n;
+                let fps = (done > 0).then(|| done as f32 / started.elapsed().as_secs_f32());
+                report(estimate(stage_name, (resumed + done).min(total), Some(total), fps, None));
+            },
+        )?;
         if made == 0 {
             // A chunk past the end of the video (its length is rounded up).
             let _ = std::fs::remove_file(&part);
@@ -521,13 +1024,18 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
     Ok(())
 }
 
-/// One chunk through the pipes: frames `first..first + count` decoded, upscaled and encoded to
-/// `part`. Returns how many frames there were (fewer than `count` at the end of the video).
+/// One chunk through the pipes: frames `first..first + count` decoded, optionally pre-cleaned,
+/// optionally 2× smoothed via in-memory native ONNX RIFE v4.25 (reading `count + 1` overlap frames
+/// and upscaling/face-restoring each source frame exactly once), upscaled, optionally face-restored,
+/// and encoded directly to `part`. Returns how many source frames were processed.
 #[allow(clippy::too_many_arguments)]
 fn span_chunk(
     tools: &Tools,
     plan: &Plan,
     model: &mut Upscaler,
+    model_out_size: (u32, u32),
+    precleaner: &mut Option<Precleaner>,
+    rife: &mut Option<smooth::NativeRife>,
     faces: &mut Option<(crate::face::Restorer, f32)>,
     first: u64,
     count: u64,
@@ -535,9 +1043,25 @@ fn span_chunk(
     cancel: &Cancel,
     tick: &mut dyn FnMut(u64),
 ) -> Result<u64> {
-    let (mw, mh) = plan.ai_out_size();
-    let mut dec = tools.ffmpeg().args(plan.pipe_read_args(first, count)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
-    let mut enc = match tools.ffmpeg().args(plan.pipe_segment_args(part)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+    let (src_w, src_h) = (plan.media.video.width, plan.media.video.height);
+    let (mw, mh) = model_out_size;
+    let fused_rife = rife.is_some();
+    let read_count = if fused_rife { count + 1 } else { count };
+    let mut dec = tools
+        .ffmpeg()
+        .args(plan.pipe_read_args(first, read_count))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting FFmpeg")?;
+    let mut enc = match tools
+        .ffmpeg()
+        .args(segment_encode_args(plan, part, model.active_output(), model_out_size, fused_rife))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
         Ok(c) => c,
         Err(e) => {
             kill(&mut dec);
@@ -562,7 +1086,7 @@ fn span_chunk(
         for _ in 0..FRAME_POOL {
             let _ = out_free_tx.send(Vec::with_capacity(out_len));
         }
-        let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_POOL);
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<OutMsg>(FRAME_POOL);
         scope.spawn(move || {
             let Some(mut r) = dec_out else { return };
             while let Ok(mut buf) = free_rx.recv() {
@@ -573,58 +1097,185 @@ fn span_chunk(
         });
         let writer = scope.spawn(move || -> std::io::Result<()> {
             let Some(mut w) = enc_in else { return Ok(()) };
-            for frame in out_rx {
-                w.write_all(&frame)?;
-                let _ = out_free_tx.send(frame);
+            for msg in out_rx {
+                match msg {
+                    OutMsg::Single(frame) => {
+                        w.write_all(&frame)?;
+                        let _ = out_free_tx.send(frame);
+                    }
+                    OutMsg::Duplicate(frame) => {
+                        w.write_all(&frame)?;
+                        w.write_all(&frame)?;
+                        let _ = out_free_tx.send(frame);
+                    }
+                }
             }
             Ok(()) // dropping `w` closes the pipe, which ends the encoder
         });
+
+        let mut sr_and_face = |rgb: &[u8], out: &mut Vec<u8>| -> Result<()> {
+            model.run_ref_into(rgb, out)?;
+            if let Some((restorer, strength)) = faces.as_mut() {
+                restorer.restore_yuv444_cancellable(out, mw, mh, *strength, cancel)?;
+            }
+            Ok(())
+        };
+
         let mut n = 0u64;
         let mut failed: Option<anyhow::Error> = None;
-        for frame in in_rx {
-            if cancel.is_cancelled() {
-                failed = Some(Cancelled.into());
-                break;
-            }
-            let mut encoder_stopped = false;
-            let mut out = loop {
-                if cancel.is_cancelled() {
-                    failed = Some(Cancelled.into());
-                    break Vec::new();
+
+        if let Some(rife_model) = rife.as_mut() {
+            // Single-pass fused `[Preclean] -> Native RIFE v4.25 -> AI SR -> Face Restoration`.
+            // Each source frame `F_t -> U'_t` is upscaled & face-restored exactly once.
+            if let Ok(mut curr_src) = in_rx.recv() {
+                let mut mid_rgb = Vec::with_capacity(frame_len);
+                let mut prev_moves = 0.0f32;
+                if let Some(pc) = precleaner.as_mut()
+                    && let Err(e) = pc.clean_in_place(&mut curr_src)
+                {
+                    failed = Some(e);
                 }
-                match out_free_rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(buf) => break buf,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        encoder_stopped = true;
-                        break Vec::new();
+                let mut curr_up = if failed.is_none() {
+                    match recv_out_buf(&out_free_rx, cancel) {
+                        Ok(Some(mut buf)) => match sr_and_face(&curr_src, &mut buf) {
+                            Ok(()) => Some(buf),
+                            Err(e) => {
+                                failed = Some(e);
+                                None
+                            }
+                        },
+                        Ok(None) => None,
+                        Err(e) => {
+                            failed = Some(e);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                while failed.is_none() && n < count {
+                    let Some(up_now) = curr_up.take() else { break };
+                    if cancel.is_cancelled() {
+                        failed = Some(Cancelled.into());
+                        break;
+                    }
+                    match in_rx.recv() {
+                        Ok(mut next_src) => {
+                            if let Some(pc) = precleaner.as_mut()
+                                && let Err(e) = pc.clean_in_place(&mut next_src)
+                            {
+                                failed = Some(e);
+                                break;
+                            }
+                            let cut = smooth::is_cut(&curr_src, &next_src, src_w as usize, src_h as usize, &mut prev_moves);
+                            if cut {
+                                // Scene cut or static frame: duplicate `U'_{t-1}` without running
+                                // RIFE or a second 4K upscale/face pass.
+                                let _ = free_tx.send(curr_src);
+                                if out_tx.send(OutMsg::Duplicate(up_now)).is_err() {
+                                    break;
+                                }
+                            } else {
+                                // Smooth motion: push `U'_{t-1}` now, interpolate `M_{t-0.5}` in
+                                // memory, upscale & face-restore `M_{t-0.5} -> U'_{t-0.5}`, push it.
+                                if out_tx.send(OutMsg::Single(up_now)).is_err() {
+                                    break;
+                                }
+                                if let Err(e) = rife_model.interpolate_into(&curr_src, &next_src, src_w, src_h, &mut mid_rgb) {
+                                    failed = Some(e);
+                                    break;
+                                }
+                                let _ = free_tx.send(curr_src);
+                                let mut mid_up = match recv_out_buf(&out_free_rx, cancel) {
+                                    Ok(Some(b)) => b,
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        failed = Some(e);
+                                        break;
+                                    }
+                                };
+                                if let Err(e) = sr_and_face(&mid_rgb, &mut mid_up) {
+                                    failed = Some(e);
+                                    break;
+                                }
+                                if out_tx.send(OutMsg::Single(mid_up)).is_err() {
+                                    break;
+                                }
+                            }
+                            curr_src = next_src;
+                            n += 1;
+                            if n.is_multiple_of(15) {
+                                tick(n);
+                            }
+                            // Only upscale the next frame if it belongs to this chunk (skip the
+                            // `count + 1` overlap frame, which is owned by the following chunk).
+                            if n < count {
+                                curr_up = match recv_out_buf(&out_free_rx, cancel) {
+                                    Ok(Some(mut buf)) => match sr_and_face(&curr_src, &mut buf) {
+                                        Ok(()) => Some(buf),
+                                        Err(e) => {
+                                            failed = Some(e);
+                                            None
+                                        }
+                                    },
+                                    Ok(None) => None,
+                                    Err(e) => {
+                                        failed = Some(e);
+                                        None
+                                    }
+                                };
+                            } else {
+                                let _ = free_tx.send(curr_src);
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            // End of video reached mid-chunk: emit final frame twice.
+                            let _ = free_tx.send(curr_src);
+                            let _ = out_tx.send(OutMsg::Duplicate(up_now));
+                            n += 1;
+                            break;
+                        }
                     }
                 }
-            };
-            if failed.is_some() || encoder_stopped {
-                break;
             }
-            match model.run_ref_into(&frame, &mut out) {
-                Ok(()) => {
-                    let _ = free_tx.send(frame);
+        } else {
+            for mut frame in in_rx {
+                if cancel.is_cancelled() {
+                    failed = Some(Cancelled.into());
+                    break;
                 }
-                Err(e) => {
+                if let Some(pc) = precleaner.as_mut()
+                    && let Err(e) = pc.clean_in_place(&mut frame)
+                {
                     failed = Some(e);
                     break;
                 }
-            }
-            if let Some((restorer, strength)) = faces.as_mut()
-                && let Err(e) = restorer.restore_yuv444_cancellable(&mut out, mw, mh, *strength, cancel)
-            {
-                failed = Some(e);
-                break;
-            }
-            if out_tx.send(out).is_err() {
-                break; // the encoder stopped; its error is reported below
-            }
-            n += 1;
-            if n.is_multiple_of(15) {
-                tick(n);
+                let mut out = match recv_out_buf(&out_free_rx, cancel) {
+                    Ok(Some(buf)) => buf,
+                    Ok(None) => break,
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                };
+                match sr_and_face(&frame, &mut out) {
+                    Ok(()) => {
+                        let _ = free_tx.send(frame);
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+                if out_tx.send(OutMsg::Single(out)).is_err() {
+                    break; // the encoder stopped; its error is reported below
+                }
+                n += 1;
+                if n.is_multiple_of(15) {
+                    tick(n);
+                }
             }
         }
         drop(out_free_rx);
@@ -665,7 +1316,11 @@ fn job_key(plan: &Plan, model: &str) -> u64 {
     plan.media.file_size.hash(&mut h);
     std::fs::metadata(&plan.input).and_then(|m| m.modified()).ok().hash(&mut h);
     model.hash(&mut h);
+    plan.ai_style.hash(&mut h);
     plan.use_span2x().hash(&mut h);
+    plan.preclean.hash(&mut h);
+    plan.choices.smooth.hash(&mut h);
+    plan.smoother.as_ref().map(smooth::Smoother::model_fingerprint).hash(&mut h);
     plan.ai_chunk().hash(&mut h);
     plan.pipe_segment_args(Path::new("out")).hash(&mut h);
     // The table's file has another name each time; what is in it counts.
@@ -908,6 +1563,65 @@ mod tests {
         assert_eq!(job_key(&plan(5), "m"), job_key(&plan(5), "m"));
         assert_ne!(job_key(&plan(5), "m"), job_key(&plan(6), "m"));
         assert_ne!(job_key(&plan(5), "m"), job_key(&plan(0), "m"));
+    }
+
+    #[test]
+    fn segment_and_fast_native_smooth_args_and_job_key_invalidation() {
+        use crate::options::tests::{media, rtx};
+        use crate::options::{Choices, Offer, PlanOverrides};
+
+        let native_a = smooth::Smoother::Native {
+            model: PathBuf::from("models/rife-v4.25.onnx"),
+            provider: Provider::TensorRtRtx,
+            tensorrt_rtx: None,
+        };
+        let native_b = smooth::Smoother::Native {
+            model: PathBuf::from("models/rife-v4.26.onnx"),
+            provider: Provider::DirectMl,
+            tensorrt_rtx: None,
+        };
+        let offer = Offer::new(&media(854, 480), &rtx(), Some(AiEngine::Span(Provider::TensorRtRtx)))
+            .unwrap()
+            .with_v1_models(true, true, false, true)
+            .with_smoother(Ok(native_a.clone()));
+        let base_choices = Choices { method: Method::Ai, smooth: false, ..offer.recommended };
+        let plan_no_smooth = offer.plan(&base_choices, "o.mkv".into()).unwrap();
+        let plan_smooth = offer.plan(&Choices { smooth: true, ..base_choices }, "o.mkv".into()).unwrap();
+        let plan_preclean = offer
+            .plan_with(&base_choices, PlanOverrides { preclean: true, ..Default::default() }, "o.mkv".into())
+            .unwrap();
+        let plan_balanced = offer
+            .plan_with(&base_choices, PlanOverrides { style: Some(AiStyle::Balanced), ..Default::default() }, "o.mkv".into())
+            .unwrap();
+        let plan_smooth_b = Offer::new(&media(854, 480), &rtx(), Some(AiEngine::Span(Provider::TensorRtRtx)))
+            .unwrap()
+            .with_smoother(Ok(native_b))
+            .plan(&Choices { smooth: true, ..base_choices }, "o.mkv".into())
+            .unwrap();
+
+        // Segment cache keys invalidate cleanly when smoothing, native RIFE model, style, or preclean change.
+        assert_ne!(job_key(&plan_no_smooth, "span"), job_key(&plan_smooth, "span"));
+        assert_ne!(job_key(&plan_smooth, "span"), job_key(&plan_smooth_b, "span"));
+        assert_ne!(job_key(&plan_no_smooth, "span"), job_key(&plan_preclean, "span"));
+        assert_ne!(job_key(&plan_no_smooth, "span"), job_key(&plan_balanced, "span"));
+
+        // `segment_encode_args` switches `-pix_fmt` to `nv12` and doubles `-framerate` when fused.
+        let nv12_fused = segment_encode_args(&plan_smooth, Path::new("seg.mkv"), onnx::Output::Nv12, plan_smooth.ai_out_size(), true).join(" ");
+        assert!(nv12_fused.contains("-pix_fmt nv12"), "{nv12_fused}");
+        assert!(nv12_fused.contains("-framerate 48000/1001 -i pipe:0"), "{nv12_fused}");
+        assert!(nv12_fused.contains("-split_encode_mode 2"), "{nv12_fused}");
+
+        // Fixed-4× model output size updates `-s` and inserts `scale_cuda` resize.
+        let balanced_4x = segment_encode_args(&plan_balanced, Path::new("seg.mkv"), onnx::Output::Yuv, (854 * 4, 480 * 4), false).join(" ");
+        assert!(balanced_4x.contains("-s 3416x1920"), "{balanced_4x}");
+        assert!(balanced_4x.contains("scale_cuda=w="), "{balanced_4x}");
+
+        // Standalone native RIFE + Method::Fast streams straight into `scale_cuda` + Dual NVENC.
+        let fast_plan = offer.plan(&Choices { method: Method::Fast, smooth: true, ..offer.recommended }, "o.mkv".into()).unwrap();
+        let fast_enc = fast_native_smooth_encode_args(&fast_plan, Path::new("o.partial.mkv")).join(" ");
+        assert!(fast_enc.contains("-pix_fmt rgb24 -s 854x480 -framerate 48000/1001 -i pipe:0"), "{fast_enc}");
+        assert!(fast_enc.contains("scale_cuda=w="), "{fast_enc}");
+        assert!(fast_enc.contains("-split_encode_mode 2"), "{fast_enc}");
     }
 
     /// The AI's frames as it hands them over, without a graphics card: encoded in two segments and

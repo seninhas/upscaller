@@ -45,6 +45,9 @@ pub enum Browser {
     Brave,
 }
 
+/// Guidance shown for auth-gated web links on Windows 11.
+pub const BROWSER_AUTH_GUIDANCE: &str = "Use Firefox or an exported Netscape cookies.txt file first. Chrome, Edge, and Brave on Windows 11 are frequently locked by v20 App-Bound Encryption.";
+
 impl Browser {
     pub const ALL: [Browser; 4] = [Browser::Firefox, Browser::Edge, Browser::Chrome, Browser::Brave];
 
@@ -55,6 +58,21 @@ impl Browser {
             Browser::Chrome => "Chrome",
             Browser::Brave => "Brave",
         }
+    }
+
+    /// Plain-language reliability note for Windows 11 sign-in cookie extraction.
+    pub fn auth_hint(self) -> &'static str {
+        match self {
+            Browser::Firefox => "Recommended on Windows 11: yt-dlp reads Firefox cookies directly without Chromium v20 App-Bound Encryption.",
+            Browser::Edge => "On Windows 11, Edge is frequently locked by v20 App-Bound Encryption; prefer Firefox or an exported cookies.txt file.",
+            Browser::Chrome => "On Windows 11, Chrome is frequently locked by v20 App-Bound Encryption; prefer Firefox or an exported cookies.txt file.",
+            Browser::Brave => "On Windows 11, Brave is frequently locked by v20 App-Bound Encryption; prefer Firefox or an exported cookies.txt file.",
+        }
+    }
+
+    /// Whether this browser is recommended first for direct cookie extraction on Windows 11.
+    pub fn is_recommended_on_windows(self) -> bool {
+        matches!(self, Browser::Firefox)
     }
 
     /// yt-dlp's name for it.
@@ -576,8 +594,8 @@ pub fn explain_error(stderr: &str, sign_in: Option<&SignIn>) -> String {
     if let (Some(SignIn::Browser(b)), true) = (sign_in, cookie_trouble) {
         let b = *b;
         let hint = match b {
-            Browser::Firefox => "Close Firefox and try again.".to_string(),
-            _ => format!("{} keeps its sign-ins locked while it is open, and newer versions encrypt them so that other programs can't read them. Close {} completely and try again, or sign in to the site in Firefox and use that.", b.label(), b.label()),
+            Browser::Firefox => "Close Firefox and try again, or export a Netscape cookies.txt file from your browser.".to_string(),
+            _ => format!("{} keeps its sign-ins locked while it is open, and on Windows 11 newer versions use v20 App-Bound Encryption so other programs can't decrypt them. Sign in to the site in Firefox (recommended) or export a cookies.txt file instead, or close {} completely and try again.", b.label(), b.label()),
         };
         return format!("Couldn't read the sign-in from {}. {hint} ({error})", b.label());
     }
@@ -588,8 +606,8 @@ pub fn explain_error(stderr: &str, sign_in: Option<&SignIn>) -> String {
     if needs_sign_in {
         let what = if x_hidden { "X shows this video only to signed-in viewers, or it was deleted." } else { "This video needs a sign-in." };
         return match sign_in {
-            None => format!("{what} If it plays for you in your browser, pick that browser (or a cookies file) under \"Use my sign-in from\" and try again (command line: sign_in_browser in officina.toml). ({error})"),
-            Some(s) => format!("{what} The sign-in from {} didn't get it either: check that you are signed in to the site there, and that the video still plays. ({error})", s.label()),
+            None => format!("{what} If it plays for you in your browser, pick Firefox or a cookies.txt file under \"Use my sign-in from\" and try again (Chrome, Edge, and Brave on Windows 11 are frequently locked by v20 App-Bound Encryption; command line: sign_in_browser in officina.toml). ({error})"),
+            Some(s) => format!("{what} The sign-in from {} didn't get it either: check that you are signed in to the site there, or try Firefox / an exported cookies.txt file. ({error})", s.label()),
         };
     }
     if lower.contains("drm") {
@@ -1598,7 +1616,14 @@ mod tests {
         assert!(explain_error("ERROR: [twitter] 1: Video #1 is unavailable", None).starts_with("X shows"));
         assert!(explain_error(x, Some(&SignIn::Browser(Browser::Firefox))).contains("The sign-in from Firefox didn't get it either"));
         let locked = "ERROR: Could not copy Chrome cookie database. See  https://github.com/yt-dlp/yt-dlp/issues/7271";
-        assert!(explain_error(locked, Some(&SignIn::Browser(Browser::Edge))).starts_with("Couldn't read the sign-in from Edge. Edge keeps"));
+        let edge_msg = explain_error(locked, Some(&SignIn::Browser(Browser::Edge)));
+        assert!(edge_msg.starts_with("Couldn't read the sign-in from Edge. Edge keeps"), "{edge_msg}");
+        assert!(edge_msg.contains("v20 App-Bound Encryption") && edge_msg.contains("Firefox") && edge_msg.contains("cookies.txt"), "{edge_msg}");
+        assert!(Browser::Firefox.is_recommended_on_windows());
+        assert!(!Browser::Chrome.is_recommended_on_windows() && Browser::Chrome.auth_hint().contains("v20 App-Bound Encryption"));
+        assert!(!Browser::Brave.is_recommended_on_windows() && Browser::Brave.auth_hint().contains("cookies.txt"));
+        let sign_in_prompt = explain_error("ERROR: [youtube] x: Sign in to confirm your age", None);
+        assert!(sign_in_prompt.contains("Firefox") && sign_in_prompt.contains("cookies.txt") && sign_in_prompt.contains("v20 App-Bound Encryption"), "{sign_in_prompt}");
     }
 
     #[test]

@@ -2,9 +2,23 @@
 
 use anyhow::{Context, Result};
 
-/// Pairing URI encoded in the QR code scanned by the Android companion app.
+/// Legacy v1 pairing URI encoded in the QR code scanned by older Android companion apps.
 pub fn pairing_uri(name: &str, host: &str, port: u16, token: &str) -> String {
     format!("upscaler://pair?v=1&name={}&host={}&port={port}&token={}", pct_encode(name), pct_encode(host), pct_encode(token))
+}
+
+/// Pairing URI v2 carrying optional Tailscale IP (`ts=`) and 43-char base64url SPKI pin (`spki=`).
+///
+/// Omits `&ts=` when no Tailscale IP is present so the URI stays compact (<= 213 bytes for
+/// standard hostnames, fitting cleanly inside a QR Version 10 Level M matrix).
+pub fn pairing_uri_v2(name: &str, host: &str, tailscale: Option<&str>, port: u16, token: &str, spki_b64url: &str) -> String {
+    let mut uri = format!("upscaler://pair?v=2&name={}&host={}", pct_encode(name), pct_encode(host));
+    if let Some(ts) = tailscale.map(str::trim).filter(|s| !s.is_empty()) {
+        uri.push_str("&ts=");
+        uri.push_str(&pct_encode(ts));
+    }
+    uri.push_str(&format!("&port={port}&token={}&spki={}", pct_encode(token), pct_encode(spki_b64url)));
+    uri
 }
 
 /// Renders a QR code for `text` as a square RGBA pixel buffer (`size` × `size`) for egui.

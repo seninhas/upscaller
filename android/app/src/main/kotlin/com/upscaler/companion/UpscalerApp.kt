@@ -4,17 +4,15 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.Uri
+import android.os.Build
 import coil.Coil
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.DiagLog
+import com.upscaler.companion.data.EndpointRouter
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.LanDiscovery
 import com.upscaler.companion.data.LanGuard
@@ -26,6 +24,7 @@ import com.upscaler.companion.data.PcHealth
 import com.upscaler.companion.data.PcWaker
 import com.upscaler.companion.data.PendingIngestDb
 import com.upscaler.companion.data.PendingIngestEntity
+import com.upscaler.companion.data.PhysicalUnmeteredTracker
 import com.upscaler.companion.data.SentItemEntity
 import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.TokenVault
@@ -33,6 +32,8 @@ import com.upscaler.companion.data.clearPrivateSharedCache
 import com.upscaler.companion.work.FollowWorker
 import com.upscaler.companion.work.IngestWorker
 import com.upscaler.companion.work.PhoneCheck
+import com.upscaler.companion.work.ShortFollowService
+import com.upscaler.companion.work.TransferCoordinator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +43,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.Call
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -53,6 +55,10 @@ class UpscalerApp : Application(), ImageLoaderFactory {
     lateinit var db: PendingIngestDb
         private set
     lateinit var api: ApiClient
+        private set
+    lateinit var router: EndpointRouter
+        private set
+    lateinit var unmeteredTracker: PhysicalUnmeteredTracker
         private set
     lateinit var discovery: LanDiscovery
         private set
@@ -79,6 +85,9 @@ class UpscalerApp : Application(), ImageLoaderFactory {
     val suppressNextStopLock = AtomicBoolean(false)
 
     private val startedActivities = AtomicInteger(0)
+
+    /** True whenever at least one activity in this app is currently visible to the user. */
+    val isVisible: Boolean get() = startedActivities.get() > 0
 
     /** Fires each time the PC accepts a link. */
     val linkSent = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
@@ -130,37 +139,55 @@ class UpscalerApp : Application(), ImageLoaderFactory {
         vault = TokenVault(this)
         db = PendingIngestDb.get(this)
         prefs = AppPrefs(this)
-        api = ApiClient(phoneId = prefs.phoneId, isPrivateUnlocked = { privateGalleryUnlocked.get() })
+        api = ApiClient(
+            phoneId = prefs.phoneId,
+            isPrivateUnlocked = { privateGalleryUnlocked.get() },
+            hostResolver = { cfg -> if (::router.isInitialized) router.currentHost(cfg) else cfg.activeHost() },
+            onSpkiUpgraded = { pin ->
+                vault.updateSpkiPin(pin)
+                appScope.launch { diag.add("Upgraded pairing to SPKI-pinned TLS 1.3") }
+            },
+        )
+        router = EndpointRouter.create(api, vault, diag)
         waker = PcWaker(api, diag)
         discovery = LanDiscovery(this)
         finder = PcFinder(vault, api, discovery, diag)
+        unmeteredTracker = PhysicalUnmeteredTracker(
+            context = this,
+            onPhysicalUnmeteredAvailable = {
+                appScope.launch {
+                    if (vault.current().isPaired && db.dao().count() > 0) {
+                        IngestWorker.enqueue(this@UpscalerApp)
+                    }
+                }
+            },
+            onTopologyChanged = { router.invalidate() },
+        ).also { it.start() }
         createNotificationChannels()
-        registerWifiSyncTrigger()
+        TransferCoordinator.reconcileOnStart(this)
     }
 
     override fun newImageLoader(): ImageLoader {
-        val authClient = api.httpClient.newBuilder()
-            .addInterceptor { chain ->
-                val orig = chain.request()
-                val cfg = vault.current()
-                val req = if (cfg.isPaired && LanGuard.isPrivateLanHost(orig.url.host)) {
-                    orig.newBuilder()
-                        .header("Authorization", "Bearer ${cfg.token}")
-                        .header(ApiClient.PHONE_HEADER, prefs.phoneId)
-                        .apply {
-                            if (privateGalleryUnlocked.get()) {
-                                header(ApiClient.PRIVATE_HEADER, "1")
-                            }
+        val dynamicFactory = Call.Factory { orig ->
+            val cfg = vault.current()
+            val req = if (cfg.isPaired && LanGuard.isPrivateLanHost(orig.url.host)) {
+                orig.newBuilder()
+                    .header("Authorization", "Bearer ${cfg.token}")
+                    .header(ApiClient.PHONE_HEADER, prefs.phoneId)
+                    .apply {
+                        if (privateGalleryUnlocked.get()) {
+                            header(ApiClient.PRIVATE_HEADER, "1")
                         }
-                        .build()
-                } else {
-                    orig
-                }
-                chain.proceed(req)
+                    }
+                    .build()
+            } else {
+                orig
             }
-            .build()
+            api.httpClientFor(cfg).newCall(req)
+        }
         return ImageLoader.Builder(this)
-            .okHttpClient(authClient)
+            .callFactory(dynamicFactory)
+            .allowRgb565(Build.VERSION.SDK_INT < 34)
             .crossfade(true)
             .build()
     }
@@ -171,14 +198,15 @@ class UpscalerApp : Application(), ImageLoaderFactory {
     }
 
     /** Queues links for the PC, once each, and starts sending them. */
-    suspend fun queueLinks(urls: List<String>, mode: IngestMode) {
+    suspend fun queueLinks(urls: List<String>, mode: IngestMode, presetId: String? = null) {
         if (urls.isEmpty()) return
         val dao = db.dao()
         val wish = prefs.wishFor(mode)
+        val cleanPreset = presetId?.trim()?.takeIf { it.isNotEmpty() }
         for (url in urls) {
             val waiting = dao.findByUrl(url)
             if (waiting != null) {
-                dao.askAgain(waiting.id, mode.wire, wish.style?.wire, wish.size?.wire)
+                dao.askAgain(waiting.id, mode.wire, wish.style?.wire, wish.size?.wire, cleanPreset)
             } else {
                 dao.insert(
                     PendingIngestEntity(
@@ -188,6 +216,7 @@ class UpscalerApp : Application(), ImageLoaderFactory {
                         modeWire = mode.wire,
                         wishStyle = wish.style?.wire,
                         wishSize = wish.size?.wire,
+                        presetId = cleanPreset,
                     )
                 )
             }
@@ -196,15 +225,30 @@ class UpscalerApp : Application(), ImageLoaderFactory {
     }
 
     /** Stages local media URIs into app-private storage and starts uploading them. Returns staged count. */
-    suspend fun stageMedia(uris: List<Uri>, mode: IngestMode): Int {
+    suspend fun stageMedia(
+        uris: List<Uri>,
+        mode: IngestMode,
+        presetId: String? = null,
+        trimStartMs: Long? = null,
+        trimEndMs: Long? = null,
+    ): Int {
         if (uris.isEmpty()) return 0
         val dao = db.dao()
         val wish = prefs.wishFor(mode)
         var count = 0
         var lastError: Exception? = null
+        val applyTrim = uris.size == 1
         for (uri in uris) {
             try {
-                val entity = MediaStager.stageUri(this, uri, mode, wish)
+                val entity = MediaStager.stageUri(
+                    context = this,
+                    uri = uri,
+                    mode = mode,
+                    wish = wish,
+                    presetId = presetId,
+                    trimStartMs = if (applyTrim) trimStartMs else null,
+                    trimEndMs = if (applyTrim) trimEndMs else null,
+                )
                 dao.insert(entity)
                 count++
             } catch (e: CancellationException) {
@@ -244,6 +288,8 @@ class UpscalerApp : Application(), ImageLoaderFactory {
         val cleanRefs = refFiles.take(4)
         val cleanUrl = request.sourceUrl?.trim()?.takeIf { it.isNotEmpty() }
         val cleanModel = request.modelOverride?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanSourceWork = request.sourceWorkId?.trim()?.takeIf { it.isNotEmpty() }
+        val spotJson = request.filmSpot?.toJson()
         db.dao().insert(
             from.copy(
                 kind = PendingIngestEntity.KIND_MAKE,
@@ -253,6 +299,8 @@ class UpscalerApp : Application(), ImageLoaderFactory {
                 refPathsJson = PendingIngestEntity.encodeRefPathsJson(cleanRefs.map { it.absolutePath }),
                 sourceUrl = cleanUrl,
                 modelOverride = cleanModel,
+                sourceWorkId = cleanSourceWork,
+                filmSpotJson = spotJson,
                 displayName = request.prompt.replace(Regex("\\s+"), " ").take(80),
                 request = request.copy(
                     photo = staged != null,
@@ -260,6 +308,7 @@ class UpscalerApp : Application(), ImageLoaderFactory {
                     sourceUrl = cleanUrl,
                     refCount = cleanRefs.size,
                     modelOverride = cleanModel,
+                    sourceWorkId = cleanSourceWork,
                 ).toJson(),
             )
         )
@@ -267,28 +316,49 @@ class UpscalerApp : Application(), ImageLoaderFactory {
     }
 
     /** The PC's state, keeping what is worth knowing while it is away. */
-    suspend fun health(cfg: ServerConfig): PcHealth = api.health(cfg).also {
-        if (cfg.token == vault.current().token) prefs.remember(it)
+    suspend fun health(cfg: ServerConfig): PcHealth = api.health(cfg).also { h ->
+        if (cfg.token == vault.current().token) {
+            prefs.remember(h)
+            h.endpoints?.let { ep -> vault.updateEndpoints(ep.lan, ep.tailscale) }
+            if (AppPrefs.PRESETS in h.features) {
+                appScope.launch {
+                    runCatching { api.presets(vault.current()) }
+                        .onSuccess { prefs.savePresets(it) }
+                }
+            }
+            if (cfg.spkiSha256.isNullOrBlank() && !h.spki.isNullOrBlank()) {
+                appScope.launch {
+                    val pin = api.bootstrapSpkiPin(vault.current())
+                    if (pin != null) vault.updateSpkiPin(pin)
+                }
+            }
+        }
     }
 
     /**
-     * Whether the paired PC answers, also at a new address. With [wake], and if the user turned
-     * that on, it is woken from sleep; [onWaking] is called when that starts.
+     * Whether the paired PC answers over LAN or Tailscale (Happy-Eyeballs), also at a new address.
+     * With [wake], and if the user turned that on, it is woken from sleep; [onWaking] is called when that starts.
      */
     suspend fun reachPc(wake: Boolean, onWaking: suspend () -> Unit = {}): Boolean {
-        if (!vault.current().isPaired) return false
-        if (api.ping(vault.current())) return true
+        val cfg = vault.current()
+        if (!cfg.isPaired) return false
+        if (router.resolve(cfg) != null) return true
+        if (api.ping(cfg)) return true
         val target = prefs.wakeTarget.value
         if (wake && prefs.wakePc.value && target != null) {
             onWaking()
-            if (waker.wake(vault.current(), target)) return true
+            if (waker.wake(cfg, target)) {
+                router.invalidate()
+                return true
+            }
         }
-        return finder.find()
+        return finder.find().also { found -> if (found) router.invalidate() }
     }
 
     /** Pairs with a PC, and forgets what was known about another one. */
     fun pairWith(cfg: ServerConfig) {
         val other = vault.current().token != cfg.token
+        router.invalidate()
         vault.save(cfg)
         if (other) {
             prefs.forgetPc()
@@ -301,6 +371,9 @@ class UpscalerApp : Application(), ImageLoaderFactory {
     suspend fun follow(items: List<SentItemEntity>) {
         if (items.isEmpty()) return
         items.forEach { db.dao().insertSent(it) }
+        if (isVisible && !foregroundDeckActive.get()) {
+            ShortFollowService.startIfVisible(this)
+        }
         FollowWorker.enqueue(this)
     }
 
@@ -345,28 +418,6 @@ class UpscalerApp : Application(), ImageLoaderFactory {
         )
     }
 
-    /**
-     * Automatically triggers WorkManager sync of the dual offline queue (URLs + staged media)
-     * whenever the phone joins a Wi-Fi network.
-     */
-    private fun registerWifiSyncTrigger() {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val req = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .build()
-        runCatching {
-            cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    appScope.launch {
-                        if (vault.current().isPaired && db.dao().count() > 0) {
-                            IngestWorker.enqueue(this@UpscalerApp)
-                        }
-                    }
-                }
-            })
-        }
-    }
-
     companion object {
         const val CHANNEL_SYNC = "upscaler_sync"
         const val CHANNEL_FOLLOW = "upscaler_follow"
@@ -377,6 +428,8 @@ class UpscalerApp : Application(), ImageLoaderFactory {
         const val NOTIF_SYNC_MAKE = 4103
         const val NOTIF_DONE = 4104
         const val NOTIF_FOLLOW = 4105
+        const val NOTIF_SHORT_FOLLOW = 4106
+        const val NOTIF_PUSH_WAKE = 4107
         const val NOTIF_SAVE_BASE = 5000
     }
 }

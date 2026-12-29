@@ -27,6 +27,7 @@
 mod auto;
 mod colours;
 mod companion;
+mod compare;
 mod presets;
 mod views;
 
@@ -39,7 +40,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use upscaler::shell::{play, recycle, reveal};
-use upscaler::ui::{compare, theme};
+use upscaler::ui::theme;
 use upscaler::comfy;
 use upscaler::config::Config;
 use upscaler::estimate::{self, Estimate};
@@ -103,6 +104,10 @@ pub enum Msg {
     Progress(u64, Progress),
     Finished(u64, Result<PathBuf, String>),
     Preview(u64, PreviewKey, Result<PreviewDone, String>),
+    /// Immediate `< 20 ms` 1:1 viewport-cropped AI preview patch shown while full-frame AI renders.
+    PreviewPartial(u64, PreviewKey, Box<PreviewDone>),
+    /// Instant source/Lanczos frame shown while dragging the timeline scrubber.
+    ScrubPreview(u64, u64, Result<Picture, String>),
     Downloaded(u64, Result<PathBuf, String>),
     YtdlpUpdated(Result<String, String>),
     /// The original of a finished item went to the Recycle Bin (or didn't).
@@ -119,9 +124,10 @@ pub enum Analysis {
     Picture(Box<picture::Offer>),
 }
 
-/// A finished preview: before and after, and for a picture the finished file it showed.
+/// A finished preview: before, optional fast Lanczos frame, after, and for a picture the finished file it showed.
 pub struct PreviewDone {
     pub before: Picture,
+    pub fast: Option<Picture>,
     pub after: Picture,
     pub made: Option<(picture::Choices, u64, PathBuf)>,
 }
@@ -134,6 +140,7 @@ pub struct PreviewKey {
     pub resolution: u32,
     pub deinterlace: bool,
     pub sharp: bool,
+    pub ai_style: options::AiStyle,
     /// Picture only: how much of the Sharp style.
     pub strength: u8,
     /// A picture's format: its preview is the finished file, so that Start can save it.
@@ -200,11 +207,29 @@ pub fn downloads_to_start(statuses: &[&Status]) -> Vec<usize> {
     statuses.iter().enumerate().filter(|(_, s)| matches!(s, Status::DownloadWaiting)).map(|(k, _)| k).take(MAX_DOWNLOADS.saturating_sub(running)).collect()
 }
 
+/// Timeline scrub AI preview debounce interval (milliseconds).
+pub const SCRUB_DEBOUNCE_MS: u64 = 150;
+
 pub struct Work {
     pub progress: Progress,
     pub started: Instant,
     pub cancel: Cancel,
     pub cancelling: bool,
+    pub rolling_eta: Option<estimate::RollingEta>,
+    pub total_frames: Option<u64>,
+}
+
+impl Work {
+    pub fn new(cancel: Cancel, prior_fps: Option<f64>, total_frames: Option<u64>) -> Self {
+        Self {
+            progress: Progress::default(),
+            started: Instant::now(),
+            cancel,
+            cancelling: false,
+            rolling_eta: prior_fps.map(estimate::RollingEta::new),
+            total_frames,
+        }
+    }
 }
 
 pub struct Done {
@@ -228,9 +253,16 @@ pub struct PreviewState {
     /// upscaling the whole picture up front.
     pub quick_crop: bool,
     pub shown: Option<(PreviewKey, egui::TextureHandle, egui::TextureHandle)>,
+    /// Optional Lanczos fast comparison texture paired with `shown` for 3-way `ORIGINAL | FAST | AI`.
+    pub fast_tex: Option<(PreviewKey, egui::TextureHandle)>,
+    /// True while `shown` holds an immediate `< 20 ms` 1:1 viewport-cropped AI patch awaiting full-frame completion.
+    pub viewport_staged: bool,
     pub pending: Option<PreviewKey>,
     pub cancel: Option<Cancel>,
     pub debounce_until: Option<Instant>,
+    /// Instant scrub preview throttling during slider drag.
+    pub scrub_in_flight: bool,
+    pub last_scrub_sent: Option<Instant>,
     pub error: Option<String>,
     pub view: compare::View,
 }
@@ -241,12 +273,13 @@ impl PreviewState {
             c.cancel();
         }
         self.pending = None;
+        self.viewport_staged = false;
     }
 
     pub fn debounce(&mut self) {
         self.cancel_pending();
         self.error = None;
-        self.debounce_until = Some(Instant::now() + Duration::from_millis(250));
+        self.debounce_until = Some(Instant::now() + Duration::from_millis(SCRUB_DEBOUNCE_MS));
     }
 }
 
@@ -260,6 +293,8 @@ pub struct Item {
     /// A video's offer and choices (none for a picture).
     pub offer: Option<Box<Offer>>,
     pub choices: Choices,
+    /// Optional v1.0 overrides (`AiStyle`, `TargetVmaf`, 1× SD `preclean`).
+    pub overrides: options::PlanOverrides,
     /// Set for a picture.
     pub pic: Option<PictureItem>,
     pub output: PathBuf,
@@ -313,8 +348,21 @@ impl Item {
         self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.path.display().to_string())
     }
 
+    pub fn effective_ai_style(&self) -> options::AiStyle {
+        if self.choices.method != Method::Ai {
+            return options::AiStyle::Natural;
+        }
+        self.overrides.style.unwrap_or_else(|| {
+            if self.choices.sharp && self.offer.as_ref().is_some_and(|o| o.sharp_ok) {
+                options::AiStyle::LegacyX4
+            } else {
+                options::AiStyle::Natural
+            }
+        })
+    }
+
     pub fn plan(&self) -> Option<Plan> {
-        self.offer.as_ref()?.plan(&self.choices, self.output.clone()).ok()
+        self.offer.as_ref()?.plan_with(&self.choices, self.overrides, self.output.clone()).ok()
     }
 
     pub fn picture_plan(&self) -> Option<picture::Plan> {
@@ -384,6 +432,19 @@ impl Item {
         }
         if self.choices.method != Method::Ai {
             self.choices.faces = None;
+            self.overrides.style = None;
+            self.overrides.preclean = false;
+        } else if let Some(style) = self.overrides.style
+            && !offer.supports_style(style)
+        {
+            self.overrides.style = None;
+        }
+        if self.choices.method != Method::Fast
+            || self.choices.codec.for_editing()
+            || offer.media.dynamic() != media::Dynamic::Sdr
+            || !offer.supports_target_vmaf()
+        {
+            self.overrides.target_vmaf = None;
         }
         if self.custom_output {
             self.output.set_extension(self.choices.container().ext());
@@ -421,6 +482,7 @@ impl Item {
                 resolution: w,
                 deinterlace: false,
                 sharp: p.choices.sharp,
+                ai_style: options::AiStyle::from_legacy_sharp(p.choices.sharp),
                 strength: p.choices.strength,
                 format: if quick_crop { None } else { Some(p.choices.format) },
                 quick_crop,
@@ -437,6 +499,7 @@ impl Item {
             resolution: self.choices.resolution,
             deinterlace: self.choices.deinterlace,
             sharp: self.choices.sharp,
+            ai_style: self.effective_ai_style(),
             strength: picture::FULL,
             format: None,
             quick_crop: false,
@@ -460,7 +523,7 @@ impl Item {
         }
         // The AI's scratch space is a video matter: pictures need none.
         if let Some(offer) = &self.offer {
-            if let Err(e) = offer.plan(&self.choices, self.output.clone()) {
+            if let Err(e) = offer.plan_with(&self.choices, self.overrides, self.output.clone()) {
                 return Some(format!("{e:#}"));
             }
             if self.choices.method == Method::Ai
@@ -504,6 +567,10 @@ pub enum Action {
     ApplyToAll(u64),
     Retry(u64),
     Preview(u64),
+    /// Instant lightweight scrub frame while dragging the timeline slider.
+    ScrubPreview(u64, f32),
+    /// Reorders a `Ready` queue item to another `Ready` item's slot without disturbing `Working`/`Done` items.
+    Reorder(u64, u64),
     /// Switches a picture between the fast 1:1 center-crop preview and full-picture preview.
     ToggleQuickCrop(u64),
     RetrySetup,
@@ -809,6 +876,7 @@ impl App {
                     faces: None,
                     colours: Default::default(),
                 },
+                overrides: options::PlanOverrides::default(),
                 pic: None,
                 output: PathBuf::new(),
                 output_exists: false,
@@ -924,6 +992,7 @@ impl App {
                 faces: None,
                 colours: Default::default(),
             },
+            overrides: options::PlanOverrides::default(),
             pic: None,
             output: PathBuf::new(),
             output_exists: false,
@@ -980,7 +1049,7 @@ impl App {
         let Some(item) = self.item_mut(id) else { return };
         let Some(url) = item.link.clone() else { return };
         let cancel = Cancel::default();
-        item.status = Status::Downloading(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: cancel.clone(), cancelling: false }));
+        item.status = Status::Downloading(Box::new(Work::new(cancel.clone(), None, None)));
         self.spawn("upscaler-download", move |tx| {
             let progress_tx = tx.clone();
             let result = fetch::download(&tools, &url, &dir, sign_in.as_ref(), &cancel, &mut |p| {
@@ -1145,8 +1214,14 @@ impl App {
                     }
                     self.save_queue();
                 }
-                Msg::Progress(id, p) => {
+                Msg::Progress(id, mut p) => {
                     if let Some(Item { status: Status::Working(w) | Status::Downloading(w), .. }) = self.item_mut(id) {
+                        if let (Some(rolling), Some(total)) = (&mut w.rolling_eta, w.total_frames)
+                            && p.frames_done > 0
+                            && let Some(blended_eta) = rolling.eta(p.frames_done, total, w.started.elapsed())
+                        {
+                            p.eta = Some(blended_eta);
+                        }
                         w.progress = p;
                     }
                 }
@@ -1170,8 +1245,41 @@ impl App {
                     self.save_queue();
                     self.start_next();
                 }
+                Msg::PreviewPartial(id, key, done) => {
+                    let b = self.texture(format!("before-{id}"), &done.before);
+                    let a = self.texture(format!("after-{id}"), &done.after);
+                    let f = done.fast.as_ref().map(|p| self.texture(format!("fast-{id}"), p));
+                    if let Some(item) = self.item_mut(id)
+                        && item.preview.pending == Some(key)
+                    {
+                        item.preview.shown = Some((key, b, a));
+                        item.preview.fast_tex = f.map(|t| (key, t));
+                        item.preview.viewport_staged = true;
+                        item.preview.error = None;
+                    }
+                }
+                Msg::ScrubPreview(id, at_ms, result) => {
+                    let tex = result.ok().map(|p| self.texture(format!("before-{id}"), &p));
+                    if let Some(item) = self.item_mut(id) {
+                        item.preview.scrub_in_flight = false;
+                        if let Some(frame_tex) = tex {
+                            let mut key = item.preview_key();
+                            key.at_ms = at_ms;
+                            // Show instant source frame on both sides while scrubbing so UI stays crisp.
+                            item.preview.shown = Some((key, frame_tex.clone(), frame_tex));
+                            item.preview.fast_tex = None;
+                            item.preview.viewport_staged = false;
+                        }
+                    }
+                }
                 Msg::Preview(id, key, result) => {
-                    let textures = result.as_ref().ok().map(|d| (self.texture(format!("before-{id}"), &d.before), self.texture(format!("after-{id}"), &d.after)));
+                    let textures = result.as_ref().ok().map(|d| {
+                        (
+                            self.texture(format!("before-{id}"), &d.before),
+                            d.fast.as_ref().map(|f| self.texture(format!("fast-{id}"), f)),
+                            self.texture(format!("after-{id}"), &d.after),
+                        )
+                    });
                     let Some(item) = self.item_mut(id) else {
                         if let Ok(PreviewDone { made: Some((_, _, f)), .. }) = result {
                             let _ = std::fs::remove_file(f);
@@ -1181,6 +1289,7 @@ impl App {
                     if item.preview.pending == Some(key) {
                         item.preview.pending = None;
                         item.preview.cancel = None;
+                        item.preview.viewport_staged = false;
                     } else {
                         // Stale preview from before an option change; clean up any temp file.
                         if let Ok(PreviewDone { made: Some((_, _, f)), .. }) = result {
@@ -1189,8 +1298,9 @@ impl App {
                         continue;
                     }
                     match (result, textures) {
-                        (Ok(done), Some((b, a))) => {
+                        (Ok(done), Some((b, f, a))) => {
                             item.preview.shown = Some((key, b, a));
+                            item.preview.fast_tex = f.map(|t| (key, t));
                             item.preview.error = None;
                             if let (Some(p), Some((choices, mark, path))) = (&mut item.pic, done.made) {
                                 p.drop_made();
@@ -1354,7 +1464,8 @@ impl App {
         if !self.running || self.working().is_some() {
             return;
         }
-        let Some(tools) = self.tools().cloned() else { return };
+        let Some(Ok((tools, gpu))) = &self.setup else { return };
+        let (tools, gpu) = (tools.clone(), gpu.clone());
         let config = self.config.clone();
         let Some(item) = self.items.iter_mut().find(|i| matches!(i.status, Status::Queued)) else {
             self.running = false;
@@ -1372,7 +1483,7 @@ impl App {
         if item.pic.is_some() {
             return self.start_picture();
         }
-        let plan = match item.offer.as_ref().map(|o| o.plan(&item.choices, item.output.clone())) {
+        let mut plan = match item.offer.as_ref().map(|o| o.plan_with(&item.choices, item.overrides, item.output.clone())) {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
                 item.status = Status::Failed(format!("{e:#}"));
@@ -1385,11 +1496,46 @@ impl App {
         };
         let id = item.id;
         let cancel = Cancel::default();
-        item.status = Status::Working(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: cancel.clone(), cancelling: false }));
+        let total_frames = plan.out_frames();
+        let prior_fps = total_frames.zip(item.estimate).and_then(|(f, e)| {
+            let secs = e.time.as_secs_f64();
+            (secs > 0.1).then(|| f as f64 / secs)
+        });
+        item.status = Status::Working(Box::new(Work::new(cancel.clone(), prior_fps, total_frames)));
         let work_dir = config.work_dir.clone();
         self.spawn("upscaler-job", move |tx| {
             let settings = Settings { tools: &tools, work_dir: &work_dir };
             let progress_tx = tx.clone();
+            if let Some(tv) = plan.target_vmaf
+                && plan.engine == options::Engine::Nvidia
+            {
+                match estimate::search_target_vmaf_cq(&tools, &gpu, &plan, tv.score, &cancel, &mut |p| {
+                    let _ = progress_tx.send(Msg::Progress(id, p));
+                }) {
+                    Ok(res) => {
+                        tracing::info!(
+                            target_vmaf = res.target_vmaf,
+                            cq = res.cq,
+                            score = format!("{:.2}", res.achieved_score),
+                            backend = res.backend.label(),
+                            "Target VMAF search converged"
+                        );
+                        let nearest = [options::Quality::Balanced, options::Quality::High, options::Quality::Maximum]
+                            .into_iter()
+                            .min_by_key(|&q| res.cq.abs_diff(options::nvenc_cq(plan.choices.codec, q)))
+                            .unwrap_or(plan.choices.quality);
+                        plan.choices.quality = nearest;
+                    }
+                    Err(e) if e.is::<Cancelled>() => {
+                        let _ = tx.send(Msg::Finished(id, Err(CANCELLED.to_string())));
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Target VMAF search failed ({e:#}); falling back to preset quality");
+                        plan.choices.quality = options::QualityTarget::TargetVmaf(tv).preset_fallback();
+                    }
+                }
+            }
             let result = job::run(&settings, &plan, &cancel, &mut |p| {
                 let _ = progress_tx.send(Msg::Progress(id, p));
             });
@@ -1425,7 +1571,7 @@ impl App {
             }
         });
         let cancel = Cancel::default();
-        item.status = Status::Working(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: cancel.clone(), cancelling: false }));
+        item.status = Status::Working(Box::new(Work::new(cancel.clone(), None, None)));
         let work_dir = config.work_dir.clone();
         self.spawn("upscaler-job", move |tx| {
             let result = match made {
@@ -1462,11 +1608,58 @@ impl App {
         item.preview.debounce_until = None;
         item.preview.error = None;
         let at = key.at_ms as f64 / 1000.0;
+        let zoom_crop = (plan.choices.method == Method::Ai && item.preview.view.zoom > 1.05).then(|| {
+            let uv = item.preview.view.visible();
+            preview::ViewportCrop::from_uv(uv.min.x, uv.min.y, uv.max.x, uv.max.y, plan.media.video.width, plan.media.video.height)
+        });
+        let ctx = self.ctx.clone();
         self.spawn("upscaler-preview", move |tx| {
-            let result = preview::before(&tools, &plan, at)
-                .and_then(|before| preview::after(&tools, &plan, at, &cancel).map(|after| PreviewDone { before, after, made: None }));
+            let result = if plan.choices.method == Method::Ai {
+                preview::before(&tools, &plan, at).and_then(|before| {
+                    // Render fast Lanczos frame first for instant 3-way ORIGINAL | FAST | AI toggle
+                    // and as the canvas backing for `< 20 ms` 1:1 viewport-cropped AI staging.
+                    let fast_plan = Plan { choices: Choices { method: Method::Fast, ..plan.choices }, ..plan.clone() };
+                    let fast = preview::after(&tools, &fast_plan, at, &cancel)?;
+                    if let Some(crop) = zoom_crop
+                        && let Ok(vp) = preview::ai_viewport_frame(&tools, &plan, at, crop, &cancel)
+                    {
+                        let mut staged = fast.clone();
+                        preview::composite_patch(&mut staged, &vp.patch, vp.plan.output_rect.x, vp.plan.output_rect.y);
+                        let _ = tx.send(Msg::PreviewPartial(
+                            id,
+                            key,
+                            Box::new(PreviewDone { before: before.clone(), fast: Some(fast.clone()), after: staged, made: None }),
+                        ));
+                        ctx.request_repaint();
+                    }
+                    preview::after(&tools, &plan, at, &cancel).map(|after| PreviewDone { before, fast: Some(fast), after, made: None })
+                })
+            } else {
+                preview::before(&tools, &plan, at)
+                    .and_then(|before| preview::after(&tools, &plan, at, &cancel).map(|after| PreviewDone { before, fast: None, after, made: None }))
+            };
             let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
             let _ = tx.send(Msg::Preview(id, key, result));
+        });
+    }
+
+    fn request_scrub_preview(&mut self, id: u64, at_frac: f32) {
+        let Some(tools) = self.tools().cloned() else { return };
+        let Some(item) = self.item_mut(id) else { return };
+        if item.is_picture() || item.preview.scrub_in_flight {
+            return;
+        }
+        if item.preview.last_scrub_sent.is_some_and(|t| t.elapsed() < Duration::from_millis(80)) {
+            return;
+        }
+        let Some(plan) = item.plan() else { return };
+        let at = preview::moment(&plan.media, f64::from(at_frac));
+        let at_ms = (at * 1000.0) as u64;
+        item.preview.scrub_in_flight = true;
+        item.preview.last_scrub_sent = Some(Instant::now());
+        self.spawn("upscaler-scrub", move |tx| {
+            let res = preview::before(&tools, &plan, at).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::ScrubPreview(id, at_ms, res));
         });
     }
 
@@ -1488,7 +1681,7 @@ impl App {
         if key.quick_crop {
             self.spawn("upscaler-preview", move |tx| {
                 let result = preview::picture_crop_pair(&tools, &plan, &cancel)
-                    .map(|(before, after)| PreviewDone { before, after, made: None });
+                    .map(|(before, after)| PreviewDone { before, fast: None, after, made: None });
                 let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
                 let _ = tx.send(Msg::Preview(id, key, result));
             });
@@ -1504,7 +1697,7 @@ impl App {
                 if pair.is_err() {
                     let _ = std::fs::remove_file(&made);
                 }
-                pair.map(|(before, after)| PreviewDone { before, after, made: Some((choices, colours_mark, made)) })
+                pair.map(|(before, after)| PreviewDone { before, fast: None, after, made: Some((choices, colours_mark, made)) })
             });
             let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
             let _ = tx.send(Msg::Preview(id, key, result));
@@ -1709,6 +1902,12 @@ impl App {
                 }
             }
             Action::Preview(id) => self.request_preview(id),
+            Action::ScrubPreview(id, at) => self.request_scrub_preview(id, at),
+            Action::Reorder(from_id, to_id) => {
+                if reorder_ready_item(&mut self.items, from_id, to_id) {
+                    self.save_queue();
+                }
+            }
             Action::ToggleQuickCrop(id) => {
                 if let Some(item) = self.item_mut(id) {
                     item.preview.quick_crop = !item.preview.quick_crop;
@@ -1864,7 +2063,10 @@ impl eframe::App for App {
             })
             || self.ytdlp_update.as_ref().is_some_and(Option::is_none)
             || self.get_face.is_working();
-        if busy {
+        let debouncing = self.items.iter().any(|i| i.preview.debounce_until.is_some());
+        if debouncing {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if busy {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
@@ -1876,15 +2078,23 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             actions.push(Action::Add(dropped));
         }
-        // Ctrl+V of a web link anywhere, plus desktop keyboard shortcuts when no text box is focused.
+        // Global Ctrl+V multi-line URL & file path paste, plus desktop keyboard shortcuts when no text box is focused.
         let modal_open = self.confirm.is_some() || self.companion.open || self.auto_modal_open();
         if !modal_open && ui.ctx().memory(|m| m.focused().is_none()) {
-            let pasted: Vec<String> = ui.ctx().input(|i| {
+            let mut pasted: Vec<String> = ui.ctx().input(|i| {
                 i.events.iter().filter_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }).collect()
             });
+            let ctrl_v = ui.ctx().input(|i| i.modifiers.command && i.key_pressed(egui::Key::V));
+            if pasted.is_empty() && ctrl_v && let Some(clip) = read_clipboard_text_fallback() {
+                pasted.push(clip);
+            }
             for text in pasted {
-                for link in text.lines().map(str::trim).filter(|l| fetch::is_link(l)) {
-                    actions.push(Action::AddLink(link.to_string()));
+                let entries = parse_pasted_entries(&text);
+                for link in entries.urls {
+                    actions.push(Action::AddLink(link));
+                }
+                if !entries.paths.is_empty() {
+                    actions.push(Action::Add(entries.paths));
                 }
             }
             let (up, down, del, open_files, start_run, esc, every) = ui.ctx().input(|i| {
@@ -1997,13 +2207,142 @@ fn downloaded(path: &Path) -> Status {
     Status::Done(Box::new(Done { output: path.to_path_buf(), output_is_file, took: Duration::ZERO, bytes, original_gone: false, deleting: false, delete_error: None }))
 }
 
+/// Parsed URLs and existing local file/folder paths from a single or multi-line paste.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PastedEntries {
+    pub urls: Vec<String>,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Parses multi-line clipboard text into web URLs and existing local file/folder paths.
+/// Supports quoted Windows "Copy as path" lines and `file:///` URIs while ignoring plain prose.
+pub fn parse_pasted_entries(text: &str) -> PastedEntries {
+    let mut out = PastedEntries::default();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if fetch::is_link(line) {
+            if !out.urls.iter().any(|u| u == line) {
+                out.urls.push(line.to_string());
+            }
+            continue;
+        }
+        let unquoted = line
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| line.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(line)
+            .trim();
+        if unquoted.is_empty() {
+            continue;
+        }
+        let candidate = if let Some(rest) = unquoted.strip_prefix("file:///") {
+            PathBuf::from(rest.replace("%20", " "))
+        } else {
+            PathBuf::from(unquoted)
+        };
+        if candidate.exists() && !out.paths.iter().any(|p| p == &candidate) {
+            out.paths.push(candidate);
+        }
+    }
+    out
+}
+
+fn read_clipboard_text_fallback() -> Option<String> {
+    #[cfg(windows)]
+    {
+        arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok()).filter(|s| !s.trim().is_empty())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Reorders a `Status::Ready` item (`dragged_id`) to another `Status::Ready` item's slot
+/// (`target_id`), shifting ONLY `Ready` items so `Working`, `Queued`, and `Done` items stay
+/// pinned at their exact original indices. Returns `true` if the order changed.
+pub fn reorder_ready_item(items: &mut [Item], dragged_id: u64, target_id: u64) -> bool {
+    if dragged_id == target_id {
+        return false;
+    }
+    let ready_slots: Vec<usize> = items.iter().enumerate().filter_map(|(idx, it)| matches!(it.status, Status::Ready).then_some(idx)).collect();
+    let Some(from_rank) = ready_slots.iter().position(|&idx| items[idx].id == dragged_id) else {
+        return false;
+    };
+    let Some(to_rank) = ready_slots.iter().position(|&idx| items[idx].id == target_id) else {
+        return false;
+    };
+    if from_rank == to_rank {
+        return false;
+    }
+    if from_rank < to_rank {
+        for r in from_rank..to_rank {
+            items.swap(ready_slots[r], ready_slots[r + 1]);
+        }
+    } else {
+        for r in (to_rank..from_rank).rev() {
+            items.swap(ready_slots[r], ready_slots[r + 1]);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn stub_item(id: u64, status: Status) -> Item {
+        Item {
+            id,
+            path: PathBuf::from(format!("clip-{id}.mp4")),
+            link: None,
+            thumb: None,
+            offer: None,
+            choices: Choices {
+                resolution: 2160,
+                method: Method::Fast,
+                codec: options::Codec::Av1,
+                quality: options::Quality::High,
+                container: options::Container::Mkv,
+                deinterlace: false,
+                smaller: false,
+                sharp: false,
+                trim_start: None,
+                trim_end: None,
+                clean: None,
+                smooth: false,
+                faces: None,
+                colours: Default::default(),
+            },
+            overrides: options::PlanOverrides::default(),
+            pic: None,
+            output: PathBuf::new(),
+            output_exists: false,
+            path_exists: true,
+            custom_output: false,
+            status,
+            estimate: None,
+            free_scratch: None,
+            free_output: None,
+            preview: PreviewState::default(),
+            hand_error: None,
+            remote_mode: None,
+            wish: Wish::default(),
+            from: None,
+            recorded: false,
+            kept: (None, None),
+            copy: None,
+            out_dir: None,
+            probing: false,
+        }
+    }
+
     #[test]
     fn two_downloads_run_at_a_time_oldest_first() {
-        let running = || Status::Downloading(Box::new(Work { progress: Progress::default(), started: Instant::now(), cancel: Cancel::default(), cancelling: false }));
+        let running = || Status::Downloading(Box::new(Work::new(Cancel::default(), None, None)));
         let pick = |s: &[Status]| downloads_to_start(&s.iter().collect::<Vec<_>>());
         use Status::{DownloadWaiting as W, Ready};
         assert_eq!(pick(&[W, Ready, W, W, W]), [0, 2]);
@@ -2017,5 +2356,66 @@ mod tests {
         assert!(media::is_media_file(Path::new("a/b.MKV")));
         assert!(media::is_media_file(Path::new("a/b.png")));
         assert!(!media::is_media_file(Path::new("a/b.txt")));
+    }
+
+    #[test]
+    fn parse_pasted_entries_handles_multiline_urls_quoted_paths_and_ignores_prose() {
+        let dir = std::env::temp_dir().join(format!("officina-paste-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("clip one.mp4");
+        let f2 = dir.join("photo.png");
+        std::fs::write(&f1, b"x").unwrap();
+        std::fs::write(&f2, b"y").unwrap();
+
+        let text = format!(
+            "  https://example.com/a.mp4  \r\n\"{}\"\nnot a link or file\nhttps://example.com/b.mkv\nhttps://example.com/a.mp4\n{}\n",
+            f1.display(),
+            f2.display()
+        );
+        let parsed = parse_pasted_entries(&text);
+        assert_eq!(parsed.urls, vec!["https://example.com/a.mp4", "https://example.com/b.mkv"]);
+        assert_eq!(parsed.paths, vec![f1.clone(), f2.clone()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reorder_ready_item_preserves_working_and_done_positions_and_rejects_invalid_moves() {
+        let working = || Status::Working(Box::new(Work::new(Cancel::default(), None, None)));
+        let done = || {
+            Status::Done(Box::new(Done {
+                output: PathBuf::from("out.mkv"),
+                output_is_file: true,
+                took: Duration::from_secs(1),
+                bytes: 100,
+                original_gone: false,
+                deleting: false,
+                delete_error: None,
+            }))
+        };
+        let mut items = vec![
+            stub_item(1, working()),
+            stub_item(2, Status::Ready),
+            stub_item(3, done()),
+            stub_item(4, Status::Ready),
+            stub_item(5, Status::Ready),
+        ];
+
+        // Moving Working or Done items is rejected.
+        assert!(!reorder_ready_item(&mut items, 1, 2));
+        assert!(!reorder_ready_item(&mut items, 2, 3));
+        assert!(!reorder_ready_item(&mut items, 2, 2));
+        assert!(!reorder_ready_item(&mut items, 99, 2));
+
+        // Dragging Ready(5) onto Ready(2) moves only Ready slots; Working(1) and Done(3) stay pinned.
+        assert!(reorder_ready_item(&mut items, 5, 2));
+        let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec![1, 5, 3, 2, 4]);
+
+        // Dragging Ready(5) down onto Ready(4) shifts Ready slots downward cleanly.
+        assert!(reorder_ready_item(&mut items, 5, 4));
+        let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
     }
 }

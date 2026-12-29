@@ -1,6 +1,12 @@
-# Packs Officina and Cubiculum into one zip each, from a finished release build.
-# usage: pwsh scripts/package.ps1 -Tag v1.0.0 [-Build target/release] [-Out .]
-param([Parameter(Mandatory)] [string] $Tag, [string] $Build = "target/release", [string] $Out = ".")
+# Packs Officina and Cubiculum into one zip each, from a finished release build,
+# optionally Authenticode-signing binaries and emitting a signed update manifest.json.
+# usage: pwsh scripts/package.ps1 -Tag v1.0.0 [-Build target/release] [-Out .] [-RepoUrl https://github.com/owner/repo]
+param(
+    [Parameter(Mandatory)] [string] $Tag,
+    [string] $Build = "target/release",
+    [string] $Out = ".",
+    [string] $RepoUrl = ""
+)
 $ErrorActionPreference = "Stop"
 
 # Without the Visual C++ runtime the programs don't start, and a new PC may not have it.
@@ -11,6 +17,106 @@ $runtime = "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1
 
 $licences = Join-Path ([IO.Path]::GetTempPath()) "THIRD-PARTY-LICENCES-$([guid]::NewGuid().ToString('N')).txt"
 New-Item -ItemType Directory -Force $Out | Out-Null
+
+$suiteBinaries = @("officina-gui.exe", "officina.exe", "officina-daemon.exe", "cubiculum.exe", "cubiculum-cli.exe")
+
+function Sign-SuiteBinaries {
+    $signEndpoint = $env:SIGNING_ENDPOINT
+    $certSha1 = $env:SIGNTOOL_CERT_SHA1
+    if (-not $signEndpoint -and -not $certSha1) {
+        Write-Host "Skipping Authenticode signing (SIGNING_ENDPOINT / SIGNTOOL_CERT_SHA1 not set)."
+        return
+    }
+    $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if (-not $signtool) {
+        $kit = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1
+        if ($kit) { $signtool = $kit.FullName }
+    }
+    else {
+        $signtool = $signtool.Source
+    }
+    if (-not $signtool) {
+        Write-Warning "signtool.exe was not found; skipping Authenticode signing."
+        return
+    }
+    foreach ($bin in $suiteBinaries) {
+        $path = Join-Path $Build $bin
+        if (-not (Test-Path $path)) { continue }
+        if ($certSha1) {
+            & $signtool sign /fd SHA256 /sha1 $certSha1 /tr http://timestamp.digicert.com /td SHA256 $path
+            if ($LASTEXITCODE) { throw "signtool failed for $bin" }
+        }
+        elseif ($signEndpoint -and $env:SIGNING_DLIB -and $env:SIGNING_METADATA) {
+            & $signtool sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $env:SIGNING_DLIB /dmdf $env:SIGNING_METADATA $path
+            if ($LASTEXITCODE) { throw "Trusted Signing failed for $bin" }
+        }
+    }
+}
+
+function Emit-UpdateManifest {
+    $version = ($Tag -replace '^v', '')
+    $publishedUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $baseUrl = if ($RepoUrl) {
+        "$($RepoUrl.TrimEnd('/'))/releases/download/$Tag"
+    }
+    elseif ($env:GITHUB_REPOSITORY) {
+        "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$Tag"
+    }
+    else {
+        "https://github.com/tasp2/upscaller/releases/download/$Tag"
+    }
+
+    $binEntries = @()
+    foreach ($bin in $suiteBinaries) {
+        $path = Join-Path $Build $bin
+        if (-not (Test-Path $path)) { continue }
+        $hash = (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLowerInvariant()
+        $size = (Get-Item $path).Length
+        $binEntries += [ordered]@{
+            name     = $bin
+            sha256   = $hash
+            full_url = "$baseUrl/$bin"
+            size     = $size
+        }
+    }
+
+    $officinaZip = Join-Path $Out "officina-$Tag-win64.zip"
+    $fallbackArchive = $null
+    if (Test-Path $officinaZip) {
+        $fallbackArchive = [ordered]@{
+            url    = "$baseUrl/officina-$Tag-win64.zip"
+            sha256 = (Get-FileHash -Algorithm SHA256 -Path $officinaZip).Hash.ToLowerInvariant()
+            size   = (Get-Item $officinaZip).Length
+        }
+    }
+
+    $manifest = [ordered]@{
+        version        = $version
+        published_unix = $publishedUnix
+        binaries       = $binEntries
+    }
+    if ($fallbackArchive) {
+        $manifest["fallback_archive"] = $fallbackArchive
+    }
+
+    $manifestPath = Join-Path $Out "manifest.json"
+    $json = $manifest | ConvertTo-Json -Depth 6
+    [IO.File]::WriteAllText($manifestPath, "$json`n", [Text.UTF8Encoding]::new($false))
+    Write-Host "Wrote update manifest: $manifestPath"
+
+    if ($env:ED25519_UPDATE_KEY) {
+        $officinaCli = Join-Path $Build "officina.exe"
+        if (-not (Test-Path $officinaCli)) {
+            throw "ED25519_UPDATE_KEY is set, but $officinaCli was not found to sign manifest.json"
+        }
+        $sigPath = & $officinaCli update --sign-manifest $manifestPath
+        if ($LASTEXITCODE) { throw "Signing manifest.json failed" }
+        Write-Host "Wrote detached Ed25519 signature: $sigPath"
+    }
+    else {
+        Write-Host "Skipping manifest.json.sig (ED25519_UPDATE_KEY not set)."
+    }
+}
 
 function New-Package([string] $Name, [string[]] $Programs, [hashtable] $Files) {
     $stage = Join-Path ([IO.Path]::GetTempPath()) "stage-$Name-$([guid]::NewGuid().ToString('N'))"
@@ -47,6 +153,8 @@ try {
     python scripts/licences.py $licences
     if ($LASTEXITCODE) { throw "Collecting third-party licenses failed" }
 
+    Sign-SuiteBinaries
+
     New-Package "officina" @("officina-gui.exe", "officina.exe", "officina-daemon.exe") @{
         "README.md"                     = "README.md"
         "docs/cubiculum.md"             = "docs/cubiculum.md"
@@ -69,6 +177,8 @@ try {
         "models/span4x-directml.onnx"   = "assets/onnx/span4x-directml.onnx"
         "models/span4x-rgb.onnx"        = "assets/onnx/span4x-rgb.onnx"
     }
+
+    Emit-UpdateManifest
 }
 finally {
     Remove-Item -Force -ErrorAction SilentlyContinue $licences

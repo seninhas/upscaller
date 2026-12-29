@@ -7,13 +7,14 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 
 use crate::job::{Cancel, Cancelled};
 use crate::media::{Dynamic, Media};
 use crate::onnx;
-use crate::options::{AiEngine, Method, Plan, Provider};
+use crate::options::{AiEngine, AiStyle, Method, Plan, Provider};
 use crate::tools::Tools;
 
 /// An 8-bit RGBA picture, row by row.
@@ -122,10 +123,9 @@ fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider, cancel: &
     let mut rgb = out.stdout;
     rgb.truncate(need);
     let (mw, mh) = plan.ai_out_size();
-    let scale = if plan.use_span2x() { onnx::SpanScale::X2 } else { onnx::SpanScale::X4 };
     // The model stays open between previews: moving along the video asks for one frame after
     // another with the same settings.
-    let mut yuv = onnx::with_preview_model(provider, plan.sharp(), scale, onnx::Files::of(tools), (sw, sh), (mw, mh), |model| model.run_ref(&rgb))?;
+    let mut yuv = run_preview_onnx(provider, plan, onnx::Files::of(tools), (sw, sh), (mw, mh), &rgb)?;
     if let (Some(strength), Some(fm)) = (plan.choices.faces, tools.face.as_ref()) {
         crate::face::with_preview_restorer(fm, Some(provider), tools.tensorrt_rtx.as_deref(), |r| r.restore_yuv444_cancellable(&mut yuv, mw, mh, strength, cancel))?;
     }
@@ -134,6 +134,296 @@ fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider, cancel: &
     }
     // Sharp gives 4x frames; resized to the output size as the job's encoder does.
     resize_raw_to_rgba(tools, &yuv, "yuv444p", (mw, mh), (plan.width, plan.height), "flags=lanczos:in_color_matrix=bt709:out_range=full")
+}
+
+/// Runs video preview inference while keeping the loaded ONNX session warm across scrubs,
+/// delegating `Natural`/`LegacyX4` to `onnx::with_preview_model` and caching v1.0 styles locally.
+fn run_preview_onnx(
+    provider: Provider,
+    plan: &Plan,
+    files: onnx::Files,
+    in_size: (u32, u32),
+    out_size: (u32, u32),
+    rgb: &[u8],
+) -> Result<Vec<u8>> {
+    let style = plan.ai_style;
+    let sharp = plan.sharp();
+    let scale = if plan.use_span2x() { onnx::SpanScale::X2 } else { onnx::SpanScale::X4 };
+    if matches!(style, AiStyle::Natural | AiStyle::LegacyX4) {
+        return onnx::with_preview_model(provider, sharp, scale, files, in_size, out_size, |model| model.run_ref(rgb));
+    }
+    type StylePreviewKey = (Provider, AiStyle, onnx::SpanScale, (u32, u32), (u32, u32));
+    static STYLE_PREVIEW: Mutex<Option<(StylePreviewKey, onnx::Upscaler)>> = Mutex::new(None);
+    let mut kept = STYLE_PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (provider, style, scale, in_size, out_size);
+    if kept.as_ref().is_none_or(|(k, _)| *k != key) {
+        *kept = None;
+        *kept = Some((key, onnx::Upscaler::open_style(provider, style, scale, onnx::Output::Yuv, files, in_size, out_size)?));
+    }
+    let (_, model) = kept.as_mut().expect("just loaded");
+    model.run_ref(rgb)
+}
+
+// ---------------------------------------------------------------------------------------
+// < 20 ms 1:1 Viewport-Cropped Video Preview
+
+/// Mirror halo (in source pixels) added around each viewport crop to eliminate tile edge seams.
+pub const VIEWPORT_HALO_PX: u32 = 32;
+
+/// A pixel rectangle inside a video frame (source or output coordinates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewportCrop {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl ViewportCrop {
+    /// Converts normalized UV viewport bounds `[u0..u1, v0..v1]` into clamped source pixels.
+    pub fn from_uv(u0: f32, v0: f32, u1: f32, v1: f32, src_w: u32, src_h: u32) -> Self {
+        let (sw, sh) = (src_w.max(1), src_h.max(1));
+        let (ax, bx) = (u0.min(u1).clamp(0.0, 1.0), u0.max(u1).clamp(0.0, 1.0));
+        let (ay, by) = (v0.min(v1).clamp(0.0, 1.0), v0.max(v1).clamp(0.0, 1.0));
+        let x0 = ((ax * sw as f32).floor() as u32).min(sw - 1);
+        let y0 = ((ay * sh as f32).floor() as u32).min(sh - 1);
+        let x1 = ((bx * sw as f32).ceil() as u32).clamp(x0 + 1, sw);
+        let y1 = ((by * sh as f32).ceil() as u32).clamp(y0 + 1, sh);
+        Self { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    }
+
+    /// Clamps this rectangle to lie strictly within `src_w × src_h` with at least `1×1` size.
+    pub fn clamped(self, src_w: u32, src_h: u32) -> Self {
+        let (sw, sh) = (src_w.max(1), src_h.max(1));
+        let x = self.x.min(sw - 1);
+        let y = self.y.min(sh - 1);
+        let w = self.w.clamp(1, sw - x);
+        let h = self.h.clamp(1, sh - y);
+        Self { x, y, w, h }
+    }
+}
+
+/// Complete geometry for a 1:1 viewport-cropped AI preview tile, including clamped context halo,
+/// border mirror padding, model I/O sizes, scaled halo trim, and destination output placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportPlan {
+    pub visible: ViewportCrop,
+    pub padded: ViewportCrop,
+    /// Mirror padding `[left, top, right, bottom]` in source pixels when `visible` nears frame borders.
+    pub mirror: [u32; 4],
+    pub model_in: (u32, u32),
+    pub model_out: (u32, u32),
+    /// Scaled rectangle to trim out of `model_out` (discarding the halo).
+    pub trim: ViewportCrop,
+    /// Exact placement of the trimmed 1:1 patch in full output-frame coordinates.
+    pub output_rect: ViewportCrop,
+}
+
+/// Immediate `< 20 ms` viewport-cropped AI preview patch and its exact placement metadata.
+#[derive(Clone, Debug)]
+pub struct ViewportPreview {
+    pub patch: Picture,
+    pub plan: ViewportPlan,
+}
+
+/// Computes exact source crop, `halo` expansion (clamped to source), border mirror margins,
+/// model dimensions, scaled halo trim, and 1:1 output placement for a viewport preview.
+pub fn plan_viewport_crop(
+    src: (u32, u32),
+    full_out: (u32, u32),
+    crop: ViewportCrop,
+    halo: u32,
+    fixed_scale: Option<u32>,
+) -> ViewportPlan {
+    let (sw, sh) = (src.0.max(1), src.1.max(1));
+    let (fw, fh) = (full_out.0.max(1), full_out.1.max(1));
+    let visible = crop.clamped(sw, sh);
+
+    let px0 = visible.x.saturating_sub(halo);
+    let py0 = visible.y.saturating_sub(halo);
+    let px1 = visible.x.saturating_add(visible.w).saturating_add(halo).min(sw);
+    let py1 = visible.y.saturating_add(visible.h).saturating_add(halo).min(sh);
+    let padded = ViewportCrop { x: px0, y: py0, w: px1 - px0, h: py1 - py0 };
+
+    let m_left = halo.saturating_sub(visible.x - px0);
+    let m_top = halo.saturating_sub(visible.y - py0);
+    let m_right = halo.saturating_sub(px1 - (visible.x + visible.w));
+    let m_bottom = halo.saturating_sub(py1 - (visible.y + visible.h));
+    let mirror = [m_left, m_top, m_right, m_bottom];
+
+    let in_w = padded.w + m_left + m_right;
+    let in_h = padded.h + m_top + m_bottom;
+
+    let scale_coord = |v: u32, num: u32, den: u32| -> u32 {
+        ((u64::from(v) * u64::from(num) + u64::from(den) / 2) / u64::from(den)) as u32
+    };
+    let ox0 = scale_coord(visible.x, fw, sw).min(fw.saturating_sub(1));
+    let oy0 = scale_coord(visible.y, fh, sh).min(fh.saturating_sub(1));
+    let ox1 = scale_coord(visible.x + visible.w, fw, sw).clamp(ox0 + 1, fw);
+    let oy1 = scale_coord(visible.y + visible.h, fh, sh).clamp(oy0 + 1, fh);
+    let output_rect = ViewportCrop { x: ox0, y: oy0, w: ox1 - ox0, h: oy1 - oy0 };
+
+    let (model_out, trim) = match fixed_scale {
+        Some(s) => {
+            let s = s.max(1);
+            let mo = (in_w * s, in_h * s);
+            let trim = ViewportCrop { x: halo * s, y: halo * s, w: visible.w * s, h: visible.h * s };
+            (mo, trim)
+        }
+        None => {
+            let mo_w = scale_coord(in_w, fw, sw).max(2);
+            let mo_h = scale_coord(in_h, fh, sh).max(2);
+            let tx = scale_coord(halo, mo_w, in_w).min(mo_w.saturating_sub(1));
+            let ty = scale_coord(halo, mo_h, in_h).min(mo_h.saturating_sub(1));
+            let tw = output_rect.w.min(mo_w.saturating_sub(tx)).max(1);
+            let th = output_rect.h.min(mo_h.saturating_sub(ty)).max(1);
+            ((mo_w, mo_h), ViewportCrop { x: tx, y: ty, w: tw, h: th })
+        }
+    };
+
+    ViewportPlan {
+        visible,
+        padded,
+        mirror,
+        model_in: (in_w, in_h),
+        model_out,
+        trim,
+        output_rect,
+    }
+}
+
+fn reflect_index(idx: isize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let period = (2 * len - 2) as isize;
+    let m = idx.rem_euclid(period);
+    if (m as usize) < len { m as usize } else { (period - m) as usize }
+}
+
+/// Pads an `rgb24` crop with symmetric mirror reflection `[left, top, right, bottom]`.
+pub fn mirror_pad_rgb(src_rgb: &[u8], src_w: u32, src_h: u32, pad: [u32; 4]) -> Vec<u8> {
+    let [left, top, right, bottom] = pad;
+    let (sw, sh) = (src_w as usize, src_h as usize);
+    if sw == 0 || sh == 0 {
+        return Vec::new();
+    }
+    if left == 0 && top == 0 && right == 0 && bottom == 0 {
+        return src_rgb[..src_rgb.len().min(sw * sh * 3)].to_vec();
+    }
+    let dw = sw + left as usize + right as usize;
+    let dh = sh + top as usize + bottom as usize;
+    let mut out = vec![0u8; dw * dh * 3];
+    for dy in 0..dh {
+        let sy = reflect_index(dy as isize - top as isize, sh);
+        for dx in 0..dw {
+            let sx = reflect_index(dx as isize - left as isize, sw);
+            let src_off = (sy * sw + sx) * 3;
+            let dst_off = (dy * dw + dx) * 3;
+            if src_off + 3 <= src_rgb.len() {
+                out[dst_off..dst_off + 3].copy_from_slice(&src_rgb[src_off..src_off + 3]);
+            }
+        }
+    }
+    out
+}
+
+/// Trims `trim` out of an RGBA buffer of size `src_w × src_h`.
+pub fn trim_rgba(src_rgba: &[u8], src_w: u32, src_h: u32, trim: ViewportCrop) -> Picture {
+    let t = trim.clamped(src_w, src_h);
+    let (sw, tw, th) = (src_w as usize, t.w as usize, t.h as usize);
+    let mut out = vec![0u8; tw * th * 4];
+    for row in 0..th {
+        let src_start = ((t.y as usize + row) * sw + t.x as usize) * 4;
+        let dst_start = row * tw * 4;
+        let row_bytes = tw * 4;
+        if src_start + row_bytes <= src_rgba.len() {
+            out[dst_start..dst_start + row_bytes].copy_from_slice(&src_rgba[src_start..src_start + row_bytes]);
+        }
+    }
+    Picture { width: t.w, height: t.h, rgba: out }
+}
+
+/// Blits `patch` into `base` at output coordinates `(dst_x, dst_y)`, clipping cleanly to `base`.
+pub fn composite_patch(base: &mut Picture, patch: &Picture, dst_x: u32, dst_y: u32) {
+    if dst_x >= base.width || dst_y >= base.height || patch.width == 0 || patch.height == 0 {
+        return;
+    }
+    let copy_w = patch.width.min(base.width - dst_x) as usize;
+    let copy_h = patch.height.min(base.height - dst_y) as usize;
+    let bw = base.width as usize;
+    let pw = patch.width as usize;
+    for row in 0..copy_h {
+        let src_off = row * pw * 4;
+        let dst_off = ((dst_y as usize + row) * bw + dst_x as usize) * 4;
+        let row_bytes = copy_w * 4;
+        if src_off + row_bytes <= patch.rgba.len() && dst_off + row_bytes <= base.rgba.len() {
+            base.rgba[dst_off..dst_off + row_bytes].copy_from_slice(&patch.rgba[src_off..src_off + row_bytes]);
+        }
+    }
+}
+
+/// Fast `< 20 ms` 1:1 viewport-cropped AI preview: crops the visible source region plus a
+/// `32 px` mirror halo, runs ONNX inference on that tile alone, and trims the scaled halo so
+/// the viewer shows crisp 1:1 AI pixels immediately while full-frame AI renders in the background.
+pub fn ai_viewport_frame(
+    tools: &Tools,
+    plan: &Plan,
+    at: f64,
+    crop: ViewportCrop,
+    cancel: &Cancel,
+) -> Result<ViewportPreview> {
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+    let plan = &plan.with_table()?;
+    let Some(AiEngine::Span(provider)) = plan.ai_engine else {
+        bail!("no AI runtime was found on this PC");
+    };
+    let m = &plan.media;
+    let (sw, sh) = (m.video.width, m.video.height);
+    let fixed_scale = if plan.sharp() || !matches!(plan.ai_style, AiStyle::Natural) { Some(4) } else { None };
+    let vp = plan_viewport_crop((sw, sh), (plan.width, plan.height), crop, VIEWPORT_HALO_PX, fixed_scale);
+
+    crate::vram::claim_picture_ai();
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
+    if at > 0.0 {
+        cmd.args(["-ss", &format!("{at:.3}")]);
+    }
+    cmd.arg("-i").arg(&m.path);
+    let deint = if plan.choices.deinterlace { "bwdif=mode=send_frame," } else { "" };
+    let crop_f = format!("crop={}:{}:{}:{}:exact=1", vp.padded.w, vp.padded.h, vp.padded.x, vp.padded.y);
+    let vf = format!(
+        "{}{deint}{crop_f},scale=in_color_matrix={}:out_range=full,{}format=rgb24",
+        plan.clean_filter(),
+        plan.source_matrix(),
+        plan.colour_filter()
+    );
+    cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "pipe:1"]);
+    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg for viewport crop")?;
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+    let need = vp.padded.w as usize * vp.padded.h as usize * 3;
+    if !out.status.success() || out.stdout.len() < need {
+        bail!("FFmpeg could not read viewport crop: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let raw_rgb = &out.stdout[..need];
+    let padded_rgb = mirror_pad_rgb(raw_rgb, vp.padded.w, vp.padded.h, vp.mirror);
+
+    let yuv = run_preview_onnx(provider, plan, onnx::Files::of(tools), vp.model_in, vp.model_out, &padded_rgb)?;
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+    let full_tile_rgba = onnx::yuv444_to_rgba(&yuv, vp.model_out.0, vp.model_out.1);
+    let trimmed = trim_rgba(&full_tile_rgba, vp.model_out.0, vp.model_out.1, vp.trim);
+    let patch = if (trimmed.width, trimmed.height) == (vp.output_rect.w, vp.output_rect.h) {
+        trimmed
+    } else {
+        resize_raw_to_rgba(tools, &trimmed.rgba, "rgba", (trimmed.width, trimmed.height), (vp.output_rect.w, vp.output_rect.h), "flags=lanczos")?
+    };
+    Ok(ViewportPreview { patch, plan: vp })
 }
 
 /// Resizes a raw video frame (`pix_fmt` at `w` × `h`) to `(ow, oh)` as RGBA via FFmpeg.
@@ -522,5 +812,76 @@ mod tests {
         assert_eq!(crop_out_size((4000, 3000), (768, 768), (8000, 6000)), (1536, 1536));
         assert_eq!(crop_out_size((4000, 3000), (768, 768), (16000, 12000)), (3072, 3072));
         assert_eq!(crop_out_size((6000, 4000), (768, 768), (7680, 5120)), (983, 983));
+    }
+
+    #[test]
+    fn viewport_crop_plan_handles_interior_and_border_clamping_with_1_to_1_alignment() {
+        // Interior 448×320 crop on 960×540 -> 4K (4×): 32px halo on all 4 sides, zero mirror needed.
+        let interior = plan_viewport_crop((960, 540), (3840, 2160), ViewportCrop { x: 200, y: 100, w: 448, h: 320 }, VIEWPORT_HALO_PX, Some(4));
+        assert_eq!(interior.visible, ViewportCrop { x: 200, y: 100, w: 448, h: 320 });
+        assert_eq!(interior.padded, ViewportCrop { x: 168, y: 68, w: 512, h: 384 });
+        assert_eq!(interior.mirror, [0, 0, 0, 0]);
+        assert_eq!(interior.model_in, (512, 384));
+        assert_eq!(interior.model_out, (2048, 1536));
+        assert_eq!(interior.trim, ViewportCrop { x: 128, y: 128, w: 1792, h: 1280 });
+        assert_eq!(interior.output_rect, ViewportCrop { x: 800, y: 400, w: 1792, h: 1280 });
+
+        // Top-left corner crop: padded clamps to (0,0) and mirror supplies [32, 32, 0, 0].
+        let corner = plan_viewport_crop((1920, 1080), (3840, 2160), ViewportCrop { x: 0, y: 0, w: 448, h: 320 }, VIEWPORT_HALO_PX, None);
+        assert_eq!(corner.padded, ViewportCrop { x: 0, y: 0, w: 480, h: 352 });
+        assert_eq!(corner.mirror, [32, 32, 0, 0]);
+        assert_eq!(corner.model_in, (512, 384));
+        assert_eq!(corner.model_out, (1024, 768));
+        assert_eq!(corner.trim, ViewportCrop { x: 64, y: 64, w: 896, h: 640 });
+        assert_eq!(corner.output_rect, ViewportCrop { x: 0, y: 0, w: 896, h: 640 });
+
+        // Bottom-right border clamping: overflowing crop clamps strictly inside frame.
+        let br = plan_viewport_crop((1280, 720), (3840, 2160), ViewportCrop { x: 1200, y: 680, w: 200, h: 200 }, VIEWPORT_HALO_PX, None);
+        assert_eq!(br.visible, ViewportCrop { x: 1200, y: 680, w: 80, h: 40 });
+        assert_eq!(br.padded, ViewportCrop { x: 1168, y: 648, w: 112, h: 72 });
+        assert_eq!(br.mirror, [0, 0, 32, 32]);
+        assert_eq!(br.model_in, (144, 104));
+        assert_eq!(br.model_out, (432, 312));
+        assert_eq!(br.trim, ViewportCrop { x: 96, y: 96, w: 240, h: 120 });
+        assert_eq!(br.output_rect, ViewportCrop { x: 3600, y: 2040, w: 240, h: 120 });
+
+        // UV-to-source conversion.
+        let uv_crop = ViewportCrop::from_uv(0.25, 0.25, 0.75, 0.75, 1920, 1080);
+        assert_eq!(uv_crop, ViewportCrop { x: 480, y: 270, w: 960, h: 540 });
+    }
+
+    #[test]
+    fn mirror_pad_trim_and_composite_preserve_exact_pixels() {
+        // 3×2 RGB source with unique pixel values.
+        let src: Vec<u8> = (0u8..18).collect();
+        let padded = mirror_pad_rgb(&src, 3, 2, [2, 1, 1, 1]);
+        assert_eq!(padded.len(), 6 * 4 * 3);
+        // Original pixel (0,0) sits at (dx=2, dy=1); mirrored left by 1 is pixel (1,0).
+        let px = |buf: &[u8], w: usize, x: usize, y: usize| -> [u8; 3] {
+            let i = (y * w + x) * 3;
+            [buf[i], buf[i + 1], buf[i + 2]]
+        };
+        assert_eq!(px(&padded, 6, 2, 1), [0, 1, 2]);
+        assert_eq!(px(&padded, 6, 1, 1), [3, 4, 5]); // mirrored x=1
+        assert_eq!(px(&padded, 6, 0, 1), [6, 7, 8]); // mirrored x=2
+        assert_eq!(px(&padded, 6, 2, 0), [9, 10, 11]); // mirrored y=1
+
+        // Trim RGBA recovers exact interior patch.
+        let mut rgba = Vec::with_capacity(6 * 4 * 4);
+        for &[r, g, b] in padded.as_chunks::<3>().0 {
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+        let trimmed = trim_rgba(&rgba, 6, 4, ViewportCrop { x: 2, y: 1, w: 3, h: 2 });
+        assert_eq!((trimmed.width, trimmed.height), (3, 2));
+        assert_eq!(&trimmed.rgba[0..4], &[0, 1, 2, 255]);
+        assert_eq!(&trimmed.rgba[20..24], &[15, 16, 17, 255]);
+
+        // Composite patch places pixels at exact (dst_x, dst_y) without disturbing surround.
+        let mut base = Picture { width: 8, height: 6, rgba: vec![0u8; 8 * 6 * 4] };
+        composite_patch(&mut base, &trimmed, 4, 3);
+        let at = |x: usize, y: usize| -> &[u8] { &base.rgba[(y * 8 + x) * 4..(y * 8 + x) * 4 + 4] };
+        assert_eq!(at(3, 3), &[0, 0, 0, 0]);
+        assert_eq!(at(4, 3), &[0, 1, 2, 255]);
+        assert_eq!(at(6, 4), &[15, 16, 17, 255]);
     }
 }

@@ -184,7 +184,7 @@ class ModelsAndApiTest {
     fun libraryRequestsCarryThePhoneAndReadTheAnswer() = runTest {
         val server = MockWebServer()
         server.start(InetAddress.getByName("127.0.0.1"), 0)
-        val cfg = ServerConfig(host = "127.0.0.1", port = server.port, token = "0123456789abcdef")
+        val cfg = ServerConfig(lanHost = "127.0.0.1", port = server.port, token = "0123456789abcdef")
         val api = ApiClient(phoneId = "phone-0123456789ab")
         server.enqueue(MockResponse().setBody("""{"items":[{"key":"c1","name":"a (small).mp4","state":"making","fraction":0.5,"error":null,"copy_of":"k1","preset":"phone"},{"key":"k1","name":"a.mkv","state":"ready","kind":"video","width":3840,"height":2160,"seconds":12.5,"bytes":1000,"copy_of":null,"preset":null}]}"""))
         val items = api.library(cfg)
@@ -219,7 +219,7 @@ class ModelsAndApiTest {
         val server = MockWebServer()
         server.start()
         try {
-            val cfg = ServerConfig(host = "127.0.0.1", port = server.port, token = "0123456789abcdef0123456789abcdef", pcName = "PC")
+            val cfg = ServerConfig(lanHost = "127.0.0.1", port = server.port, token = "0123456789abcdef0123456789abcdef", pcName = "PC")
             val answers = listOf(MockResponse().setBody("""{"proof":"${"0".repeat(64)}"}"""), MockResponse().setResponseCode(404), MockResponse().setBody("hello"))
             for (answer in answers) {
                 server.enqueue(answer)
@@ -253,7 +253,7 @@ class ModelsAndApiTest {
                 writeText("a video")
                 deleteOnExit()
             }
-            val cfg = ServerConfig(host = "127.0.0.1", port = listener.localPort, token = "0123456789abcdef0123456789abcdef", pcName = "PC")
+            val cfg = ServerConfig(lanHost = "127.0.0.1", port = listener.localPort, token = "0123456789abcdef0123456789abcdef", pcName = "PC")
             val refusal = runCatching { ApiClient().ingestFile(cfg, file, "a.mp4", IngestMode.QUEUE) }.exceptionOrNull()
             assertTrue("$refusal", refusal is ApiClient.PcException && refusal.isFinal)
             assertEquals("too large", refusal!!.message)
@@ -286,7 +286,7 @@ class ModelsAndApiTest {
         server.start()
         try {
             val cfg = ServerConfig(
-                host = "127.0.0.1",
+                lanHost = "127.0.0.1",
                 port = server.port,
                 token = "0123456789abcdef0123456789abcdef",
                 pcName = "TestPC",

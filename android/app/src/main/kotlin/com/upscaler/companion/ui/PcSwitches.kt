@@ -1,5 +1,7 @@
 package com.upscaler.companion.ui
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -8,6 +10,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.AppPrefs
@@ -63,12 +67,32 @@ private fun WakeSwitch(app: UpscalerApp) {
         text = if (target == null) {
             "Your PC hasn't said how to wake it yet. Open this app once while it is on."
         } else {
-            "When you send something, sync or open the library and your PC is asleep, wake it first."
+            "When you send something, sync or open the library and your PC is asleep, wake it first (UDP :9 & :7)."
         },
         checked = on && target != null,
         enabled = target != null,
         onChange = app.prefs::setWakePc,
     ) {
+        target?.let { wake ->
+            if (!wake.status.isNullOrBlank() || !wake.hint.isNullOrBlank()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    wake.status?.takeIf { it.isNotBlank() }?.let { status ->
+                        val color = if (status.contains("ready", ignoreCase = true) || status.contains("ok", ignoreCase = true)) {
+                            UpscalerColors.Good
+                        } else {
+                            UpscalerColors.Warn
+                        }
+                        StatusTag(text = status, color = color)
+                    }
+                    wake.hint?.takeIf { it.isNotBlank() }?.let { hint ->
+                        Text(hint, color = UpscalerColors.Weak, fontSize = 11.sp, lineHeight = 15.sp)
+                    }
+                }
+            }
+        }
         if (on && target != null) {
             result?.let { Text(it, color = UpscalerColors.Text, fontSize = 12.sp) }
             CompactActionButton(label = if (testing) "WAKING YOUR PC…" else "TEST", accent = false, enabled = !testing, onClick = ::test)

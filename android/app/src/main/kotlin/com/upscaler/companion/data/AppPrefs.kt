@@ -1,18 +1,30 @@
 package com.upscaler.companion.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
 
-/** Where the paired PC takes a wake signal. */
-data class WakeTarget(val mac: String, val broadcast: String)
+/** Where the paired PC takes a wake signal, plus optional Modern Standby (`S0ix`) status & hint. */
+data class WakeTarget(
+    val mac: String,
+    val broadcast: String,
+    val status: String? = null,
+    val hint: String? = null,
+)
 
 /** This phone's own settings, and what was last known about the paired PC. */
-class AppPrefs(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("upscaler_settings", Context.MODE_PRIVATE)
+class AppPrefs internal constructor(
+    private val prefs: SharedPreferences,
+) {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences("upscaler_settings", Context.MODE_PRIVATE)
+    )
 
     /** Names this installation to the PC, which keeps each phone's finished items apart. */
     val phoneId: String = prefs.getString("phone_id", null)
@@ -27,6 +39,21 @@ class AppPrefs(context: Context) {
     private val _wakePc = MutableStateFlow(prefs.getBoolean("wake_pc", false))
     val wakePc: StateFlow<Boolean> = _wakePc.asStateFlow()
 
+    private val _cellularTailscale = MutableStateFlow(prefs.getBoolean("cellular_tailscale", false))
+    val cellularTailscale: StateFlow<Boolean> = _cellularTailscale.asStateFlow()
+
+    private val _pushEnabled = MutableStateFlow(prefs.getBoolean("push_enabled", false))
+    val pushEnabled: StateFlow<Boolean> = _pushEnabled.asStateFlow()
+
+    private val _pushDistributor = MutableStateFlow(prefs.getString("push_distributor", null))
+    val pushDistributor: StateFlow<String?> = _pushDistributor.asStateFlow()
+
+    private val _pushEndpoint = MutableStateFlow(prefs.getString("push_endpoint", null))
+    val pushEndpoint: StateFlow<String?> = _pushEndpoint.asStateFlow()
+
+    private val _vapidPublicKey = MutableStateFlow(prefs.getString("vapid_public_key", null))
+    val vapidPublicKey: StateFlow<String?> = _vapidPublicKey.asStateFlow()
+
     private val _wish = MutableStateFlow(Wish.fromWire(prefs.getString("wish_style", null), prefs.getString("wish_size", null)))
 
     /** The style and size last chosen for Auto-upscale. */
@@ -37,8 +64,23 @@ class AppPrefs(context: Context) {
     /** What the paired PC's version can do. Empty until it was reached once. */
     val features: StateFlow<Set<String>> = _features.asStateFlow()
 
+    private val _presets = MutableStateFlow(decodePresetsJson(prefs.getString("cached_presets", null)))
+
+    /** Offline-cached named presets fetched from `GET /api/v1/presets`. */
+    val presets: StateFlow<List<PresetSummary>> = _presets.asStateFlow()
+
+    private val _selectedPresetId = MutableStateFlow(prefs.getString("selected_preset_id", null))
+    val selectedPresetId: StateFlow<String?> = _selectedPresetId.asStateFlow()
+
     private val _wakeTarget = MutableStateFlow(
-        prefs.getString("wake_mac", null)?.let { WakeTarget(it, prefs.getString("wake_broadcast", "").orEmpty()) }
+        prefs.getString("wake_mac", null)?.let {
+            WakeTarget(
+                mac = it,
+                broadcast = prefs.getString("wake_broadcast", "").orEmpty(),
+                status = prefs.getString("wake_status", null),
+                hint = prefs.getString("wake_hint", null),
+            )
+        }
     )
     val wakeTarget: StateFlow<WakeTarget?> = _wakeTarget.asStateFlow()
 
@@ -47,9 +89,42 @@ class AppPrefs(context: Context) {
         get() = prefs.getBoolean("asked_notifications", false)
         set(v) = prefs.edit().putBoolean("asked_notifications", v).apply()
 
+    var pushToken: String
+        get() = prefs.getString("push_token", null)
+            ?: UUID.randomUUID().toString().also { prefs.edit().putString("push_token", it).apply() }
+        set(v) = prefs.edit().putString("push_token", v).apply()
+
+    var pushPrivateKeyB64: String?
+        get() = prefs.getString("push_priv_b64", null)
+        set(v) = prefs.edit().putString("push_priv_b64", v).apply()
+
+    var pushPublicKeyB64: String?
+        get() = prefs.getString("push_pub_b64", null)
+        set(v) = prefs.edit().putString("push_pub_b64", v).apply()
+
+    var pushAuthSecretB64: String?
+        get() = prefs.getString("push_auth_b64", null)
+        set(v) = prefs.edit().putString("push_auth_b64", v).apply()
+
     fun setAutoSave(on: Boolean) {
         prefs.edit().putBoolean("auto_save", on).apply()
         _autoSave.value = on
+    }
+
+    fun setCellularTailscale(on: Boolean) {
+        prefs.edit().putBoolean("cellular_tailscale", on).apply()
+        _cellularTailscale.value = on
+    }
+
+    fun setPushState(enabled: Boolean, distributor: String?, endpoint: String? = _pushEndpoint.value) {
+        prefs.edit()
+            .putBoolean("push_enabled", enabled)
+            .putString("push_distributor", distributor)
+            .putString("push_endpoint", endpoint)
+            .apply()
+        _pushEnabled.value = enabled
+        _pushDistributor.value = distributor
+        _pushEndpoint.value = endpoint
     }
 
     fun setWish(wish: Wish) {
@@ -65,23 +140,57 @@ class AppPrefs(context: Context) {
         _wakePc.value = on
     }
 
+    fun savePresets(list: List<PresetSummary>) {
+        prefs.edit().putString("cached_presets", encodePresetsJson(list)).apply()
+        _presets.value = list
+        val active = _selectedPresetId.value
+        if (active != null && list.none { it.id == active }) {
+            setSelectedPresetId(null)
+        }
+    }
+
+    fun setSelectedPresetId(id: String?) {
+        val clean = id?.trim()?.takeIf { it.isNotEmpty() }
+        prefs.edit().putString("selected_preset_id", clean).apply()
+        _selectedPresetId.value = clean
+    }
+
     fun remember(health: PcHealth) {
         // A PC that doesn't know its card's address just now had it before.
         val wake = health.wake ?: _wakeTarget.value
+        val vapid = health.vapidPublicKey ?: _vapidPublicKey.value
         prefs.edit()
             .putStringSet("features", health.features)
             .putString("wake_mac", wake?.mac)
             .putString("wake_broadcast", wake?.broadcast)
+            .putString("wake_status", wake?.status)
+            .putString("wake_hint", wake?.hint)
+            .putString("vapid_public_key", vapid)
             .apply()
         _features.value = health.features
         _wakeTarget.value = wake
+        _vapidPublicKey.value = vapid
     }
 
     /** Another PC was paired. */
     fun forgetPc() {
-        prefs.edit().remove("features").remove("wake_mac").remove("wake_broadcast").apply()
+        prefs.edit()
+            .remove("features")
+            .remove("cached_presets")
+            .remove("selected_preset_id")
+            .remove("wake_mac")
+            .remove("wake_broadcast")
+            .remove("wake_status")
+            .remove("wake_hint")
+            .remove("vapid_public_key")
+            .remove("push_endpoint")
+            .apply()
         _features.value = emptySet()
+        _presets.value = emptyList()
+        _selectedPresetId.value = null
         _wakeTarget.value = null
+        _vapidPublicKey.value = null
+        _pushEndpoint.value = null
     }
 
     companion object {
@@ -120,6 +229,52 @@ class AppPrefs(context: Context) {
 
         /** Pages with pictures to choose from. */
         const val GALLERY = "gallery"
+
+        /** v1.0 capabilities. */
+        const val TLS = "tls"
+        const val PUSH = "push"
+        const val TAILSCALE = "tailscale"
+        const val PRESETS = "presets"
+        const val TRIM = "trim"
+        const val FILM = "film"
+        const val SAM_MASK = "sam_mask"
+        const val CUBICULUM_FILMS = "cubiculum_films"
+        const val ULTRAHDR = "ultrahdr"
+        const val HEIC_NATIVE = "heic_native"
+
+        fun encodePresetsJson(presets: List<PresetSummary>): String {
+            val arr = JSONArray()
+            for (p in presets) {
+                arr.put(
+                    JSONObject()
+                        .put("id", p.id)
+                        .put("name", p.name)
+                        .put("media", p.media)
+                        .put("blurb", p.blurb)
+                        .put("hdr_compatible", p.hdrCompatible)
+                )
+            }
+            return arr.toString()
+        }
+
+        fun decodePresetsJson(raw: String?): List<PresetSummary> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return runCatching {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val id = o.optString("id", "").ifBlank { o.optString("name", "") }.trim()
+                    if (id.isEmpty()) return@mapNotNull null
+                    PresetSummary(
+                        id = id,
+                        name = o.optString("name", id).ifBlank { id },
+                        media = o.optString("media", "both").ifBlank { "both" },
+                        blurb = o.optString("blurb", ""),
+                        hdrCompatible = o.optBoolean("hdr_compatible", false),
+                    )
+                }
+            }.getOrDefault(emptyList())
+        }
 
         fun offersWishes(mode: IngestMode, features: Set<String>) = mode == IngestMode.UPSCALE && WISHES in features
 

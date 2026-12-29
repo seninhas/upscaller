@@ -175,6 +175,59 @@ pub enum QueueEvent {
     Removed { id: u64 },
 }
 
+/// Optional millisecond video trim bounds attached to a queued upload or link
+/// (e.g. from `X-Trim-Start-Ms` / `X-Trim-End-Ms` HTTP headers).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IngestTrim {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_end_ms: Option<u64>,
+}
+
+impl IngestTrim {
+    pub fn is_none(&self) -> bool {
+        self.trim_start_ms.is_none() && self.trim_end_ms.is_none()
+    }
+
+    /// Parses optional `X-Trim-Start-Ms` / `X-Trim-End-Ms` header values (non-numeric values ignored).
+    pub fn from_headers(start_ms: Option<&str>, end_ms: Option<&str>) -> Self {
+        Self {
+            trim_start_ms: start_ms.and_then(|s| s.trim().parse::<u64>().ok()),
+            trim_end_ms: end_ms.and_then(|s| s.trim().parse::<u64>().ok()),
+        }
+    }
+
+    /// Applies valid millisecond trim bounds to `choices` (`ms as f64 / 1000.0`), ignoring invalid
+    /// ranges where `end <= start`.
+    pub fn apply_to(self, choices: &mut Choices) {
+        apply_trim_ms(choices, self.trim_start_ms, self.trim_end_ms);
+    }
+}
+
+/// Applies optional `trim_start_ms` / `trim_end_ms` to [`Choices`] (`ms as f64 / 1000.0`),
+/// ignoring invalid ranges where `end <= start` (with implicit `start = 0` when only `end` is set).
+pub fn apply_trim_ms(choices: &mut Choices, trim_start_ms: Option<u64>, trim_end_ms: Option<u64>) {
+    match (trim_start_ms, trim_end_ms) {
+        (None, None) => {}
+        (Some(start_ms), None) => {
+            choices.trim_start = Some(start_ms as f64 / 1000.0);
+        }
+        (None, Some(end_ms)) => {
+            if end_ms > 0 {
+                choices.trim_end = Some(end_ms as f64 / 1000.0);
+            }
+        }
+        (Some(start_ms), Some(end_ms)) => {
+            if end_ms > start_ms {
+                choices.trim_start = Some(start_ms as f64 / 1000.0);
+                choices.trim_end = Some(end_ms as f64 / 1000.0);
+            }
+        }
+    }
+}
+
 /// Shared interface between the HTTP companion server and either the headless [`Queue`] or
 /// the live `officina-gui` window.
 pub trait CompanionBackend: Send + Sync {
@@ -184,6 +237,16 @@ pub trait CompanionBackend: Send + Sync {
     /// `from` is the phone that sent it, if it said so, and `wish` how it wants it.
     fn ingest_link(&self, url: String, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot>;
     fn ingest_file(&self, path: PathBuf, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot>;
+    /// Like [`Self::ingest_link`], with optional millisecond trim points (`X-Trim-Start-Ms` / `X-Trim-End-Ms`).
+    fn ingest_link_trimmed(&self, url: String, mode: IngestMode, wish: Wish, trim: IngestTrim, from: Option<Origin>) -> Result<ItemSnapshot> {
+        let _ = trim;
+        self.ingest_link(url, mode, wish, from)
+    }
+    /// Like [`Self::ingest_file`], with optional millisecond trim points (`X-Trim-Start-Ms` / `X-Trim-End-Ms`).
+    fn ingest_file_trimmed(&self, path: PathBuf, mode: IngestMode, wish: Wish, trim: IngestTrim, from: Option<Origin>) -> Result<ItemSnapshot> {
+        let _ = trim;
+        self.ingest_file(path, mode, wish, from)
+    }
     /// Upscales a file from the watched folder into `out_dir`.
     fn ingest_watched(&self, path: PathBuf, out_dir: PathBuf, wish: Wish) -> Result<()>;
     /// The videos of a playlist or channel, at most `max`.
@@ -281,6 +344,8 @@ struct Entry {
     /// Upscale it once it has been read: asked for with the mode, or started since.
     start: bool,
     wish: Wish,
+    trim_start_ms: Option<u64>,
+    trim_end_ms: Option<u64>,
     from: Option<Origin>,
     /// Its phone's library has it.
     recorded: bool,
@@ -303,6 +368,10 @@ struct SavedEntry {
     created_unix_ms: u64,
     #[serde(skip_serializing_if = "Wish::is_none")]
     wish: Wish,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trim_start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trim_end_ms: Option<u64>,
     from: Option<Origin>,
 }
 
@@ -403,10 +472,22 @@ impl Entry {
             created_unix_ms: now_unix_ms(),
             start: mode == IngestMode::Upscale,
             wish,
+            trim_start_ms: None,
+            trim_end_ms: None,
             from,
             recorded: false,
             out_dir: None,
         }
+    }
+
+    fn with_trim(mut self, trim: IngestTrim) -> Self {
+        self.trim_start_ms = trim.trim_start_ms;
+        self.trim_end_ms = trim.trim_end_ms;
+        self
+    }
+
+    fn trim(&self) -> IngestTrim {
+        IngestTrim { trim_start_ms: self.trim_start_ms, trim_end_ms: self.trim_end_ms }
     }
 
     /// Where a result goes that would be saved as `beside`, next to the original.
@@ -424,6 +505,8 @@ impl Entry {
             download_error: if self.state == ItemState::DownloadFailed { self.error.clone() } else { None },
             created_unix_ms: self.created_unix_ms,
             wish: self.wish.clone(),
+            trim_start_ms: self.trim_start_ms,
+            trim_end_ms: self.trim_end_ms,
             from: self.from.clone(),
         })
     }
@@ -434,7 +517,8 @@ impl Entry {
         if path.as_os_str().is_empty() && s.link.is_none() {
             return None;
         }
-        let mut e = Self::new(id, s.link, path, s.mode, s.wish, s.from);
+        let mut e = Self::new(id, s.link, path, s.mode, s.wish, s.from)
+            .with_trim(IngestTrim { trim_start_ms: s.trim_start_ms, trim_end_ms: s.trim_end_ms });
         (e.start, e.created_unix_ms) = (s.start, s.created_unix_ms);
         if e.state == ItemState::DownloadWaiting && s.download_error.is_some() {
             (e.state, e.error, e.progress) = (ItemState::DownloadFailed, s.download_error, Progress::default());
@@ -548,11 +632,18 @@ pub fn placed(beside: PathBuf, dir: Option<&Path>) -> PathBuf {
 /// space for its frame work; when free space is too tight, it falls back to `Method::Fast` while
 /// preserving colour grading, motion smoothing, resolution, codec, and other non-AI choices.
 pub fn video_choices(offer: &Offer, saved: &Saved, wish: &Wish, config: &Config) -> Choices {
-    video_choices_with_free(offer, saved, wish, config, job::free_space)
+    video_choices_with_free(offer, saved, wish, IngestTrim::default(), config, job::free_space)
 }
 
-fn video_choices_with_free(offer: &Offer, saved: &Saved, wish: &Wish, config: &Config, free_space: impl Fn(&Path) -> Option<u64>) -> Choices {
-    let wished = offer.choices_wished(saved, wish);
+/// Like [`video_choices`], also applying optional millisecond trim bounds (`X-Trim-Start-Ms` /
+/// `X-Trim-End-Ms`) before checking scratch space and building the upscale plan.
+pub fn video_choices_trimmed(offer: &Offer, saved: &Saved, wish: &Wish, trim: IngestTrim, config: &Config) -> Choices {
+    video_choices_with_free(offer, saved, wish, trim, config, job::free_space)
+}
+
+fn video_choices_with_free(offer: &Offer, saved: &Saved, wish: &Wish, trim: IngestTrim, config: &Config, free_space: impl Fn(&Path) -> Option<u64>) -> Choices {
+    let mut wished = offer.choices_wished(saved, wish);
+    trim.apply_to(&mut wished);
     if wished.method != Method::Ai {
         return wished;
     }
@@ -799,12 +890,18 @@ impl Queue {
     fn spawn_probe(self: &Arc<Self>, id: u64, path: PathBuf) {
         let q = Arc::clone(self);
         let _ = std::thread::Builder::new().name(format!("upscaler-probe-{id}")).spawn(move || {
-            let (mode, wish) = {
+            let (mode, wish, trim) = {
                 let st = q.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.items.iter().find(|i| i.id == id).map(|i| (i.mode, i.wish.clone())).unwrap_or_default()
+                st.items.iter().find(|i| i.id == id).map(|i| (i.mode, i.wish.clone(), i.trim())).unwrap_or_default()
             };
             let (saved, saved_picture) = preset::settings(&(q.prefs)(), &preset::all(), &wish);
-            let smoother = || if saved.smooth { crate::smooth::find(&q.config.comfyui, &q.config.comfyui_models) } else { Err(String::new()) };
+            let smoother = || {
+                if saved.smooth {
+                    crate::smooth::find_preferred(&q.tools, &q.config.comfyui, &q.config.comfyui_models)
+                } else {
+                    Err(String::new())
+                }
+            };
             let probed = Media::probe(&q.tools, &path);
             let thumb_png = probed.as_ref().ok().and_then(|m| make_thumbnail_png(&q.tools, m).ok());
             let mut kick_gpu = false;
@@ -832,7 +929,9 @@ impl Queue {
                             } else {
                                 let g = q.gpu();
                                 if let Ok(o) = q.tools.video_offer(&media, &g, smoother()) {
-                                    item.video_choices = Some(o.choices_saved(&saved));
+                                    let mut c = o.choices_saved(&saved);
+                                    trim.apply_to(&mut c);
+                                    item.video_choices = Some(c);
                                     item.offer = Some(o);
                                 }
                             }
@@ -861,7 +960,7 @@ impl Queue {
                             let g = q.gpu();
                             match q.tools.video_offer(&media, &g, smoother()) {
                                 Ok(offer) => {
-                                    let c = video_choices(&offer, &saved, &wish, &q.config);
+                                    let c = video_choices_trimmed(&offer, &saved, &wish, trim, &q.config);
                                     let res = offer.resolution(c.resolution).cloned();
                                     let out = res.map(|r| item.place(options::default_output(&media.path, r.width, r.height, c.container()))).unwrap_or_default();
                                     item.estimate = offer.plan(&c, out.clone()).ok().and_then(|p| estimate::estimate(&p));
@@ -924,7 +1023,9 @@ impl Queue {
                         }
                     }
                 } else if let (Some(offer), Some(choices)) = (&item.offer, &item.video_choices) {
-                    match offer.plan(choices, item.output.clone()) {
+                    let mut choices = *choices;
+                    item.trim().apply_to(&mut choices);
+                    match offer.plan(&choices, item.output.clone()) {
                         Ok(plan) => {
                             item.state = ItemState::Working;
                             item.error = None;
@@ -1021,6 +1122,21 @@ impl Queue {
         });
     }
 
+    /// Updates the millisecond trim points on a queued or ready item.
+    pub fn set_item_trim(&self, id: u64, trim: IngestTrim) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let item = st.items.iter_mut().find(|i| i.id == id).context("item not found")?;
+        item.trim_start_ms = trim.trim_start_ms;
+        item.trim_end_ms = trim.trim_end_ms;
+        if let (Some(offer), Some(choices)) = (&item.offer, item.video_choices.as_mut()) {
+            (choices.trim_start, choices.trim_end) = (None, None);
+            trim.apply_to(choices);
+            item.estimate = offer.plan(choices, item.output.clone()).ok().and_then(|p| estimate::estimate(&p));
+        }
+        self.broadcast_item(&mut st, id);
+        Ok(())
+    }
+
     /// Stops running downloads and jobs before the process ends, waiting a moment for them.
     /// The queue on disk stays as it was, so they carry on after the next start.
     pub fn shutdown(&self) {
@@ -1099,6 +1215,10 @@ impl CompanionBackend for Arc<Queue> {
     }
 
     fn ingest_link(&self, url: String, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot> {
+        self.ingest_link_trimmed(url, mode, wish, IngestTrim::default(), from)
+    }
+
+    fn ingest_link_trimmed(&self, url: String, mode: IngestMode, wish: Wish, trim: IngestTrim, from: Option<Origin>) -> Result<ItemSnapshot> {
         let url = url.trim().to_string();
         if let Some(why) = fetch::why_not(&self.tools, &url) {
             bail!("{why}");
@@ -1115,6 +1235,7 @@ impl CompanionBackend for Arc<Queue> {
                 // Sent again after it failed: try again, the way it is asked for now.
                 let id = existing.id;
                 (existing.mode, existing.wish) = (mode, wish);
+                (existing.trim_start_ms, existing.trim_end_ms) = (trim.trim_start_ms, trim.trim_end_ms);
                 existing.start = mode == IngestMode::Upscale;
                 drop(st);
                 self.retry_item(id)?;
@@ -1122,7 +1243,7 @@ impl CompanionBackend for Arc<Queue> {
                 return st.items.iter().find(|i| i.id == id).map(|i| i.snapshot()).context("the item is gone");
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            st.items.push(Entry::new(id, Some(url), PathBuf::new(), mode, wish, from));
+            st.items.push(Entry::new(id, Some(url), PathBuf::new(), mode, wish, from).with_trim(trim));
             self.broadcast_item(&mut st, id);
             st.items.last().expect("just pushed").snapshot()
         };
@@ -1131,13 +1252,17 @@ impl CompanionBackend for Arc<Queue> {
     }
 
     fn ingest_file(&self, path: PathBuf, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot> {
+        self.ingest_file_trimmed(path, mode, wish, IngestTrim::default(), from)
+    }
+
+    fn ingest_file_trimmed(&self, path: PathBuf, mode: IngestMode, wish: Wish, trim: IngestTrim, from: Option<Origin>) -> Result<ItemSnapshot> {
         if !path.is_file() {
             bail!("{} does not exist", path.display());
         }
         let (id, snap) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            st.items.push(Entry::new(id, None, path.clone(), mode, wish, from));
+            st.items.push(Entry::new(id, None, path.clone(), mode, wish, from).with_trim(trim));
             self.broadcast_item(&mut st, id);
             (id, st.items.last().expect("just pushed").snapshot())
         };
@@ -1522,7 +1647,7 @@ pub(crate) mod tests {
         let cfg = Config::default();
 
         // With plenty of scratch space, Natural AI + faces + grade stay intact.
-        let ok = video_choices_with_free(&offer, &saved, &Wish::default(), &cfg, |_| Some(u64::MAX));
+        let ok = video_choices_with_free(&offer, &saved, &Wish::default(), IngestTrim::default(), &cfg, |_| Some(u64::MAX));
         assert_eq!(ok.method, Method::Ai);
         assert!(!ok.sharp);
         assert_eq!(ok.faces, Some(0.6));
@@ -1530,11 +1655,65 @@ pub(crate) mod tests {
 
         // With tight scratch space, 720p must fall back to Method::Fast + sharp: false + faces: None
         // while preserving colour grade and target resolution (never staying on Method::Ai or flipping Natural -> Sharp).
-        let tight = video_choices_with_free(&offer, &saved, &Wish::default(), &cfg, |_| Some(1024));
+        let tight = video_choices_with_free(&offer, &saved, &Wish::default(), IngestTrim::default(), &cfg, |_| Some(1024));
         assert_eq!(tight.method, Method::Fast);
         assert!(!tight.sharp);
         assert_eq!(tight.faces, None);
         assert_eq!(tight.colours, grade);
         assert_eq!(tight.resolution, ok.resolution);
+    }
+
+    #[test]
+    fn trim_ms_propagates_to_choices_and_ignores_invalid_ranges() {
+        use crate::options::{AiEngine, Provider};
+
+        let media = crate::options::tests::media(1280, 720);
+        let gpu = crate::options::tests::rtx();
+        let offer = Offer::new(&media, &gpu, Some(AiEngine::Span(Provider::DirectMl))).unwrap();
+        let saved = Saved::default();
+        let cfg = Config::default();
+
+        // Valid start + end range propagates cleanly into `Choices` and builds a valid trimmed `Plan`.
+        let trim = IngestTrim::from_headers(Some("1500"), Some("4500"));
+        assert_eq!(trim, IngestTrim { trim_start_ms: Some(1500), trim_end_ms: Some(4500) });
+        let c = video_choices_with_free(&offer, &saved, &Wish::default(), trim, &cfg, |_| Some(u64::MAX));
+        assert_eq!(c.trim_start, Some(1.5));
+        assert_eq!(c.trim_end, Some(4.5));
+        let plan = offer.plan(&c, PathBuf::from("out.mkv")).unwrap();
+        assert_eq!(plan.trimmed_duration(), Some(3.0));
+
+        // Start-only and end-only valid ranges.
+        let mut c_start = offer.recommended;
+        apply_trim_ms(&mut c_start, Some(2250), None);
+        assert_eq!((c_start.trim_start, c_start.trim_end), (Some(2.25), None));
+        assert!(offer.plan(&c_start, PathBuf::from("out.mkv")).is_ok());
+
+        let mut c_end = offer.recommended;
+        apply_trim_ms(&mut c_end, None, Some(6500));
+        assert_eq!((c_end.trim_start, c_end.trim_end), (None, Some(6.5)));
+        assert!(offer.plan(&c_end, PathBuf::from("out.mkv")).is_ok());
+
+        // Invalid ranges (`end <= start` or `end == 0` with no start) are ignored so `Offer::plan` stays valid.
+        for (start_ms, end_ms) in [(Some(5000), Some(5000)), (Some(7000), Some(3000)), (None, Some(0)), (Some(0), Some(0))] {
+            let mut c_bad = offer.recommended;
+            apply_trim_ms(&mut c_bad, start_ms, end_ms);
+            assert_eq!((c_bad.trim_start, c_bad.trim_end), (None, None), "({start_ms:?}, {end_ms:?})");
+            assert!(offer.plan(&c_bad, PathBuf::from("out.mkv")).is_ok());
+        }
+
+        // Non-numeric header strings are safely ignored.
+        assert_eq!(IngestTrim::from_headers(Some("abc"), Some("-5")), IngestTrim::default());
+
+        // `SavedEntry` round-trips trim metadata and omits it when `None`.
+        let e = Entry::new(1, None, PathBuf::from("v.mp4"), IngestMode::Upscale, Wish::default(), None).with_trim(trim);
+        let saved_entry = e.saved().unwrap();
+        let toml_str = toml::to_string(&saved_entry).unwrap();
+        assert!(toml_str.contains("trim_start_ms = 1500") && toml_str.contains("trim_end_ms = 4500"), "{toml_str}");
+        let back: SavedEntry = toml::from_str(&toml_str).unwrap();
+        assert_eq!((back.trim_start_ms, back.trim_end_ms), (Some(1500), Some(4500)));
+
+        let plain = Entry::new(2, None, PathBuf::from("v.mp4"), IngestMode::Queue, Wish::default(), None).saved().unwrap();
+        let plain_toml = toml::to_string(&plain).unwrap();
+        assert!(!plain_toml.contains("trim_start_ms") && !plain_toml.contains("trim_end_ms"), "{plain_toml}");
     }
 }

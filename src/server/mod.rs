@@ -8,11 +8,13 @@
 //! connection (see [`crate::upload`]).
 
 mod auth;
+pub mod push;
 mod qr;
 mod routes;
 mod startup;
+pub mod tls;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::UdpSocket;
 use std::path::PathBuf;
@@ -30,8 +32,8 @@ use crate::share::Copies;
 use crate::upload::{self, Uploads};
 use crate::wake::{self, KeepAwake};
 
-pub use auth::{CompanionStore, MIN_TOKEN_LEN, identity_proof, parse_range, resolve_token, rotate_token, sanitize_upload_name, token_matches, unique_path};
-pub use qr::{pairing_uri, qr_rgba, qr_terminal};
+pub use auth::{CompanionStore, MIN_TOKEN_LEN, identity_proof, identity_proof_v2, parse_range, resolve_token, rotate_token, sanitize_upload_name, token_matches, unique_path};
+pub use qr::{pairing_uri, pairing_uri_v2, qr_rgba, qr_terminal};
 pub(crate) use routes::Receiving;
 pub use routes::{MAX_LISTED, receiving};
 pub use startup::{install_startup, is_startup_installed, uninstall_startup};
@@ -57,6 +59,36 @@ pub fn local_lan_ip() -> String {
         })
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "127.0.0.1".into())
+}
+
+/// Discovers an active Tailscale CGNAT IPv4 address (`100.64.0.0/10`) across local network
+/// interfaces, preferring an interface whose name mentions `"tailscale"`.
+pub fn tailscale_ip() -> Option<String> {
+    let ifaces = if_addrs::get_if_addrs().ok()?;
+    let pairs: Vec<(&str, std::net::IpAddr)> = ifaces.iter().map(|i| (i.name.as_str(), i.ip())).collect();
+    pick_tailscale_ip(&pairs)
+}
+
+fn is_cgnat_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 100 && (o[1] & 0xC0) == 64
+}
+
+fn pick_tailscale_ip(ifaces: &[(&str, std::net::IpAddr)]) -> Option<String> {
+    let mut fallback = None;
+    for &(name, ip) in ifaces {
+        if let std::net::IpAddr::V4(v4) = ip
+            && is_cgnat_v4(v4)
+        {
+            if name.to_ascii_lowercase().contains("tailscale") {
+                return Some(v4.to_string());
+            }
+            if fallback.is_none() {
+                fallback = Some(v4.to_string());
+            }
+        }
+    }
+    fallback
 }
 
 /// Checks whether a local Upscaler companion server is already listening on `127.0.0.1:port`.
@@ -162,7 +194,7 @@ impl WorkerPool {
     }
 }
 
-/// A running companion HTTP/1.1 + SSE server. Dropping it stops the server and unregisters mDNS.
+/// A running companion HTTP/1.1 + TLS 1.3 + SSE server. Dropping it stops the server and unregisters mDNS.
 pub struct RunningServer {
     http: Arc<HttpServer>,
     stop: Arc<AtomicBool>,
@@ -170,6 +202,8 @@ pub struct RunningServer {
     pool: Arc<WorkerPool>,
     pub port: u16,
     pub host_ip: String,
+    pub tailscale_ip: Option<String>,
+    pub spki_b64url: String,
     pub token: String,
     pub host_name: String,
     accept_thread: Option<std::thread::JoinHandle<()>>,
@@ -177,7 +211,28 @@ pub struct RunningServer {
 
 impl RunningServer {
     pub fn pairing_uri(&self) -> String {
-        pairing_uri(&self.host_name, &self.host_ip, self.port, &self.token)
+        if self.spki_b64url.is_empty() {
+            pairing_uri(&self.host_name, &self.host_ip, self.port, &self.token)
+        } else {
+            let lan = self.ctx.lan_ip.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let ts = self.ctx.tailscale_ip.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            pairing_uri_v2(&self.host_name, &lan, ts.as_deref(), self.port, &self.token, &self.spki_b64url)
+        }
+    }
+
+    /// Persistent RFC 8291 + VAPID push subscription store for this server.
+    pub fn push_store(&self) -> Arc<push::PushStore> {
+        Arc::clone(&self.ctx.push)
+    }
+
+    /// Flag flipped to `true` when loopback `POST /api/v1/admin/prepare-update` requests a clean drain.
+    pub fn update_shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ctx.update_shutdown)
+    }
+
+    /// Registers a wakeup callback invoked after `POST /api/v1/admin/prepare-update` responds `200`.
+    pub fn on_update_shutdown(&self, cb: impl Fn() + Send + Sync + 'static) {
+        *self.ctx.on_update_shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cb));
     }
 
     /// All items currently tracked by the companion server (queue + phone AI creation jobs).
@@ -212,38 +267,88 @@ impl Drop for RunningServer {
 
 /// Starts the companion server bound to `bind:port` (pass `port = 0` for an ephemeral port in tests).
 pub fn start(backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: String, default_mode: IngestMode, max_upload_bytes: u64, advertise_mdns: bool) -> Result<RunningServer> {
-    start_within(Limits::default(), backend, bind, port, token, default_mode, max_upload_bytes, advertise_mdns, None)
+    let require_tls = crate::config::Config::load(None).map_or(true, |c| c.companion.require_tls);
+    start_with_tls(backend, bind, port, token, default_mode, max_upload_bytes, advertise_mdns, require_tls)
+}
+
+/// Starts the companion server with an explicit `require_tls` policy for non-loopback interfaces.
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_tls(
+    backend: Arc<dyn CompanionBackend>,
+    bind: &str,
+    port: u16,
+    token: String,
+    default_mode: IngestMode,
+    max_upload_bytes: u64,
+    advertise_mdns: bool,
+    require_tls: bool,
+) -> Result<RunningServer> {
+    let tls_identity = tls::load_or_create()?;
+    start_within(Limits::default(), backend, bind, port, token, default_mode, max_upload_bytes, advertise_mdns, None, Some(tls_identity), require_tls, None)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_within(limits: Limits, backend: Arc<dyn CompanionBackend>, bind: &str, port: u16, token: String, default_mode: IngestMode, max_upload_bytes: u64, advertise_mdns: bool, cubiculum_dir: Option<PathBuf>) -> Result<RunningServer> {
+fn start_within(
+    limits: Limits,
+    backend: Arc<dyn CompanionBackend>,
+    bind: &str,
+    port: u16,
+    token: String,
+    default_mode: IngestMode,
+    max_upload_bytes: u64,
+    advertise_mdns: bool,
+    cubiculum_dir: Option<PathBuf>,
+    tls_identity: Option<tls::TlsIdentity>,
+    require_tls: bool,
+    push_store: Option<Arc<push::PushStore>>,
+) -> Result<RunningServer> {
     let addr = format!("{bind}:{port}");
-    let http = Arc::new(HttpServer::http_within(&addr, limits).map_err(|e| anyhow::anyhow!("binding companion server on {addr}: {e}"))?);
+    let tls_cfg = tls_identity.as_ref().map(|t| Arc::clone(&t.config));
+    let spki_b64url = tls_identity.as_ref().map(|t| t.spki_b64url.clone()).unwrap_or_default();
+    let http = Arc::new(
+        HttpServer::https_or_loopback_within(&addr, limits, tls_cfg, require_tls)
+            .map_err(|e| anyhow::anyhow!("binding companion server on {addr}: {e}"))?,
+    );
     let actual_port = http.server_addr().to_ip().map(|a| a.port()).unwrap_or(port);
     let host_ip = local_lan_ip();
+    let ts_ip = tailscale_ip();
     let host_name = backend.health().host_name;
     let mut mdns = if advertise_mdns { start_mdns(&host_name, &host_ip, actual_port) } else { None };
     let announced = mdns.is_some();
     let (mdns_name, mut mdns_ip) = (host_name.clone(), host_ip.clone());
     let stop = Arc::new(AtomicBool::new(false));
     let makes = Makes::open(backend.makes_file(), Some(backend.download_dir()));
+    let push = push_store.unwrap_or_else(push::PushStore::open);
+    makes.set_push(Arc::clone(&push));
+    makes.set_cubiculum_dir(cubiculum_dir.clone());
     makes.kick(&backend);
+    let update_shutdown = Arc::new(AtomicBool::new(false));
     let ctx = Arc::new(ServerCtx {
         makes,
         backend,
         token: token.clone(),
+        spki_b64url: spki_b64url.clone(),
+        push,
+        lan_ip: Mutex::new(host_ip.clone()),
+        tailscale_ip: Mutex::new(ts_ip.clone()),
         default_mode,
         max_upload_bytes,
         stop: Arc::clone(&stop),
+        update_shutdown,
+        on_update_shutdown: Mutex::new(None),
         copies: Arc::default(),
         uploads: Uploads::default(),
         cubiculum_dir,
+        presets_path: Mutex::new(None),
+        comfy_override: Mutex::new(None),
+        phone_tags: Mutex::new(HashMap::new()),
         last_request: Mutex::new(None),
-        wake: Mutex::new(None),
+        wake: Mutex::new(wake::WakeDiag::unknown()),
         sse_wakers: Mutex::new(Vec::new()),
         sse_next_id: std::sync::atomic::AtomicU64::new(1),
         sse_active: Arc::new(AtomicUsize::new(0)),
     });
+    spawn_push_completion_watcher(&ctx);
     if advertise_mdns {
         ctx.look_up_wake(&host_ip);
     }
@@ -258,11 +363,13 @@ fn start_within(limits: Limits, backend: Arc<dyn CompanionBackend>, bind: &str, 
         let mut swept: Option<Instant> = None;
         let mut looked = Instant::now();
         while !stop_loop.load(Ordering::Acquire) {
-            // The router may hand out a new address, or the network come up after this started.
-            if advertise_mdns && checked.elapsed() >= ADDRESS_CHECK {
+            // The router or Tailscale daemon may assign a new address, or the network come up after start.
+            if checked.elapsed() >= ADDRESS_CHECK {
                 checked = Instant::now();
                 let now = local_lan_ip();
-                if address_moved(&mdns_ip, &now) {
+                *ctx_loop.lan_ip.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
+                *ctx_loop.tailscale_ip.lock().unwrap_or_else(|e| e.into_inner()) = tailscale_ip();
+                if advertise_mdns && address_moved(&mdns_ip, &now) {
                     tracing::info!(from = %mdns_ip, to = %now, "this PC's address changed; announcing it again");
                     if let Some(old) = mdns.take() {
                         let _ = old.shutdown();
@@ -328,8 +435,8 @@ fn start_within(limits: Limits, backend: Arc<dyn CompanionBackend>, bind: &str, 
         pool_loop.shutdown();
         ctx_loop.makes.stop();
     })?;
-    tracing::info!(bind, port = actual_port, lan_ip = %host_ip, mdns = announced, "companion server listening");
-    Ok(RunningServer { http, stop, ctx, pool, port: actual_port, host_ip, token, host_name, accept_thread: Some(accept_thread) })
+    tracing::info!(bind, port = actual_port, lan_ip = %host_ip, tailscale_ip = ?ts_ip, tls = !spki_b64url.is_empty(), require_tls, mdns = announced, "companion server listening");
+    Ok(RunningServer { http, stop, ctx, pool, port: actual_port, host_ip, tailscale_ip: ts_ip, spki_b64url, token, host_name, accept_thread: Some(accept_thread) })
 }
 
 fn start_mdns(host_name: &str, ip: &str, port: u16) -> Option<mdns_sd::ServiceDaemon> {
@@ -353,16 +460,29 @@ pub(crate) struct ServerCtx {
     pub(crate) makes: Arc<Makes>,
     pub(crate) backend: Arc<dyn CompanionBackend>,
     pub(crate) token: String,
+    pub(crate) spki_b64url: String,
+    pub(crate) push: Arc<push::PushStore>,
+    pub(crate) lan_ip: Mutex<String>,
+    pub(crate) tailscale_ip: Mutex<Option<String>>,
     pub(crate) default_mode: IngestMode,
     pub(crate) max_upload_bytes: u64,
     pub(crate) stop: Arc<AtomicBool>,
+    /// Set by loopback `POST /api/v1/admin/prepare-update` to signal graceful daemon drain + exit.
+    pub(crate) update_shutdown: Arc<AtomicBool>,
+    pub(crate) on_update_shutdown: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(crate) copies: Arc<Copies>,
     pub(crate) uploads: Uploads,
     /// Optional override for Cubiculum's data directory in tests; `None` uses `studio::data_dir()`.
     pub(crate) cubiculum_dir: Option<PathBuf>,
+    /// Optional override for Officina's `presets.json` in tests; `None` uses `preset::Presets::open()`.
+    pub(crate) presets_path: Mutex<Option<PathBuf>>,
+    /// Optional override for ComfyUI discovery in tests; `None` uses `Comfy::find`.
+    pub(crate) comfy_override: Mutex<Option<crate::comfy::Comfy>>,
+    /// Maps public `phone_tag(phone_id) -> raw phone_id` so queue completions can fire Web Push.
+    pub(crate) phone_tags: Mutex<HashMap<String, String>>,
     /// When a paired phone last asked for something.
     pub(crate) last_request: Mutex<Option<Instant>>,
-    pub(crate) wake: Mutex<Option<wake::Target>>,
+    pub(crate) wake: Mutex<wake::WakeDiag>,
     sse_wakers: Mutex<Vec<(u64, Sender<QueueEvent>)>>,
     sse_next_id: std::sync::atomic::AtomicU64,
     sse_active: Arc<AtomicUsize>,
@@ -374,6 +494,19 @@ impl ServerCtx {
         let mut all = self.backend.items();
         all.extend(self.makes.items());
         all
+    }
+
+    pub(crate) fn remember_phone(&self, phone_id: &str) {
+        let tag = crate::library::phone_tag(phone_id);
+        self.phone_tags.lock().unwrap_or_else(|e| e.into_inner()).insert(tag, phone_id.to_string());
+    }
+
+    pub(crate) fn trigger_update_shutdown(&self) {
+        self.update_shutdown.store(true, Ordering::Release);
+        let cb = self.on_update_shutdown.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(cb) = cb {
+            cb();
+        }
     }
 
     pub(crate) fn register_sse_waker(&self, tx: Sender<QueueEvent>) -> u64 {
@@ -398,10 +531,51 @@ impl ServerCtx {
     fn look_up_wake(self: &Arc<Self>, ip: &str) {
         let (ctx, ip) = (Arc::clone(self), ip.to_string());
         let _ = std::thread::Builder::new().name("upscaler-wake".into()).spawn(move || {
-            let found = wake::target(&ip);
-            *ctx.wake.lock().unwrap_or_else(|e| e.into_inner()) = found;
+            let diag = wake::diagnose(&ip);
+            *ctx.wake.lock().unwrap_or_else(|e| e.into_inner()) = diag;
         });
     }
+}
+
+/// Watches queue item completion events (event-driven, zero polling) and fires RFC 8291 + VAPID
+/// Web Push wakeups for items submitted by phones with a registered UnifiedPush endpoint.
+fn spawn_push_completion_watcher(ctx: &Arc<ServerCtx>) {
+    let c = Arc::clone(ctx);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waker_id = c.register_sse_waker(tx.clone());
+    c.backend.subscribe_into(tx);
+    let _ = std::thread::Builder::new().name("officina-push-watch".into()).spawn(move || {
+        let mut seen_done: HashSet<u64> = HashSet::new();
+        while !c.stop.load(Ordering::Acquire) {
+            let Ok(ev) = rx.recv() else { break };
+            if c.stop.load(Ordering::Acquire) {
+                break;
+            }
+            match ev {
+                QueueEvent::Snapshot { items } => {
+                    for it in items {
+                        if it.state == crate::queue::ItemState::Done {
+                            seen_done.insert(it.id);
+                        }
+                    }
+                }
+                QueueEvent::Updated { item } => {
+                    if item.state == crate::queue::ItemState::Done && seen_done.insert(item.id)
+                        && let (Some(tag), Some(key)) = (&item.phone, &item.key)
+                    {
+                        let phone_id = c.phone_tags.lock().unwrap_or_else(|e| e.into_inner()).get(tag).cloned();
+                        if let Some(pid) = phone_id {
+                            c.push.notify_done(&pid, key);
+                        }
+                    }
+                }
+                QueueEvent::Removed { id } => {
+                    seen_done.remove(&id);
+                }
+            }
+        }
+        c.unregister_sse_waker(waker_id);
+    });
 }
 
 #[cfg(test)]
@@ -423,6 +597,7 @@ mod tests {
         items: Mutex<Vec<ItemSnapshot>>,
         uploaded: Mutex<Vec<PathBuf>>,
         wishes: Mutex<Vec<Wish>>,
+        trims: Mutex<Vec<crate::queue::IngestTrim>>,
         requests: Mutex<Vec<crate::studio::Request>>,
         tools: Mutex<Option<crate::tools::Tools>>,
         listeners: Mutex<Vec<std::sync::mpsc::Sender<QueueEvent>>>,
@@ -435,6 +610,7 @@ mod tests {
                 items: Mutex::default(),
                 uploaded: Mutex::default(),
                 wishes: Mutex::default(),
+                trims: Mutex::default(),
                 requests: Mutex::default(),
                 tools: Mutex::default(),
                 listeners: Mutex::default(),
@@ -576,6 +752,14 @@ mod tests {
             }
             items.push(snap.clone());
             Ok(snap)
+        }
+        fn ingest_link_trimmed(&self, url: String, mode: IngestMode, wish: Wish, trim: crate::queue::IngestTrim, from: Option<Origin>) -> Result<ItemSnapshot> {
+            self.trims.lock().unwrap().push(trim);
+            self.ingest_link(url, mode, wish, from)
+        }
+        fn ingest_file_trimmed(&self, path: PathBuf, mode: IngestMode, wish: Wish, trim: crate::queue::IngestTrim, from: Option<Origin>) -> Result<ItemSnapshot> {
+            self.trims.lock().unwrap().push(trim);
+            self.ingest_file(path, mode, wish, from)
         }
         fn ingest_watched(&self, _: PathBuf, _: PathBuf, _: Wish) -> Result<()> {
             Ok(())
@@ -974,7 +1158,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let backend = DummyBackend::new(&dir);
         let limits = Limits { silence: Duration::from_millis(300), ..Limits::default() };
-        let srv = start_within(limits, backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false, None).unwrap();
+        let srv = start_within(limits, backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false, None, None, false, None).unwrap();
         let connect = |request: &str| {
             let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1016,7 +1200,7 @@ mod tests {
     fn one_device_cant_take_all_connections() {
         let dir = std::env::temp_dir().join(format!("upscaler-many-{}", std::process::id()));
         let limits = Limits { silence: Duration::from_secs(20), per_address: 5, in_all: 100 };
-        let srv = start_within(limits, DummyBackend::new(&dir), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false, None).unwrap();
+        let srv = start_within(limits, DummyBackend::new(&dir), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1_000_000, false, None, None, false, None).unwrap();
         let ping = || raw_http(srv.port, "GET /api/v1/ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").0;
         let idle: Vec<TcpStream> = (0..5).map(|_| TcpStream::connect(("127.0.0.1", srv.port)).unwrap()).collect();
         assert!((0..50).any(|_| { std::thread::sleep(Duration::from_millis(20)); ping() == 0 }), "a sixth was let in");
@@ -1511,6 +1695,9 @@ mod tests {
             1 << 20,
             false,
             Some(cub_dir.clone()),
+            None,
+            false,
+            None,
         )
         .unwrap();
 
@@ -1898,6 +2085,689 @@ mod tests {
         assert!(!dir.join("adult_ref.png").exists(), "staged ref cleaned up on adult refusal");
 
         drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Custom rustls verifier that checks the peer X.509 certificate's SHA-256 SPKI pin and
+    /// handshake signature (mirroring Nuntius's SPKI-pinned TOFU verifier).
+    #[derive(Debug)]
+    struct PinnedSpkiVerifier {
+        expected_spki: String,
+    }
+
+    impl rustls::client::danger::ServerCertVerifier for PinnedSpkiVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            let actual = tls::spki_sha256_b64url_from_cert_der(end_entity.as_ref())
+                .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+            if actual != self.expected_spki {
+                return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature));
+            }
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &tls::crypto_provider().signature_verification_algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &tls::crypto_provider().signature_verification_algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            tls::crypto_provider().signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    fn tls_client_config(expected_spki: &str) -> Arc<rustls::ClientConfig> {
+        tls::ensure_crypto_provider();
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedSpkiVerifier { expected_spki: expected_spki.to_string() }))
+                .with_no_client_auth(),
+        )
+    }
+
+    fn raw_https_full(port: u16, expected_spki: &str, req: &str) -> Result<(u16, String, String)> {
+        let cfg = tls_client_config(expected_spki);
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut conn = rustls::ClientConnection::new(cfg, server_name)?;
+        let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut stream = rustls::Stream::new(&mut conn, &mut sock);
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+        let mut out = Vec::new();
+        let _ = stream.read_to_end(&mut out);
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        Ok((status, head.to_string(), body.to_string()))
+    }
+
+    fn read_http_response_from<R: Read>(reader: &mut R) -> (u16, String, String) {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        let split = loop {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = reader.read(&mut buf).unwrap();
+            assert!(n > 0, "EOF before headers: {}", String::from_utf8_lossy(&raw));
+            raw.extend_from_slice(&buf[..n]);
+        };
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let status = head.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let content_len: usize = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+            })
+            .unwrap_or(0);
+        let mut body = raw[split + 4..].to_vec();
+        while body.len() < content_len {
+            let need = content_len - body.len();
+            let take = need.min(buf.len());
+            let n = reader.read(&mut buf[..take]).unwrap();
+            assert!(n > 0, "EOF mid-body ({}/{content_len})", body.len());
+            body.extend_from_slice(&buf[..n]);
+        }
+        (status, head, String::from_utf8_lossy(&body[..content_len]).into_owned())
+    }
+
+    #[test]
+    fn tailscale_cgnat_discovery_and_qr_v2_length() {
+        assert_eq!(pick_tailscale_ip(&[("eth0", "192.168.1.10".parse().unwrap()), ("lo", "127.0.0.1".parse().unwrap())]), None);
+        assert_eq!(pick_tailscale_ip(&[("bad_low", "100.63.255.255".parse().unwrap())]), None);
+        assert_eq!(pick_tailscale_ip(&[("bad_high", "100.128.0.0".parse().unwrap())]), None);
+        assert_eq!(pick_tailscale_ip(&[("cgnat0", "100.64.0.1".parse().unwrap())]), Some("100.64.0.1".into()));
+        assert_eq!(pick_tailscale_ip(&[("cgnat0", "100.127.255.254".parse().unwrap())]), Some("100.127.255.254".into()));
+        // Prefers an interface explicitly named Tailscale when multiple CGNAT addresses exist.
+        assert_eq!(
+            pick_tailscale_ip(&[("wg0", "100.64.1.1".parse().unwrap()), ("Tailscale", "100.100.20.30".parse().unwrap())]),
+            Some("100.100.20.30".into())
+        );
+
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let spki = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq";
+        assert_eq!(spki.len(), 43);
+
+        let with_ts = pairing_uri_v2("DESKTOP-1234567", "192.168.100.100", Some("100.100.100.100"), 7865, token, spki);
+        assert_eq!(
+            with_ts,
+            format!("upscaler://pair?v=2&name=DESKTOP-1234567&host=192.168.100.100&ts=100.100.100.100&port=7865&token={token}&spki={spki}")
+        );
+        assert!(with_ts.len() <= 213, "QR v2 URI must fit Version 10 Level M (<= 213 bytes), got {}", with_ts.len());
+        assert!(qr_rgba(&with_ts, 4).is_ok());
+        assert!(qr_terminal(&with_ts).is_ok());
+
+        let without_ts = pairing_uri_v2("My PC", "192.168.1.5", None, 7865, token, spki);
+        assert!(!without_ts.contains("&ts="), "must omit &ts= when absent: {without_ts}");
+        assert!(without_ts.starts_with("upscaler://pair?v=2&name=My%20PC&host=192.168.1.5&port=7865&token="));
+        assert!(without_ts.ends_with(&format!("&spki={spki}")));
+    }
+
+    #[test]
+    fn loopback_http_and_tls_coexistence_verify_v2_health_and_non_loopback_426() {
+        let dir = std::env::temp_dir().join(format!("officina-tls-coexist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tls_id = tls::load_or_create_at(&dir.join("companion-tls.key")).unwrap();
+        let push_store = push::PushStore::open_at(dir.join("vapid.key"), dir.join("push-endpoints.json")).unwrap();
+        let token = "0123456789abcdef0123456789abcdef".to_string();
+        let backend = DummyBackend::new(&dir);
+        let srv = start_within(
+            Limits::default(),
+            backend,
+            "127.0.0.1",
+            0,
+            token.clone(),
+            IngestMode::Queue,
+            1 << 20,
+            false,
+            None,
+            Some(tls_id.clone()),
+            true,
+            Some(Arc::clone(&push_store)),
+        )
+        .unwrap();
+
+        // 1) Loopback cleartext HTTP -> 200 OK on the same port.
+        let (code, body) = raw_http(srv.port, "GET /api/v1/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        assert_eq!(code, 200, "{body}");
+
+        // 2) Loopback TLS 1.3 with pinned SPKI -> 200 OK on the exact same port.
+        let (code, _, body) = raw_https_full(srv.port, &tls_id.spki_b64url, "GET /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        assert_eq!(code, 200, "{body}");
+
+        // 3) Wrong SPKI pin is rejected during TLS handshake.
+        let bad_spki = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(raw_https_full(srv.port, bad_spki, "GET /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").is_err());
+
+        // 4) /api/v1/verify returns both v1 proof and SPKI-bound proof_v2; tampering SPKI fails verification.
+        let nonce = "00112233445566778899aabbccddeeff";
+        let (code, _, body) = raw_https_full(
+            srv.port,
+            &tls_id.spki_b64url,
+            &format!("GET /api/v1/verify?nonce={nonce} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        )
+        .unwrap();
+        assert_eq!(code, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["proof"].as_str(), Some(identity_proof(&token, nonce).as_str()));
+        assert_eq!(v["proof_v2"].as_str(), Some(identity_proof_v2(&token, nonce, &tls_id.spki_b64url).as_str()));
+        assert_ne!(v["proof_v2"].as_str(), Some(identity_proof_v2(&token, nonce, bad_spki).as_str()));
+
+        // 5) /api/v1/health exposes spki, vapid_public_key, endpoints, wake diag, and new feature flags.
+        let (code, _, body) = raw_https_full(
+            srv.port,
+            &tls_id.spki_b64url,
+            &format!("GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .unwrap();
+        assert_eq!(code, 200, "{body}");
+        let h: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(h["spki"].as_str(), Some(tls_id.spki_b64url.as_str()));
+        assert_eq!(h["vapid_public_key"].as_str(), Some(push_store.vapid_public_key()));
+        assert!(h["endpoints"]["lan"].is_string());
+        assert!(h["wake"]["status"].is_string());
+        let feats: Vec<&str> = h["features"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        for expected in ["tls_spki", "push_wakeup", "heic_native"] {
+            assert!(feats.contains(&expected), "missing feature {expected} in {feats:?}");
+        }
+
+        // 6) Simulated non-loopback cleartext HTTP -> 426 Upgrade Required AND TLS -> 200 OK on the SAME port!
+        let strict = HttpServer::https_strict_within("127.0.0.1:0", Limits::default(), Arc::clone(&tls_id.config)).unwrap();
+        let strict_port = strict.server_addr().to_ip().unwrap().port();
+        let strict = Arc::new(strict);
+        let strict_bg = Arc::clone(&strict);
+        let responder = std::thread::spawn(move || {
+            if let Ok(req) = strict_bg.recv() {
+                let _ = req.respond(routes::json_response(200, &serde_json::json!({ "ok": true })));
+            }
+        });
+
+        // Cleartext POST announcing 1 TB gets immediate 426 without draining.
+        let started = Instant::now();
+        let (code, head, body) = raw_http_full(
+            strict_port,
+            "POST /api/v1/ingest/upload HTTP/1.1\r\nHost: 192.168.1.5\r\nContent-Length: 1099511627776\r\n\r\n",
+        );
+        assert_eq!(code, 426, "expected 426 Upgrade Required: {head}\n{body}");
+        assert!(head.to_ascii_lowercase().contains("connection: close"), "{head}");
+        assert_eq!(body, r#"{"error":"tls_required"}"#);
+        assert!(started.elapsed() < Duration::from_secs(2), "426 hung: {:?}", started.elapsed());
+
+        // TLS on the exact same strict port succeeds with 200 OK!
+        let (code, _, body) = raw_https_full(strict_port, &tls_id.spki_b64url, "GET /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body, r#"{"ok":true}"#);
+        strict.unblock();
+        let _ = responder.join();
+
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_keep_alive_and_sse_over_tls_never_deadlock() {
+        let dir = std::env::temp_dir().join(format!("officina-tls-sse-ka-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tls_id = tls::load_or_create_at(&dir.join("companion-tls.key")).unwrap();
+        let push_store = push::PushStore::open_at(dir.join("vapid.key"), dir.join("push-endpoints.json")).unwrap();
+        let token = "0123456789abcdef0123456789abcdef".to_string();
+        let backend = DummyBackend::new(&dir);
+        let srv = start_within(
+            Limits::default(),
+            backend.clone(),
+            "127.0.0.1",
+            0,
+            token.clone(),
+            IngestMode::Queue,
+            1 << 20,
+            false,
+            None,
+            Some(tls_id.clone()),
+            true,
+            Some(push_store),
+        )
+        .unwrap();
+
+        // 1) Open an authenticated SSE stream over TLS and read the initial snapshot.
+        let sse_cfg = tls_client_config(&tls_id.spki_b64url);
+        let mut sse_conn = rustls::ClientConnection::new(sse_cfg, rustls::pki_types::ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut sse_sock = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        sse_sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sse_sock.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        {
+            let mut s = rustls::Stream::new(&mut sse_conn, &mut sse_sock);
+            s.write_all(format!("GET /api/v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n").as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut heard = String::new();
+            let mut buf = [0u8; 2048];
+            while !heard.contains("snapshot") {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "SSE closed before snapshot: {heard}");
+                heard.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        }
+
+        // 2) While SSE stays open over TLS, reuse a single TLS keep-alive socket for 3 sequential requests
+        //    AND push live SSE events concurrently — proving zero split-stream mutex deadlock!
+        let ka_cfg = tls_client_config(&tls_id.spki_b64url);
+        let mut ka_conn = rustls::ClientConnection::new(ka_cfg, rustls::pki_types::ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut ka_sock = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        ka_sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        ka_sock.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        {
+            let mut ka = rustls::Stream::new(&mut ka_conn, &mut ka_sock);
+            for (idx, req_line) in [
+                "GET /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n".to_string(),
+                "GET /api/v1/verify?nonce=00112233445566778899aabbccddeeff HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n".to_string(),
+                format!("GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ka.write_all(req_line.as_bytes()).unwrap();
+                ka.flush().unwrap();
+                let (status, _, body) = read_http_response_from(&mut ka);
+                assert_eq!(status, 200, "keep-alive request {idx} failed: {body}");
+                // Interleave an SSE event while keep-alive requests are flowing!
+                for l in backend.listeners.lock().unwrap().iter() {
+                    let _ = l.send(QueueEvent::Removed { id: 900 + idx as u64 });
+                }
+            }
+        }
+
+        // 3) Read all 3 pushed SSE events from the TLS SSE stream!
+        {
+            let mut s = rustls::Stream::new(&mut sse_conn, &mut sse_sock);
+            let mut heard = String::new();
+            let mut buf = [0u8; 2048];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !(heard.contains("900") && heard.contains("901") && heard.contains("902")) {
+                assert!(Instant::now() < deadline, "SSE missed events over TLS: {heard}");
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "SSE closed early: {heard}");
+                heard.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        }
+
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_presets_trim_source_push_automask_films_and_prepare_update_routes() {
+        let dir = std::env::temp_dir().join(format!("officina-v1-routes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cub_dir = dir.join("cubiculum");
+        let media_dir = dir.join("media");
+        let comfy_dir = dir.join("comfy");
+        std::fs::create_dir_all(&cub_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(comfy_dir.join("models").join("checkpoints")).unwrap();
+
+        // Populate named presets.
+        let presets_file = dir.join("presets.json");
+        let pstore = crate::preset::Presets::at(presets_file.clone());
+        pstore
+            .save(crate::preset::Preset {
+                name: "Cinema 4K".into(),
+                video: Some(crate::options::Saved {
+                    preferred: crate::options::Preferred {
+                        resolution: Some(2160),
+                        codec: Some(crate::options::Codec::Hevc),
+                        ..Default::default()
+                    },
+                    method: Some(crate::options::Method::Ai),
+                    ..Default::default()
+                }),
+                picture: None,
+            })
+            .unwrap();
+        pstore
+            .save(crate::preset::Preset {
+                name: "Legacy H264".into(),
+                video: Some(crate::options::Saved {
+                    preferred: crate::options::Preferred { codec: Some(crate::options::Codec::H264), ..Default::default() },
+                    ..Default::default()
+                }),
+                picture: Some(crate::picture::Saved::default()),
+            })
+            .unwrap();
+
+        // Populate Cubiculum settings (adult = true), gallery works (public + private), and films (public + private).
+        crate::studio::store::Store::at(cub_dir.join("settings.json"))
+            .change(|s: &mut crate::studio::settings::Settings| s.adult = true)
+            .unwrap();
+        let gallery = crate::studio::gallery::Gallery::at(cub_dir.join("gallery.json"));
+        let orig_src = media_dir.join("before.png");
+        let pub_still = media_dir.join("pub_still.png");
+        let priv_src = media_dir.join("priv_before.png");
+        let priv_still = media_dir.join("priv_still.png");
+        std::fs::write(&orig_src, b"BEFORE-PUBLIC-BYTES").unwrap();
+        std::fs::write(&pub_still, b"AFTER-PUBLIC-BYTES").unwrap();
+        std::fs::write(&priv_src, b"BEFORE-PRIVATE-BYTES").unwrap();
+        std::fs::write(&priv_still, b"AFTER-PRIVATE-BYTES").unwrap();
+
+        let films_store = crate::studio::film::Films::at(cub_dir.join("films"));
+        let mut pub_film = crate::studio::film::Film::new("Harbor Cut");
+        pub_film.shots[0].picture = "a quiet harbor at sunrise".into();
+        pub_film.shots[0].motion = "gentle waves".into();
+        let pub_film_id = pub_film.id.clone();
+        let pub_shot_id = pub_film.shots[0].id.clone();
+        films_store.save(&pub_film).unwrap();
+
+        let mut priv_film = crate::studio::film::Film::new("Private Cut");
+        priv_film.shots[0].picture = "a nude statue in marble".into();
+        priv_film.shots[0].motion = "slow pan".into();
+        priv_film.private = true;
+        let priv_film_id = priv_film.id.clone();
+        let priv_shot_id = priv_film.shots[0].id.clone();
+        films_store.save(&priv_film).unwrap();
+
+        let mk_work = |id: &str, file: &Path, src: Option<&Path>, adult: bool, spot: Option<crate::studio::film::Spot>| crate::studio::gallery::Work {
+            id: id.into(),
+            file: file.to_path_buf(),
+            sha256: crate::studio::gallery::fingerprint(file).unwrap(),
+            made_unix: 200,
+            task: crate::studio::Task::Picture(crate::create::PictureChoices { prompt: "harbor".into(), ..Default::default() }),
+            source: src.map(Path::to_path_buf),
+            group: None,
+            parents: vec![],
+            imported: false,
+            adult,
+            minor: false,
+            favourite: false,
+            width: 512,
+            height: 512,
+            seconds: None,
+            bytes: std::fs::metadata(file).unwrap().len(),
+            model: "Qwen".into(),
+            warning: None,
+            span: None,
+            place: None,
+            finish: None,
+            film: spot,
+        };
+        gallery.add(mk_work("pubwork0000000001", &pub_still, Some(&orig_src), false, Some(pub_film.spot(0)))).unwrap();
+        gallery.add(mk_work("privwrk0000000002", &priv_still, Some(&priv_src), true, Some(priv_film.spot(0)))).unwrap();
+
+        let backend = DummyBackend::new(&dir);
+        let push_store = push::PushStore::open_at(dir.join("vapid.key"), dir.join("push-endpoints.json")).unwrap();
+        let token = "0123456789abcdef0123456789abcdef".to_string();
+        let srv = start_within(
+            Limits::default(),
+            backend.clone(),
+            "127.0.0.1",
+            0,
+            token.clone(),
+            IngestMode::Queue,
+            1 << 20,
+            false,
+            Some(cub_dir.clone()),
+            None,
+            false,
+            Some(Arc::clone(&push_store)),
+        )
+        .unwrap();
+
+        // Inject test presets_path and SAM 3.1 checkpoint via a second server helper? No: test presets & sam_mask directly!
+        // Wait: `ctx` is inside `srv`; let's test default health first, then set up a second server with presets_path & comfy_override.
+        drop(srv);
+
+        // Start a test server with presets_path + comfy_override (SAM 3.1 checkpoint present).
+        let sam_ckpt = comfy_dir.join("models").join("checkpoints").join(crate::track::MODEL);
+        std::fs::write(&sam_ckpt, b"fake-sam3.1").unwrap();
+        let test_comfy = crate::comfy::Comfy {
+            root: comfy_dir.clone(),
+            python: comfy_dir.join("python.exe"),
+            models: comfy_dir.join("models"),
+        };
+        let mut srv = start_within(
+            Limits::default(),
+            backend.clone(),
+            "127.0.0.1",
+            0,
+            token.clone(),
+            IngestMode::Queue,
+            1 << 20,
+            false,
+            Some(cub_dir.clone()),
+            None,
+            false,
+            Some(Arc::clone(&push_store)),
+        )
+        .unwrap();
+        *srv.ctx.presets_path.lock().unwrap() = Some(presets_file.clone());
+        *srv.ctx.comfy_override.lock().unwrap() = Some(test_comfy);
+
+        let req_get = |path: &str, extra: &str| {
+            raw_http_full(
+                srv.port,
+                &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n{extra}Connection: close\r\n\r\n"),
+            )
+        };
+        let req_post = |path: &str, extra: &str, body: &str| {
+            raw_http_full(
+                srv.port,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+
+        // 1) Health advertises all v1.0 feature tokens including dynamic sam_mask.
+        let (code, _, body) = req_get("/api/v1/health", "");
+        assert_eq!(code, 200, "{body}");
+        let h: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let feats: Vec<&str> = h["features"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        for f in ["tls_spki", "presets", "trim", "cubiculum_films", "ultrahdr", "heic_native", "push_wakeup", "sam_mask"] {
+            assert!(feats.contains(&f), "missing feature {f} in {feats:?}");
+        }
+
+        // 2) GET /api/v1/presets returns exact named presets with media, blurb, and hdr_compatible!
+        let (code, _, body) = req_get("/api/v1/presets", "");
+        assert_eq!(code, 200, "{body}");
+        let pv: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let presets = pv["presets"].as_array().unwrap();
+        assert_eq!(presets.len(), 2, "{pv}");
+        assert_eq!(presets[0]["id"].as_str(), Some("Cinema 4K"));
+        assert_eq!(presets[0]["media"].as_str(), Some("video"));
+        assert_eq!(presets[0]["hdr_compatible"], true);
+        assert_eq!(presets[1]["id"].as_str(), Some("Legacy H264"));
+        assert_eq!(presets[1]["media"].as_str(), Some("both"));
+        assert_eq!(presets[1]["hdr_compatible"], false);
+
+        // 3) X-Preset + X-Trim-Start-Ms / X-Trim-End-Ms forwarded on /ingest/piece and /ingest/link!
+        let phone_a = "phone-aaaaaaaaaaaa";
+        let phone_b = "phone-bbbbbbbbbbbb";
+        let (code, _, body) = req_post(
+            "/api/v1/ingest/link",
+            "X-Trim-Start-Ms: 1500\r\nX-Trim-End-Ms: 9250\r\n",
+            r#"{"url":"https://example.com/clip.mp4","mode":"upscale","preset":"Cinema 4K"}"#,
+        );
+        assert_eq!(code, 202, "{body}");
+        let (code, _, body) = req_post(
+            "/api/v1/ingest/piece",
+            &format!(
+                "X-Phone-Id: {phone_a}\r\nX-Item-Key: key-trim0000000001\r\nX-Filename: clip.mp4\r\nX-Offset: 0\r\nX-File-Size: 4\r\nX-Preset: Legacy H264\r\nX-Trim-Start-Ms: 2000\r\nX-Trim-End-Ms: 5000\r\n"
+            ),
+            "DATA",
+        );
+        assert_eq!(code, 202, "{body}");
+        {
+            let wishes = backend.wishes.lock().unwrap();
+            assert_eq!(wishes[0].preset.as_deref(), Some("Cinema 4K"));
+            assert_eq!(wishes[1].preset.as_deref(), Some("Legacy H264"));
+            let trims = backend.trims.lock().unwrap();
+            assert_eq!(trims[0], crate::queue::IngestTrim { trim_start_ms: Some(1500), trim_end_ms: Some(9250) });
+            assert_eq!(trims[1], crate::queue::IngestTrim { trim_start_ms: Some(2000), trim_end_ms: Some(5000) });
+        }
+
+        // 4) GET /api/v1/library/{key}/source: phone-library sibling source with Range + X-Phone-Id isolation + cub: Dual-Vault 403!
+        let lib = backend.library().unwrap();
+        let src_pic = dir.join("holiday.jpg");
+        let up_pic = dir.join("holiday (upscaled 3840x2160).png");
+        std::fs::write(&src_pic, b"ORIGINAL-JPG-DATA").unwrap();
+        std::fs::write(&up_pic, b"UPSCALED-PNG-DATA").unwrap();
+        lib.add(Record { phone: phone_a.into(), key: "key-src00000000001".into(), name: "holiday.png".into(), file: up_pic, ..Record::default() }).unwrap();
+
+        let (code, _, body) = req_get("/api/v1/library/key-src00000000001/source", &format!("X-Phone-Id: {phone_a}\r\n"));
+        assert_eq!((code, body.as_str()), (200, "ORIGINAL-JPG-DATA"));
+        let (code, _, body) = req_get("/api/v1/library/key-src00000000001/source", &format!("X-Phone-Id: {phone_a}\r\nRange: bytes=0-7\r\n"));
+        assert_eq!((code, body.as_str()), (206, "ORIGINAL"));
+        // Phone B cannot read Phone A's source!
+        let (code, _, _) = req_get("/api/v1/library/key-src00000000001/source", &format!("X-Phone-Id: {phone_b}\r\n"));
+        assert_eq!(code, 404);
+        // Cubiculum gallery source: public works, private locked -> 403, private unlocked -> 200 + Cache-Control: no-store!
+        let (code, _, body) = req_get("/api/v1/library/cub:pubwork0000000001/source", &format!("X-Phone-Id: {phone_a}\r\n"));
+        assert_eq!((code, body.as_str()), (200, "BEFORE-PUBLIC-BYTES"));
+        let (code, _, _) = req_get("/api/v1/library/cub:privwrk0000000002/source", &format!("X-Phone-Id: {phone_a}\r\n"));
+        assert_eq!(code, 403);
+        let (code, hdrs, body) = req_get(
+            "/api/v1/library/cub:privwrk0000000002/source",
+            &format!("X-Phone-Id: {phone_a}\r\nX-Cubiculum-Private: 1\r\n"),
+        );
+        assert_eq!((code, body.as_str()), (200, "BEFORE-PRIVATE-BYTES"));
+        assert!(hdrs.to_ascii_lowercase().contains("cache-control: no-store"), "{hdrs}");
+
+        // 5) POST /api/v1/push/register: valid HTTPS succeeds, SSRF / HTTP rejected with 422!
+        let rng = ring::rand::SystemRandom::new();
+        let ua_priv = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng).unwrap();
+        let ua_pub = ua_priv.compute_public_key().unwrap();
+        use base64::Engine as _;
+        let p256dh = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ua_pub.as_ref());
+        let auth_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([9u8; 16]);
+        let good_push = serde_json::json!({ "endpoint": "https://ntfy.sh/officina-test", "p256dh": p256dh, "auth": auth_b64 }).to_string();
+        let (code, _, body) = req_post("/api/v1/push/register", &format!("X-Phone-Id: {phone_a}\r\n"), &good_push);
+        assert_eq!((code, body.as_str()), (200, r#"{"ok":true}"#));
+        assert!(push_store.get(phone_a).is_some());
+        let ssrf_push = serde_json::json!({ "endpoint": "https://127.0.0.1/ssrf", "p256dh": p256dh, "auth": auth_b64 }).to_string();
+        let (code, _, _) = req_post("/api/v1/push/register", &format!("X-Phone-Id: {phone_a}\r\n"), &ssrf_push);
+        assert_eq!(code, 422);
+
+        // 6) POST /api/v1/make/auto-mask: Dual-Vault 403 on private work + immediate 409 {"error":"gpu_busy"} when GPU is busy!
+        let (code, _, _) = req_post(
+            "/api/v1/make/auto-mask",
+            "",
+            r#"{"source_work_id":"privwrk0000000002","point":[0.5,0.5]}"#,
+        );
+        assert_eq!(code, 403);
+        {
+            let _vram_guard = crate::vram::TEST_VRAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _lease = crate::vram::claim_video_upscale();
+            let (code, _, body) = req_post(
+                "/api/v1/make/auto-mask",
+                "",
+                r#"{"source_work_id":"pubwork0000000001","point":[0.5,0.5]}"#,
+            );
+            assert_eq!(code, 409, "{body}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["error"].as_str(), Some("gpu_busy"));
+        }
+
+        // 7) Cubiculum Film Supervision Deck routes (/api/v1/cubiculum/films/*):
+        // List filters private film unless Dual-Vault unlocked!
+        let (code, _, body) = req_get("/api/v1/cubiculum/films", "");
+        assert_eq!(code, 200, "{body}");
+        let lv: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(lv["films"].as_array().unwrap().len(), 1);
+        assert_eq!(lv["private_locked_count"].as_u64(), Some(1));
+
+        // Private film detail -> 403 locked, 200 + Cache-Control: no-store unlocked!
+        let (code, _, _) = req_get(&format!("/api/v1/cubiculum/films/{priv_film_id}"), "");
+        assert_eq!(code, 403);
+        let (code, hdrs, body) = req_get(&format!("/api/v1/cubiculum/films/{priv_film_id}"), "X-Cubiculum-Private: 1\r\n");
+        assert_eq!(code, 200, "{body}");
+        assert!(hdrs.to_ascii_lowercase().contains("cache-control: no-store"), "{hdrs}");
+
+        // Adult generation on private film (even with Dual-Vault unlocked!) MUST return 422 (adult = false hardcoded)!
+        let (code, _, _) = req_post(
+            &format!("/api/v1/cubiculum/films/{priv_film_id}/shots/{priv_shot_id}/reroll-still"),
+            "X-Cubiculum-Private: 1\r\n",
+            "",
+        );
+        assert_eq!(code, 422);
+
+        // Public film detail, approve still, reroll-still (202, id >= 2^40), render-clip (202), draft (202 -> Range 206)!
+        let (code, _, body) = req_get(&format!("/api/v1/cubiculum/films/{pub_film_id}"), "");
+        assert_eq!(code, 200, "{body}");
+        let fv: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(fv["shots"][0]["still_approved"], false);
+        assert_eq!(fv["shots"][0]["still_work_id"].as_str(), Some("pubwork0000000001"));
+
+        let (code, _, body) = req_post(&format!("/api/v1/cubiculum/films/{pub_film_id}/shots/{pub_shot_id}/approve"), "", "");
+        assert_eq!(code, 200, "{body}");
+        let reloaded_film = films_store.load(&pub_film_id).unwrap();
+        assert_eq!(reloaded_film.shots[0].approved.as_deref(), Some("pubwork0000000001"));
+
+        let (code, _, body) = req_post(&format!("/api/v1/cubiculum/films/{pub_film_id}/shots/{pub_shot_id}/reroll-still"), "", "");
+        assert_eq!(code, 202, "{body}");
+        let snap: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(crate::make::Makes::owns(snap["id"].as_u64().unwrap()));
+
+        let (code, _, body) = req_post(&format!("/api/v1/cubiculum/films/{pub_film_id}/draft"), "", "");
+        assert_eq!(code, 202, "{body}");
+        let draft_id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_u64().unwrap();
+        assert!(crate::make::Makes::owns(draft_id));
+        // Wait briefly for DummyBackend to write draft MP4, then verify Range GET!
+        for _ in 0..100 {
+            if cub_dir.join("drafts").join(format!("{pub_film_id}.mp4")).is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (code, _, body) = req_get(&format!("/api/v1/cubiculum/films/{pub_film_id}/draft"), "Range: bytes=0-5\r\n");
+        assert_eq!(code, 206, "{body}");
+        assert_eq!(body.len(), 6);
+
+        // 8) POST /api/v1/admin/prepare-update: requires Bearer (401 without) and flips update_shutdown_flag + fires callback!
+        let (unauth_code, _) = raw_http(
+            srv.port,
+            "POST /api/v1/admin/prepare-update HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(unauth_code, 401);
+
+        let cb_fired = Arc::new(AtomicBool::new(false));
+        let cb_clone = Arc::clone(&cb_fired);
+        srv.on_update_shutdown(move || cb_clone.store(true, Ordering::Release));
+        assert!(!srv.update_shutdown_flag().load(Ordering::Acquire));
+
+        let (code, _, body) = req_post("/api/v1/admin/prepare-update", "", "");
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("draining"));
+        assert!(srv.update_shutdown_flag().load(Ordering::Acquire));
+        assert!(cb_fired.load(Ordering::Acquire));
+
+        srv.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

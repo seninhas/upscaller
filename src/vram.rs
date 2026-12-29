@@ -253,6 +253,18 @@ pub struct Crowd {
 pub fn video_needs_mb(sharp: bool) -> u64 {
     if sharp { 13000 } else { 6000 }
 }
+
+/// Free VRAM budget (MiB) required for each v1.0 [`crate::options::AiStyle`] on video without
+/// WDDM shared-memory paging stalls.
+pub fn video_needs_mb_for_style(style: crate::options::AiStyle) -> u64 {
+    use crate::options::AiStyle;
+    match style {
+        AiStyle::Natural | AiStyle::Balanced => 4800,
+        AiStyle::Sharp => 6500,
+        AiStyle::Temporal => 6800,
+        AiStyle::LegacyX4 => 13000,
+    }
+}
 /// The same for creating and editing. ComfyUI makes do with little: with 8 GB free an edit took
 /// as long as ever, with 4.4 GB a quarter longer, with 1 GB twice as long, and a clip with 2.4 GB
 /// more than twice as long.
@@ -520,6 +532,16 @@ mod tests {
         assert_eq!(small.warning(CREATE_NEEDS_MB), None, "a small card isn't other programs' fault");
         assert!(card(13000).still_there(card(15000)), "the app's own preview came on top");
         assert!(!card(13000).still_there(card(4000)), "the others have let go");
+    }
+
+    #[test]
+    fn video_vram_budgets_match_each_v1_ai_style() {
+        use crate::options::AiStyle;
+        assert_eq!(video_needs_mb_for_style(AiStyle::Natural), 4800);
+        assert_eq!(video_needs_mb_for_style(AiStyle::Balanced), 4800);
+        assert_eq!(video_needs_mb_for_style(AiStyle::Sharp), 6500);
+        assert_eq!(video_needs_mb_for_style(AiStyle::Temporal), 6800);
+        assert_eq!(video_needs_mb_for_style(AiStyle::LegacyX4), 13000);
     }
 
     #[test]

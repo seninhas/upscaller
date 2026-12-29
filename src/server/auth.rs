@@ -96,6 +96,15 @@ pub fn identity_proof(token: &str, nonce: &str) -> String {
     mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Cryptographic identity proof v2 binding the pairing token, challenge `nonce`, and this PC's
+/// 43-character base64url SHA-256 TLS SPKI pin so upgraded phones can pin SPKI without MITM.
+pub fn identity_proof_v2(token: &str, nonce: &str, spki_b64url: &str) -> String {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(token.as_bytes()).expect("HMAC takes a key of any length");
+    mac.update(format!("upscaler-pc-v2:{nonce}:{spki_b64url}").as_bytes());
+    mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Sanitizes an uploaded filename into a safe Windows single-segment name with an allowed
 /// extension, avoiding path traversal, reserved characters, and Windows device names.
 pub fn sanitize_upload_name(raw: &str) -> String {

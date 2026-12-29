@@ -3,6 +3,9 @@ package com.upscaler.companion.data
 import org.json.JSONObject
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.cert.Certificate
+import java.util.Base64
 
 enum class IngestMode(val wire: String, val label: String, val blurb: String) {
     QUEUE("queue", "Queue", "Download/copy to PC and wait for Start"),
@@ -38,18 +41,43 @@ enum class WishedSize(val wire: String, val label: String) {
 }
 
 data class ServerConfig(
-    val host: String = "",
+    val lanHost: String = "",
     val port: Int = 7865,
     val token: String = "",
     val pcName: String = "Officina PC",
     val defaultMode: IngestMode = IngestMode.QUEUE,
+    val tailscaleHost: String? = null,
+    val spkiSha256: String? = null,
 ) {
+    /** Primary host getter kept for source compatibility; backed by [lanHost]. */
+    val host: String
+        get() = lanHost
+
     val isPaired: Boolean
-        get() = host.isNotBlank() && port in 1..65535 && token.length >= 16
+        get() = (lanHost.isNotBlank() || !tailscaleHost.isNullOrBlank()) && port in 1..65535 && token.length >= 16
+
+    val usesTls: Boolean
+        get() = !spkiSha256.isNullOrBlank()
 
     val baseUrl: String
-        get() = "http://${host.trim()}:$port"
+        get() = baseUrlFor(activeHost())
+
+    fun activeHost(preferredHost: String? = null): String =
+        preferredHost?.trim()?.takeIf { it.isNotEmpty() }
+            ?: lanHost.trim().takeIf { it.isNotEmpty() }
+            ?: tailscaleHost?.trim().orEmpty()
+
+    fun baseUrlFor(targetHost: String, useHttps: Boolean = usesTls): String {
+        val scheme = if (useHttps) "https" else "http"
+        return "$scheme://${targetHost.trim()}:$port"
+    }
 }
+
+/** Reachable addresses reported by the paired PC in `/api/v1/health`. */
+data class PcEndpoints(
+    val lan: String? = null,
+    val tailscale: String? = null,
+)
 
 data class PcHealth(
     val app: String,
@@ -68,6 +96,9 @@ data class PcHealth(
     /** What this version of the PC program can do. */
     val features: Set<String> = emptySet(),
     val wake: WakeTarget? = null,
+    val spki: String? = null,
+    val vapidPublicKey: String? = null,
+    val endpoints: PcEndpoints? = null,
 )
 
 data class LinkInfo(
@@ -131,14 +162,120 @@ data class LibraryItem(
     val favourite: Boolean = false,
     val adult: Boolean = false,
     val model: String = "",
+    val hasSource: Boolean = false,
 ) {
     val isReady: Boolean get() = state == "ready"
     val isImage: Boolean get() = kind == "image"
     val isCubiculum: Boolean get() = key.startsWith(CUBICULUM_KEY_PREFIX)
     val cubiculumWorkId: String? get() = if (isCubiculum) key.removePrefix(CUBICULUM_KEY_PREFIX) else null
+    val isFilmDraft: Boolean get() = key.startsWith(FILM_DRAFT_KEY_PREFIX)
+    val filmDraftId: String? get() = if (isFilmDraft) key.removePrefix(FILM_DRAFT_KEY_PREFIX) else null
 
     companion object {
         const val CUBICULUM_KEY_PREFIX = "cub:"
+        const val FILM_DRAFT_KEY_PREFIX = "film-draft:"
+    }
+}
+
+/** Named upscale/processing preset fetched from `GET /api/v1/presets` and cached offline. */
+data class PresetSummary(
+    val id: String,
+    val name: String,
+    /** `"video"`, `"picture"`, or `"both"`. */
+    val media: String = "both",
+    val blurb: String = "",
+    val hdrCompatible: Boolean = false,
+) {
+    fun matchesMedia(mediaFilter: String?): Boolean = when (mediaFilter?.trim()?.lowercase()) {
+        null, "", "all", "both" -> true
+        "video" -> media.equals("video", ignoreCase = true) || media.equals("both", ignoreCase = true)
+        "picture", "image" -> media.equals("picture", ignoreCase = true) ||
+            media.equals("image", ignoreCase = true) ||
+            media.equals("both", ignoreCase = true)
+        else -> true
+    }
+}
+
+/** Identifies a film + shot target for Cubiculum derivations/touch-ups. */
+data class FilmSpot(
+    val filmId: String,
+    val shotId: String,
+) {
+    fun toJsonObject(): JSONObject = JSONObject()
+        .put("film_id", filmId)
+        .put("shot_id", shotId)
+
+    fun toJson(): String = toJsonObject().toString()
+
+    companion object {
+        fun fromJsonObject(o: JSONObject?): FilmSpot? {
+            if (o == null) return null
+            val film = o.optString("film_id", "").ifBlank { o.optString("film", "") }.trim()
+            val shot = o.optString("shot_id", "").ifBlank { o.optString("shot", "") }.trim()
+            return if (film.isNotEmpty() && shot.isNotEmpty()) FilmSpot(film, shot) else null
+        }
+
+        fun fromJson(raw: String?): FilmSpot? =
+            raw?.takeIf { it.isNotBlank() }?.let { runCatching { fromJsonObject(JSONObject(it)) }.getOrNull() }
+    }
+}
+
+/** Summary row returned by `GET /api/v1/cubiculum/films`. */
+data class FilmSummary(
+    val id: String,
+    val name: String,
+    val shotCount: Int = 0,
+    val outdatedCount: Int = 0,
+    val hasDraft: Boolean = false,
+    val isPrivate: Boolean = false,
+    val madeUnix: Long = 0L,
+    val shape: String = "",
+)
+
+/** One shot inside a Cubiculum Film supervision view. */
+data class FilmShot(
+    val id: String,
+    val index: Int,
+    val start: String = "picture",
+    val picturePrompt: String = "",
+    val motionPrompt: String = "",
+    val stillWorkId: String? = null,
+    val clipWorkId: String? = null,
+    val approved: Boolean = false,
+    /** `"Good"`, `"Changed"`, `"OutOfDate"`, or `"Missing"`. */
+    val stillFit: String = "Missing",
+    val clipFit: String = "Missing",
+)
+
+/** Full film detail returned by `GET /api/v1/cubiculum/films/{id}`. */
+data class FilmDetail(
+    val id: String,
+    val name: String,
+    val style: String = "",
+    val shape: String = "",
+    val isPrivate: Boolean = false,
+    val hasDraft: Boolean = false,
+    val outdatedCount: Int = 0,
+    val shots: List<FilmShot> = emptyList(),
+)
+
+/** Detects duplicate URLs across local offline Room queue and live PC queue. */
+object DuplicateUrlGuard {
+    fun normalizeUrl(url: String): String =
+        url.trim().substringBefore("#upscaler-name=").trimEnd('/')
+
+    fun findDuplicates(
+        candidates: List<String>,
+        pendingUrls: Collection<String>,
+        pcQueueUrls: Collection<String>,
+    ): Set<String> {
+        if (candidates.isEmpty()) return emptySet()
+        val existing = buildSet {
+            pendingUrls.forEach { u -> normalizeUrl(u).takeIf { it.isNotEmpty() }?.let(::add) }
+            pcQueueUrls.forEach { u -> normalizeUrl(u).takeIf { it.isNotEmpty() }?.let(::add) }
+        }
+        if (existing.isEmpty()) return emptySet()
+        return candidates.filter { normalizeUrl(it) in existing }.toSet()
     }
 }
 
@@ -227,6 +364,8 @@ data class MakeRequest(
     val sourceUrl: String? = null,
     val refCount: Int = 0,
     val modelOverride: String? = null,
+    val sourceWorkId: String? = null,
+    val filmSpot: FilmSpot? = null,
 ) {
     fun toJson(): String = JSONObject()
         .put("kind", kind.wire)
@@ -243,6 +382,8 @@ data class MakeRequest(
             sourceUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { put("source_url", it) }
             if (refCount > 0) put("ref_count", refCount)
             modelOverride?.trim()?.takeIf { it.isNotEmpty() }?.let { put("model_override", it) }
+            sourceWorkId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("source_work_id", it) }
+            filmSpot?.let { put("film_spot", it.toJsonObject()) }
         }
         .toString()
 
@@ -269,6 +410,8 @@ data class MakeRequest(
                 sourceUrl = if (o.isNull("source_url")) null else o.optString("source_url", "").trim().takeIf { it.isNotEmpty() },
                 refCount = o.optInt("ref_count", 0).coerceAtLeast(0),
                 modelOverride = if (o.isNull("model_override")) null else o.optString("model_override", "").trim().takeIf { it.isNotEmpty() },
+                sourceWorkId = if (o.isNull("source_work_id")) null else o.optString("source_work_id", "").trim().takeIf { it.isNotEmpty() },
+                filmSpot = FilmSpot.fromJsonObject(o.optJSONObject("film_spot")),
             )
         }
 
@@ -289,6 +432,9 @@ data class PairingUri(
     val host: String,
     val port: Int,
     val token: String,
+    val version: Int = 1,
+    val tailscaleHost: String? = null,
+    val spkiSha256: String? = null,
 ) {
     companion object {
         fun parse(raw: String): PairingUri? {
@@ -306,14 +452,59 @@ data class PairingUri(
                 val value = URLDecoder.decode(pair.substring(idx + 1), StandardCharsets.UTF_8.name())
                 params[key] = value
             }
+            val version = params["v"]?.toIntOrNull() ?: 1
+            if (version != 1 && version != 2) return null
             val host = params["host"]?.trim().orEmpty()
             val port = params["port"]?.toIntOrNull() ?: return null
             val token = params["token"]?.trim().orEmpty()
             val name = params["name"]?.trim().takeUnless { it.isNullOrEmpty() } ?: "Officina PC"
             if (host.isEmpty() || port !in 1..65535 || token.length < 16) return null
             if (!LanGuard.isPrivateLanHost(host)) return null
-            return PairingUri(name = name, host = host, port = port, token = token)
+
+            val ts = params["ts"]?.trim()?.takeIf { it.isNotEmpty() }
+            if (ts != null && !LanGuard.isPrivateLanHost(ts)) return null
+
+            val spki = params["spki"]?.trim()?.takeIf { it.isNotEmpty() }
+            if (spki != null && !SpkiPin.isValidBase64Url(spki)) return null
+
+            return PairingUri(
+                name = name,
+                host = host,
+                port = port,
+                token = token,
+                version = version,
+                tailscaleHost = ts,
+                spkiSha256 = spki,
+            )
         }
+    }
+}
+
+/** SubjectPublicKeyInfo SHA-256 helpers for TOFU TLS 1.3 pinning. */
+object SpkiPin {
+    private val B64URL_43 = Regex("^[A-Za-z0-9_-]{43}$")
+
+    fun isValidBase64Url(pin: String): Boolean =
+        B64URL_43.matches(pin) && decodeBase64Url(pin)?.size == 32
+
+    fun decodeBase64Url(pin: String): ByteArray? = runCatching {
+        val bytes = Base64.getUrlDecoder().decode(pin.trim())
+        bytes.takeIf { it.size == 32 }
+    }.getOrNull()
+
+    fun encodeBase64Url(sha256: ByteArray): String {
+        require(sha256.size == 32) { "Expected 32-byte SHA-256 digest" }
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(sha256)
+    }
+
+    fun sha256Of(cert: Certificate): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(cert.publicKey.encoded)
+
+    fun base64UrlOf(cert: Certificate): String = encodeBase64Url(sha256Of(cert))
+
+    fun matchesChain(chain: Array<out Certificate>?, expectedSha256: ByteArray): Boolean {
+        val leaf = chain?.firstOrNull() ?: return false
+        return MessageDigest.isEqual(sha256Of(leaf), expectedSha256)
     }
 }
 

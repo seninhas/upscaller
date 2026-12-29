@@ -7,17 +7,22 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 
-/** Wakes the PC from sleep with a "magic packet", which its network card listens for. */
+/** Wakes the PC from sleep with a dual-port (UDP :9 and UDP :7) "magic packet". */
 class PcWaker(private val api: ApiClient, private val diag: DiagLog) {
 
     /** Sends the signal until the PC answers, for up to [timeoutMs]. */
     suspend fun wake(cfg: ServerConfig, target: WakeTarget, timeoutMs: Long = 45_000): Boolean {
         val packet = magicPacket(target.mac) ?: return false
-        diag.add("Waking the PC")
+        diag.add("Waking the PC (UDP :9 & :7)")
         val start = System.nanoTime()
         fun elapsedMs() = (System.nanoTime() - start) / 1_000_000
+        val destinations = buildList {
+            if (target.broadcast.isNotBlank()) add(target.broadcast.trim())
+            add("255.255.255.255")
+            if (cfg.lanHost.isNotBlank()) add(cfg.lanHost.trim())
+        }
         while (elapsedMs() < timeoutMs) {
-            send(packet, listOf(target.broadcast, "255.255.255.255", cfg.host))
+            send(packet, destinations)
             if (api.ping(cfg)) {
                 diag.add("The PC answered after ${elapsedMs() / 1000} s")
                 return true
@@ -33,15 +38,21 @@ class PcWaker(private val api: ApiClient, private val diag: DiagLog) {
             DatagramSocket().use { socket ->
                 socket.broadcast = true
                 for (host in hosts.distinct().filter { it == "255.255.255.255" || LanGuard.isPrivateLanHost(it) }) {
-                    // One address may have no route: the others may still work.
-                    runCatching { socket.send(DatagramPacket(packet, packet.size, InetAddress.getByName(host), 9)) }
+                    val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
+                    for (port in WOL_PORTS) {
+                        // One address or port may be filtered: try both standard WoL ports (:9 and :7).
+                        runCatching { socket.send(DatagramPacket(packet, packet.size, addr, port)) }
+                    }
                 }
             }
         }
     }
 
     companion object {
-        /** Six times FF, then the card's address sixteen times. */
+        /** Standard Wake-on-LAN UDP ports: Discard (:9) and Echo (:7) for S0ix/NIC compatibility. */
+        val WOL_PORTS: IntArray = intArrayOf(9, 7)
+
+        /** Six times FF, then the card's address sixteen times (102 bytes). */
         fun magicPacket(mac: String): ByteArray? {
             val bytes = mac.split(':', '-').map { it.toIntOrNull(16)?.toByte() ?: return null }
             if (bytes.size != 6) return null

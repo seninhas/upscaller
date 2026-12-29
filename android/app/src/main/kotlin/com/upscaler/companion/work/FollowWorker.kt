@@ -310,10 +310,103 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
                 .notify(key, UpscalerApp.NOTIF_DONE, n)
         }
 
+        /**
+         * Fast one-shot check used by [PushReceiver], [ShortFollowService], and
+         * [RaiseToForegroundService] without opening a long-lived foreground SSE connection.
+         * Returns `true` when all followed items have settled.
+         */
+        suspend fun checkOnceNow(app: UpscalerApp): Boolean {
+            val dao = app.db.dao()
+            if (dao.sent().isEmpty() || !app.vault.current().isPaired) return true
+            if (!app.reachPc(wake = false)) return false
+            val items = try {
+                app.api.items(app.vault.current())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return false
+            }
+            val missing = ArrayList<SentItemEntity>()
+            for (row in dao.sent()) {
+                val item = items.firstOrNull { it.key == row.itemKey }
+                if (item == null) {
+                    missing += row
+                    continue
+                }
+                when (Outcome.of(item.state)) {
+                    Outcome.FINISHED -> postFinished(app, row.itemKey, item.outputName ?: item.name, item.kind)
+                    Outcome.FAILED -> postFailed(app, row, item.error)
+                    else -> {}
+                }
+            }
+            if (missing.isNotEmpty()) {
+                val library = runCatching { app.api.library(app.vault.current()) }.getOrDefault(emptyList())
+                for (row in missing) {
+                    val found = library.firstOrNull { it.key == row.itemKey }
+                    if (found != null) postFinished(app, row.itemKey, found.name, found.kind)
+                }
+            }
+            return dao.sent().isEmpty()
+        }
+
+        private suspend fun postFinished(app: UpscalerApp, key: String, name: String, kind: String?) {
+            app.db.dao().deleteSent(key)
+            val autoSave = app.prefs.autoSave.value
+            if (autoSave) SaveWorker.enqueue(app, key, name, kind, byUser = false)
+            val open = PlayerActivity.intent(app, key, name, kind)
+            val mainIntent = PendingIntent.getActivity(
+                app,
+                key.hashCode(),
+                MainActivity.intent(app, Route.Library),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val playIntent = PendingIntent.getActivity(
+                app,
+                "play$key".hashCode(),
+                open,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val note = NotificationCompat.Builder(app, UpscalerApp.CHANNEL_DONE)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("Finished")
+                .setContentText(name)
+                .setContentIntent(mainIntent)
+                .setAutoCancel(true)
+                .addAction(0, if (kind == "image") "View" else "Play", playIntent)
+            if (!autoSave) note.addAction(0, "Save", SaveReceiver.intent(app, key, name, kind))
+            notify(app, key, note.build())
+        }
+
+        private suspend fun postFailed(app: UpscalerApp, row: SentItemEntity, error: String?) {
+            app.db.dao().deleteSent(row.itemKey)
+            if (error.equals("Cancelled", ignoreCase = true)) return
+            val why = error ?: "Open the app to see why."
+            val deckIntent = PendingIntent.getActivity(
+                app,
+                row.itemKey.hashCode(),
+                MainActivity.intent(app, Route.Deck),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            notify(
+                app,
+                row.itemKey,
+                NotificationCompat.Builder(app, UpscalerApp.CHANNEL_DONE)
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle("Failed: ${row.name}")
+                    .setContentText(why)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(why))
+                    .setContentIntent(deckIntent)
+                    .setAutoCancel(true)
+                    .build(),
+            )
+        }
+
         fun enqueue(context: Context, later: Boolean = false) {
+            val app = context.applicationContext as? UpscalerApp
             val wm = WorkManager.getInstance(context.applicationContext)
+            val network = IngestWorker.preferredNetworkType(app)
             val request = OneTimeWorkRequestBuilder<FollowWorker>()
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(network).build())
                 .setInitialDelay(if (later) 15 else 0, TimeUnit.MINUTES)
                 .build()
             scope.launch {
