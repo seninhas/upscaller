@@ -600,6 +600,128 @@ pub(crate) fn write_yuv_roi(yuv: &mut [u8], (w, h): (u32, u32), (x0, y0, rw, rh)
     }
 }
 
+/// Snaps an ROI `(x0, y0, rw, rh)` outward to even 2×2 chroma boundaries within `(w, h)` so
+/// 4:2:0 `p010le` chroma cells are never split across ROI edges.
+fn align_roi_even((x0, y0, rw, rh): (u32, u32, u32, u32), w: u32, h: u32) -> (u32, u32, u32, u32) {
+    let ex0 = x0 & !1;
+    let ey0 = y0 & !1;
+    let ex1 = ((x0 + rw + 1) & !1).min(w);
+    let ey1 = ((y0 + rh + 1) & !1).min(h);
+    (ex0, ey0, ex1.saturating_sub(ex0), ey1.saturating_sub(ey0))
+}
+
+/// Applies frequency-decoupled BT.2100 `ICtCp` `I`-channel detail transfer from a restored
+/// `512×512` RGB24 face patch inside the 4-corner Umeyama ROI of a 10-bit BT.2020 `p010le` HDR
+/// frame.
+///
+/// Only high-pass intensity details (`I_restored - G_sigma(I_restored)`) are transferred through
+/// the cosine-feathered mask and clamped to `[0.0, source_max_i]`. BT.2020 chroma (`Ct`, `Cp`),
+/// peak luminance, and all non-face pixels remain untouched.
+pub fn restore_roi_ictcp_hdr(
+    p010: &mut [u8],
+    (w, h): (u32, u32),
+    transfer: crate::hdr::HdrTransfer,
+    m: &[[f64; 3]; 2],
+    inv_m: &[[f64; 3]; 2],
+    restored_patch_rgb: &[u8],
+    strength: f32,
+) -> Result<bool> {
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 0.0 || w == 0 || h == 0 || restored_patch_rgb.len() < PATCH * PATCH * 3 {
+        return Ok(false);
+    }
+    let Some(raw_roi) = roi_for_affine(inv_m, w, h) else {
+        return Ok(false);
+    };
+    let roi @ (x0, y0, rw, rh) = align_roi_even(raw_roi, w, h);
+    if rw == 0 || rh == 0 {
+        return Ok(false);
+    }
+
+    let mut base = crate::hdr::ictcp_from_p010_roi(p010, (w, h), roi, transfer)?;
+    let source_max_i = base.max_intensity();
+
+    // Extract normalized [0, 1] intensity from the 512x512 restored patch and compute its
+    // frequency-decoupled high-pass component (sigma = 3.0) so flat/low-frequency tones stay locked.
+    let patch_i = crate::hdr::rgb24_to_intensity(&restored_patch_rgb[..PATCH * PATCH * 3]);
+    let patch_low = crate::hdr::gaussian_blur_f32(&patch_i, PATCH, PATCH, crate::hdr::ICTCP_HIGHPASS_SIGMA);
+    let patch_hp: Vec<f32> = patch_i.iter().zip(&patch_low).map(|(hi, lo)| hi - lo).collect();
+
+    let (ox, oy) = (f64::from(x0), f64::from(y0));
+    let m_roi = [
+        [m[0][0], m[0][1], m[0][0] * ox + m[0][1] * oy + m[0][2]],
+        [m[1][0], m[1][1], m[1][0] * ox + m[1][1] * oy + m[1][2]],
+    ];
+    let mask = feather_mask();
+    let max_p = (PATCH - 1) as f64;
+    let (rwu, rhu) = (rw as usize, rh as usize);
+    let mut active_mask = vec![0.0f32; rwu * rhu];
+    let mut any_changed = false;
+
+    for ry in 0..rhu {
+        for rx in 0..rwu {
+            let (u, v) = apply_affine(&m_roi, rx as f64, ry as f64);
+            if !(0.0..=max_p).contains(&u) || !(0.0..=max_p).contains(&v) {
+                continue;
+            }
+            let alpha = sample_f32_plane_bilinear(mask, PATCH, PATCH, u, v) * s;
+            if alpha <= 1e-4 {
+                continue;
+            }
+            let hp = sample_f32_plane_bilinear(&patch_hp, PATCH, PATCH, u, v);
+            let idx = ry * rwu + rx;
+            let new_i = (base.i[idx] + alpha * hp).clamp(0.0, source_max_i);
+            if (new_i - base.i[idx]).abs() > 1e-6 {
+                base.i[idx] = new_i;
+                active_mask[idx] = alpha;
+                any_changed = true;
+            }
+        }
+    }
+
+    if any_changed {
+        crate::hdr::write_ictcp_to_p010_roi(p010, (w, h), (x0, y0), &base, Some(&active_mask));
+    }
+    Ok(true)
+}
+
+/// Box-averages 10-bit `p010le` luma into YuNet's `[1, 3, 640, 640]` BGR `f32` input tensor for
+/// HDR face detection.
+fn prepare_yunet_input_p010_into(p010: &[u8], w: u32, h: u32, tensor: &mut Vec<f32>) -> ((usize, usize), (usize, usize)) {
+    let scale = (DETECT_MAX_SIDE / w.max(h).max(1) as f32).min(1.0);
+    let (pad_w, pad_h) = (DETECT_MAX_SIDE as usize, DETECT_MAX_SIDE as usize);
+    let rw = ((w as f32 * scale).round() as usize).clamp(1, pad_w);
+    let rh = ((h as f32 * scale).round() as usize).clamp(1, pad_h);
+    let plane = pad_w * pad_h;
+    tensor.resize(3 * plane, 0.0);
+    tensor.fill(0.0);
+    let (wu, hu) = (w as usize, h as usize);
+    for y in 0..rh {
+        let sy0 = y * hu / rh;
+        let sy1 = ((y + 1) * hu / rh).max(sy0 + 1).min(hu);
+        for x in 0..rw {
+            let sx0 = x * wu / rw;
+            let sx1 = ((x + 1) * wu / rw).max(sx0 + 1).min(wu);
+            let mut sum = 0u64;
+            for sy in sy0..sy1 {
+                let row = sy * wu;
+                for sx in sx0..sx1 {
+                    let off = (row + sx) * 2;
+                    let y10 = u16::from_le_bytes([p010[off], p010[off + 1]]) >> 6;
+                    sum += u64::from(y10);
+                }
+            }
+            let count = ((sy1 - sy0) * (sx1 - sx0)) as u64;
+            let y_avg = (sum as f32 / count as f32 - 64.0).clamp(0.0, 876.0) / 876.0 * 255.0;
+            let idx = y * pad_w + x;
+            tensor[idx] = y_avg;
+            tensor[plane + idx] = y_avg;
+            tensor[2 * plane + idx] = y_avg;
+        }
+    }
+    ((pad_w, pad_h), (rw, rh))
+}
+
 /// Fills `tensor` with the NCHW BGR `[1, 3, 640, 640]` `f32` input (`[0.0, 255.0]`) for YuNet:
 /// the picture in the top left corner, black beside it. The model takes no other size.
 fn prepare_yunet_input_into(rgb: &[u8], w: u32, h: u32, tensor: &mut Vec<f32>) -> ((usize, usize), (usize, usize)) {
@@ -886,6 +1008,63 @@ impl Restorer {
         }
         Ok(restored)
     }
+
+    /// Frequency-decoupled BT.2100 `ICtCp` face restoration directly on a 10-bit `p010le` HDR
+    /// video frame, preserving BT.2020 chroma and peak luminance with zero clipping.
+    pub fn restore_p010_hdr(
+        &mut self,
+        p010: &mut [u8],
+        w: u32,
+        h: u32,
+        transfer: crate::hdr::HdrTransfer,
+        strength: f32,
+    ) -> Result<usize> {
+        self.restore_p010_hdr_cancellable(p010, w, h, transfer, strength, &Cancel::default())
+    }
+
+    /// Like [`Restorer::restore_p010_hdr`], checking `cancel` before detection and before each face.
+    pub fn restore_p010_hdr_cancellable(
+        &mut self,
+        p010: &mut [u8],
+        w: u32,
+        h: u32,
+        transfer: crate::hdr::HdrTransfer,
+        strength: f32,
+        cancel: &Cancel,
+    ) -> Result<usize> {
+        let s = strength.clamp(0.0, 1.0);
+        let need = crate::hdr::p010_frame_bytes(w, h);
+        if s <= 0.0 || w == 0 || h == 0 || p010.len() < need {
+            return Ok(0);
+        }
+        cancel.check()?;
+        let (pad, fit) = prepare_yunet_input_p010_into(p010, w, h, &mut self.yunet_input);
+        let faces = self.run_yunet_on_scratch(pad, fit, (w, h))?;
+        if faces.is_empty() {
+            return Ok(0);
+        }
+        let mut restored = 0usize;
+        for face in &faces {
+            cancel.check()?;
+            let Some(m) = estimate_similarity(&face.landmarks, &FFHQ_TEMPLATE) else { continue };
+            let Some(inv_m) = invert_affine(m) else { continue };
+            let Some(raw_roi) = roi_for_affine(&inv_m, w, h) else { continue };
+            let roi @ (x0, y0, rw, rh) = align_roi_even(raw_roi, w, h);
+            let (ox, oy) = (f64::from(x0), f64::from(y0));
+            let inv_m_roi = [
+                [inv_m[0][0], inv_m[0][1], inv_m[0][2] - ox],
+                [inv_m[1][0], inv_m[1][1], inv_m[1][2] - oy],
+            ];
+            let ictcp_roi = crate::hdr::ictcp_from_p010_roi(p010, (w, h), roi, transfer)?;
+            self.roi_rgb = crate::hdr::ictcp_intensity_to_rgb24(&ictcp_roi);
+            align_512_into(&self.roi_rgb, rw, rh, &inv_m_roi, &mut self.align_nchw);
+            self.restore_patch_into()?;
+            if restore_roi_ictcp_hdr(p010, (w, h), transfer, &m, &inv_m, &self.patch_rgb, s)? {
+                restored += 1;
+            }
+        }
+        Ok(restored)
+    }
 }
 
 fn open_restorer_session(env: &ort::environment::Environment, path: &Path, kind: RestorerKind, provider: Option<Provider>) -> Result<Session> {
@@ -1168,6 +1347,73 @@ mod tests {
         // Inside ROI should actually have changed.
         let center = 40 * w as usize + 50;
         assert_ne!(yuv[center], before[center]);
+    }
+
+    #[test]
+    fn hdr_ictcp_face_roi_preserves_non_face_pixels_flat_chroma_and_peak_luminance() {
+        use crate::hdr::{HdrTransfer, IctcpFrame, ictcp_from_p010, ictcp_to_p010, pq_inv_eotf};
+
+        let (w, h) = (128u32, 128u32);
+        let n = (w * h) as usize;
+        // Uniform saturated BT.2020 HDR frame at ~1000 nits with distinct non-zero Ct/Cp chroma.
+        let base_i = pq_inv_eotf(1000.0 / 10_000.0) as f32;
+        let base_ct = 0.08f32;
+        let base_cp = -0.06f32;
+        let frame = IctcpFrame {
+            width: w,
+            height: h,
+            transfer: HdrTransfer::Pq,
+            i: vec![base_i; n],
+            ct: vec![base_ct; n],
+            cp: vec![base_cp; n],
+        };
+        let orig_p010 = ictcp_to_p010(&frame);
+
+        // Place the 512x512 aligned face patch mapped into [32..96, 32..96] (scale 8x into 512).
+        let m = [[8.0, 0.0, -256.0], [0.0, 8.0, -256.0]];
+        let inv_m = invert_affine(m).unwrap();
+
+        // 1. Flat restored patch with +40 brightness bias -> high-pass is 0 -> frame is bit-exact!
+        let mut flat_p010 = orig_p010.clone();
+        let flat_patch = vec![230u8; PATCH * PATCH * 3];
+        assert!(restore_roi_ictcp_hdr(&mut flat_p010, (w, h), HdrTransfer::Pq, &m, &inv_m, &flat_patch, 0.85).unwrap());
+        assert_eq!(flat_p010, orig_p010, "flat patch must leave HDR luma and chroma bit-exact");
+
+        // 2. Restored patch with crisp high-frequency eye detail -> transfers detail inside face,
+        //    never touches pixels outside the face ROI, never overshoots source peak, preserves chroma.
+        let mut detail_p010 = orig_p010.clone();
+        let mut detail_patch = vec![140u8; PATCH * PATCH * 3];
+        for y in 200..312 {
+            for x in 200..312 {
+                let v = if ((x / 4) + (y / 4)) % 2 == 0 { 255u8 } else { 40u8 };
+                let idx = (y * PATCH + x) * 3;
+                detail_patch[idx..idx + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        assert!(restore_roi_ictcp_hdr(&mut detail_p010, (w, h), HdrTransfer::Pq, &m, &inv_m, &detail_patch, 0.8).unwrap());
+
+        let orig_ictcp = ictcp_from_p010(&orig_p010, w, h, HdrTransfer::Pq).unwrap();
+        let out_ictcp = ictcp_from_p010(&detail_p010, w, h, HdrTransfer::Pq).unwrap();
+
+        // Non-face corner pixels must be byte-identical in p010.
+        for y in 0..24usize {
+            for x in 0..24usize {
+                let off = (y * w as usize + x) * 2;
+                assert_eq!(&detail_p010[off..off + 2], &orig_p010[off..off + 2], "non-face pixel ({x},{y}) changed");
+            }
+        }
+        // Peak intensity must never exceed source peak (zero clipping / overshoot).
+        assert!(out_ictcp.max_intensity() <= orig_ictcp.max_intensity() + 0.002);
+        // Chroma Ct/Cp across the entire frame stays tightly locked to the original BT.2020 chroma.
+        let max_ct_err = orig_ictcp.ct.iter().zip(&out_ictcp.ct).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_cp_err = orig_ictcp.cp.iter().zip(&out_ictcp.cp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_ct_err < 0.01 && max_cp_err < 0.01, "HDR chroma drifted: ct={max_ct_err}, cp={max_cp_err}");
+        // Interior face pixels actually received high-frequency detail transfer.
+        let center_changes = (52..76usize)
+            .flat_map(|y| (52..76usize).map(move |x| y * w as usize + x))
+            .filter(|&i| (out_ictcp.i[i] - orig_ictcp.i[i]).abs() > 0.002)
+            .count();
+        assert!(center_changes > 0, "expected face interior to receive ICtCp high-pass detail");
     }
 
     #[cfg(windows)]

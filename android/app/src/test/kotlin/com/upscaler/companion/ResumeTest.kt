@@ -271,17 +271,25 @@ class ResumeTest {
     }
 
     @Test
-    fun anOlderPcGetsTheFileInOneGo() = runBlocking {
+    fun allUploadsUseResumablePiecesAndSkipProbeWhenResumeDisabled() = runBlocking {
         val file = File(folder.root, "f.mp4").apply { writeBytes(content) }
-        // Known to be older, or older again since the phone last heard from it.
-        for ((resume, asked) in listOf(false to 0, true to 1)) {
-            val pc = Pc(resumes = false)
-            server.dispatcher = pc
-            assertEquals(7L, send(file, resume).id)
-            assertArrayEquals(content, pc.file.readByteArray())
-            assertEquals(1, pc.posts().size)
-            assertEquals(asked, pc.requests.size - 1)
-        }
+        // With resume = false, starts immediately at offset 0 via /api/v1/ingest/piece with no GET probe.
+        val pcNoProbe = Pc(resumes = true)
+        server.dispatcher = pcNoProbe
+        assertEquals(7L, send(file, resume = false).id)
+        assertArrayEquals(content, pcNoProbe.file.readByteArray())
+        assertTrue(pcNoProbe.requests.all { it.path == "/api/v1/ingest/piece" })
+        assertTrue(pcNoProbe.requests.none { it.method == "GET" })
+        assertEquals(3, pcNoProbe.posts().size)
+
+        // With resume = true, probes GET /api/v1/ingest/piece first, then streams pieces.
+        val pcWithProbe = Pc(resumes = true)
+        server.dispatcher = pcWithProbe
+        assertEquals(7L, send(file, resume = true).id)
+        assertArrayEquals(content, pcWithProbe.file.readByteArray())
+        assertEquals("GET", pcWithProbe.requests.first().method)
+        assertEquals("/api/v1/ingest/piece", pcWithProbe.requests.first().path)
+        assertEquals(3, pcWithProbe.posts().size)
     }
 
     @Test

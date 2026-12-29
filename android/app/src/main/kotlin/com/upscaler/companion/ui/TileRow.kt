@@ -36,10 +36,11 @@ fun TileRow() {
                 )
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val tileLabel = stringResource(R.string.tile_label)
                 CompactActionButton(label = stringResource(R.string.tile_add), accent = false, onClick = {
                     context.getSystemService(StatusBarManager::class.java)?.requestAddTileService(
                         ComponentName(context, SendTile::class.java),
-                        context.getString(R.string.tile_label),
+                        tileLabel,
                         Icon.createWithResource(context, R.drawable.ic_bubble),
                         context.mainExecutor,
                     ) {}

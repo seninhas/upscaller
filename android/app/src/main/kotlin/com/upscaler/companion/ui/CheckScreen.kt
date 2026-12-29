@@ -22,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -35,17 +36,24 @@ import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.Check
 import com.upscaler.companion.data.CheckStatus
 import com.upscaler.companion.data.PhoneReport
+import com.upscaler.companion.work.UnifiedPushClient
 
-/** Runs the phone check, shows what it found and sends it to the PC. */
+/** Runs the phone check, shows what it found, surfaces WoL/UnifiedPush status, and sends to PC. */
 @Composable
 fun CheckScreen(app: UpscalerApp, onBack: () -> Unit) {
     val context = LocalContext.current
     val state by app.phoneCheck.state.collectAsState()
+    val wakeTarget by app.prefs.wakeTarget.collectAsState()
+    val pushEnabled by app.prefs.pushEnabled.collectAsState()
+    val pushDistributor by app.prefs.pushDistributor.collectAsState()
+    val pushEndpoint by app.prefs.pushEndpoint.collectAsState()
+    val distributors = remember(context) { UnifiedPushClient.findDistributors(context) }
+    val shareLabel = stringResource(R.string.check_share)
     val busy = state.step != null
 
     fun share(report: PhoneReport) {
         val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report.toText())
-        context.startActivity(Intent.createChooser(send, context.getString(R.string.check_share)))
+        context.startActivity(Intent.createChooser(send, shareLabel))
     }
 
     Scaffold(
@@ -79,6 +87,51 @@ fun CheckScreen(app: UpscalerApp, onBack: () -> Unit) {
                     ) { Text(stringResource(R.string.check_share), color = UpscalerColors.Text) }
                 }
             }
+
+            // Contextual UnifiedPush toggle — shown ONLY when a distributor is installed on this phone.
+            if (distributors.isNotEmpty()) {
+                val chosenDist = pushDistributor?.takeIf { it in distributors } ?: distributors.first()
+                UpscalerSwitchRow(
+                    title = "Instant Push Wakeups",
+                    text = if (pushEnabled && !pushEndpoint.isNullOrBlank()) {
+                        "Active via $chosenDist (RFC 8291 encrypted). Officina wakes this phone as soon as jobs finish."
+                    } else if (pushEnabled) {
+                        "Registering with $chosenDist…"
+                    } else {
+                        "Use $chosenDist (zero Google Play Services) for instant completion alerts without background polling."
+                    },
+                    checked = pushEnabled,
+                    onChange = { on ->
+                        if (on) UnifiedPushClient.register(app, chosenDist) else UnifiedPushClient.unregister(app)
+                    },
+                )
+            }
+
+            // Surface Modern Standby (S0ix) / Wake-on-LAN status & hint from PC health.
+            wakeTarget?.takeIf { !it.status.isNullOrBlank() || !it.hint.isNullOrBlank() }?.let { wake ->
+                UpscalerCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val statusLabel = wake.status?.takeIf { it.isNotBlank() } ?: "WOL"
+                        val tagColor = if (statusLabel.contains("ready", ignoreCase = true) || statusLabel.contains("ok", ignoreCase = true)) {
+                            UpscalerColors.Good
+                        } else {
+                            UpscalerColors.Warn
+                        }
+                        StatusTag(text = statusLabel, color = tagColor)
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Wake-on-LAN (UDP :9 & :7)", color = UpscalerColors.Text, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                            wake.hint?.takeIf { it.isNotBlank() }?.let { hint ->
+                                Text(hint, color = UpscalerColors.Weak, fontSize = 12.sp, lineHeight = 16.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
             state.step?.let {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = UpscalerColors.Accent)

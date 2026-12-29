@@ -50,6 +50,8 @@ internal fun QuickIngestCommandStrip(
     onUrlChange: (String) -> Unit,
     mode: IngestMode,
     onModeSelect: (IngestMode) -> Unit,
+    selectedPresetId: String?,
+    onSelectPreset: (String?) -> Unit,
     online: Boolean,
     busy: Boolean,
     inspecting: Boolean,
@@ -310,6 +312,13 @@ internal fun QuickIngestCommandStrip(
                     }
                 }
                 WishBar(app, mode)
+                PresetChipBar(
+                    app = app,
+                    mode = mode,
+                    mediaFilter = null,
+                    selectedPresetId = selectedPresetId,
+                    onSelect = onSelectPreset,
+                )
                 if (onCreate != null) {
                     Row(
                         modifier = Modifier

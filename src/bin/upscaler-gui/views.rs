@@ -12,7 +12,7 @@ use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 use upscaler::config::Config;
 use upscaler::fetch::Browser;
 use upscaler::media::Dynamic;
-use upscaler::options::{AiEngine, Area, Codec, Container, Engine, Method, Provider, Quality};
+use upscaler::options::{AiEngine, AiStyle, Area, Codec, Container, Engine, Method, Provider, Quality, TargetVmaf};
 use upscaler::picture::{self, Format};
 use upscaler::report::{CheckStatus, PhoneReport};
 use upscaler::share;
@@ -168,6 +168,63 @@ fn codec_short(c: Codec) -> &'static str {
     }
 }
 
+fn ai_style_short(style: AiStyle) -> &'static str {
+    match style {
+        AiStyle::Natural => "AI",
+        AiStyle::Balanced => "BAL",
+        AiStyle::Sharp => "SHARP",
+        AiStyle::Temporal => "TEMP",
+        AiStyle::LegacyX4 => "SHARP",
+    }
+}
+
+/// Compact monospace summary pills for a Queue Rail card (e.g. `["4K", "AV1", "AI"]` or `["2×", "PNG", "SHARP"]`).
+pub fn card_badges(item: &Item) -> Vec<String> {
+    if let Some(p) = &item.pic {
+        let mut pills = vec![p.choices.size.label(), p.choices.format.label().to_string()];
+        let mode = match (p.choices.method, p.choices.sharp && p.offer.styles) {
+            (Method::Fast, _) => "FAST",
+            (Method::Ai, true) => "SHARP",
+            (Method::Ai, false) => "AI",
+        };
+        pills.push(mode.into());
+        if p.choices.faces.is_some() {
+            pills.push("FACES".into());
+        }
+        return pills;
+    }
+    let Some(offer) = &item.offer else { return Vec::new() };
+    let mut pills = Vec::with_capacity(4);
+    if let Some(r) = offer.resolution(item.choices.resolution) {
+        pills.push(short_name(r.short));
+    }
+    pills.push(codec_short(item.choices.codec).into());
+    let mode = match item.choices.method {
+        Method::Fast => "FAST",
+        Method::Ai => ai_style_short(item.effective_ai_style()),
+    };
+    pills.push(mode.into());
+    if let Some(tv) = item.overrides.target_vmaf {
+        pills.push(format!("VMAF {}", tv.score));
+    } else if item.choices.smooth {
+        pills.push("SMOOTH".into());
+    }
+    pills
+}
+
+fn micro_badge(ui: &mut egui::Ui, text: &str, accent: bool) {
+    let stroke = if accent { ACCENT.gamma_multiply(0.75) } else { BORDER };
+    let fg = if accent { ACCENT_HI } else { WEAK };
+    egui::Frame::new()
+        .fill(RAISED)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(RADIUS)
+        .inner_margin(Margin::symmetric(4, 1))
+        .show(ui, |ui| {
+            ui.label(theme::mono(text, 9.5, fg));
+        });
+}
+
 fn thumbnail(ui: &mut egui::Ui, item: &Item, size: Vec2) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(size, egui::Sense::hover());
     ui.painter().rect_filled(rect, RADIUS, theme::BG);
@@ -220,43 +277,104 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             let chosen = app.chosen();
+            let drag_state_id = egui::Id::unique("queue-drag-ready-id");
+            let mut dragging_id: Option<u64> = ui.ctx().data(|d| d.get_temp(drag_state_id));
+            if dragging_id.is_some_and(|id| !app.item(id).is_some_and(|it| matches!(it.status, Status::Ready))) {
+                dragging_id = None;
+            }
+            let pointer_released = ui.input(|i| i.pointer.any_released());
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+
             for item in &app.items {
                 if !app.item_visible(item) {
                     continue;
                 }
                 let selected = app.selected == Some(item.id);
+                let is_ready = matches!(item.status, Status::Ready);
+                let is_dragged = dragging_id == Some(item.id);
                 let fill = if chosen.contains(&item.id) { RAISED } else { theme::BG };
-                let stroke = Stroke::new(1.0, if selected { BORDER } else { DIVIDER });
+                let stroke = Stroke::new(1.0, if is_dragged { ACCENT } else if selected { BORDER } else { DIVIDER });
+                let badges = if matches!(item.status, Status::Ready | Status::Queued | Status::Done(_)) {
+                    card_badges(item)
+                } else {
+                    Vec::new()
+                };
                 let inner = egui::Frame::new().fill(fill).stroke(stroke).corner_radius(RADIUS).inner_margin(Margin::same(7)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        thumbnail(ui, item, Vec2::new(56.0, 36.0));
+                        if is_ready {
+                            ui.label(theme::mono("⋮⋮", 10.0, if is_dragged { ACCENT_HI } else { WEAK }))
+                                .on_hover_text("Drag to reorder Ready queue items");
+                        }
+                        thumbnail(ui, item, Vec2::new(52.0, 34.0));
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.set_width((ui.available_width() - 16.0).max(40.0));
                             ui.horizontal(|ui| {
                                 ui.set_max_width(ui.available_width());
-                                ui.add(egui::Label::new(theme::strong(item.name(), 12.5)).truncate());
+                                ui.add(egui::Label::new(theme::strong(item.name(), 12.0)).truncate());
                             });
-                            let (line, color) = status_line(item);
-                            ui.add(egui::Label::new(theme::mono(line, 10.5, color)).truncate());
+                            if !badges.is_empty() && matches!(item.status, Status::Ready) {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+                                    for (idx, b) in badges.iter().take(4).enumerate() {
+                                        let accent = idx == 2 && b != "FAST" || b.starts_with("VMAF");
+                                        micro_badge(ui, b, accent);
+                                    }
+                                });
+                            } else {
+                                let (line, color) = status_line(item);
+                                ui.add(egui::Label::new(theme::mono(line, 10.5, color)).truncate());
+                                if !badges.is_empty() && matches!(item.status, Status::Queued | Status::Done(_)) {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+                                        for (idx, b) in badges.iter().take(3).enumerate() {
+                                            micro_badge(ui, b, idx == 2 && b != "FAST");
+                                        }
+                                    });
+                                }
+                            }
                             if let Status::Working(w) | Status::Downloading(w) = &item.status {
                                 theme::progress(ui, w.progress.fraction, 3.0);
                             }
                         });
                     });
                 });
-                let r = inner.response.interact(egui::Sense::click());
+                let sense = if is_ready { egui::Sense::click_and_drag() } else { egui::Sense::click() };
+                let r = inner.response.interact(sense);
+                if is_ready && r.drag_started() {
+                    dragging_id = Some(item.id);
+                }
+                if is_dragged {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+                let hovered_for_drop = is_ready
+                    && dragging_id.is_some_and(|from| from != item.id)
+                    && pointer_pos.is_some_and(|p| r.rect.contains(p));
+                if hovered_for_drop {
+                    let top_half = pointer_pos.is_some_and(|p| p.y < r.rect.center().y);
+                    let y = if top_half { r.rect.top() } else { r.rect.bottom() };
+                    ui.painter().line_segment(
+                        [egui::pos2(r.rect.left() + 4.0, y), egui::pos2(r.rect.right() - 4.0, y)],
+                        Stroke::new(2.0, ACCENT),
+                    );
+                    if pointer_released
+                        && let Some(from_id) = dragging_id.take()
+                    {
+                        actions.push(Action::Reorder(from_id, item.id));
+                    }
+                }
                 if selected {
                     let bar = egui::Rect::from_min_size(r.rect.left_top() + Vec2::new(0.0, 1.0), Vec2::new(2.5, (r.rect.height() - 2.0).max(8.0)));
                     ui.painter().rect_filled(bar, 1, ACCENT);
-                } else if r.hovered() {
+                } else if r.hovered() && dragging_id.is_none() {
                     ui.painter().rect_stroke(r.rect, RADIUS, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
                 }
                 // Hover remove button in top-right corner.
                 let close = egui::Rect::from_center_size(r.rect.right_top() + Vec2::new(-11.0, 11.0), Vec2::splat(16.0));
                 let mut removed = false;
-                if r.hovered() || ui.rect_contains_pointer(close) {
+                if dragging_id.is_none() && (r.hovered() || ui.rect_contains_pointer(close)) {
                     let c = ui.interact(close, ui.scope_id().with(("remove", item.id)), egui::Sense::click());
                     if c.hovered() {
                         ui.painter().rect_filled(close, 3, ACCENT);
@@ -273,11 +391,15 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                         removed = true;
                     }
                 }
-                if r.clicked() && !removed {
+                if r.clicked() && !removed && dragging_id.is_none() {
                     let held = ui.input(|i| i.modifiers);
                     actions.push(if held.command || held.shift { Action::SelectMore(item.id, held.shift) } else { Action::Select(item.id) });
                 }
             }
+            if pointer_released || !primary_down {
+                dragging_id = None;
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(drag_state_id, dragging_id));
             auto::server_section(ui, app, actions);
         });
     });
@@ -462,6 +584,7 @@ fn video_inspector(
         let Some(offer) = item.offer.as_deref() else { return };
         let rec = offer.recommended;
         let choices = &mut item.choices;
+        let overrides = &mut item.overrides;
         let preview = &mut item.preview;
         let output = &mut item.output;
         let custom_output = &mut item.custom_output;
@@ -546,17 +669,75 @@ fn video_inspector(
                             EngineChoice::Fast => {
                                 choices.method = Method::Fast;
                                 choices.faces = None;
+                                overrides.style = None;
                             }
                             EngineChoice::AiNatural => {
                                 choices.method = Method::Ai;
                                 choices.sharp = false;
+                                overrides.style = Some(AiStyle::Natural);
                             }
                             EngineChoice::AiSharp => {
                                 choices.method = Method::Ai;
                                 choices.sharp = true;
+                                overrides.style = None;
                             }
                         }
                         changed = true;
+                    }
+
+                    // AI STYLE (v1.0 optional model matrix: NAT | BAL | SHARP | TEMP)
+                    let has_v1_models = offer.srvgg_balanced_model || offer.plksr_tiny_model || offer.temporal_span_model;
+                    if choices.method == Method::Ai && has_v1_models {
+                        ui.add_space(4.0);
+                        let mut active_style = overrides.style.unwrap_or(if choices.sharp && offer.sharp_ok { AiStyle::LegacyX4 } else { AiStyle::Natural });
+                        theme::spec_header(ui, "AI Style", &active_style.label().to_uppercase());
+                        let style_segs = [
+                            theme::Segment {
+                                value: AiStyle::Natural,
+                                label: "NAT".into(),
+                                enabled: Ok(()),
+                                hover: AiStyle::Natural.blurb().into(),
+                                recommended: true,
+                            },
+                            theme::Segment {
+                                value: AiStyle::Balanced,
+                                label: "BAL".into(),
+                                enabled: if offer.srvgg_balanced_model {
+                                    Ok(())
+                                } else {
+                                    Err(format!("Requires {} in \"{}\".", upscaler::onnx::SRVGG_BALANCED_FILE, upscaler::tools::MODELS_FOLDER))
+                                },
+                                hover: AiStyle::Balanced.blurb().into(),
+                                recommended: false,
+                            },
+                            theme::Segment {
+                                value: AiStyle::Sharp,
+                                label: "SHARP".into(),
+                                enabled: if offer.plksr_tiny_model {
+                                    Ok(())
+                                } else {
+                                    Err(format!("Requires {} in \"{}\".", upscaler::onnx::PLKSR_TINY_FILE, upscaler::tools::MODELS_FOLDER))
+                                },
+                                hover: AiStyle::Sharp.blurb().into(),
+                                recommended: false,
+                            },
+                            theme::Segment {
+                                value: AiStyle::Temporal,
+                                label: "TEMP".into(),
+                                enabled: if offer.temporal_span_model {
+                                    Ok(())
+                                } else {
+                                    Err(format!("Requires {} in \"{}\".", upscaler::onnx::TEMPORAL_SPAN_FILE, upscaler::tools::MODELS_FOLDER))
+                                },
+                                hover: AiStyle::Temporal.blurb().into(),
+                                recommended: false,
+                            },
+                        ];
+                        if theme::segmented(ui, &mut active_style, &style_segs) {
+                            overrides.style = Some(active_style);
+                            choices.sharp = matches!(active_style, AiStyle::LegacyX4);
+                            changed = true;
+                        }
                     }
 
                     // FACES
@@ -595,7 +776,14 @@ fn video_inspector(
 
                     // QUALITY
                     ui.add_space(6.0);
-                    theme::spec_header(ui, "Quality", &if editing { "ALWAYS FULL".into() } else { choices.quality.label().to_uppercase() });
+                    let q_readout = if editing {
+                        "ALWAYS FULL".into()
+                    } else if let Some(tv) = overrides.target_vmaf {
+                        format!("VMAF {}", tv.score)
+                    } else {
+                        choices.quality.label().to_uppercase()
+                    };
+                    theme::spec_header(ui, "Quality", &q_readout);
                     let q_segs: Vec<theme::Segment<Quality>> = [
                         (Quality::Balanced, "BAL"),
                         (Quality::High, "HIGH"),
@@ -605,7 +793,45 @@ fn video_inspector(
                     .map(|(q, lbl)| theme::Segment { value: q, label: lbl.into(), enabled: Ok(()), hover: q.blurb().into(), recommended: q == rec.quality })
                     .collect();
                     if !editing {
-                        changed |= theme::segmented(ui, &mut choices.quality, &q_segs);
+                        if theme::segmented(ui, &mut choices.quality, &q_segs) {
+                            overrides.target_vmaf = None;
+                            changed = true;
+                        }
+                        // Opt-in Target VMAF 3-step secant CQ search for Fast SDR jobs.
+                        if choices.method == Method::Fast && offer.media.dynamic() == Dynamic::Sdr {
+                            let backend_lbl = if offer.libvmaf_cuda {
+                                Some("libvmaf_cuda")
+                            } else if offer.libvmaf {
+                                Some("libvmaf")
+                            } else if offer.xpsnr {
+                                Some("xpsnr")
+                            } else {
+                                None
+                            };
+                            let mut vmaf_on = overrides.target_vmaf.is_some();
+                            let hover = match backend_lbl {
+                                Some(b) => format!("3-step secant CQ search targeting perceptual VMAF (harmonic mean via {b})."),
+                                None => "Requires FFmpeg built with libvmaf_cuda, libvmaf, or xpsnr.".into(),
+                            };
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                let cb = ui
+                                    .add_enabled(backend_lbl.is_some(), egui::Checkbox::new(&mut vmaf_on, "Target VMAF"))
+                                    .on_hover_text(&hover)
+                                    .on_disabled_hover_text(&hover);
+                                if cb.changed() {
+                                    overrides.target_vmaf = vmaf_on.then(TargetVmaf::default);
+                                    changed = true;
+                                }
+                                if let Some(tv) = overrides.target_vmaf.as_mut() {
+                                    ui.spacing_mut().slider_width = (ui.available_width() - 48.0).max(56.0);
+                                    let r = ui
+                                        .add(egui::Slider::new(&mut tv.score, TargetVmaf::MIN..=TargetVmaf::MAX))
+                                        .on_hover_text("Target perceptual quality score (80–99; 95 is visually transparent).");
+                                    changed |= r.drag_stopped() || (r.changed() && !r.dragged());
+                                }
+                            });
+                        }
                     }
 
                     // TRIM (inline right in inspector)
@@ -1086,7 +1312,7 @@ fn welcome(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     }
                 });
                 ui.add_space(10.0);
-                ui.label(theme::mono("CTRL+O BROWSE · CTRL+V PASTE LINK · ↑/↓ NAVIGATE", 10.5, WEAK));
+                ui.label(theme::mono("CTRL+O BROWSE · CTRL+V PASTE URLS/FILES · ↑/↓ NAVIGATE", 10.5, WEAK));
                 ui.add_space(6.0);
                 link_box(ui, app, actions);
             });
@@ -1421,13 +1647,28 @@ fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
     match &preview.shown {
         Some((key, before, after)) => {
             let aspect = before.size_vec2().x / before.size_vec2().y.max(1.0);
-            let method = match (key.method, key.sharp && offer.sharp_ok) {
-                (Method::Fast, _) => "FAST",
-                (Method::Ai, true) => "AI SHARP",
-                (Method::Ai, false) => "AI",
+            let method = match key.method {
+                Method::Fast => "FAST",
+                Method::Ai => match key.ai_style {
+                    AiStyle::Natural => "AI",
+                    AiStyle::Balanced => "AI BAL",
+                    AiStyle::Sharp => "AI SHARP",
+                    AiStyle::Temporal => "AI TEMP",
+                    AiStyle::LegacyX4 => "AI SHARP",
+                },
             };
             let after_label = format!("{method} · {}", short_name(key.resolution));
-            let pair = compare::Pair { before: Some(before.id()), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("SRC", &after_label), overlay: None };
+            let fast = preview.fast_tex.as_ref().filter(|(fk, _)| *fk == *key).map(|(_, t)| t.id());
+            let pair = compare::Pair {
+                before: Some(before.id()),
+                fast,
+                after: after.id(),
+                aspect,
+                after_px: after.size()[0] as u32,
+                labels: ("SRC", &after_label),
+                overlay: None,
+                is_ai: key.method == Method::Ai,
+            };
             let v = &offer.media.video;
             preview.view.marking &= editable;
             if let Some(area) = show_marking(ui, &mut preview.view, &pair, canvas_h, choices.clean, (v.width, v.height)) {
@@ -1466,16 +1707,21 @@ fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
                 nudged = true;
             }
         }
-        let status_reserve = if preview.pending.is_some() { 110.0 } else { 10.0 };
+        let status_reserve = if preview.pending.is_some() { 150.0 } else { 10.0 };
         ui.spacing_mut().slider_width = (ui.available_width() - status_reserve).max(80.0);
         let r = ui.add(egui::Slider::new(&mut preview.at, 0.0..=1.0).show_value(false));
         let dragging = r.dragged();
+        if dragging && r.changed() {
+            preview.cancel_pending();
+            actions.push(Action::ScrubPreview(item_id, preview.at));
+        }
         if nudged || r.drag_stopped() || (r.changed() && !dragging) {
             preview.debounce();
         }
         if preview.pending.is_some() {
             ui.spinner();
-            ui.label(theme::mono("UPDATING", 10.5, WEAK));
+            let lbl = if preview.viewport_staged { "1:1 AI · REFINING" } else { "UPDATING" };
+            ui.label(theme::mono(lbl, 10.5, WEAK));
         }
         let settled = preview.debounce_until.is_none_or(|t| std::time::Instant::now() >= t);
         let gpu_paused = choices.method == Method::Ai && upscaler::vram::is_busy();
@@ -1507,7 +1753,16 @@ fn picture_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) 
                 (Method::Ai, false) => "AI",
             };
             let after_label = if key.quick_crop { format!("{method} · 1:1 CROP") } else { format!("{method} · {}PX", key.resolution) };
-            let pair = compare::Pair { before: Some(before.id()), after: after.id(), aspect, after_px: after.size()[0] as u32, labels: ("SRC", &after_label), overlay: None };
+            let pair = compare::Pair {
+                before: Some(before.id()),
+                fast: None,
+                after: after.id(),
+                aspect,
+                after_px: after.size()[0] as u32,
+                labels: ("SRC", &after_label),
+                overlay: None,
+                is_ai: key.method == Method::Ai,
+            };
             compare::show(ui, &mut item.preview.view, &pair, canvas_h);
         }
         None => {
@@ -1660,7 +1915,9 @@ fn link_box(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
             }
         });
         let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let why = tools.and_then(|t| upscaler::fetch::why_not(t, text.trim())).filter(|_| !text.trim().is_empty());
+        let pasted_entries = crate::parse_pasted_entries(&text);
+        let first_url = pasted_entries.urls.first().map(String::as_str).unwrap_or(text.trim());
+        let why = tools.and_then(|t| upscaler::fetch::why_not(t, first_url)).filter(|_| !text.trim().is_empty());
         if let Some(why) = &why {
             ui.label(RichText::new(why).color(WARN).size(11.0));
         }
@@ -1672,7 +1929,13 @@ fn link_box(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                 || (entered && ok))
                 && ok
             {
-                actions.push(Action::AddLink(text.trim().to_string()));
+                if pasted_entries.urls.is_empty() {
+                    actions.push(Action::AddLink(text.trim().to_string()));
+                } else {
+                    for url in pasted_entries.urls {
+                        actions.push(Action::AddLink(url));
+                    }
+                }
                 text.clear();
                 close = true;
             }
@@ -1862,4 +2125,66 @@ fn phone_report(ui: &mut egui::Ui, report: &PhoneReport) {
             ui.add_space(3.0);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use upscaler::gpu::Gpu;
+    use upscaler::media::Media;
+    use upscaler::options::{Choices, Offer, PlanOverrides, TargetVmaf};
+
+    fn sample_video_item(method: Method, style: Option<AiStyle>, target_vmaf: Option<TargetVmaf>) -> Item {
+        let json = br#"{"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"pix_fmt":"yuv420p","r_frame_rate":"30/1","avg_frame_rate":"30/1"}],"format":{"duration":"10.0","size":"10000000"}}"#;
+        let media = Media::parse(json).unwrap();
+        let gpu = Gpu { nvenc: vec![Codec::Av1, Codec::Hevc], libvmaf: true, ..Gpu::default() };
+        let offer = Offer::new(&media, &gpu, Some(AiEngine::Span(Provider::TensorRtRtx)))
+            .unwrap()
+            .with_v1_models(true, true, true, false);
+        let choices = Choices { resolution: 2160, method, codec: Codec::Av1, ..offer.recommended };
+        Item {
+            id: 1,
+            path: PathBuf::from("clip.mp4"),
+            link: None,
+            thumb: None,
+            offer: Some(Box::new(offer)),
+            choices,
+            overrides: PlanOverrides { style, preclean: false, target_vmaf },
+            pic: None,
+            output: PathBuf::from("clip (upscaled 3840x2160).mkv"),
+            output_exists: false,
+            path_exists: true,
+            custom_output: false,
+            status: Status::Ready,
+            estimate: None,
+            free_scratch: None,
+            free_output: None,
+            preview: crate::PreviewState::default(),
+            hand_error: None,
+            remote_mode: None,
+            wish: Default::default(),
+            from: None,
+            recorded: false,
+            kept: (None, None),
+            copy: None,
+            out_dir: None,
+            probing: false,
+        }
+    }
+
+    #[test]
+    fn card_badges_summarize_resolution_codec_style_and_target_vmaf() {
+        let ai_nat = sample_video_item(Method::Ai, Some(AiStyle::Natural), None);
+        assert_eq!(card_badges(&ai_nat), vec!["4K", "AV1", "AI"]);
+
+        let ai_sharp = sample_video_item(Method::Ai, Some(AiStyle::Sharp), None);
+        assert_eq!(card_badges(&ai_sharp), vec!["4K", "AV1", "SHARP"]);
+
+        let ai_temp = sample_video_item(Method::Ai, Some(AiStyle::Temporal), None);
+        assert_eq!(card_badges(&ai_temp), vec!["4K", "AV1", "TEMP"]);
+
+        let fast_vmaf = sample_video_item(Method::Fast, None, Some(TargetVmaf { score: 95 }));
+        assert_eq!(card_badges(&fast_vmaf), vec!["4K", "AV1", "FAST", "VMAF 95"]);
+    }
 }

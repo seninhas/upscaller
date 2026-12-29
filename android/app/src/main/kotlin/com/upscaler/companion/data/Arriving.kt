@@ -123,3 +123,23 @@ suspend fun fetchFinished(
         target
     }
 }
+
+/** Fetches the pre-upscale source image (`GET /api/v1/library/{key}/source`) into cache for Before|After compare. */
+suspend fun fetchSource(
+    app: UpscalerApp,
+    key: String,
+    name: String,
+    onProgress: (done: Long, total: Long) -> Unit = { _, _ -> },
+): File = withContext(Dispatchers.IO) {
+    fetching.getOrPut("src:$key") { Mutex() }.withLock {
+        val safeKey = "src_${key.replace(Regex("[^A-Za-z0-9._-]"), "_")}"
+        val root = File(app.cacheDir, "shared").apply { mkdirs() }
+        val target = File(
+            File(root, safeKey).apply { mkdirs() },
+            "source_${name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "original" }}",
+        )
+        if (target.isFile && target.length() > 0L) return@withLock target
+        app.api.downloadLibrarySource(app.vault.current(), key, PartFile(target), onProgress)
+        target
+    }
+}

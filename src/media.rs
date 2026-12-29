@@ -21,7 +21,7 @@ use crate::units;
 /// Extensions the window app accepts as videos.
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "mts", "wmv", "flv", "mpg", "mpeg", "vob", "3gp"];
 /// Extensions accepted as pictures. GIFs that move are treated as videos once read.
-pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "jfif", "webp", "avif", "bmp", "tif", "tiff", "gif"];
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "jfif", "webp", "avif", "heic", "heif", "bmp", "tif", "tiff", "gif"];
 
 fn has_extension(p: &Path, list: &[&str]) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| list.contains(&e.to_ascii_lowercase().as_str()))
@@ -78,6 +78,34 @@ pub struct Video {
     /// Stored on its side, as phones do for upright video. The size here is the upright one,
     /// which is how FFmpeg hands frames over, unless they stay on the graphics card.
     pub rotated: bool,
+    /// Dolby Vision profile (`5`, `7`, `8`, `10`, …) from stream or frame-0 side data.
+    pub dv_profile: Option<u8>,
+    /// Dolby Vision base-layer signal compatibility ID (`1` = HDR10 / 8.1, `4` = HLG / 8.4).
+    pub dv_bl_signal_compatibility_id: Option<u8>,
+    /// Whether `HDR Dynamic Metadata SMPTE2094-40` (HDR10+) side data is present.
+    pub has_hdr10plus: bool,
+}
+
+impl Video {
+    pub fn dv_profile(&self) -> Option<u8> {
+        self.dv_profile
+    }
+
+    pub fn dv_bl_signal_compatibility_id(&self) -> Option<u8> {
+        self.dv_bl_signal_compatibility_id
+    }
+
+    pub fn is_dv_profile5(&self) -> bool {
+        self.dv_profile == Some(5)
+    }
+
+    pub fn has_hdr10plus(&self) -> bool {
+        self.has_hdr10plus
+    }
+
+    pub fn has_dynamic_hdr(&self) -> bool {
+        self.dv_profile.is_some() || self.has_hdr10plus
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -195,7 +223,40 @@ struct FrameInfo {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SideData {
+    side_data_type: Option<String>,
     rotation: Option<f64>,
+    #[serde(alias = "dovi_profile")]
+    dv_profile: Option<u8>,
+    #[serde(alias = "bl_signal_compatibility_id")]
+    dv_bl_signal_compatibility_id: Option<u8>,
+}
+
+/// Extracts `(dv_profile, dv_bl_signal_compatibility_id, has_hdr10plus)` from ffprobe side data.
+fn extract_dynamic_hdr(list: &[SideData]) -> (Option<u8>, Option<u8>, bool) {
+    let mut dv_profile = None;
+    let mut dv_compat = None;
+    let mut has_hdr10plus = false;
+    for s in list {
+        if let Some(p) = s.dv_profile {
+            dv_profile = Some(p);
+        }
+        if let Some(c) = s.dv_bl_signal_compatibility_id {
+            dv_compat = Some(c);
+        }
+        if let Some(kind) = s.side_data_type.as_deref() {
+            let lower = kind.to_ascii_lowercase();
+            if lower.contains("2094-40") || lower.contains("hdr10+") || lower.contains("dynamic hdr plus") {
+                has_hdr10plus = true;
+            }
+        }
+    }
+    (dv_profile, dv_compat, has_hdr10plus)
+}
+
+/// Dynamic HDR side data on a video's first frame, from `ffprobe -show_frames`.
+pub fn parse_dynamic_hdr(json: &[u8]) -> (Option<u8>, Option<u8>, bool) {
+    let Ok(probe) = serde_json::from_slice::<FrameProbe>(json) else { return (None, None, false) };
+    probe.frames.first().map_or((None, None, false), |f| extract_dynamic_hdr(&f.side_data_list))
 }
 
 /// The rotation FFmpeg applies when it reads a picture's first frame (from the EXIF
@@ -229,6 +290,14 @@ impl Media {
             let frame = tools.ffprobe().args(["-v", "error", "-print_format", "json", "-read_intervals", "%+#1", "-show_frames", "-show_entries", "frame=side_data_list"]).arg(path).output();
             if let Ok(frame) = frame {
                 media.turn(parse_rotation(&frame.stdout));
+            }
+        } else if media.dynamic() != Dynamic::Sdr || media.video.bit_depth >= 10 || matches!(media.video.codec.as_str(), "hevc" | "av1") {
+            // Frame-0 side data carries SMPTE 2094-40 (HDR10+) and in-band DV RPU metadata that
+            // containers don't always mirror in stream-level side_data_list.
+            let frame = tools.ffprobe().args(["-v", "error", "-print_format", "json", "-read_intervals", "%+#1", "-show_frames", "-show_entries", "frame=side_data_list"]).arg(path).output();
+            if let Ok(frame) = frame {
+                let (dv_profile, dv_compat, hdr10plus) = parse_dynamic_hdr(&frame.stdout);
+                media.merge_dynamic_hdr(dv_profile, dv_compat, hdr10plus);
             }
         }
         if media.file_size == 0 {
@@ -273,6 +342,7 @@ impl Media {
         let one_frame = frames == Some(1) && probe.streams.iter().filter(|s| s.codec_type.as_deref() == Some("audio")).count() == 0;
         let kind = if format_name.ends_with("_pipe") || format_name == "image2" || one_frame { Kind::Image } else { Kind::Video };
         let alpha = has_alpha(&pix_fmt);
+        let (dv_profile, dv_bl_signal_compatibility_id, has_hdr10plus) = extract_dynamic_hdr(&v.side_data_list);
 
         let mut media = Self {
             path: PathBuf::new(),
@@ -303,6 +373,9 @@ impl Media {
                 alpha,
                 pixel_aspect: v.sample_aspect_ratio.as_deref().and_then(pixel_aspect),
                 rotated: false,
+                dv_profile,
+                dv_bl_signal_compatibility_id,
+                has_hdr10plus,
             },
             audio: probe
                 .streams
@@ -339,8 +412,40 @@ impl Media {
         match self.video.color.transfer.as_deref() {
             Some("smpte2084") => Dynamic::Hdr10,
             Some("arib-std-b67") => Dynamic::Hlg,
+            _ if self.video.dv_profile == Some(8) && self.video.dv_bl_signal_compatibility_id == Some(4) => Dynamic::Hlg,
+            _ if self.video.dv_profile.is_some() || self.video.has_hdr10plus => Dynamic::Hdr10,
             _ => Dynamic::Sdr,
         }
+    }
+
+    pub fn merge_dynamic_hdr(&mut self, dv_profile: Option<u8>, dv_compat: Option<u8>, has_hdr10plus: bool) {
+        if self.video.dv_profile.is_none() {
+            self.video.dv_profile = dv_profile;
+        }
+        if self.video.dv_bl_signal_compatibility_id.is_none() {
+            self.video.dv_bl_signal_compatibility_id = dv_compat;
+        }
+        self.video.has_hdr10plus |= has_hdr10plus;
+    }
+
+    pub fn dv_profile(&self) -> Option<u8> {
+        self.video.dv_profile()
+    }
+
+    pub fn dv_bl_signal_compatibility_id(&self) -> Option<u8> {
+        self.video.dv_bl_signal_compatibility_id()
+    }
+
+    pub fn is_dv_profile5(&self) -> bool {
+        self.video.is_dv_profile5()
+    }
+
+    pub fn has_hdr10plus(&self) -> bool {
+        self.video.has_hdr10plus()
+    }
+
+    pub fn has_dynamic_hdr(&self) -> bool {
+        self.video.has_dynamic_hdr()
     }
 
     /// Applies a rotation of `degrees` (a multiple of 90) to the size: FFmpeg reads pictures
@@ -488,5 +593,46 @@ mod tests {
     #[test]
     fn audio_only_files_are_refused() {
         assert!(Media::parse(br#"{"streams":[{"codec_type":"audio"}]}"#).is_err());
+    }
+
+    #[test]
+    fn dynamic_hdr_side_data_detects_dolby_vision_profiles_and_hdr10plus() {
+        // Dolby Vision Profile 5 (no smpte2084 tag; proprietary IPTPQc2).
+        let dv5 = br#"{"streams":[{"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"pix_fmt":"yuv420p10le","nb_frames":"120",
+            "side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":5,"dv_bl_signal_compatibility_id":0}]}]}"#;
+        let m = Media::parse(dv5).unwrap();
+        assert_eq!(m.dv_profile(), Some(5));
+        assert_eq!(m.dv_bl_signal_compatibility_id(), Some(0));
+        assert!(m.is_dv_profile5());
+        assert!(!m.has_hdr10plus());
+        assert!(m.has_dynamic_hdr());
+        assert_eq!(m.dynamic(), Dynamic::Hdr10);
+
+        // Dolby Vision Profile 7 + frame-0 HDR10+ (SMPTE 2094-40).
+        let dv7 = br#"{"streams":[{"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"pix_fmt":"yuv420p10le","color_transfer":"smpte2084","nb_frames":"120",
+            "side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":7,"dv_bl_signal_compatibility_id":6}]}]}"#;
+        let mut m7 = Media::parse(dv7).unwrap();
+        assert_eq!(m7.dv_profile(), Some(7));
+        assert!(!m7.is_dv_profile5());
+        let frame0 = br#"{"frames":[{"side_data_list":[{"side_data_type":"HDR Dynamic Metadata SMPTE2094-40"}]}]}"#;
+        let (fp, fc, f10p) = parse_dynamic_hdr(frame0);
+        m7.merge_dynamic_hdr(fp, fc, f10p);
+        assert_eq!(m7.dv_profile(), Some(7));
+        assert!(m7.has_hdr10plus());
+        assert!(m7.has_dynamic_hdr());
+
+        // Dolby Vision Profile 8.1, Profile 8.4 (HLG), and Profile 10 (AV1).
+        let dv84 = br#"{"streams":[{"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"pix_fmt":"yuv420p10le","nb_frames":"60",
+            "side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":8,"dv_bl_signal_compatibility_id":4}]}]}"#;
+        let m84 = Media::parse(dv84).unwrap();
+        assert_eq!(m84.dv_profile(), Some(8));
+        assert_eq!(m84.dv_bl_signal_compatibility_id(), Some(4));
+        assert_eq!(m84.dynamic(), Dynamic::Hlg);
+
+        let dv10 = br#"{"streams":[{"codec_type":"video","codec_name":"av1","width":3840,"height":2160,"pix_fmt":"yuv420p10le","color_transfer":"smpte2084","nb_frames":"60",
+            "side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":10,"dv_bl_signal_compatibility_id":1}]}]}"#;
+        let m10 = Media::parse(dv10).unwrap();
+        assert_eq!(m10.dv_profile(), Some(10));
+        assert!(m10.has_dynamic_hdr());
     }
 }

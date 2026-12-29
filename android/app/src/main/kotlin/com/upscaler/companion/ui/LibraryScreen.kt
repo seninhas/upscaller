@@ -567,8 +567,26 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
                                 name = item.name,
                                 kind = item.kind,
                                 includePrivate = allowPrivate,
+                                hasSource = item.hasSource,
                             )
                         )
+                    },
+                    onCompare = if (!isCubiculum && item.isImage && item.isReady && item.hasSource) {
+                        {
+                            context.startActivity(
+                                PlayerActivity.intent(
+                                    context = context,
+                                    key = item.key,
+                                    name = item.name,
+                                    kind = item.kind,
+                                    includePrivate = false,
+                                    hasSource = true,
+                                    startCompare = true,
+                                )
+                            )
+                        }
+                    } else {
+                        null
                     },
                     onSave = {
                         withGallery({
@@ -636,6 +654,7 @@ private fun LibraryRow(
     onPick: () -> Unit,
     thumbnail: @Composable (Modifier) -> Unit,
     onPlay: () -> Unit,
+    onCompare: (() -> Unit)?,
     onSave: () -> Unit,
     onShare: suspend (onProgress: (Float) -> Unit) -> Unit,
     onCopy: ((CopyPreset) -> Unit)?,
@@ -772,6 +791,9 @@ private fun LibraryRow(
             if (picked == null) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (item.isReady) {
                     CompactActionButton(label = if (item.isImage) "VIEW" else "PLAY", accent = true, onClick = onPlay)
+                    if (onCompare != null) {
+                        CompactActionButton(label = "COMPARE", accent = false, onClick = onCompare)
+                    }
                     CompactActionButton(
                         label = when (saveState) {
                             WorkInfo.State.RUNNING, WorkInfo.State.ENQUEUED -> "SAVING…"

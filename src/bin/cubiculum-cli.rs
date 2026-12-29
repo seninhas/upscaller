@@ -702,7 +702,8 @@ fn run(cli: Cli) -> Result<()> {
             if let Ok(tools) = Tools::find(&config) {
                 let ai = tools.ai.map_or("not available".into(), |e| e.label());
                 let face = tools.face.as_ref().map_or("not installed".into(), |f| f.kind.label().to_string());
-                let smooth = upscaler::smooth::find(&comfy.root, &comfy.models).map_or_else(|e| e, |_| "RIFE ready".into());
+                let smooth = upscaler::smooth::find_preferred(&tools, &comfy.root, &comfy.models)
+                    .map_or_else(|e| e, |s| s.availability_label().to_string());
                 println!("Finish AI:  {ai} · faces: {face} · smooth: {smooth}");
             }
             Ok(())

@@ -112,6 +112,49 @@ impl Finish {
     }
 }
 
+/// Availability of Cubiculum post-generation finishing capabilities on this PC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishAvailability {
+    pub ai_upscale: bool,
+    pub smooth: Result<&'static str, String>,
+    pub faces: bool,
+}
+
+impl FinishAvailability {
+    /// Whether 2× motion smoothing uses native in-process ONNX `RIFE v4.25` (zero ComfyUI / zero `smoothed.mkv`).
+    pub fn smooth_native(&self) -> bool {
+        self.smooth.as_deref() == Ok(smooth::NATIVE_READY_LABEL)
+    }
+}
+
+/// Resolves the preferred smoother for Cubiculum finishing: native ONNX `rife-v4.25.onnx`
+/// first (zero ComfyUI dependency, zero `smoothed.mkv`), falling back to ComfyUI RIFE only
+/// when the ONNX model is absent.
+pub fn find_smoother(tools: &Tools, comfy: Result<&comfy::Comfy, &str>) -> Result<smooth::Smoother, String> {
+    if let Some(native) = smooth::find_native(tools) {
+        return Ok(native);
+    }
+    match comfy {
+        Ok(c) => smooth::find(&c.root, &c.models),
+        Err(why) => Err(why.to_string()),
+    }
+}
+
+/// Reports whether 2× motion smoothing is ready (`"RIFE native ONNX ready"` vs
+/// `"RIFE ready (ComfyUI)"`) or explains what is missing.
+pub fn smooth_available(tools: &Tools, comfy: Result<&comfy::Comfy, &str>) -> Result<&'static str, String> {
+    find_smoother(tools, comfy).map(|s| s.availability_label())
+}
+
+/// Reports availability of Cubiculum chained finishing options (`AI upscale`, `Smooth 2× FPS`, `Faces`).
+pub fn available(tools: &Tools, comfy: Result<&comfy::Comfy, &str>) -> FinishAvailability {
+    FinishAvailability {
+        ai_upscale: tools.ai.is_some(),
+        smooth: smooth_available(tools, comfy),
+        faces: tools.face.is_some(),
+    }
+}
+
 /// Process-wide cached GPU probe so `Studio` needs no extra field and detection runs once.
 fn detected_gpu(tools: &Tools) -> &'static Gpu {
     static GPU: OnceLock<Gpu> = OnceLock::new();
@@ -302,10 +345,7 @@ fn apply_clip(
 
     let gpu = detected_gpu(s.tools);
     let smoother = if want_smooth {
-        match s.comfy {
-            Ok(c) => smooth::find(&c.root, &c.models),
-            Err(why) => Err(why.to_string()),
-        }
+        find_smoother(s.tools, s.comfy)
     } else {
         Err(String::new())
     };
@@ -364,10 +404,35 @@ fn apply_clip(
     let settings = job::Settings { tools: s.tools, work_dir: &run_work };
 
     let target_short = pick_clip_resolution(finish.scale, media.short_side(), &offer.resolutions);
+    let using_native_smooth = can_smooth && offer.smoother.as_ref().is_ok_and(smooth::Smoother::is_native);
 
     // Native-resolution path (`Raw + Smooth`, `Raw + Faces`, `Raw + Smooth + Faces`, or `Hd` on >=1080p).
     if target_short.is_none() {
         if !can_smooth && want_faces.is_none() {
+            return Ok(());
+        }
+        if using_native_smooth
+            && let Ok(smooth::Smoother::Native { model, provider, tensorrt_rtx }) = offer.smoother.as_ref()
+        {
+            let face_strength = match want_faces {
+                Some(strength) if media.dynamic() == Dynamic::Sdr => Some(strength),
+                Some(_) => {
+                    append_warning(&mut raw.warning, "Face restoration skipped: HDR video is not supported.".into());
+                    None
+                }
+                None => None,
+            };
+            // Release ComfyUI's diffusion VRAM immediately before allocating ONNX RIFE / Face sessions.
+            if s.comfy.is_ok() {
+                comfy::free_vram();
+            }
+            let made_to = scratch_file(s.scratch, ext)?;
+            if let Err(err) = native_smooth_video(s.tools, &media, format, model, *provider, tensorrt_rtx.as_deref(), face_strength, &made_to, cancel, report) {
+                let _ = std::fs::remove_file(&made_to);
+                return Err(err);
+            }
+            replace_raw_file(raw, made_to);
+            append_model_note(&mut raw.model, &model_suffix(true, true, None, face_strength.is_some()));
             return Ok(());
         }
         let mut applied_smooth = false;
@@ -455,15 +520,15 @@ fn apply_clip(
         append_warning(&mut raw.warning, "Face restoration skipped: HDR video is not supported.".into());
     }
 
-    if can_smooth
+    if can_smooth && !using_native_smooth
         && let Ok(comfy) = s.comfy
     {
-        // Keep ComfyUI's server directory in `s.scratch`, never inside `run_work`.
+        // Legacy ComfyUI RIFE fallback: keep ComfyUI's server directory in `s.scratch`, never inside `run_work`.
         comfy::with_server(comfy, s.scratch, cancel, report, |_, _| Ok(()))?;
     }
 
-    // Release ComfyUI's 11-14 GB VRAM before ONNX SPAN / Face models load.
-    if !can_smooth && s.comfy.is_ok() {
+    // Release ComfyUI's diffusion VRAM immediately before allocating ONNX RIFE / SPAN / PLKSR / Face sessions.
+    if (using_native_smooth || !can_smooth) && s.comfy.is_ok() {
         comfy::free_vram();
     }
 
@@ -532,6 +597,236 @@ fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool>
         }
     }
     Ok(true)
+}
+
+/// Runs native in-process ONNX `RIFE v4.25` 2× smoothing (plus optional ONNX face restoration)
+/// at native resolution in a single streaming pass with `0 GB` of intermediate `smoothed.mkv`.
+#[allow(clippy::too_many_arguments)]
+fn native_smooth_video(
+    tools: &Tools,
+    media: &Media,
+    format: Option<Codec>,
+    model_path: &Path,
+    provider: options::Provider,
+    tensorrt_rtx: Option<&Path>,
+    face_strength: Option<f32>,
+    to: &Path,
+    cancel: &Cancel,
+    report: &mut dyn FnMut(Progress),
+) -> Result<()> {
+    let _turn = crate::vram::turn(cancel, report)?;
+    let _gpu = crate::vram::claim_video_upscale();
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+
+    let (w, h) = (media.video.width.max(2) & !1, media.video.height.max(2) & !1);
+    let fps_valid = media.video.fps.is_finite() && (1.0..=120.0).contains(&media.video.fps);
+    let src_fps = if fps_valid && !media.video.frame_rate.is_empty() { media.video.frame_rate.as_str() } else { "30" };
+    let out_fps = smooth::doubled_rate(src_fps);
+    let total = media.video.frames.or_else(|| media.duration.map(|d| (d * if fps_valid { media.video.fps } else { 30.0 }).round().max(1.0) as u64));
+
+    report(Progress { stage: "Finish: Loading RIFE model".into(), ..Progress::default() });
+    let mut rife = smooth::NativeRife::open(model_path, provider, tensorrt_rtx, (w, h))?;
+    let mut restorer = match (face_strength, tools.face.as_ref()) {
+        (Some(strength), Some(fm)) => {
+            report(Progress { stage: "Finish: Loading face models".into(), ..Progress::default() });
+            Some((crate::face::Restorer::open(fm, Some(provider), tensorrt_rtx)?, strength))
+        }
+        _ => None,
+    };
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+
+    let from_matrix = crate::preview::matrix(media);
+    let mut dec_vf = Vec::new();
+    if media.video.interlaced {
+        dec_vf.push("bwdif=mode=send_frame".to_string());
+    }
+    if (media.video.width, media.video.height) != (w, h) {
+        dec_vf.push(format!("scale={w}:{h}:flags=lanczos:in_color_matrix={from_matrix}:out_range=full"));
+    } else {
+        dec_vf.push(format!("scale=in_color_matrix={from_matrix}:out_range=full"));
+    }
+    dec_vf.push("format=rgb24".to_string());
+
+    let partial = job::partial_path(to);
+    let mut dec_cmd = tools.ffmpeg();
+    dec_cmd
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"])
+        .arg(&media.path)
+        .args(["-map", "0:v:0", "-vf", &dec_vf.join(","), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+
+    let mut enc_cmd = tools.ffmpeg();
+    enc_cmd
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-r", &out_fps, "-i", "-", "-i"])
+        .arg(&media.path)
+        .args(["-map", "0:v:0", "-map", "1:a?"]);
+    let enc_vf = format!("scale=out_color_matrix=bt709:out_range=limited,{}", options::BT709_TAGS);
+    if let Some(codec) = format {
+        enc_cmd.args(["-vf", &enc_vf]).args(codec.editing_args()).args(["-c:a", "pcm_s16le", "-map_metadata", "-1", "-movflags", "+faststart"]);
+    } else {
+        enc_cmd.args(["-vf", &enc_vf]);
+        if w.max(h) <= 4096 && crate::video_edit::has_h264_nvenc(tools) {
+            enc_cmd.args(["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "19", "-rc", "vbr", "-b:v", "0", "-pix_fmt", "yuv420p"]);
+        } else {
+            enc_cmd.args(["-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p"]);
+        }
+        if media.audio.iter().all(|a| matches!(a.codec.as_str(), "aac" | "ac3" | "eac3" | "mp3" | "opus" | "flac" | "alac")) {
+            enc_cmd.args(["-c:a", "copy"]);
+        } else {
+            enc_cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+        }
+        enc_cmd.args(["-map_metadata", "-1", "-movflags", "+faststart"]);
+    }
+    enc_cmd.arg(&partial);
+
+    let mut dec = dec_cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg decoder for native RIFE")?;
+    let mut enc = match enc_cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = dec.kill();
+            let _ = dec.wait();
+            return Err(e).context("starting FFmpeg encoder for native RIFE");
+        }
+    };
+
+    let (mut dec_out, dec_err, mut enc_in, enc_err) = (
+        dec.stdout.take().context("decoder stdout")?,
+        dec.stderr.take(),
+        enc.stdin.take().context("encoder stdin")?,
+        enc.stderr.take(),
+    );
+    let frame_len = w as usize * h as usize * 3;
+    let stage = if restorer.is_some() { "Finish: Smoothing & restoring faces" } else { "Finish: Smoothing motion" };
+    let started = Instant::now();
+    let result = std::thread::scope(|scope| -> Result<u64> {
+        let dec_err = scope.spawn(move || dec_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
+        let enc_err = scope.spawn(move || enc_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
+
+        let mut curr = vec![0u8; frame_len];
+        let mut next = vec![0u8; frame_len];
+        let mut mid = Vec::with_capacity(frame_len);
+        let mut curr_out = Vec::with_capacity(frame_len);
+        let mut prev_moves = 0.0f32;
+        let mut done = 0u64;
+        let mut failed: Option<anyhow::Error> = None;
+
+        if read_exact_or_eof(&mut dec_out, &mut curr)? {
+            curr_out.clear();
+            curr_out.extend_from_slice(&curr);
+            if let Some((r, strength)) = restorer.as_mut()
+                && let Err(e) = r.restore_rgb_cancellable(&mut curr_out, w, h, *strength, cancel)
+            {
+                failed = Some(e);
+            }
+            while failed.is_none() {
+                if cancel.is_cancelled() {
+                    failed = Some(Cancelled.into());
+                    break;
+                }
+                if let Err(e) = enc_in.write_all(&curr_out) {
+                    failed = Some(e.into());
+                    break;
+                }
+                let has_next = match read_exact_or_eof(&mut dec_out, &mut next) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        failed = Some(e.into());
+                        break;
+                    }
+                };
+                if has_next {
+                    if smooth::is_cut(&curr, &next, w as usize, h as usize, &mut prev_moves) {
+                        if let Err(e) = enc_in.write_all(&curr_out) {
+                            failed = Some(e.into());
+                            break;
+                        }
+                    } else {
+                        if let Err(e) = rife.interpolate_into(&curr, &next, w, h, &mut mid) {
+                            failed = Some(e);
+                            break;
+                        }
+                        if let Some((r, strength)) = restorer.as_mut()
+                            && let Err(e) = r.restore_rgb_cancellable(&mut mid, w, h, *strength, cancel)
+                        {
+                            failed = Some(e);
+                            break;
+                        }
+                        if let Err(e) = enc_in.write_all(&mid) {
+                            failed = Some(e.into());
+                            break;
+                        }
+                    }
+                    std::mem::swap(&mut curr, &mut next);
+                    curr_out.clear();
+                    curr_out.extend_from_slice(&curr);
+                    if let Some((r, strength)) = restorer.as_mut()
+                        && let Err(e) = r.restore_rgb_cancellable(&mut curr_out, w, h, *strength, cancel)
+                    {
+                        failed = Some(e);
+                        break;
+                    }
+                    done += 1;
+                } else {
+                    if let Err(e) = enc_in.write_all(&curr_out) {
+                        failed = Some(e.into());
+                        break;
+                    }
+                    done += 1;
+                    break;
+                }
+                let elapsed = started.elapsed().as_secs_f32();
+                let fps = (done > 0 && elapsed > 0.01).then(|| done as f32 / elapsed);
+                let fraction = total.map(|t| (done as f32 / t.max(1) as f32).clamp(0.0, 1.0));
+                report(Progress { stage: stage.into(), fraction, frames_done: done, fps, speed: None, eta: None });
+            }
+        }
+
+        drop(enc_in);
+        drop(dec_out);
+        if failed.is_some() {
+            let _ = dec.kill();
+            let _ = enc.kill();
+        }
+        let dec_status = dec.wait()?;
+        let enc_status = enc.wait()?;
+        let dec_msg = dec_err.join().unwrap_or_default();
+        let enc_msg = enc_err.join().unwrap_or_default();
+
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        if !dec_status.success() {
+            bail!("FFmpeg decoder stopped during motion smoothing: {}", dec_msg.trim());
+        }
+        if !enc_status.success() {
+            bail!("FFmpeg encoder stopped during motion smoothing: {}", enc_msg.trim());
+        }
+        Ok(done)
+    });
+
+    match result {
+        Ok(0) => {
+            let _ = std::fs::remove_file(&partial);
+            bail!("no frames came out of the video during motion smoothing");
+        }
+        Ok(_) => {
+            if let Err(e) = std::fs::rename(&partial, to) {
+                let _ = std::fs::remove_file(&partial);
+                return Err(e).with_context(|| format!("renaming {} into place", partial.display()));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(e)
+        }
+    }
 }
 
 /// Runs ONNX face restoration at native resolution (`yuv444p` pipe → `Restorer::restore_yuv444` →
@@ -954,6 +1249,40 @@ mod tests {
         let new = crate::studio::gallery::Work { finish: Some(asked), ..old };
         let back: crate::studio::gallery::Work = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
         assert_eq!(back.finishing(), asked);
+    }
+
+    #[test]
+    fn smooth_availability_prefers_native_onnx_and_falls_back_to_comfyui() {
+        let mut tools = Tools::none();
+        // Neither native ONNX nor ComfyUI available.
+        assert!(smooth_available(&tools, Err("ComfyUI missing")).is_err());
+
+        // Native ONNX RIFE v4.25 ready even without ComfyUI!
+        tools.rife_onnx = Some(PathBuf::from("models/rife-v4.25.onnx"));
+        tools.ai = Some(options::AiEngine::Span(options::Provider::TensorRtRtx));
+        assert_eq!(smooth_available(&tools, Err("ComfyUI missing")), Ok("RIFE native ONNX ready"));
+        let avail = available(&tools, Err("ComfyUI missing"));
+        assert!(avail.ai_upscale && avail.smooth_native() && !avail.faces);
+
+        // Without native ONNX, falls back to ComfyUI RIFE when installed.
+        let dir = std::env::temp_dir().join(format!("cubiculum-smooth-avail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("ComfyUI");
+        let models = root.join("models");
+        std::fs::create_dir_all(root.join("comfy_extras")).unwrap();
+        std::fs::create_dir_all(models.join("frame_interpolation")).unwrap();
+        std::fs::write(root.join("main.py"), b"").unwrap();
+        std::fs::write(root.join("comfy_extras/nodes_frame_interpolation.py"), b"").unwrap();
+        std::fs::write(models.join("frame_interpolation/rife_v4.26.safetensors"), b"weights").unwrap();
+        std::fs::create_dir_all(root.join(".venv").join("Scripts")).unwrap();
+        let py = root.join(".venv").join("Scripts").join("python.exe");
+        std::fs::write(&py, b"").unwrap();
+        let comfy = comfy::Comfy { root: root.clone(), python: py, models: models.clone() };
+        tools.rife_onnx = None;
+        assert_eq!(smooth_available(&tools, Ok(&comfy)), Ok("RIFE ready (ComfyUI)"));
+        let avail_comfy = available(&tools, Ok(&comfy));
+        assert!(!avail_comfy.smooth_native() && avail_comfy.smooth == Ok("RIFE ready (ComfyUI)"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Finishes a picture and a clip for real, both with a face or without:

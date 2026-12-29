@@ -1,40 +1,64 @@
 package com.upscaler.companion.ui
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
+import android.graphics.Gainmap
+import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
 import android.media.ExifInterface
 import android.os.Build
 import androidx.compose.animation.core.animate
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.imageLoader
 import coil.request.ImageRequest
 import coil.size.Precision
@@ -48,11 +72,33 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+/** Strict 48.0 MB combined bitmap + Gainmap heap ceiling for zoomable image inspection. */
+internal const val MAX_DISPLAY_BYTES = 48_000_000L
+internal const val MIN_TILE_BYTES = 4_000_000L
+
+/**
+ * Pure heap-budget calculation for zoomed detail tiles under the strict 48.0 MB ceiling.
+ *
+ * Accounts for both the resident overview bitmap ([wholeAllocationBytes]) and the per-pixel
+ * UltraHDR Gainmap overhead (`gainmapAreaRatio * gainmapBpp`), preventing 106+ MB heap spikes
+ * on Android 14+ UltraHDR decodes.
+ */
+fun computeMaxTilePixels(
+    wholeAllocationBytes: Long,
+    gainmapAreaRatio: Double,
+    gainmapBpp: Double,
+): Long {
+    val availableTileBytes = (MAX_DISPLAY_BYTES - wholeAllocationBytes.coerceAtLeast(0L)).coerceAtLeast(MIN_TILE_BYTES)
+    val effectiveBpp = 4.0 + gainmapAreaRatio.coerceAtLeast(0.0) * gainmapBpp.coerceAtLeast(0.0)
+    return (availableTileBytes / effectiveBpp).toLong().coerceAtLeast(1L)
+}
 
 /** Where a picture is: [scale] 1 fits it in the view, [offset] is from the view's middle to its own. */
 data class Zoom(val scale: Float = 1f, val offset: Offset = Offset.Zero)
@@ -99,11 +145,11 @@ class Fit(private val view: IntSize, private val picture: IntSize) {
         return corner to Offset(part.width * each, part.height * each)
     }
 
-    /** Every how many pixels to read of [part]: as sharp as the screen shows, within [MAX_PIXELS]. */
-    fun sample(z: Zoom, part: IntRect): Int {
+    /** Every how many pixels to read of [part]: as sharp as the screen shows, within [maxPixels]. */
+    fun sample(z: Zoom, part: IntRect, maxPixels: Long = MAX_PIXELS): Int {
         var s = 1
         while (s * 2 * ratio * z.scale <= 1f) s *= 2
-        return sampleWithin(part.size, MAX_PIXELS, s)
+        return sampleWithin(part.size, maxPixels, s)
     }
 
     companion object {
@@ -128,6 +174,9 @@ private val decoderCloseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 private class Opened(
     val whole: ImageBitmap,
     val size: IntSize,
+    val hasGainmap: Boolean,
+    val maxTilePixels: Long,
+    private val turned: Int,
     private val parts: BitmapRegionDecoder?,
     private val context: Context,
     private val file: File,
@@ -141,12 +190,18 @@ private class Opened(
             if (parts != null) {
                 decoderLock.withLock {
                     if (closed) return@withLock null
-                    val options = BitmapFactory.Options().apply { inSampleSize = fit.sample(zoom, part) }
+                    val options = BitmapFactory.Options().apply {
+                        inSampleSize = fit.sample(zoom, part, maxTilePixels)
+                    }
                     parts.decodeRegion(Rect(part.left, part.top, part.right, part.bottom), options)?.let { it.asImageBitmap() to part }
                 }
             } else {
-                val s = Fit.sampleWithin(size, Fit.MAX_PIXELS)
-                load(context, file, size.width / s, size.height / s)?.let { it.asImageBitmap() to IntRect(IntOffset.Zero, size) }
+                val s = Fit.sampleWithin(size, maxTilePixels)
+                val targetW = (size.width / s).coerceAtLeast(1)
+                val targetH = (size.height / s).coerceAtLeast(1)
+                loadWithGainmapExif(context, file, targetW, targetH, turned)?.let {
+                    it.asImageBitmap() to IntRect(IntOffset.Zero, size)
+                }
             }
         } catch (_: OutOfMemoryError) {
             null
@@ -171,25 +226,136 @@ private class Opened(
     }
 }
 
-/** Decodes a picture to fit in [width] x [height], upright. */
-private suspend fun load(context: Context, file: File, width: Int, height: Int): Bitmap? {
-    val request = ImageRequest.Builder(context).data(file).size(width.coerceAtLeast(1), height.coerceAtLeast(1))
-        .precision(Precision.INEXACT).build()
+private fun exifMatrix(orientation: Int): Matrix? = when (orientation) {
+    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> Matrix().apply { setScale(-1f, 1f) }
+    ExifInterface.ORIENTATION_ROTATE_180 -> Matrix().apply { setRotate(180f) }
+    ExifInterface.ORIENTATION_FLIP_VERTICAL -> Matrix().apply { setRotate(180f); postScale(-1f, 1f) }
+    ExifInterface.ORIENTATION_TRANSPOSE -> Matrix().apply { setRotate(90f); postScale(-1f, 1f) }
+    ExifInterface.ORIENTATION_ROTATE_90 -> Matrix().apply { setRotate(90f) }
+    ExifInterface.ORIENTATION_TRANSVERSE -> Matrix().apply { setRotate(-90f); postScale(-1f, 1f) }
+    ExifInterface.ORIENTATION_ROTATE_270 -> Matrix().apply { setRotate(270f) }
+    else -> null
+}
+
+/**
+ * Rotates [src] according to EXIF [orientation] while preserving Android 14+ UltraHDR `Gainmap`
+ * metadata and transforming `gainmapContents` with the identical matrix.
+ */
+internal fun rotateBitmapPreservingGainmap(src: Bitmap, orientation: Int): Bitmap {
+    val matrix = exifMatrix(orientation) ?: return src
+    val rotated = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && src.hasGainmap() && !rotated.hasGainmap()) {
+        val srcGainmap = src.gainmap
+        if (srcGainmap != null) {
+            val gmSrc = srcGainmap.gainmapContents
+            val gmRotated = Bitmap.createBitmap(gmSrc, 0, 0, gmSrc.width, gmSrc.height, matrix, true)
+            rotated.gainmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                Gainmap(srcGainmap, gmRotated)
+            } else {
+                Gainmap(gmRotated).apply {
+                    val rMin = srcGainmap.ratioMin
+                    val rMax = srcGainmap.ratioMax
+                    val gamma = srcGainmap.gamma
+                    val epsSdr = srcGainmap.epsilonSdr
+                    val epsHdr = srcGainmap.epsilonHdr
+                    setRatioMin(rMin[0], rMin[1], rMin[2])
+                    setRatioMax(rMax[0], rMax[1], rMax[2])
+                    setGamma(gamma[0], gamma[1], gamma[2])
+                    setEpsilonSdr(epsSdr[0], epsSdr[1], epsSdr[2])
+                    setEpsilonHdr(epsHdr[0], epsHdr[1], epsHdr[2])
+                    displayRatioForFullHdr = srcGainmap.displayRatioForFullHdr
+                    minDisplayRatioForHdrTransition = srcGainmap.minDisplayRatioForHdrTransition
+                }
+            }
+        }
+    }
+    return rotated
+}
+
+/** Decodes a picture to fit in [width] x [height], preserving EXIF orientation and API 34+ Gainmaps. */
+private suspend fun loadWithGainmapExif(
+    context: Context,
+    file: File,
+    width: Int,
+    height: Int,
+    orientation: Int,
+): Bitmap? {
+    // On API 34+ with EXIF rotation, decode directly with BitmapFactory and rotate both base + Gainmap
+    // so UltraHDR metadata is not stripped by software canvas EXIF transforms.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && orientation > ExifInterface.ORIENTATION_NORMAL) {
+        val direct = runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.path, bounds)
+            val rawW = bounds.outWidth
+            val rawH = bounds.outHeight
+            if (rawW > 0 && rawH > 0) {
+                val targetLong = max(width, height).coerceAtLeast(1)
+                var sample = 1
+                while (max(rawW, rawH) / (sample * 2) >= targetLong) sample *= 2
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val raw = BitmapFactory.decodeFile(file.path, opts)
+                if (raw != null) {
+                    val rotated = rotateBitmapPreservingGainmap(raw, orientation)
+                    if (rotated !== raw) raw.recycle()
+                    rotated
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        }.getOrNull()
+        if (direct != null) return direct
+    }
+
+    val request = ImageRequest.Builder(context)
+        .data(file)
+        .size(width.coerceAtLeast(1), height.coerceAtLeast(1))
+        .precision(Precision.INEXACT)
+        .build()
     return (context.imageLoader.execute(request).drawable as? BitmapDrawable)?.bitmap
+}
+
+private fun bitmapAllocationAndGainmapMetrics(bitmap: Bitmap): Triple<Boolean, Long, Long> {
+    var totalAlloc = bitmap.allocationByteCount.toLong()
+    var hasGainmap = false
+    var gainmapAreaRatio = 0.0
+    var gainmapBpp = 0.0
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && bitmap.hasGainmap()) {
+        val gm = bitmap.gainmap?.gainmapContents
+        if (gm != null && gm.width > 0 && gm.height > 0) {
+            hasGainmap = true
+            totalAlloc += gm.allocationByteCount.toLong()
+            val basePixels = (bitmap.width.toDouble() * bitmap.height.toDouble()).coerceAtLeast(1.0)
+            gainmapAreaRatio = (gm.width.toDouble() * gm.height.toDouble()) / basePixels
+            gainmapBpp = when (gm.config) {
+                Bitmap.Config.ALPHA_8 -> 1.0
+                Bitmap.Config.RGB_565 -> 2.0
+                Bitmap.Config.RGBA_F16 -> 8.0
+                else -> 4.0
+            }
+        }
+    }
+    val maxTile = computeMaxTilePixels(totalAlloc, gainmapAreaRatio, gainmapBpp)
+    return Triple(hasGainmap, totalAlloc, maxTile)
 }
 
 @SuppressLint("ExifInterface")
 private suspend fun openPicture(context: Context, file: File, view: IntSize): Opened? = withContext(Dispatchers.IO) {
     val maxSide = max(view.width, view.height).coerceAtLeast(1080)
-    val whole = load(context, file, maxSide, maxSide) ?: return@withContext null
+    val turned = runCatching { ExifInterface(file.path).getAttributeInt(ExifInterface.TAG_ORIENTATION, 0) }.getOrDefault(0)
+    val whole = loadWithGainmapExif(context, file, maxSide, maxSide, turned) ?: return@withContext null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, bounds)
-    val turned = runCatching { ExifInterface(file.path).getAttributeInt(ExifInterface.TAG_ORIENTATION, 0) }.getOrDefault(0)
     val size = when {
         bounds.outWidth <= 0 || bounds.outHeight <= 0 -> IntSize(whole.width, whole.height)
         turned >= ExifInterface.ORIENTATION_TRANSPOSE -> IntSize(bounds.outHeight, bounds.outWidth)
         else -> IntSize(bounds.outWidth, bounds.outHeight)
     }
+    val (hasGainmap, _, maxTilePixels) = bitmapAllocationAndGainmapMetrics(whole)
     // Its parts lie as the file has them, not as it is to be seen.
     val parts = if (turned > ExifInterface.ORIENTATION_NORMAL) null else runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -199,25 +365,52 @@ private suspend fun openPicture(context: Context, file: File, view: IntSize): Op
             BitmapRegionDecoder.newInstance(file.path, false)
         }
     }.getOrNull()
-    Opened(whole.asImageBitmap(), size, parts, context.applicationContext, file)
+    Opened(whole.asImageBitmap(), size, hasGainmap, maxTilePixels, turned, parts, context.applicationContext, file)
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 /**
  * Shows a picture that can be pinched, dragged and double tapped. However large it is, no more of
- * it is in memory than the screen shows.
+ * it is in memory than the screen shows (within a strict 48.0 MB UltraHDR-aware tile budget).
+ *
+ * When [compareFile] is provided, enables a synchronized-zoom draggable Signal Red (`#EF4444`)
+ * **Before | After** split divider comparing [compareFile] (left) against [file] (right).
  */
 @Composable
-fun ZoomablePicture(file: File, name: String, onUnreadable: () -> Unit, modifier: Modifier = Modifier) {
+fun ZoomablePicture(
+    file: File,
+    name: String,
+    onUnreadable: () -> Unit,
+    modifier: Modifier = Modifier,
+    compareFile: File? = null,
+) {
     val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+
     BoxWithConstraints(modifier) {
         val view = IntSize(constraints.maxWidth, constraints.maxHeight)
         if (view.width <= 0 || view.height <= 0) return@BoxWithConstraints
 
         var opened by remember(file) { mutableStateOf<Opened?>(null) }
+        var compareOpened by remember(compareFile) { mutableStateOf<Opened?>(null) }
+
         LaunchedEffect(file) {
             val new = openPicture(context, file, view)
             if (new == null) onUnreadable() else opened = new
+        }
+        LaunchedEffect(compareFile) {
+            compareOpened = if (compareFile != null && compareFile.isFile) {
+                openPicture(context, compareFile, view)
+            } else {
+                null
+            }
         }
         DisposableEffect(opened) {
             val current = opened
@@ -227,16 +420,46 @@ fun ZoomablePicture(file: File, name: String, onUnreadable: () -> Unit, modifier
                 }
             }
         }
+        DisposableEffect(compareOpened) {
+            val current = compareOpened
+            onDispose {
+                if (current != null) {
+                    decoderCloseScope.launch { current.close() }
+                }
+            }
+        }
+
         val picture = opened ?: return@BoxWithConstraints
+        val beforePicture = compareOpened
+        val hasGainmap = picture.hasGainmap || (beforePicture?.hasGainmap == true)
+
+        DisposableEffect(activity, hasGainmap) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && activity != null && hasGainmap) {
+                val window = activity.window
+                val previousMode = window.colorMode
+                window.colorMode = ActivityInfo.COLOR_MODE_HDR
+                onDispose {
+                    window.colorMode = previousMode
+                }
+            } else {
+                onDispose {}
+            }
+        }
+
         val fit = remember(picture, view) { Fit(view, picture.size) }
+        val beforeFit = remember(beforePicture, view) { beforePicture?.let { Fit(view, it.size) } }
         var zoom by remember(picture) { mutableStateOf(Zoom()) }
         var detail by remember(picture) { mutableStateOf<Pair<ImageBitmap, IntRect>?>(null) }
+        var beforeDetail by remember(beforePicture) { mutableStateOf<Pair<ImageBitmap, IntRect>?>(null) }
         var moving by remember(picture) { mutableStateOf<Job?>(null) }
+        var splitFraction by remember(file, compareFile) { mutableFloatStateOf(0.5f) }
 
-        LaunchedEffect(picture, fit, zoom) {
+        LaunchedEffect(picture, fit, zoom, beforePicture) {
             // The whole one is as sharp as the screen until it is zoomed.
-            if (picture.whole.width >= picture.size.width * min(1f, fit.ratio * zoom.scale) * 0.95f) {
+            val needAfterDetail = picture.whole.width < picture.size.width * min(1f, fit.ratio * zoom.scale) * 0.95f
+            if (!needAfterDetail) {
                 detail = null
+                beforeDetail = null
                 return@LaunchedEffect
             }
             // While the fingers still move, what is there has to do.
@@ -245,34 +468,162 @@ fun ZoomablePicture(file: File, name: String, onUnreadable: () -> Unit, modifier
             if (detail == null || picture.inParts) {
                 picture.detail(fit, zoom, part)?.let { detail = it }
             }
+            if (beforePicture != null && beforeFit != null) {
+                val mappedPart = mapRectProportionally(part, picture.size, beforePicture.size)
+                if (beforeDetail == null || beforePicture.inParts) {
+                    beforePicture.detail(beforeFit, zoom, mappedPart)?.let { (bmp, _) ->
+                        beforeDetail = bmp to part
+                    }
+                }
+            }
         }
 
         val middle = Offset(view.width / 2f, view.height / 2f)
-        Canvas(
-            Modifier
-                .fillMaxSize()
-                .semantics { contentDescription = name }
-                .pointerInput(picture, fit) {
-                    detectTransformGestures { at, pan, factor, _ ->
-                        moving?.cancel()
-                        zoom = fit.change(zoom, factor, at - middle, pan)
-                    }
-                }
-                .pointerInput(picture, fit) {
-                    detectTapGestures(onDoubleTap = { at ->
-                        moving?.cancel()
-                        val start = zoom.scale
-                        val end = if (start > 1.05f) 1f else fit.tapScale
-                        moving = scope.launch {
-                            animate(start, end) { scale, _ -> zoom = fit.change(zoom, scale / zoom.scale, at - middle) }
+        val hitSlopPx = with(density) { 28.dp.toPx() }
+        val lineWidthPx = with(density) { 2.dp.toPx() }
+        val handleW = with(density) { 18.dp.toPx() }
+        val handleH = with(density) { 44.dp.toPx() }
+
+        Box(Modifier.fillMaxSize()) {
+            Canvas(
+                Modifier
+                    .fillMaxSize()
+                    .semantics { contentDescription = name }
+                    .then(
+                        if (beforePicture != null) {
+                            Modifier.pointerInput(beforePicture, view.width) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val splitX = view.width * splitFraction
+                                    if (abs(down.position.x - splitX) <= hitSlopPx) {
+                                        down.consume()
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            val active = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                            if (!active.pressed) break
+                                            splitFraction = (active.position.x / view.width.toFloat()).coerceIn(0.05f, 0.95f)
+                                            active.consume()
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Modifier
                         }
-                    })
-                },
-        ) {
-            draw(picture.whole, fit, zoom, IntRect(IntOffset.Zero, picture.size))
-            detail?.let { (image, part) -> draw(image, fit, zoom, part) }
+                    )
+                    .pointerInput(picture, fit) {
+                        detectTransformGestures { at, pan, factor, _ ->
+                            moving?.cancel()
+                            zoom = fit.change(zoom, factor, at - middle, pan)
+                        }
+                    }
+                    .pointerInput(picture, fit) {
+                        detectTapGestures(onDoubleTap = { at ->
+                            moving?.cancel()
+                            val start = zoom.scale
+                            val end = if (start > 1.05f) 1f else fit.tapScale
+                            moving = scope.launch {
+                                animate(start, end) { scale, _ -> zoom = fit.change(zoom, scale / zoom.scale, at - middle) }
+                            }
+                        })
+                    },
+            ) {
+                val wholeRect = IntRect(IntOffset.Zero, picture.size)
+                if (beforePicture == null) {
+                    draw(picture.whole, fit, zoom, wholeRect)
+                    detail?.let { (image, part) -> draw(image, fit, zoom, part) }
+                } else {
+                    val splitX = (size.width * splitFraction).coerceIn(0f, size.width)
+                    // Left side: BEFORE (pre-upscale source aligned into the same destination frame)
+                    clipRect(left = 0f, top = 0f, right = splitX, bottom = size.height) {
+                        draw(beforePicture.whole, fit, zoom, wholeRect)
+                        beforeDetail?.let { (image, part) -> draw(image, fit, zoom, part) }
+                    }
+                    // Right side: AFTER (upscaled result)
+                    clipRect(left = splitX, top = 0f, right = size.width, bottom = size.height) {
+                        draw(picture.whole, fit, zoom, wholeRect)
+                        detail?.let { (image, part) -> draw(image, fit, zoom, part) }
+                    }
+                    // Signal Red vertical divider + tactile grab pill
+                    drawLine(
+                        color = UpscalerColors.Accent,
+                        start = Offset(splitX, 0f),
+                        end = Offset(splitX, size.height),
+                        strokeWidth = lineWidthPx,
+                    )
+                    val pillTop = (size.height - handleH) / 2f
+                    drawRoundRect(
+                        color = UpscalerColors.Accent,
+                        topLeft = Offset(splitX - handleW / 2f, pillTop),
+                        size = Size(handleW, handleH),
+                        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+                    )
+                    // Crisp white center grip ticks
+                    val gripHalf = 6.dp.toPx()
+                    val gripOffset = 2.5.dp.toPx()
+                    drawLine(
+                        color = UpscalerColors.OnAccent,
+                        start = Offset(splitX - gripOffset, size.height / 2f - gripHalf),
+                        end = Offset(splitX - gripOffset, size.height / 2f + gripHalf),
+                        strokeWidth = 1.5.dp.toPx(),
+                    )
+                    drawLine(
+                        color = UpscalerColors.OnAccent,
+                        start = Offset(splitX + gripOffset, size.height / 2f - gripHalf),
+                        end = Offset(splitX + gripOffset, size.height / 2f + gripHalf),
+                        strokeWidth = 1.5.dp.toPx(),
+                    )
+                }
+            }
+
+            if (beforePicture != null) {
+                CompareBadge(
+                    text = "BEFORE",
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .statusBarsPadding()
+                        .padding(start = 12.dp, top = 52.dp),
+                )
+                CompareBadge(
+                    text = "AFTER",
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(end = 12.dp, top = 52.dp),
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun CompareBadge(text: String, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .clip(UpscalerRadii.Sharp)
+            .background(UpscalerColors.Bg.copy(alpha = 0.82f))
+            .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Text(
+            text = text,
+            color = UpscalerColors.Text,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 10.sp,
+            letterSpacing = 0.6.sp,
+        )
+    }
+}
+
+private fun mapRectProportionally(part: IntRect, fromSize: IntSize, toSize: IntSize): IntRect {
+    val sx = toSize.width.toFloat() / fromSize.width.coerceAtLeast(1)
+    val sy = toSize.height.toFloat() / fromSize.height.coerceAtLeast(1)
+    val left = floor(part.left * sx).toInt().coerceIn(0, (toSize.width - 1).coerceAtLeast(0))
+    val top = floor(part.top * sy).toInt().coerceIn(0, (toSize.height - 1).coerceAtLeast(0))
+    val right = ceil(part.right * sx).toInt().coerceIn(left + 1, toSize.width.coerceAtLeast(1))
+    val bottom = ceil(part.bottom * sy).toInt().coerceIn(top + 1, toSize.height.coerceAtLeast(1))
+    return IntRect(left, top, right, bottom)
 }
 
 private fun DrawScope.draw(image: ImageBitmap, fit: Fit, zoom: Zoom, part: IntRect) {

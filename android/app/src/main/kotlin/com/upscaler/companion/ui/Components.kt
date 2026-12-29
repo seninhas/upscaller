@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,6 +58,7 @@ import com.upscaler.companion.R
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.IngestMode
+import com.upscaler.companion.data.PresetSummary
 import com.upscaler.companion.data.Style
 import com.upscaler.companion.data.WishedSize
 
@@ -329,6 +332,97 @@ fun WishBar(app: UpscalerApp, mode: IngestMode, modifier: Modifier = Modifier) {
     Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         WishButton("STYLE", Style.entries, wish.style, Style::label, Modifier.weight(1f)) { app.prefs.setWish(wish.copy(style = it)) }
         WishButton("SIZE", WishedSize.entries, wish.size, WishedSize::label, Modifier.weight(1f)) { app.prefs.setWish(wish.copy(size = it)) }
+    }
+}
+
+/**
+ * Media-filtered offline-cached named `PRESET` chips. Shown only when the paired PC advertises
+ * `"presets"` and at least one preset matches [mediaFilter]; works seamlessly offline on cellular.
+ */
+@Composable
+fun PresetChipBar(
+    app: UpscalerApp,
+    mode: IngestMode,
+    mediaFilter: String? = null,
+    selectedPresetId: String?,
+    onSelect: (String?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (mode == IngestMode.DOWNLOAD_ONLY) return
+    val features by app.prefs.features.collectAsState()
+    val allPresets by app.prefs.presets.collectAsState()
+    if (AppPrefs.PRESETS !in features) return
+    val matching = remember(allPresets, mediaFilter) {
+        allPresets.filter { it.matchesMedia(mediaFilter) }
+    }
+    if (matching.isEmpty()) return
+
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        SectionHeader("PRESET")
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PresetChip(
+                label = "DEFAULT",
+                selected = selectedPresetId == null || matching.none { it.id == selectedPresetId },
+                hdr = false,
+                onClick = { onSelect(null) },
+            )
+            matching.forEach { preset ->
+                PresetChip(
+                    label = preset.name,
+                    selected = selectedPresetId == preset.id,
+                    hdr = preset.hdrCompatible,
+                    onClick = { onSelect(if (selectedPresetId == preset.id) null else preset.id) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PresetChip(
+    label: String,
+    selected: Boolean,
+    hdr: Boolean,
+    onClick: () -> Unit,
+) {
+    val bg = if (selected) UpscalerColors.Accent else UpscalerColors.Bg
+    val border = if (selected) UpscalerColors.Accent else UpscalerColors.Border
+    val fg = if (selected) UpscalerColors.OnAccent else UpscalerColors.Text
+    Row(
+        modifier = Modifier
+            .height(28.dp)
+            .clip(UpscalerRadii.Sharp)
+            .background(bg)
+            .border(1.dp, border, UpscalerRadii.Sharp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label.uppercase(),
+            color = fg,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+            letterSpacing = 0.4.sp,
+            maxLines = 1,
+        )
+        if (hdr) {
+            Text(
+                text = "HDR",
+                color = if (selected) UpscalerColors.OnAccent else UpscalerColors.Good,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
     }
 }
 

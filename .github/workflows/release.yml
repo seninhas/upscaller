@@ -45,18 +45,25 @@ jobs:
         run: cargo test --locked
       - name: Build release binaries
         run: cargo build --release --locked
-      - name: Package zip
+      - name: Package zip & update manifest
         shell: pwsh
         env:
           TAG: ${{ github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          SIGNING_ENDPOINT: ${{ secrets.SIGNING_ENDPOINT }}
+          SIGNING_DLIB: ${{ secrets.SIGNING_DLIB }}
+          SIGNING_METADATA: ${{ secrets.SIGNING_METADATA }}
+          SIGNTOOL_CERT_SHA1: ${{ secrets.SIGNTOOL_CERT_SHA1 }}
+          ED25519_UPDATE_KEY: ${{ secrets.ED25519_UPDATE_KEY }}
         run: ./scripts/package.ps1 -Tag "$env:TAG"
-      - name: Upload Windows archives
+      - name: Upload Windows archives & update manifest
         uses: actions/upload-artifact@v4
         with:
           name: windows-zips
           path: |
             officina-${{ github.ref_name }}-win64.zip
             cubiculum-${{ github.ref_name }}-win64.zip
+            manifest.json*
           if-no-files-found: error
 
   android-release:
@@ -141,9 +148,9 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      # The phone app may be missing, but nothing else.
+      # The phone app and optional manifest.json.sig may be missing, but nothing else.
       - name: Check the packages
-        run: test -s "dist/officina-$TAG-win64.zip" && test -s "dist/cubiculum-$TAG-win64.zip"
+        run: test -s "dist/officina-$TAG-win64.zip" && test -s "dist/cubiculum-$TAG-win64.zip" && test -s "dist/manifest.json"
         env:
           TAG: ${{ github.ref_name }}
       - name: Create GitHub Release

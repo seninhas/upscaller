@@ -138,6 +138,25 @@ pub(crate) fn validate_model_override(reg: &crate::models::Registry, slot: crate
     }
 }
 
+/// Error indicating a Private Cubiculum work or film was accessed without Dual-Vault unlock.
+#[derive(Debug, Clone, Copy)]
+pub struct PrivateVaultLocked;
+
+impl std::fmt::Display for PrivateVaultLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Private Cubiculum works are locked")
+    }
+}
+
+impl std::error::Error for PrivateVaultLocked {}
+
+/// Optional Cubiculum Film target attached to a phone `/api/v1/make` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilmSpot {
+    pub film_id: String,
+    pub shot_id: String,
+}
+
 /// What a phone asks for.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -161,6 +180,10 @@ pub struct Wanted {
     pub finish_faces: bool,
     /// Optional external web URL to download and normalize as source for `"edit"` / `"animate"`.
     pub source_url: Option<String>,
+    /// Optional existing Cubiculum Gallery work ID to edit/animate directly on PC, preserving provenance.
+    pub source_work_id: Option<String>,
+    /// Optional Cubiculum Film shot to attach the newly generated take to on completion.
+    pub film_spot: Option<FilmSpot>,
     /// Optional staged reference identifiers (`"0"`..`"3"`) sent via `/api/v1/make/ref`.
     pub refs: Vec<String>,
     /// Optional count of staged reference photos (`0..=4`) sent via `/api/v1/make/ref`.
@@ -174,6 +197,25 @@ impl Wanted {
         self.source_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
     }
 
+    pub fn trimmed_source_work_id(&self) -> Option<String> {
+        self.source_work_id
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.strip_prefix("cub:").unwrap_or(s))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    pub fn trimmed_film_spot(&self) -> Option<FilmSpot> {
+        let spot = self.film_spot.as_ref()?;
+        let film_id = spot.film_id.trim();
+        let shot_id = spot.shot_id.trim();
+        (!film_id.is_empty() && !shot_id.is_empty()).then(|| FilmSpot {
+            film_id: film_id.to_string(),
+            shot_id: shot_id.to_string(),
+        })
+    }
+
     fn trimmed_model_override(&self) -> Option<String> {
         self.model_override.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
     }
@@ -185,17 +227,35 @@ impl Wanted {
     fn effective_kind(&self, has_photo: bool) -> String {
         let k = self.kind.trim();
         if k.is_empty() {
-            if self.photo || has_photo || self.trimmed_source_url().is_some() { "edit".into() } else { "picture".into() }
+            if self.photo || has_photo || self.trimmed_source_url().is_some() || self.trimmed_source_work_id().is_some() {
+                "edit".into()
+            } else {
+                "picture".into()
+            }
         } else {
             k.to_ascii_lowercase()
         }
     }
 
     fn needs_photo(&self) -> bool {
-        matches!(self.effective_kind(false).as_str(), "edit" | "animate") && self.trimmed_source_url().is_none()
+        matches!(self.effective_kind(false).as_str(), "edit" | "animate")
+            && self.trimmed_source_url().is_none()
+            && self.trimmed_source_work_id().is_none()
     }
 
+    #[cfg(test)]
     fn request(&self, photo: Option<PathBuf>, mask: Option<PathBuf>, refs: Vec<PathBuf>) -> Result<Request> {
+        self.request_with_lineage(photo, mask, refs, None, None)
+    }
+
+    fn request_with_lineage(
+        &self,
+        photo: Option<PathBuf>,
+        mask: Option<PathBuf>,
+        refs: Vec<PathBuf>,
+        gallery_works: Option<&[crate::studio::gallery::Work]>,
+        film: Option<crate::studio::film::Spot>,
+    ) -> Result<Request> {
         let prompt = self.prompt.trim().to_string();
         if prompt.is_empty() {
             bail!("Say what you want to see.");
@@ -284,11 +344,18 @@ impl Wanted {
             smooth: self.finish_smooth && is_clip,
             faces: self.finish_faces.then_some(crate::face::DEFAULT_STRENGTH),
         };
-        let request = Request { task, source, group: None, finish, film: None };
+        let request = Request { task, source, group: None, finish, film };
         // The same check comes again before it is made. This one answers the phone at once.
         // Remote phone creation is always non-adult (adult_on = false), whatever Cubiculum's setting.
-        let imported = request.source.is_some() || source_url.is_some() || !request.task.inputs().is_empty();
-        studio::allowed(&request, &Lineage { imported, ..Default::default() }, None, false)?;
+        let lineage = if let Some(works) = gallery_works
+            && source_url.is_none()
+        {
+            studio::lineage(&request, works)
+        } else {
+            let imported = request.source.is_some() || source_url.is_some() || !request.task.inputs().is_empty();
+            Lineage { imported, ..Default::default() }
+        };
+        studio::allowed(&request, &lineage, None, false)?;
         Ok(request)
     }
 }
@@ -399,6 +466,12 @@ struct Saved {
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_url: Option<String>,
+    /// True when `request.source` belongs to the Cubiculum gallery or a Film and must never be deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    preserve_source: bool,
+    /// When set, this job renders a 720p LAN Film draft MP4 into this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft_dest: Option<PathBuf>,
 }
 
 /// A staged photo or mask waiting for its `/api/v1/make` request.
@@ -457,6 +530,8 @@ struct Job {
     from: Origin,
     request: Request,
     source_url: Option<String>,
+    preserve_source: bool,
+    draft_dest: Option<PathBuf>,
     created_unix_ms: u64,
     state: ItemState,
     progress: Progress,
@@ -476,6 +551,8 @@ impl Job {
             from: s.from,
             request: s.request,
             source_url: s.source_url,
+            preserve_source: s.preserve_source,
+            draft_dest: s.draft_dest,
             created_unix_ms: s.created_unix_ms,
             state,
             progress: Progress::default(),
@@ -489,7 +566,7 @@ impl Job {
     }
 
     fn snapshot(&self) -> ItemSnapshot {
-        let is_clip = matches!(self.request.task, Task::Animate(_) | Task::Clip(_) | Task::Storyboard(_));
+        let is_clip = matches!(self.request.task, Task::Animate(_) | Task::Clip(_) | Task::Storyboard(_) | Task::Film(_));
         let mut i = ItemSnapshot::placeholder(self.id, self.request.task.prompt().chars().take(80).collect(), IngestMode::DownloadOnly);
         i.kind = Some(if is_clip { Kind::Video } else { Kind::Image });
         i.state = self.state;
@@ -509,6 +586,8 @@ impl Job {
             Task::Animate(_) => "Animated photo",
             Task::Clip(_) => "Clip from text",
             Task::Storyboard(_) => "Storyboard clip",
+            Task::Film(_) if self.draft_dest.is_some() => "Film draft cut",
+            Task::Film(_) => "Film cut",
             _ => {
                 if self.request.source.is_some() {
                     "Changed photo"
@@ -551,6 +630,8 @@ struct State {
 pub struct Makes {
     store: Option<Store>,
     upload_dir: Option<PathBuf>,
+    push: Mutex<Option<Arc<crate::server::push::PushStore>>>,
+    cubiculum_dir: Mutex<Option<PathBuf>>,
     state: Mutex<State>,
 }
 
@@ -564,7 +645,31 @@ impl Makes {
             state.jobs.push(Job::new(FIRST_ID + state.next, s));
             state.next += 1;
         }
-        Arc::new(Self { store, upload_dir, state: Mutex::new(state) })
+        Arc::new(Self {
+            store,
+            upload_dir,
+            push: Mutex::new(None),
+            cubiculum_dir: Mutex::new(None),
+            state: Mutex::new(state),
+        })
+    }
+
+    /// Attaches a UnifiedPush store so completed phone creations trigger push notifications.
+    pub fn set_push(&self, push: Arc<crate::server::push::PushStore>) {
+        *self.push.lock().unwrap_or_else(|e| e.into_inner()) = Some(push);
+    }
+
+    /// Sets an optional override for Cubiculum's data directory (used by tests).
+    pub fn set_cubiculum_dir(&self, dir: Option<PathBuf>) {
+        *self.cubiculum_dir.lock().unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    fn effective_cubiculum_dir(&self) -> Option<PathBuf> {
+        self.cubiculum_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(crate::studio::data_dir)
     }
 
     /// Removes an uploaded source photo, mask, or ref if it lives inside our upload or temp directory
@@ -581,11 +686,15 @@ impl Makes {
         }
     }
 
-    fn cleanup_request_files(&self, request: &Request) {
-        self.cleanup_temp_file(request.source.as_deref());
+    fn cleanup_request_files(&self, request: &Request, preserve_source: bool) {
+        if !preserve_source {
+            self.cleanup_temp_file(request.source.as_deref());
+        }
         self.cleanup_temp_file(request.task.mask());
-        for inp in request.task.inputs() {
-            self.cleanup_temp_file(Some(inp));
+        if !preserve_source {
+            for inp in request.task.inputs() {
+                self.cleanup_temp_file(Some(inp));
+            }
         }
     }
 
@@ -606,6 +715,8 @@ impl Makes {
                     created_unix_ms: j.created_unix_ms,
                     error: j.error.clone(),
                     source_url: j.source_url.clone(),
+                    preserve_source: j.preserve_source,
+                    draft_dest: j.draft_dest.clone(),
                 })
                 .collect(),
             photos: st.photos.clone(),
@@ -653,7 +764,7 @@ impl Makes {
         st.cancelled_staged.retain(|(_, at)| at.elapsed() < CANCELLED_REMEMBERED);
     }
 
-    fn prune_finished(st: &mut State) -> Vec<Request> {
+    fn prune_finished(st: &mut State) -> Vec<(Request, bool)> {
         let mut done = st.jobs.iter().filter(|j| j.state == ItemState::Done).count();
         let mut failed = st.jobs.iter().filter(|j| j.state == ItemState::Failed).count();
         let mut gone = Vec::new();
@@ -668,7 +779,7 @@ impl Makes {
             } else if drop_failed {
                 failed -= 1;
                 gone.push(j.id);
-                evicted_reqs.push(j.request.clone());
+                evicted_reqs.push((j.request.clone(), j.preserve_source));
                 false
             } else {
                 true
@@ -963,10 +1074,59 @@ impl Makes {
 
     /// Takes a phone's wish. The error says why not.
     pub fn ask(self: &Arc<Self>, backend: &Arc<dyn CompanionBackend>, from: Origin, wanted: &Wanted) -> Result<ItemSnapshot> {
+        let cub_dir = self.effective_cubiculum_dir();
+        self.ask_with_context(backend, from, wanted, cub_dir.as_deref(), false)
+    }
+
+    /// Provenance-safe phone make submission supporting direct PC gallery `source_work_id`
+    /// resolution (preserving SHA-256 `made_here` and transitive `Lineage.imported` / `Work.parents`),
+    /// `film_spot` shot binding, and Dual-Vault `PrivateVaultLocked` (`403`) enforcement.
+    /// Hardcodes `adult = false` on every phone make route.
+    pub fn ask_with_context(
+        self: &Arc<Self>,
+        backend: &Arc<dyn CompanionBackend>,
+        from: Origin,
+        wanted: &Wanted,
+        cubiculum_dir: Option<&Path>,
+        allow_private: bool,
+    ) -> Result<ItemSnapshot> {
         if let Some(j) = self.lock().jobs.iter().find(|j| j.from == from) {
             return Ok(j.snapshot());
         }
-        let photo = if wanted.needs_photo() {
+        let data_dir = cubiculum_dir.map(Path::to_path_buf).or_else(|| self.effective_cubiculum_dir());
+        let mut gallery_works: Option<Vec<crate::studio::gallery::Work>> = None;
+        let mut preserve_source = false;
+
+        let photo = if let Some(work_id) = wanted.trimmed_source_work_id() {
+            if work_id.contains('/') || work_id.contains('\\') || work_id.contains("..") {
+                self.forget_all_staged(&from);
+                bail!("Invalid source_work_id.");
+            }
+            let dir = match data_dir.as_ref() {
+                Some(d) => d,
+                None => {
+                    self.forget_all_staged(&from);
+                    bail!("Cubiculum gallery is not available.");
+                }
+            };
+            let works = Gallery::at(dir.join("gallery.json")).all()?;
+            let Some(work) = works.iter().find(|w| w.id == work_id) else {
+                self.forget_all_staged(&from);
+                bail!("Source work '{work_id}' was not found in the Cubiculum gallery.");
+            };
+            if work.adult && !allow_private {
+                self.forget_all_staged(&from);
+                return Err(PrivateVaultLocked.into());
+            }
+            if !work.file.is_file() {
+                self.forget_all_staged(&from);
+                bail!("Source work file no longer exists on disk.");
+            }
+            let src_path = work.file.clone();
+            preserve_source = true;
+            gallery_works = Some(works);
+            Some(src_path)
+        } else if wanted.needs_photo() {
             let found = self
                 .lock()
                 .photos
@@ -984,6 +1144,38 @@ impl Makes {
         } else {
             None
         };
+
+        let film_target = if let Some(spot) = wanted.trimmed_film_spot() {
+            let dir = match data_dir.as_ref() {
+                Some(d) => d,
+                None => {
+                    self.forget_all_staged(&from);
+                    bail!("Cubiculum films are not available.");
+                }
+            };
+            let films = crate::studio::film::Films::at(dir.join("films"));
+            let film = films.load(&spot.film_id)?;
+            let works = match gallery_works.as_ref() {
+                Some(w) => w.as_slice(),
+                None => {
+                    let loaded = Gallery::at(dir.join("gallery.json")).all()?;
+                    gallery_works = Some(loaded);
+                    gallery_works.as_deref().unwrap_or(&[])
+                }
+            };
+            if film.is_adult(works) && !allow_private {
+                self.forget_all_staged(&from);
+                return Err(PrivateVaultLocked.into());
+            }
+            if film.at(&spot.shot_id).is_none() {
+                self.forget_all_staged(&from);
+                bail!("Shot '{}' was not found in film '{}'.", spot.shot_id, spot.film_id);
+            }
+            Some(crate::studio::film::Spot { film: spot.film_id, shot: spot.shot_id })
+        } else {
+            None
+        };
+
         let kind_hint = wanted.effective_kind(photo.is_some());
         let wants_edit_mask = wanted.mask && kind_hint == "edit";
         let mask = if wants_edit_mask {
@@ -1019,7 +1211,7 @@ impl Makes {
         } else {
             Vec::new()
         };
-        let request = match wanted.request(photo, mask, refs) {
+        let request = match wanted.request_with_lineage(photo, mask, refs, gallery_works.as_deref(), film_target) {
             Ok(req) => req,
             Err(e) => {
                 self.forget_all_staged(&from);
@@ -1051,7 +1243,18 @@ impl Makes {
         let source_url = wanted.trimmed_source_url().filter(|_| used_source.is_none());
         let id = FIRST_ID + st.next;
         st.next += 1;
-        let job = Job::new(id, Saved { from: from.clone(), request, created_unix_ms: crate::queue::now_unix_ms(), error: None, source_url });
+        let job = Job::new(
+            id,
+            Saved {
+                from: from.clone(),
+                request,
+                created_unix_ms: crate::queue::now_unix_ms(),
+                error: None,
+                source_url,
+                preserve_source,
+                draft_dest: None,
+            },
+        );
         let item = job.snapshot();
         st.jobs.push(job);
         st.photos.retain(|s| {
@@ -1094,6 +1297,93 @@ impl Makes {
         Ok(item)
     }
 
+    /// Enqueues a pre-built Cubiculum `Request` (e.g., Film shot still/clip from the LAN Film
+    /// Supervision Deck) with `adult = false` strictly enforced and `id >= 2^40`.
+    pub fn enqueue_request(
+        self: &Arc<Self>,
+        backend: &Arc<dyn CompanionBackend>,
+        from: Origin,
+        request: Request,
+        works: &[crate::studio::gallery::Work],
+    ) -> Result<ItemSnapshot> {
+        let lineage = studio::lineage(&request, works);
+        studio::allowed(&request, &lineage, None, false)?;
+        if let Some(why) = backend.why_not_for_task(&request.task) {
+            bail!("{why}");
+        }
+        let mut st = self.lock();
+        if let Some(j) = st.jobs.iter().find(|j| j.from == from) {
+            return Ok(j.snapshot());
+        }
+        let id = FIRST_ID + st.next;
+        st.next += 1;
+        let job = Job::new(
+            id,
+            Saved {
+                from,
+                request,
+                created_unix_ms: crate::queue::now_unix_ms(),
+                error: None,
+                source_url: None,
+                preserve_source: true,
+                draft_dest: None,
+            },
+        );
+        let item = job.snapshot();
+        st.jobs.push(job);
+        self.save(&st);
+        Self::tell(&mut st, QueueEvent::Updated { item: Box::new(item.clone()) });
+        drop(st);
+        self.kick(backend);
+        Ok(item)
+    }
+
+    /// Enqueues a headless 720p `h264_nvenc` `+faststart` Oklab/LUT Film draft cut (`id >= 2^40`).
+    pub fn enqueue_draft(
+        self: &Arc<Self>,
+        backend: &Arc<dyn CompanionBackend>,
+        from: Origin,
+        film_id: String,
+        cut: crate::studio::cut::Cut,
+        dest: PathBuf,
+        works: &[crate::studio::gallery::Work],
+    ) -> Result<ItemSnapshot> {
+        let request = Request {
+            task: Task::Film(cut),
+            source: None,
+            group: None,
+            finish: Finish::default(),
+            film: Some(crate::studio::film::Spot { film: film_id, shot: String::new() }),
+        };
+        let lineage = studio::lineage(&request, works);
+        studio::allowed(&request, &lineage, None, false)?;
+        let mut st = self.lock();
+        if let Some(j) = st.jobs.iter().find(|j| j.from == from) {
+            return Ok(j.snapshot());
+        }
+        let id = FIRST_ID + st.next;
+        st.next += 1;
+        let job = Job::new(
+            id,
+            Saved {
+                from,
+                request,
+                created_unix_ms: crate::queue::now_unix_ms(),
+                error: None,
+                source_url: None,
+                preserve_source: true,
+                draft_dest: Some(dest),
+            },
+        );
+        let item = job.snapshot();
+        st.jobs.push(job);
+        self.save(&st);
+        Self::tell(&mut st, QueueEvent::Updated { item: Box::new(item.clone()) });
+        drop(st);
+        self.kick(backend);
+        Ok(item)
+    }
+
     /// Goes to work, unless it is at it.
     pub fn kick(self: &Arc<Self>, backend: &Arc<dyn CompanionBackend>) {
         let mut st = self.lock();
@@ -1115,7 +1405,7 @@ impl Makes {
 
     /// Makes the oldest that waits. False when there is none.
     fn next(&self, backend: &dyn CompanionBackend) -> bool {
-        let (id, from, mut request, source_url, cancel) = {
+        let (id, from, mut request, source_url, preserve_source, draft_dest, cancel) = {
             let mut st = self.lock();
             let stopping = st.stopping;
             let Some(j) = st.jobs.iter_mut().find(|j| j.state == ItemState::Queued).filter(|_| !stopping) else {
@@ -1123,11 +1413,33 @@ impl Makes {
                 return false;
             };
             (j.state, j.error, j.progress, j.cancel) = (ItemState::Working, None, Progress { stage: "Starting".into(), ..Progress::default() }, Cancel::default());
-            let (job, item) = ((j.id, j.from.clone(), j.request.clone(), j.source_url.clone(), j.cancel.clone()), Box::new(j.snapshot()));
+            let (job, item) = (
+                (j.id, j.from.clone(), j.request.clone(), j.source_url.clone(), j.preserve_source, j.draft_dest.clone(), j.cancel.clone()),
+                Box::new(j.snapshot()),
+            );
             Self::tell(&mut st, QueueEvent::Updated { item });
             job
         };
         let made = (|| -> Result<PathBuf> {
+            if let (Some(dest), Task::Film(cut)) = (&draft_dest, &request.task) {
+                if let Some(tools) = backend.tools() {
+                    let config = Config::load(None).unwrap_or_default();
+                    let scratch = job::scratch_dir(&config.work_dir);
+                    let use_nvenc = backend.health().has_nvenc;
+                    let made = crate::studio::cut::build_draft_cut(&tools, &scratch, cut, use_nvenc, dest, &cancel, &mut |p| {
+                        self.change(id, |j| j.progress = p);
+                    })?;
+                    return Ok(made.path);
+                }
+                let built = backend.make_picture(&request, &cancel, &mut |p| {
+                    self.change(id, |j| j.progress = p);
+                })?;
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&built, dest)?;
+                return Ok(dest.clone());
+            }
             if request.source.is_none()
                 && let Some(url) = source_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
             {
@@ -1150,16 +1462,28 @@ impl Makes {
                 self.change(id, |j| j.progress = p);
             })
         })();
+        if let Ok(ref out_file) = made
+            && draft_dest.is_none()
+            && let Some(spot) = request.film.as_ref().filter(|s| !s.shot.is_empty())
+            && let Some(cub_dir) = self.effective_cubiculum_dir()
+        {
+            attach_film_take(&cub_dir, spot, out_file);
+        }
         let read = made.as_ref().ok().and_then(|file| {
             let tools = backend.tools()?;
-            library::record(&from, None, file, &tools);
+            if draft_dest.is_none() {
+                library::record(&from, None, file, &tools);
+            }
             let media = Media::probe(&tools, file).ok()?;
             Some(((media.video.width, media.video.height), crate::queue::make_thumbnail_png(&tools, &media).ok()))
         });
         let stopping = self.lock().stopping;
         let finished_ok = made.is_ok();
         if finished_ok {
-            self.cleanup_request_files(&request);
+            self.cleanup_request_files(&request, preserve_source);
+            if let Some(push) = self.push.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                push.notify_done(&from.phone, &from.key);
+            }
         }
         self.change(id, |j| match made {
             Ok(file) => {
@@ -1180,8 +1504,8 @@ impl Makes {
             self.save(&st);
             evicted
         };
-        for req in evicted {
-            self.cleanup_request_files(&req);
+        for (req, keep_src) in evicted {
+            self.cleanup_request_files(&req, keep_src);
         }
         true
     }
@@ -1195,7 +1519,7 @@ impl Makes {
                 ItemState::Queued => {
                     j.state = ItemState::Failed;
                     j.error = Some("Cancelled".into());
-                    queued_req = Some(j.request.clone());
+                    queued_req = Some((j.request.clone(), j.preserve_source));
                 }
                 ItemState::Working => j.cancel.cancel(),
                 _ => {}
@@ -1209,8 +1533,8 @@ impl Makes {
             }
             evicted
         };
-        for req in to_clean {
-            self.cleanup_request_files(&req);
+        for (req, keep_src) in to_clean {
+            self.cleanup_request_files(&req, keep_src);
         }
         Ok(())
     }
@@ -1232,16 +1556,16 @@ impl Makes {
 
     /// Takes it off the list. What was made stays; any temporary uploaded source photo or mask is cleaned up.
     pub fn remove(&self, id: u64) -> Result<()> {
-        let removed = {
+        let (removed, keep_src) = {
             let mut st = self.lock();
             let n = st.jobs.iter().position(|j| j.id == id).context("not found")?;
             let job = st.jobs.remove(n);
             job.cancel.cancel();
             self.save(&st);
             Self::tell(&mut st, QueueEvent::Removed { id });
-            job.request
+            (job.request, job.preserve_source)
         };
-        self.cleanup_request_files(&removed);
+        self.cleanup_request_files(&removed, keep_src);
         Ok(())
     }
 
@@ -1267,6 +1591,35 @@ impl Makes {
             std::thread::sleep(Duration::from_millis(30));
         }
     }
+}
+
+/// Attaches a completed phone take onto its target Film shot under `Films`'s file lock.
+fn attach_film_take(cub_dir: &Path, spot: &crate::studio::film::Spot, out_file: &Path) {
+    let films = crate::studio::film::Films::at(cub_dir.join("films"));
+    let gallery = Gallery::at(cub_dir.join("gallery.json"));
+    if let Ok(works) = gallery.all()
+        && let Some(work) = works.iter().rev().find(|w| w.file == out_file)
+    {
+        if let Err(e) = films.show_take(work) {
+            tracing::warn!(film = %spot.film, shot = %spot.shot, "could not attach film take: {e:#}");
+        }
+        return;
+    }
+    let is_clip = out_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mov" | "mkv" | "webm"));
+    let _ = films.change(&spot.film, |f| {
+        if let Some(n) = f.at(&spot.shot) {
+            if is_clip {
+                f.shots[n].clip = None;
+                f.shots[n].off_start = 0.0;
+                f.shots[n].off_end = 0.0;
+            } else {
+                f.shots[n].still = None;
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1491,6 +1844,8 @@ mod tests {
                         created_unix_ms: i as u64,
                         error: Some("boom".into()),
                         source_url: None,
+                        preserve_source: false,
+                        draft_dest: None,
                     },
                 ));
             }
@@ -1510,7 +1865,7 @@ mod tests {
             st.next += 1;
             st.jobs.push(Job::new(
                 id,
-                Saved { from: Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-queued000000000".into() }, request: req, created_unix_ms: 999, error: None, source_url: None },
+                Saved { from: Origin { phone: "phone-aaaaaaaaaaaa".into(), key: "key-queued000000000".into() }, request: req, created_unix_ms: 999, error: None, source_url: None, preserve_source: false, draft_dest: None },
             ));
         }
         let queued_id = makes.items().last().unwrap().id;
@@ -1741,5 +2096,158 @@ mod tests {
             }
         }
         assert!(validate_model_override(&reg_installed, crate::models::Slot::ImageCreate, "flux2-klein-4b").is_ok());
+    }
+
+    #[test]
+    fn provenance_safe_source_work_id_enforces_dual_vault_and_adult_false_and_film_spot() {
+        let dir = std::env::temp_dir().join(format!("officina-make-prov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cub_dir = dir.join("cubiculum");
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&cub_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+
+        let pub_file = media_dir.join("pub_gen.png");
+        let imp_file = media_dir.join("imp_gen.png");
+        let priv_file = media_dir.join("priv_gen.png");
+        std::fs::write(&pub_file, b"public-ai-image").unwrap();
+        std::fs::write(&imp_file, b"imported-lineage-image").unwrap();
+        std::fs::write(&priv_file, b"private-ai-image").unwrap();
+
+        let gallery = Gallery::at(cub_dir.join("gallery.json"));
+        let mk_work = |id: &str, file: &Path, imported: bool, adult: bool| crate::studio::gallery::Work {
+            id: id.into(),
+            file: file.to_path_buf(),
+            sha256: crate::studio::gallery::fingerprint(file).unwrap(),
+            made_unix: 100,
+            task: Task::Picture(PictureChoices { prompt: "a harbor".into(), ..Default::default() }),
+            source: None,
+            group: None,
+            parents: vec![],
+            imported,
+            adult,
+            minor: false,
+            favourite: false,
+            width: 512,
+            height: 512,
+            seconds: None,
+            bytes: std::fs::metadata(file).unwrap().len(),
+            model: "Qwen".into(),
+            warning: None,
+            span: None,
+            place: None,
+            finish: None,
+            film: None,
+        };
+        gallery.add(mk_work("w-public-00000001", &pub_file, false, false)).unwrap();
+        gallery.add(mk_work("w-import-00000002", &imp_file, true, false)).unwrap();
+        gallery.add(mk_work("w-privat-00000003", &priv_file, false, true)).unwrap();
+
+        // Create a Film with one shot for film_spot testing.
+        let films = crate::studio::film::Films::at(cub_dir.join("films"));
+        let mut film = crate::studio::film::Film::new("Test Film");
+        film.shots[0].picture = "harbor at dawn".into();
+        let film_id = film.id.clone();
+        let shot_id = film.shots[0].id.clone();
+        films.save(&film).unwrap();
+
+        // Private work without Dual-Vault unlock returns PrivateVaultLocked (403).
+        struct OkBackend(PathBuf);
+        impl CompanionBackend for OkBackend {
+            fn make_picture(&self, req: &Request, _: &Cancel, _: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
+                let out = self.0.join(format!("{}.png", library::new_key()));
+                std::fs::write(&out, format!("{:?}", req.source))?;
+                Ok(out)
+            }
+            fn why_no_pictures(&self) -> Option<String> { None }
+            fn health(&self) -> crate::queue::HealthSnapshot { unimplemented!() }
+            fn link_info(&self, _: &str) -> Result<crate::fetch::LinkInfo> { unimplemented!() }
+            fn items(&self) -> Vec<ItemSnapshot> { vec![] }
+            fn ingest_link(&self, _: String, _: IngestMode, _: crate::options::Wish, _: Option<Origin>) -> Result<ItemSnapshot> { unimplemented!() }
+            fn ingest_file(&self, _: PathBuf, _: IngestMode, _: crate::options::Wish, _: Option<Origin>) -> Result<ItemSnapshot> { unimplemented!() }
+            fn ingest_watched(&self, _: PathBuf, _: PathBuf, _: crate::options::Wish) -> Result<()> { Ok(()) }
+            fn playlist(&self, _: &str, _: usize) -> Result<crate::fetch::Playlist> { unimplemented!() }
+            fn start_item(&self, _: u64) -> Result<ItemSnapshot> { unimplemented!() }
+            fn start_all(&self) -> usize { 0 }
+            fn cancel_item(&self, _: u64) -> Result<()> { Ok(()) }
+            fn retry_item(&self, _: u64) -> Result<()> { Ok(()) }
+            fn remove_item(&self, _: u64) -> Result<()> { Ok(()) }
+            fn thumbnail_png(&self, _: u64) -> Option<Vec<u8>> { None }
+            fn output_file(&self, _: u64) -> Option<PathBuf> { None }
+            fn update_ytdlp(&self) -> Result<String> { Ok(String::new()) }
+            fn subscribe(&self) -> Receiver<QueueEvent> { channel().1 }
+            fn download_dir(&self) -> PathBuf { self.0.clone() }
+            fn tools(&self) -> Option<Tools> { None }
+        }
+        let backend: Arc<dyn CompanionBackend> = Arc::new(OkBackend(dir.clone()));
+        let makes = Makes::open(Some(dir.join("makes.json")), Some(dir.clone()));
+        makes.set_cubiculum_dir(Some(cub_dir.clone()));
+
+        let origin = |k: &str| Origin { phone: "phone-aaaaaaaaaaaa".into(), key: k.into() };
+
+        // 1) Locked private source_work_id -> PrivateVaultLocked (403).
+        let err_priv = makes
+            .ask_with_context(
+                &backend,
+                origin("key-priv0000000001"),
+                &Wanted { kind: "edit".into(), prompt: "add clouds".into(), source_work_id: Some("w-privat-00000003".into()), ..Default::default() },
+                Some(&cub_dir),
+                false,
+            )
+            .unwrap_err();
+        assert!(err_priv.is::<PrivateVaultLocked>(), "expected PrivateVaultLocked, got: {err_priv:#}");
+
+        // 2) Even with allow_private=true, phone make hardcodes adult=false -> TURNED_OFF (422).
+        let err_adult = makes
+            .ask_with_context(
+                &backend,
+                origin("key-priv0000000002"),
+                &Wanted { kind: "edit".into(), prompt: "add clouds".into(), source_work_id: Some("w-privat-00000003".into()), ..Default::default() },
+                Some(&cub_dir),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err_adult.to_string(), crate::studio::content::TURNED_OFF);
+
+        // 3) Transitive imported lineage blocks revealing edits (NOT_IMPORTED), while AI-native work allows benign/bikini check distinction.
+        let err_imp = makes
+            .ask_with_context(
+                &backend,
+                origin("key-imp00000000003"),
+                &Wanted { kind: "edit".into(), prompt: "put her in a bikini".into(), source_work_id: Some("w-import-00000002".into()), ..Default::default() },
+                Some(&cub_dir),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err_imp.to_string(), crate::studio::content::NOT_IMPORTED);
+
+        // 4) Public AI-native source_work_id with film_spot resolves directly on PC without /make/photo,
+        //    preserves the source file on disk, and attaches onto the Film shot!
+        let item = makes
+            .ask_with_context(
+                &backend,
+                origin("key-pub00000000004"),
+                &Wanted {
+                    kind: "edit".into(),
+                    prompt: "golden sunset sky".into(),
+                    source_work_id: Some("cub:w-public-00000001".into()),
+                    film_spot: Some(FilmSpot { film_id: film_id.clone(), shot_id: shot_id.clone() }),
+                    ..Default::default()
+                },
+                Some(&cub_dir),
+                false,
+            )
+            .unwrap();
+        assert!(Makes::owns(item.id));
+        // Wait briefly for job to finish.
+        for _ in 0..100 {
+            if makes.items().iter().any(|i| i.id == item.id && i.state == ItemState::Done) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pub_file.is_file(), "gallery source work file must NEVER be deleted after phone make finishes");
+        makes.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

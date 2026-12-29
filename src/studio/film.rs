@@ -102,6 +102,16 @@ pub enum Start {
     Own,
 }
 
+impl Start {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Start::Picture => "picture",
+            Start::CarryOn => "carry_on",
+            Start::Own => "own",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Shot {
@@ -237,6 +247,17 @@ pub enum Fit {
     Changed,
     /// What it was made from is another one now. It no longer joins up.
     OutOfDate,
+}
+
+impl Fit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Fit::Missing => "missing",
+            Fit::Good => "good",
+            Fit::Changed => "changed",
+            Fit::OutOfDate => "out_of_date",
+        }
+    }
 }
 
 /// Two moments that are the same to within half a frame.
@@ -443,6 +464,12 @@ impl Film {
     /// unconditional [`content::NEVER`] and imported-photo guardrails before generating even the
     /// still or clip.
     fn check_shot_safety<W: AsRef<Work>>(&self, shot: usize, works: &[W]) -> Result<()> {
+        self.check_shot_safety_with_adult(shot, works, true)
+    }
+
+    /// Like [`Self::check_shot_safety`], with explicit `adult_on` enforcement (LAN companion
+    /// routes pass `adult_on = false` so adult generation is always rejected with HTTP 422).
+    pub fn check_shot_safety_with_adult<W: AsRef<Work>>(&self, shot: usize, works: &[W], adult_on: bool) -> Result<()> {
         let mut parts = vec![self.style.clone()];
         let mut ref_files: Vec<PathBuf> = Vec::new();
         let mut cur = shot;
@@ -488,7 +515,7 @@ impl Film {
                 from_adult: lin.adult,
                 from_minor: lin.minor,
             };
-            if let Err(why) = content::check(&asked, true) {
+            if let Err(why) = content::check(&asked, adult_on) {
                 bail!("{why}");
             }
         }
@@ -1362,6 +1389,12 @@ mod tests {
         f_priv.cast[0].notes = "nude figure".into();
         f_priv.mark_private(true);
         assert!(f_priv.is_adult(&[] as &[Work]));
+
+        // 5. check_shot_safety_with_adult(_, _, false) rejects adult prompts (LAN adult=false rule).
+        let mut f_adult = film();
+        f_adult.shots[0].picture = "a nude woman on a balcony".into();
+        assert_eq!(f_adult.check_shot_safety_with_adult(0, &[] as &[Work], false).unwrap_err().to_string(), content::TURNED_OFF);
+        assert!(f_adult.check_shot_safety_with_adult(0, &[] as &[Work], true).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

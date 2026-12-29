@@ -38,6 +38,10 @@ pub const MAX_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Primary GPU-accelerated FFmpeg HDR→SDR tone-mapping filter (`libplacebo` BT.2390).
 pub const HDR_FILTER_PLACEBO: &str =
     "libplacebo=tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709:gamut_mode=perceptual";
+/// Primary GPU-accelerated FFmpeg Dolby Vision Profile 5 (`IPTPQc2`) → SDR BT.709 filter.
+/// Profile 5 MUST NOT fall back to CPU `zscale` (which crashes FFmpeg with error code 3074).
+pub const HDR_FILTER_PLACEBO_DV5: &str =
+    "libplacebo=apply_dolbyvision=true:tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709:format=yuv420p";
 /// Fallback CPU FFmpeg HDR→SDR tone-mapping filter (`zscale` + Hable) when `libplacebo`/Vulkan is unavailable.
 pub const HDR_FILTER_ZSCALE: &str =
     "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
@@ -226,8 +230,16 @@ fn prepare_local_file(
         return normalize_jxr(path, dir, kind, cancel, report);
     }
 
-    // 3. Standard SDR local images -> zero-copy passthrough.
+    // 3. Standard SDR local images -> inspect JPEGs for UltraHDR gain maps (`DRJanus` safety gate)
+    //    before allowing zero-copy passthrough.
     if STANDARD_SDR_IMAGE_EXTS.contains(&effective) {
+        if matches!(effective, "jpg" | "jpeg" | "jfif") {
+            let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            if is_ultrahdr_jpeg(&bytes) {
+                let kind = if source_kind == "url" { "url" } else { "ultrahdr" };
+                return normalize_ultrahdr_jpeg(tools, path, &bytes, dir, kind, cancel, report);
+            }
+        }
         return Ok(PreparedMedia {
             path: path.to_path_buf(),
             origin_note: None,
@@ -322,10 +334,281 @@ fn normalize_heif(
         write_atomic(&target, &png)?;
     }
 
+    let had_gainmap_aux = bytes.windows(4).any(|w| w == b"tmap")
+        || bytes.windows(6).any(|w| w == b"hdrgm:")
+        || bytes.windows(16).any(|w| w == b"hdrgainmap\0\0\0\0\0\0");
+
     record_manifest_entry(dir, &target, source_kind)?;
     Ok(PreparedMedia {
         path: target,
-        origin_note: Some("Converted from HEIC/HEIF".into()),
+        origin_note: Some(
+            if had_gainmap_aux {
+                "Converted from HEIC/HEIF (auxiliary HDR gain map stripped)"
+            } else {
+                "Converted from HEIC/HEIF"
+            }
+            .into(),
+        ),
+        normalized: true,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// DRJanus UltraHDR safety gate (flatten / strip auxiliary gain maps to single-plane sRGB PNG)
+
+const ISO_21496_1_URN: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
+
+/// Returns `true` if `bytes` is a JPEG carrying an UltraHDR auxiliary gain map (MPF secondary
+/// image, ISO 21496-1 APP2, or Adobe `hdrgm:` XMP), which could present divergent SDR/HDR
+/// renditions (`DRJanus`, arXiv:2611.25469).
+pub fn is_ultrahdr_jpeg(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return false;
+    }
+    if let Ok(decoder) = ultrahdr_rs::Decoder::new(bytes)
+        && (decoder.is_ultrahdr() || decoder.gainmap_jpeg().is_some())
+    {
+        return true;
+    }
+    let segments = ultrahdr_rs::container::scan_segments(bytes);
+    segments.iter().any(|s| {
+        (s.marker_num == 2 && s.data.starts_with(ISO_21496_1_URN))
+            || (s.is_xmp()
+                && std::str::from_utf8(&s.data)
+                    .is_ok_and(|x| x.contains("hdrgm:") || x.contains("http://ns.adobe.com/hdr-gain-map/")))
+            || (s.is_mpf() && ultrahdr_rs::container::parse_mpf_segment(&s.data, s.offset).is_ok_and(|m| m.entries.len() >= 2))
+    })
+}
+
+/// Strips MPF APP2, ISO 21496-1 APP2, `hdrgm:` XMP APP1 segments and any appended secondary
+/// gain-map JPEG after the primary EOI (`0xFF 0xD9`).
+pub fn strip_ultrahdr_jpeg_segments(bytes: &[u8]) -> Result<Vec<u8>> {
+    let bounds = ultrahdr_rs::container::primary_bounds(bytes).context("invalid primary JPEG bounds")?;
+    let primary = &bytes[bounds];
+    let mut out = Vec::with_capacity(primary.len());
+    out.extend_from_slice(&[0xFF, 0xD8]);
+    let mut pos = 2usize;
+    while pos + 1 < primary.len() {
+        if primary[pos] != 0xFF {
+            out.extend_from_slice(&primary[pos..]);
+            break;
+        }
+        let marker = primary[pos + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            out.extend_from_slice(&primary[pos..]);
+            break;
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) || marker == 0xFF {
+            out.push(primary[pos]);
+            out.push(marker);
+            pos += 2;
+            continue;
+        }
+        if pos + 4 > primary.len() {
+            out.extend_from_slice(&primary[pos..]);
+            break;
+        }
+        let len = u16::from_be_bytes([primary[pos + 2], primary[pos + 3]]) as usize;
+        if len < 2 || pos + 2 + len > primary.len() {
+            out.extend_from_slice(&primary[pos..]);
+            break;
+        }
+        let seg_data = &primary[pos + 4..pos + 2 + len];
+        let drop_seg = (marker == 0xE2 && (seg_data.starts_with(b"MPF\0") || seg_data.starts_with(ISO_21496_1_URN)))
+            || (marker == 0xE1
+                && seg_data.starts_with(b"http://ns.adobe.com/xap/1.0/\0")
+                && std::str::from_utf8(seg_data)
+                    .is_ok_and(|x| x.contains("hdrgm:") || x.contains("http://ns.adobe.com/hdr-gain-map/")));
+        if !drop_seg {
+            out.extend_from_slice(&primary[pos..pos + 2 + len]);
+        }
+        pos += 2 + len;
+    }
+    Ok(out)
+}
+
+/// Converts linear sRGB (D65) primaries to linear BT.2020 (D65) primaries for BT.2446a tone-mapping.
+#[inline]
+fn srgb_to_bt2020_linear(rgb: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = rgb;
+    [
+        0.627_404 * r + 0.329_283 * g + 0.043_313 * b,
+        0.069_097 * r + 0.919_540 * g + 0.011_362 * b,
+        0.016_391 * r + 0.088_013 * g + 0.895_595 * b,
+    ]
+}
+
+/// Flattens a decoded UltraHDR SDR base + grayscale gain map + metadata into a single canonical
+/// 8-bit sRGB RGBA image by reconstructing HDR and tone-mapping through ITU-R BT.2446 Method A
+/// (`ultrahdr_core::Bt2446A`).
+pub fn flatten_ultrahdr_pixels_bt2446a(
+    sdr_rgba: &[u8],
+    sdr_w: u32,
+    sdr_h: u32,
+    gainmap_gray: &[u8],
+    gm_w: u32,
+    gm_h: u32,
+    metadata: &ultrahdr_rs::GainMapMetadata,
+) -> Result<Vec<u8>> {
+    let pixels = (sdr_w as usize).checked_mul(sdr_h as usize).context("UltraHDR dimensions overflow")?;
+    if sdr_rgba.len() < pixels * 4 {
+        bail!("UltraHDR SDR RGBA buffer truncated");
+    }
+    let gm_pixels = (gm_w as usize).checked_mul(gm_h as usize).context("gain-map dimensions overflow")?;
+    if gainmap_gray.len() < gm_pixels {
+        bail!("UltraHDR gain-map buffer truncated");
+    }
+
+    // Bridge ultrahdr-rs (0.4 core) metadata into ultrahdr-core 0.6 metadata.
+    let mut meta06 = ultrahdr_core::GainMapMetadata::default();
+    for ch in 0..3 {
+        meta06.channels[ch].min = metadata.gain_map_min[ch];
+        meta06.channels[ch].max = metadata.gain_map_max[ch];
+        meta06.channels[ch].gamma = metadata.gamma[ch].max(0.01);
+        meta06.channels[ch].base_offset = metadata.base_offset[ch];
+        meta06.channels[ch].alternate_offset = metadata.alternate_offset[ch];
+    }
+    meta06.base_hdr_headroom = metadata.base_hdr_headroom;
+    meta06.alternate_hdr_headroom = metadata.alternate_hdr_headroom;
+    meta06.use_base_color_space = metadata.use_base_color_space;
+    meta06.backward_direction = metadata.backward_direction;
+
+    let display_boost = (2.0_f64.powf(metadata.alternate_hdr_headroom.clamp(0.0, 6.0)) as f32).max(1.0);
+    if display_boost <= 1.001 {
+        return Ok(sdr_rgba[..pixels * 4].to_vec());
+    }
+
+    let sdr_buf = ultrahdr_core::pixel_buffer_from_vec(
+        sdr_rgba[..pixels * 4].to_vec(),
+        sdr_w,
+        sdr_h,
+        ultrahdr_core::PixelFormat::Rgba8,
+        ultrahdr_core::ColorPrimaries::Bt709,
+        ultrahdr_core::TransferFunction::Srgb,
+    )
+    .map_err(|e| anyhow::anyhow!("building UltraHDR SDR pixel buffer: {e}"))?;
+    let gm = ultrahdr_core::GainMap {
+        width: gm_w,
+        height: gm_h,
+        channels: 1,
+        data: gainmap_gray[..gm_pixels].to_vec(),
+    };
+    let hdr_buf = ultrahdr_core::gainmap::apply::apply_gainmap(
+        &sdr_buf,
+        &gm,
+        &meta06,
+        display_boost,
+        ultrahdr_core::HdrOutputFormat::LinearFloat,
+        ultrahdr_core::Unstoppable,
+    )
+    .map_err(|e| anyhow::anyhow!("applying UltraHDR gain map: {e}"))?;
+
+    // Tone-map linear HDR (1.0 = 203 nits) -> SDR via ITU-R BT.2446 Method A.
+    const SDR_WHITE_NITS: f32 = 203.0;
+    let hdr_peak_nits = (display_boost * SDR_WHITE_NITS).max(SDR_WHITE_NITS + 1.0);
+    let tmo = ultrahdr_core::Bt2446A::new(hdr_peak_nits, SDR_WHITE_NITS);
+    let hdr_slice = hdr_buf.as_slice();
+    let mut out = vec![0u8; pixels * 4];
+    for y in 0..sdr_h {
+        let row = hdr_slice.row(y);
+        for x in 0..sdr_w as usize {
+            let off = x * 16;
+            let rf = f32::from_ne_bytes(row[off..off + 4].try_into().unwrap_or([0; 4]));
+            let gf = f32::from_ne_bytes(row[off + 4..off + 8].try_into().unwrap_or([0; 4]));
+            let bf = f32::from_ne_bytes(row[off + 8..off + 12].try_into().unwrap_or([0; 4]));
+            let af = f32::from_ne_bytes(row[off + 12..off + 16].try_into().unwrap_or([0; 4]));
+            let lin_srgb = [
+                if rf.is_finite() { rf.max(0.0) } else { 0.0 },
+                if gf.is_finite() { gf.max(0.0) } else { 0.0 },
+                if bf.is_finite() { bf.max(0.0) } else { 0.0 },
+            ];
+            let bt2020_norm = srgb_to_bt2020_linear([lin_srgb[0] / display_boost, lin_srgb[1] / display_boost, lin_srgb[2] / display_boost]);
+            let mapped_bt2020 = tmo.map_rgb([
+                bt2020_norm[0].clamp(0.0, 1.0),
+                bt2020_norm[1].clamp(0.0, 1.0),
+                bt2020_norm[2].clamp(0.0, 1.0),
+            ]);
+            let mapped_srgb = bt2020_to_srgb_linear(mapped_bt2020);
+            let dst = (y as usize * sdr_w as usize + x) * 4;
+            out[dst] = srgb_u8(linear_to_srgb(mapped_srgb[0]));
+            out[dst + 1] = srgb_u8(linear_to_srgb(mapped_srgb[1]));
+            out[dst + 2] = srgb_u8(linear_to_srgb(mapped_srgb[2]));
+            out[dst + 3] = srgb_u8(if af.is_finite() { af } else { 1.0 });
+        }
+    }
+    Ok(out)
+}
+
+fn decode_jpeg_with_ffmpeg(tools: &Tools, jpeg: &[u8], pix_fmt: &str, bpp: usize, dir: &Path) -> Result<(u32, u32, Vec<u8>)> {
+    let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("uhdr-dec-{}-{seq}.partial.jpg", std::process::id()));
+    std::fs::write(&tmp, jpeg).with_context(|| format!("writing {}", tmp.display()))?;
+    let probe = Media::probe(tools, &tmp);
+    let dec = tools
+        .ffmpeg()
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
+        .arg(&tmp)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    let _ = std::fs::remove_file(&tmp);
+
+    let media = probe.context("probing JPEG plane dimensions")?;
+    let dec = dec.context("running FFmpeg to decode JPEG plane")?;
+    if !dec.status.success() {
+        bail!("FFmpeg could not decode JPEG plane: {}", String::from_utf8_lossy(&dec.stderr).trim());
+    }
+    let (w, h) = (media.video.width, media.video.height);
+    let need = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(bpp)).context("JPEG dimensions overflow")?;
+    if dec.stdout.len() < need {
+        bail!("FFmpeg JPEG decode truncated (need {need} bytes, got {})", dec.stdout.len());
+    }
+    Ok((w, h, dec.stdout[..need].to_vec()))
+}
+
+fn normalize_ultrahdr_jpeg(
+    tools: &Tools,
+    path: &Path,
+    bytes: &[u8],
+    dir: &Path,
+    source_kind: &str,
+    cancel: &Cancel,
+    report: &mut dyn FnMut(String),
+) -> Result<PreparedMedia> {
+    cancel.check()?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let hash16 = hex_prefix_16(&Sha256::digest(bytes));
+    let target = dir.join(format!("{hash16}.png"));
+
+    if !target.is_file() {
+        report("Flattening UltraHDR image (DRJanus safety gate)".into());
+        cancel.check()?;
+        let stripped_primary = strip_ultrahdr_jpeg_segments(bytes)
+            .with_context(|| format!("stripping UltraHDR gain-map segments from {}", path.display()))?;
+        let (sdr_w, sdr_h, mut rgba) = decode_jpeg_with_ffmpeg(tools, &stripped_primary, "rgba", 4, dir)
+            .with_context(|| format!("decoding UltraHDR base image {}", path.display()))?;
+        cancel.check()?;
+
+        // When a valid auxiliary HDR gain map + metadata are present, flatten the HDR rendition
+        // via ITU-R BT.2446 Method A so safety checks and HDR displays see identical pixels.
+        if let Ok(decoder) = ultrahdr_rs::Decoder::new(bytes)
+            && let (Some(gm_jpeg), Some(meta)) = (decoder.gainmap_jpeg(), decoder.metadata())
+            && meta.alternate_hdr_headroom > 0.0
+            && let Ok((gm_w, gm_h, gm_gray)) = decode_jpeg_with_ffmpeg(tools, gm_jpeg, "gray", 1, dir)
+            && let Ok(flattened) = flatten_ultrahdr_pixels_bt2446a(&rgba, sdr_w, sdr_h, &gm_gray, gm_w, gm_h, meta)
+        {
+            rgba = flattened;
+        }
+
+        let png = encode_png_rgba(sdr_w, sdr_h, &rgba).context("encoding flattened UltraHDR image as PNG")?;
+        write_atomic(&target, &png)?;
+    }
+
+    record_manifest_entry(dir, &target, source_kind)?;
+    Ok(PreparedMedia {
+        path: target,
+        origin_note: Some("Flattened from UltraHDR JPEG (auxiliary gain map removed)".into()),
         normalized: true,
     })
 }
@@ -1064,12 +1347,44 @@ fn tone_map_hlg_to_srgb(r_hlg: f32, g_hlg: f32, b_hlg: f32) -> [u8; 3] {
 // ---------------------------------------------------------------------------------------------
 // HDR video normalization (FFmpeg mezzanine SDR MP4)
 
+/// Builds the FFmpeg arguments for HDR → SDR mezzanine transcoding, enforcing the Dolby Vision
+/// Profile 5 (`IPTPQc2`) guard:
+/// - When `is_dv_profile5` is `true`, uses Vulkan `libplacebo=apply_dolbyvision=true:...` and
+///   **never** falls back to CPU `zscale` (which crashes FFmpeg with error code 3074).
+/// - For HDR10 / HLG (`is_dv_profile5 == false`), preserves `libplacebo` primary and `zscale`
+///   + Hable CPU fallback.
+pub fn hdr_video_args_for_media(
+    input: &Path,
+    output: &Path,
+    is_dv_profile5: bool,
+    use_placebo: bool,
+    use_nvenc: bool,
+) -> Result<Vec<String>> {
+    if is_dv_profile5 && !use_placebo {
+        bail!(
+            "Dolby Vision Profile 5 (IPTPQc2) requires Vulkan libplacebo for SDR tone-mapping and cannot fall back to CPU zscale (FFmpeg error code 3074). Enable a Vulkan GPU driver and an FFmpeg build with libplacebo."
+        );
+    }
+    let filter = if is_dv_profile5 {
+        HDR_FILTER_PLACEBO_DV5
+    } else if use_placebo {
+        HDR_FILTER_PLACEBO
+    } else {
+        HDR_FILTER_ZSCALE
+    };
+    Ok(build_hdr_video_args(input, output, filter, use_nvenc))
+}
+
 /// Builds the FFmpeg arguments for HDR → SDR mezzanine transcoding.
 ///
 /// - `use_placebo`: uses `libplacebo` BT.2390 when `true`, or `zscale` + Hable CPU fallback when `false`.
 /// - `use_nvenc`: encodes with `h264_nvenc -cq 14` when `true`, or `libx264 -crf 14` when `false`.
 pub fn hdr_video_args(input: &Path, output: &Path, use_placebo: bool, use_nvenc: bool) -> Vec<String> {
     let filter = if use_placebo { HDR_FILTER_PLACEBO } else { HDR_FILTER_ZSCALE };
+    build_hdr_video_args(input, output, filter, use_nvenc)
+}
+
+fn build_hdr_video_args(input: &Path, output: &Path, filter: &str, use_nvenc: bool) -> Vec<String> {
     let mut a: Vec<String> = [
         "-hide_banner",
         "-nostdin",
@@ -1154,26 +1469,35 @@ fn normalize_hdr_video(
     let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
     let partial = dir.join(format!("{hash16}.partial-{}-{seq}.mp4", std::process::id()));
     let total_frames = media.video.frames;
+    let is_dv5 = media.is_dv_profile5();
 
-    let attempts: [(bool, bool, &str); 4] = [
-        (true, true, "Tone-mapping HDR video (libplacebo + NVENC)"),
-        (false, true, "Tone-mapping HDR video (zscale + NVENC)"),
-        (true, false, "Tone-mapping HDR video (libplacebo + x264)"),
-        (false, false, "Tone-mapping HDR video (zscale + x264)"),
-    ];
+    // Dolby Vision Profile 5 (IPTPQc2) must NEVER fall back to CPU zscale (crashes FFmpeg 3074).
+    let attempts: &[(bool, bool, &str)] = if is_dv5 {
+        &[
+            (true, true, "Tone-mapping Dolby Vision Profile 5 (libplacebo + NVENC)"),
+            (true, false, "Tone-mapping Dolby Vision Profile 5 (libplacebo + x264)"),
+        ]
+    } else {
+        &[
+            (true, true, "Tone-mapping HDR video (libplacebo + NVENC)"),
+            (false, true, "Tone-mapping HDR video (zscale + NVENC)"),
+            (true, false, "Tone-mapping HDR video (libplacebo + x264)"),
+            (false, false, "Tone-mapping HDR video (zscale + x264)"),
+        ]
+    };
 
     let mut last_err = None;
     let mut nvenc_failed = false;
     let mut placebo_failed = false;
 
-    for (use_placebo, use_nvenc, label) in attempts {
+    for &(use_placebo, use_nvenc, label) in attempts {
         if (use_nvenc && nvenc_failed) || (use_placebo && placebo_failed) {
             continue;
         }
         cancel.check()?;
         let _ = std::fs::remove_file(&partial);
         report(label.into());
-        let args = hdr_video_args(path, &partial, use_placebo, use_nvenc);
+        let args = hdr_video_args_for_media(path, &partial, is_dv5, use_placebo, use_nvenc)?;
         match run_ffmpeg_hdr(tools, &args, label, total_frames, cancel, report) {
             Ok(()) if partial.is_file() && std::fs::metadata(&partial).map_or(0, |m| m.len()) > 0 => {
                 rename_into_cache(&partial, &target)?;
@@ -1200,10 +1524,17 @@ fn normalize_hdr_video(
                 if use_placebo && (lower.contains("libplacebo") || lower.contains("vulkan") || lower.contains("no such filter")) {
                     placebo_failed = true;
                 }
-                tracing::debug!("HDR tone-map attempt (placebo={use_placebo}, nvenc={use_nvenc}) failed: {e:#}");
+                tracing::debug!("HDR tone-map attempt (dv5={is_dv5}, placebo={use_placebo}, nvenc={use_nvenc}) failed: {e:#}");
                 last_err = Some(e);
             }
         }
+    }
+
+    if is_dv5 {
+        let detail = last_err.map_or_else(|| "Vulkan libplacebo unavailable".into(), |e| format!("{e:#}"));
+        bail!(
+            "Dolby Vision Profile 5 (IPTPQc2) tone-mapping requires Vulkan libplacebo and cannot fall back to CPU zscale (FFmpeg error code 3074). Install/enable a Vulkan GPU driver and an FFmpeg build with libplacebo. ({detail})"
+        );
     }
 
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("HDR video tone-mapping failed.")))
@@ -1777,5 +2108,100 @@ mod tests {
         assert!(parse_clipboard_text("line1\nline2").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dv_profile5_uses_libplacebo_and_refuses_cpu_zscale_fallback() {
+        let inp = Path::new(r"D:\clips\dv5.mp4");
+        let out = Path::new(r"C:\scratch\dv5.mp4");
+
+        let dv5_args = hdr_video_args_for_media(inp, out, true, true, true).unwrap();
+        assert!(dv5_args.iter().any(|a| a == HDR_FILTER_PLACEBO_DV5), "{dv5_args:?}");
+        assert!(!dv5_args.iter().any(|a| a.contains("zscale")), "{dv5_args:?}");
+
+        // CPU zscale fallback MUST be rejected for DV Profile 5.
+        let err = hdr_video_args_for_media(inp, out, true, false, false).unwrap_err();
+        assert!(err.to_string().contains("Profile 5") && err.to_string().contains("3074"), "{err:#}");
+
+        // Standard HDR10 / HLG retains zscale fallback.
+        let hdr10_zscale = hdr_video_args_for_media(inp, out, false, false, false).unwrap();
+        assert!(hdr10_zscale.iter().any(|a| a == HDR_FILTER_ZSCALE));
+    }
+
+    #[test]
+    fn drjanus_safety_gate_flattens_ultrahdr_jpeg_to_single_plane_srgb_png() {
+        // 1. Verify BT.2446a pixel flattening in pure Rust (no external tools required).
+        let sdr_rgba = vec![
+            180, 120, 80, 255, // warm midtone
+            240, 240, 240, 255, // bright highlight
+            40, 80, 200, 255, // saturated blue
+            20, 20, 20, 255, // dark shadow
+        ];
+        let gm_gray = vec![255u8; 4]; // full HDR boost
+        let mut meta = ultrahdr_rs::GainMapMetadata::new();
+        meta.gain_map_max = [2.0; 3];
+        meta.alternate_hdr_headroom = 2.0;
+        let flat_rgba = flatten_ultrahdr_pixels_bt2446a(&sdr_rgba, 2, 2, &gm_gray, 2, 2, &meta).unwrap();
+        assert_eq!(flat_rgba.len(), 16);
+        assert!(flat_rgba[4] > flat_rgba[12], "highlight must stay brighter than shadow after BT.2446a");
+
+        // 2. Verify stripping removes MPF / ISO 21496-1 / hdrgm XMP segments.
+        let minimal = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x07, b'J', b'F', b'I', b'F', 0x00, 0xFF, 0xD9];
+        let uhdr_min = ultrahdr_rs::encode_ultrahdr(&minimal, &minimal, &meta, ultrahdr_rs::ColorGamut::Bt709).unwrap();
+        assert!(is_ultrahdr_jpeg(&uhdr_min));
+        let stripped = strip_ultrahdr_jpeg_segments(&uhdr_min).unwrap();
+        assert!(!is_ultrahdr_jpeg(&stripped));
+
+        // 3. Full ingest::prepare_in round-trip when FFmpeg is available on this PC:
+        //    an UltraHDR JPEG must be normalized to a single-plane sRGB PNG with no gain map.
+        let tools = Tools { ffmpeg: PathBuf::from("ffmpeg"), ffprobe: PathBuf::from("ffprobe"), ..Tools::none() };
+        let ffmpeg_ok = tools.ffmpeg().arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        if !ffmpeg_ok {
+            return;
+        }
+        let dir = temp_dir("drjanus-cache");
+        let src_dir = temp_dir("drjanus-src");
+        let base_jpg_path = src_dir.join("base.jpg");
+        let gm_jpg_path = src_dir.join("gm.jpg");
+        let make_jpg = |out_p: &Path, color: &str| {
+            let st = tools
+                .ffmpeg()
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("color=c={color}:s=16x16:d=1"), "-frames:v", "1"])
+                .arg(out_p)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            std::fs::read(out_p).unwrap()
+        };
+        let base_bytes = make_jpg(&base_jpg_path, "blue");
+        let gm_bytes = make_jpg(&gm_jpg_path, "white");
+        let uhdr_bytes = ultrahdr_rs::encode_ultrahdr(&base_bytes, &gm_bytes, &meta, ultrahdr_rs::ColorGamut::Bt709).unwrap();
+        assert!(is_ultrahdr_jpeg(&uhdr_bytes));
+
+        let uhdr_path = src_dir.join("photo_ultrahdr.jpg");
+        std::fs::write(&uhdr_path, &uhdr_bytes).unwrap();
+
+        let prepared = prepare_in(
+            &tools,
+            None,
+            IngestSource::File(uhdr_path),
+            &dir,
+            &Cancel::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert!(prepared.normalized, "UltraHDR JPEG must not pass through zero-copy");
+        assert_eq!(prepared.path.extension().and_then(|e| e.to_str()), Some("png"));
+        assert!(is_ingested_in(&prepared.path, &dir), "ingested path must carry imported lineage");
+        let out_bytes = std::fs::read(&prepared.path).unwrap();
+        assert!(&out_bytes[..8] == b"\x89PNG\r\n\x1a\n", "output must be a clean PNG");
+        assert!(!is_ultrahdr_jpeg(&out_bytes), "output PNG must have no auxiliary gain map");
+        assert!(!out_bytes.windows(6).any(|w| w == b"hdrgm:"), "output PNG must not carry hdrgm XMP");
+        let decoded = eframe::icon_data::from_png_bytes(&out_bytes).expect("decodable single-plane sRGB PNG");
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
     }
 }

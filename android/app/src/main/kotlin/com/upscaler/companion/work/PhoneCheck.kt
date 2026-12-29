@@ -94,18 +94,28 @@ class PhoneCheck(private val app: UpscalerApp) {
         val cm = app.getSystemService(ConnectivityManager::class.java)
         val caps = cm.getNetworkCapabilities(cm.activeNetwork)
             ?: return listOf(Check("Wi-Fi", CheckStatus.FAIL, "No network. Links wait until Wi-Fi is back."))
-        val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-        val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        val physicalUnmetered = app.unmeteredTracker.hasPhysicalUnmeteredWifi.value
+        val vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || physicalUnmetered
+        val metered = !physicalUnmetered && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         return buildList {
             add(
                 when {
+                    physicalUnmetered && vpn -> Check("Wi-Fi", CheckStatus.OK, "Unmetered physical Wi-Fi active under VPN")
                     !wifi -> Check("Wi-Fi", CheckStatus.WARN, "Not on Wi-Fi. Links wait until it is.")
                     metered -> Check("Wi-Fi", CheckStatus.FAIL, "This Wi-Fi is marked as metered, so links are never sent. In its Wi-Fi settings, set usage to unmetered.")
                     else -> Check("Wi-Fi", CheckStatus.OK, "Connected, unmetered")
                 }
             )
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                add(Check("VPN", CheckStatus.WARN, "A VPN is on and may block the PC on your home network."))
+            if (vpn) {
+                add(
+                    Check(
+                        "VPN",
+                        if (physicalUnmetered) CheckStatus.INFO else CheckStatus.WARN,
+                        if (physicalUnmetered) "Active (e.g. Tailscale). VPN-aware Wi-Fi metering is enabled."
+                        else "A VPN is on and may block the PC on your home network.",
+                    )
+                )
             }
             if (cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED) {
                 add(Check("Data Saver", CheckStatus.WARN, "On. It can hold back sending on metered networks."))
@@ -116,20 +126,31 @@ class PhoneCheck(private val app: UpscalerApp) {
     private suspend fun pc(): List<Check> {
         var cfg = app.vault.current()
         if (!cfg.isPaired) return listOf(Check("Pairing", CheckStatus.FAIL, "Not paired. Scan the code in Officina on the PC."))
-        if (!LanGuard.isPrivateLanHost(cfg.host)) return listOf(Check("Pairing", CheckStatus.FAIL, "The PC's address isn't on a home network."))
-        if (!app.api.ping(cfg) && app.finder.find()) cfg = app.vault.current()
+        if (!LanGuard.isPrivateLanHost(cfg.activeHost())) return listOf(Check("Pairing", CheckStatus.FAIL, "The PC's address isn't on a home network."))
+        val resolved = app.router.resolve(cfg, forceRefresh = true)
+        if (resolved == null && !app.api.ping(cfg) && app.finder.find()) cfg = app.vault.current()
         val start = System.nanoTime()
         if (!app.api.ping(cfg)) {
-            return listOf(Check("PC", CheckStatus.FAIL, "No answer from ${cfg.host}:${cfg.port}. Is Officina open there, with its LAN switch on, and allowed through the Windows firewall?"))
+            return listOf(Check("PC", CheckStatus.FAIL, "No answer from ${cfg.activeHost()}:${cfg.port}. Is Officina open there, with its LAN switch on, and allowed through the Windows firewall?"))
         }
         val ms = (System.nanoTime() - start) / 1_000_000
-        return listOf(
-            Check("PC", CheckStatus.OK, "${cfg.pcName} answered in $ms ms"),
-            runCatching { app.api.health(cfg) }.fold(
-                { Check("Pairing", CheckStatus.OK, "The PC accepts this phone") },
-                { Check("Pairing", CheckStatus.FAIL, "The PC refused: ${it.message}. Pair again.") },
-            ),
-        )
+        val transport = if (cfg.usesTls) "SPKI-pinned TLS 1.3" else "LAN HTTP (v1)"
+        return buildList {
+            add(Check("PC", CheckStatus.OK, "${cfg.pcName} answered in $ms ms via ${app.router.currentHost(cfg)} ($transport)"))
+            val health = runCatching { app.health(cfg) }
+            add(
+                health.fold(
+                    { Check("Pairing", CheckStatus.OK, "The PC accepts this phone") },
+                    { Check("Pairing", CheckStatus.FAIL, "The PC refused: ${it.message}. Pair again.") },
+                )
+            )
+            health.getOrNull()?.wake?.let { wake ->
+                if (!wake.status.isNullOrBlank() || !wake.hint.isNullOrBlank()) {
+                    val detail = listOfNotNull(wake.status, wake.hint).joinToString(" · ")
+                    add(Check("Wake-on-LAN", CheckStatus.INFO, detail))
+                }
+            }
+        }
     }
 
     private fun permissions(): List<Check> = listOf(

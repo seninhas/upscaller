@@ -148,7 +148,15 @@ internal fun PcTelemetrySheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = if (config.isPaired) "${config.host}:${config.port}" else "NO LAN TARGET",
+                        text = if (config.isPaired) {
+                            buildString {
+                                append("${app.router.currentHost(config)}:${config.port}")
+                                if (config.usesTls) append(" · TLS 1.3")
+                                if (!config.tailscaleHost.isNullOrBlank()) append(" · TS")
+                            }
+                        } else {
+                            "NO LAN TARGET"
+                        },
                         color = UpscalerColors.Weak,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
@@ -277,7 +285,7 @@ internal fun PcTelemetrySheet(
                                     host = pc.host
                                     port = pc.port.toString()
                                     if (config.token.isNotEmpty()) {
-                                        app.vault.save(config.copy(host = pc.host, port = pc.port, pcName = pc.name))
+                                        app.vault.save(config.copy(lanHost = pc.host, port = pc.port, pcName = pc.name))
                                         IngestWorker.enqueue(context)
                                         onNoteChange("UPDATED HOST · ${pc.host}:${pc.port}")
                                     } else {
@@ -496,7 +504,7 @@ internal fun PcTelemetrySheet(
                                             onNoteChange("PRIVATE LAN IPS ONLY (RFC-1918)")
                                             return@Button
                                         }
-                                        app.pairWith(config.copy(host = host.trim(), port = p, token = token.trim()))
+                                        app.pairWith(config.copy(lanHost = host.trim(), port = p, token = token.trim()))
                                         onNoteChange("SAVED · ${host.trim()}:$p")
                                         showManual = false
                                     },

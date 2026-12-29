@@ -3,14 +3,19 @@
 A local Windows 11 media suite tuned for an NVIDIA RTX 5070 Ti:
 
 - **Officina** (`officina-gui.exe`, `officina.exe`, `officina-daemon.exe`) — GPU video and picture
-  upscaling, web downloads, presets, colour grading, face restoration, and the LAN companion server
-  (formerly *Upscaler* / *Video Upscaler*).
+  upscaling (SDR + dynamic HDR10/HLG/Dolby Vision/HDR10+ via `ICtCp` AI SR & dual-plane UltraHDR),
+  native ONNX `RIFE v4.25` single-pass `2×` motion smoothing, `< 20 ms` viewport-cropped preview,
+  packet-quantile GOP & `TargetVmaf` estimation, web downloads, presets, color grading, face
+  restoration, signed Ed25519/Zstd atomic self-updates, and the SPKI-pinned TLS 1.3 + Tailscale LAN
+  companion server (formerly *Upscaler* / *Video Upscaler*).
 - **Cubiculum** (`cubiculum.exe`, `cubiculum-cli.exe`) — local AI Studio and Film Room for creating
-  and editing pictures, animations, and short films on your own ComfyUI:
-  [docs/cubiculum.md](docs/cubiculum.md).
-- **Nuntius** (`nuntius-…apk`) — native Android companion app that pairs with Officina over home
-  Wi-Fi for sharing links/media, live progress, remote AI creation, and browsing the Cubiculum
-  gallery.
+  and editing pictures, animations, and short films on your own ComfyUI with chained native ONNX
+  finishing: [docs/cubiculum.md](docs/cubiculum.md).
+- **Nuntius** (`nuntius-…apk`, `~2.59 MiB` R8 APK) — native Android companion app that pairs with
+  Officina over SPKI-pinned TLS 1.3 (home Wi-Fi LAN + Tailscale Happy-Eyeballs) for offline-queued
+  sharing, `[In/Out]` trim, offline presets, O(1) `ALPHA_8` touch mask painting + SAM 3.1 auto-mask,
+  UltraHDR `Before | After` compare, UnifiedPush wakeups, and remote Cubiculum Studio + Film Deck
+  supervision.
 
 Drop in videos, pictures or a whole folder. Officina reads each file (resolution, frame rate,
 length, codec, HDR, audio and subtitle tracks; for a picture its size, format, transparency

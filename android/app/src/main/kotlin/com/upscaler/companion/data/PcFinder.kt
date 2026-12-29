@@ -43,10 +43,10 @@ class PcFinder(
         val cfg = vault.current()
         if (!cfg.isPaired) return false
         // Android may still remember the old address, so that one has to answer too.
-        if (!api.isPairedPc(cfg.copy(host = pc.host, port = pc.port))) return false
+        if (!api.isPairedPc(cfg.copy(lanHost = pc.host, port = pc.port))) return false
         // Paired with another PC in the meantime: leave that one alone.
         if (vault.current().token != cfg.token) return false
-        if (cfg.host != pc.host || cfg.port != pc.port) {
+        if (cfg.lanHost != pc.host || cfg.port != pc.port) {
             vault.updateHost(pc.host, pc.port)
             diag.add("The PC has a new address; following it")
         }
@@ -62,6 +62,13 @@ object IdentityProof {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(token.toByteArray(Charsets.UTF_8), "HmacSHA256"))
         return mac.doFinal("upscaler-pc-v1:$nonce".toByteArray(Charsets.UTF_8)).hex()
+    }
+
+    /** Zero-MITM TOFU TLS pin bootstrap proof bound to the presented server leaf SPKI. */
+    fun ofV2(token: String, nonce: String, spkiBase64Url: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(token.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        return mac.doFinal("upscaler-pc-v2:$nonce:$spkiBase64Url".toByteArray(Charsets.UTF_8)).hex()
     }
 
     private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }

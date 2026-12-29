@@ -25,6 +25,7 @@ import com.upscaler.companion.data.PcQueueItem
 import com.upscaler.companion.data.PendingIngestDao
 import com.upscaler.companion.data.PendingIngestEntity
 import com.upscaler.companion.data.SentItemEntity
+import com.upscaler.companion.data.VideoPreTrimmer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -95,6 +96,7 @@ class IngestWorker(
         var hadTransientFailure = false
         for ((index, item) in pending.withIndex()) {
             if (isStopped) return Result.retry()
+            if (!TransferCoordinator.tryAcquire(item.itemKey)) continue
             val place = "${index + 1} of ${pending.size}"
             try {
                 if (item.isLink) {
@@ -103,7 +105,7 @@ class IngestWorker(
                     // Not cancellable halfway: a link the PC has but the queue still holds
                     // would be sent again.
                     withContext(NonCancellable) {
-                        val taken = app.api.ingestLink(cfg, url, item.mode, item.itemKey, item.wish)
+                        val taken = app.api.ingestLink(cfg, url, item.mode, item.itemKey, item.wish, presetId = item.presetId)
                         dao.deleteById(item.id)
                         follow(app, taken, item)
                     }
@@ -138,11 +140,53 @@ class IngestWorker(
                             )
                         }
                     }
+                    val checkMetered: () -> Unit = {
+                        if (!app.unmeteredTracker.mayTransferBulk(cfg, app.prefs.cellularTailscale.value)) {
+                            throw IOException("Paused: left unmetered Wi-Fi")
+                        }
+                    }
                     val taken = unlessRemoved(dao, item.id) {
                         if (request != null) {
-                            app.api.make(cfg, item.itemKey, request, file, item.url.orEmpty(), progress, mask = maskFile, refs = refFiles)
+                            app.api.make(
+                                cfg = cfg,
+                                key = item.itemKey,
+                                request = request,
+                                photo = file,
+                                filename = item.url.orEmpty(),
+                                onProgress = progress,
+                                mask = maskFile,
+                                refs = refFiles,
+                                beforeEachPiece = checkMetered,
+                                sourceWorkId = item.sourceWorkId,
+                                filmSpotJson = item.filmSpotJson,
+                            )
                         } else {
-                            app.api.ingestFile(cfg, file!!, item.displayName, item.mode, item.itemKey, item.wish, resume, progress)
+                            val prepared = VideoPreTrimmer.preTrimIfEligible(
+                                context = app,
+                                sourceFile = file!!,
+                                mimeType = item.mimeType,
+                                displayName = item.displayName,
+                                trimStartMs = item.trimStartMs,
+                                trimEndMs = item.trimEndMs,
+                            )
+                            try {
+                                app.api.ingestFile(
+                                    cfg = cfg,
+                                    file = prepared.file,
+                                    filename = item.displayName,
+                                    mode = item.mode,
+                                    key = item.itemKey,
+                                    wish = item.wish,
+                                    resume = resume && prepared.tempFile == null,
+                                    onProgress = progress,
+                                    beforeEachPiece = checkMetered,
+                                    presetId = item.presetId,
+                                    trimStartMs = prepared.trimStartMs,
+                                    trimEndMs = prepared.trimEndMs,
+                                )
+                            } finally {
+                                prepared.cleanup()
+                            }
                         }
                     }
                     if (taken == null) {
@@ -189,6 +233,8 @@ class IngestWorker(
                 if (!app.api.ping(cfg)) {
                     return Result.retry()
                 }
+            } finally {
+                TransferCoordinator.release(item.itemKey)
             }
         }
 
@@ -281,10 +327,24 @@ class IngestWorker(
 
         /**
          * Starts sending what waits, both links and files unless [kinds] says otherwise. If the
-         * user asked for it just now ([byUser]), the PC may be woken for it.
+         * user asked for it just now ([byUser]) while visible on API 34+, dispatches a UIDT job
+         * first with clean WorkManager fallback.
          */
         fun enqueue(context: Context, vararg kinds: Kind = Kind.entries.toTypedArray(), byUser: Boolean = false) {
+            val app = context.applicationContext as? UpscalerApp
+            val remaining = if (byUser && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && app?.isVisible == true) {
+                kinds.filterNot { kind -> UidtTransferJobService.tryScheduleUpload(context, kind) }
+            } else {
+                kinds.toList()
+            }
+            if (remaining.isEmpty()) return
+            enqueueWorkManagerOnly(context, *remaining.toTypedArray(), byUser = byUser)
+        }
+
+        internal fun enqueueWorkManagerOnly(context: Context, vararg kinds: Kind, byUser: Boolean = false) {
+            val app = context.applicationContext as? UpscalerApp
             val wm = WorkManager.getInstance(context.applicationContext)
+            val networkType = preferredNetworkType(app)
             scope.launch {
                 for (kind in kinds) {
                     // A running job is left to finish, then followed by this one. One waiting to
@@ -292,14 +352,27 @@ class IngestWorker(
                     val running = wm.getWorkInfosForUniqueWorkFlow(kind.workName).first()
                         .any { it.state == WorkInfo.State.RUNNING }
                     val policy = if (running) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.REPLACE
-                    wm.enqueueUniqueWork(kind.workName, policy, request(kind, byUser))
+                    wm.enqueueUniqueWork(kind.workName, policy, request(kind, byUser, networkType))
                 }
             }
         }
 
-        private fun request(kind: Kind, byUser: Boolean) = OneTimeWorkRequestBuilder<IngestWorker>()
+        /**
+         * VPN-aware metering: when physical unmetered Wi-Fi is active alongside a VPN (e.g.
+         * Tailscale), Android's `NetworkType.UNMETERED` can stall — schedule `CONNECTED` and
+         * re-check [PhysicalUnmeteredTracker] before every 64 MiB chunk instead.
+         */
+        internal fun preferredNetworkType(app: UpscalerApp?): NetworkType {
+            if (app == null) return NetworkType.UNMETERED
+            val cfg = app.vault.current()
+            val vpnOnWifi = app.unmeteredTracker.hasPhysicalUnmeteredWifi.value && app.unmeteredTracker.isVpnActive()
+            val cellularTailscale = app.prefs.cellularTailscale.value && !cfg.tailscaleHost.isNullOrBlank()
+            return if (vpnOnWifi || cellularTailscale) NetworkType.CONNECTED else NetworkType.UNMETERED
+        }
+
+        private fun request(kind: Kind, byUser: Boolean, networkType: NetworkType) = OneTimeWorkRequestBuilder<IngestWorker>()
             .setInputData(workDataOf(KEY_KIND to kind.name, KEY_BY_USER to byUser))
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(networkType).build())
             // Linear: doubling would soon mean hours between tries, long after the PC is back.
             .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.SECONDS)
             .build()

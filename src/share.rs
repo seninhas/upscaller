@@ -69,6 +69,7 @@ pub struct Plan {
     limit: Option<u64>,
     picture: bool,
     hdr: bool,
+    dv_profile5: bool,
     interlaced: bool,
     frames: Option<u64>,
 }
@@ -103,6 +104,7 @@ pub fn plan(media: &Media, preset: Preset) -> Result<Plan> {
         limit: preset.limit(),
         picture: media.is_image(),
         hdr: media.dynamic() != Dynamic::Sdr,
+        dv_profile5: media.is_dv_profile5(),
         interlaced: v.interlaced,
         frames: None,
     };
@@ -138,41 +140,59 @@ pub fn plan(media: &Media, preset: Preset) -> Result<Plan> {
 }
 
 impl Plan {
-    fn filter(&self) -> String {
+    fn filter_with_placebo(&self, use_placebo: bool) -> Result<String> {
         let mut f = Vec::new();
         if self.interlaced {
             f.push("bwdif=mode=send_frame".to_string());
         }
         f.push(format!("scale={}:{}:flags=lanczos", self.width, self.height));
         if self.picture {
-            return f.join(",");
+            return Ok(f.join(","));
+        }
+        if self.dv_profile5 {
+            if !use_placebo {
+                bail!(
+                    "Dolby Vision Profile 5 (IPTPQc2) requires Vulkan libplacebo for SDR tone-mapping and cannot fall back to CPU zscale (FFmpeg error code 3074). Enable a Vulkan GPU driver and an FFmpeg build with libplacebo."
+                );
+            }
+            f.push(crate::ingest::HDR_FILTER_PLACEBO_DV5.into());
+            f.push(format!("fps={:.3}", self.fps));
+            return Ok(f.join(","));
         }
         if self.hdr {
+            if use_placebo {
+                f.push("libplacebo=tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709:format=yuv420p".into());
+                f.push(format!("fps={:.3}", self.fps));
+                return Ok(f.join(","));
+            }
             f.push("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv".into());
         }
         f.push(format!("fps={:.3}", self.fps));
         f.push("format=yuv420p".into());
-        f.join(",")
+        Ok(f.join(","))
     }
 
-    /// FFmpeg's arguments, with the card's encoder or the CPU's.
-    pub fn args(&self, nvenc: bool, bps: Option<u64>, out: &Path) -> Vec<String> {
+    /// FFmpeg's arguments, choosing Vulkan `libplacebo` vs CPU `zscale` for HDR tone-mapping.
+    /// Rejects CPU `zscale` fallback for Dolby Vision Profile 5 (`IPTPQc2`).
+    pub fn args_with_placebo(&self, nvenc: bool, bps: Option<u64>, use_placebo: bool, out: &Path) -> Result<Vec<String>> {
+        let filter = self.filter_with_placebo(use_placebo)?;
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let mut a = s(&["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
         if self.picture {
-            a.extend(["-i".into(), self.input.display().to_string(), "-frames:v".into(), "1".into(), "-vf".into(), self.filter()]);
+            a.extend(["-i".into(), self.input.display().to_string(), "-frames:v".into(), "1".into(), "-vf".into(), filter]);
             a.extend(s(&["-q:v", "3", "-pix_fmt", "yuvj420p", "-update", "1"]));
             a.push(out.display().to_string());
-            return a;
+            return Ok(a);
         }
         a.extend(s(&["-progress", "pipe:1", "-stats_period", "0.5"]));
-        if nvenc {
+        // Avoid CUDA hwaccel when running Vulkan libplacebo so frames transfer cleanly to Vulkan.
+        if nvenc && !(use_placebo && (self.hdr || self.dv_profile5)) {
             // Falls back to the CPU by itself for what the card can't decode.
             a.extend(s(&["-hwaccel", "cuda"]));
         }
         a.extend(["-i".into(), self.input.display().to_string()]);
         a.extend(s(&["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn", "-map_metadata", "-1", "-vf"]));
-        a.push(self.filter());
+        a.push(filter);
         let rate = |b: f64| (b as u64).to_string();
         a.extend(if nvenc { s(&["-c:v", "h264_nvenc", "-preset", "p6", "-tune", "hq", "-rc", "vbr", "-multipass", "fullres", "-spatial-aq", "1"]) } else { s(&["-c:v", "libx264", "-preset", "medium"]) });
         match bps {
@@ -189,7 +209,12 @@ impl Plan {
         // Playback can start before the whole file has arrived.
         a.extend(s(&["-movflags", "+faststart"]));
         a.push(out.display().to_string());
-        a
+        Ok(a)
+    }
+
+    /// FFmpeg's arguments, with the card's encoder or the CPU's.
+    pub fn args(&self, nvenc: bool, bps: Option<u64>, out: &Path) -> Vec<String> {
+        self.args_with_placebo(nvenc, bps, self.hdr || self.dv_profile5, out).expect("valid share plan args")
     }
 }
 
@@ -199,11 +224,32 @@ pub fn run(tools: &Tools, plan: &Plan, cancel: &Cancel, report: &mut dyn FnMut(P
     let partial = partial_path(&plan.output);
     let result = (|| {
         let mut nvenc = true;
+        let mut use_placebo = plan.hdr || plan.dv_profile5;
         let mut bps = plan.video_bps;
-        for _ in 0..4 {
-            match job::ffmpeg(tools.ffmpeg().args(plan.args(nvenc, bps, &partial)), "Making a small copy", plan.frames, cancel, report) {
+        for _ in 0..6 {
+            let args = plan.args_with_placebo(nvenc, bps, use_placebo, &partial)?;
+            match job::ffmpeg(tools.ffmpeg().args(args), "Making a small copy", plan.frames, cancel, report) {
                 Ok(()) => {}
                 Err(e) if e.is::<job::Cancelled>() => return Err(e),
+                Err(e) if use_placebo && !plan.picture => {
+                    let lower = format!("{e:#}").to_ascii_lowercase();
+                    if lower.contains("libplacebo") || lower.contains("vulkan") || lower.contains("no such filter") {
+                        if plan.dv_profile5 {
+                            bail!(
+                                "Dolby Vision Profile 5 (IPTPQc2) requires Vulkan libplacebo for SDR tone-mapping and cannot fall back to CPU zscale (FFmpeg error code 3074). Enable a Vulkan GPU driver and an FFmpeg build with libplacebo. ({e:#})"
+                            );
+                        }
+                        tracing::info!("small copy: Vulkan libplacebo unavailable, falling back to CPU zscale+hable: {e:#}");
+                        use_placebo = false;
+                        continue;
+                    }
+                    if nvenc {
+                        tracing::info!("small copy: the card's encoder failed, using the CPU: {e:#}");
+                        nvenc = false;
+                        continue;
+                    }
+                    return Err(e);
+                }
                 Err(e) if nvenc && !plan.picture => {
                     tracing::info!("small copy: the card's encoder failed, using the CPU: {e:#}");
                     nvenc = false;
@@ -375,5 +421,25 @@ mod tests {
         }
         let why = fit(3600.0, Preset::Mb10).unwrap_err().to_string();
         assert!(why.contains("too long") && why.contains("10 MB"), "{why}");
+    }
+
+    #[test]
+    fn dv_profile5_share_copy_uses_libplacebo_and_blocks_zscale_while_hdr10_keeps_fallback() {
+        let mut dv5 = media(3840, 2160, "24000/1001", 30.0);
+        dv5.video.dv_profile = Some(5);
+        let p_dv5 = plan(&dv5, Preset::Mb25).unwrap();
+        let dv5_args = p_dv5.args(true, p_dv5.video_bps, Path::new("out.mp4")).join(" ");
+        assert!(dv5_args.contains(crate::ingest::HDR_FILTER_PLACEBO_DV5), "{dv5_args}");
+        assert!(!dv5_args.contains("zscale"), "{dv5_args}");
+        assert!(p_dv5.args_with_placebo(false, p_dv5.video_bps, false, Path::new("out.mp4")).is_err());
+
+        // HDR10 keeps libplacebo primary AND zscale+hable fallback.
+        let mut hdr10 = media(3840, 2160, "24000/1001", 30.0);
+        hdr10.video.color.transfer = Some("smpte2084".into());
+        let p_hdr10 = plan(&hdr10, Preset::Mb10).unwrap();
+        let placebo = p_hdr10.args_with_placebo(true, p_hdr10.video_bps, true, Path::new("out.mp4")).unwrap().join(" ");
+        assert!(placebo.contains("libplacebo=tonemapping=bt.2390"), "{placebo}");
+        let zscale = p_hdr10.args_with_placebo(false, p_hdr10.video_bps, false, Path::new("out.mp4")).unwrap().join(" ");
+        assert!(zscale.contains("zscale=t=linear:npl=100") && zscale.contains("tonemap=hable"), "{zscale}");
     }
 }

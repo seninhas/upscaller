@@ -1,5 +1,7 @@
 package com.upscaler.companion.ui
 
+import android.content.Intent
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -25,12 +27,15 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RangeSlider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -48,9 +53,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.upscaler.companion.R
 import com.upscaler.companion.UpscalerApp
+import com.upscaler.companion.data.AppPrefs
+import com.upscaler.companion.data.DuplicateUrlGuard
+import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.LinkRules
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * The "send to PC" bottom sheet behind the share sheet and Quick Settings tile.
@@ -75,13 +85,79 @@ fun SendSheet(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val features by app.prefs.features.collectAsState()
+    val savedPresetId by app.prefs.selectedPresetId.collectAsState()
+    var selectedPresetId by rememberSaveable { mutableStateOf(savedPresetId) }
     var choosing by rememberSaveable { mutableStateOf<String?>(null) }
     var pictures by rememberSaveable { mutableStateOf(false) }
+    var duplicateUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    // Inline [IN / OUT] video trim state for single local video/* > 3s.
+    var videoDurationMs by remember(uris) { mutableLongStateOf(0L) }
+    var trimStartMs by remember(uris) { mutableLongStateOf(0L) }
+    var trimEndMs by remember(uris) { mutableLongStateOf(0L) }
+
+    val mediaFilter = remember(uris) {
+        if (uris.isEmpty()) {
+            null
+        } else {
+            val mimes = uris.mapNotNull { context.contentResolver.getType(it)?.lowercase() }
+            when {
+                mimes.isNotEmpty() && mimes.all { it.startsWith("video/") } -> "video"
+                mimes.isNotEmpty() && mimes.all { it.startsWith("image/") } -> "picture"
+                else -> null
+            }
+        }
+    }
     val collection = urls.singleOrNull()?.takeIf { openApp == null && uris.isEmpty() && pcOnline == true && canChoose(urls, features) }
 
     LaunchedEffect(cfg.host, cfg.port, cfg.token) {
         pcOnline = if (cfg.isPaired) app.api.ping(cfg) else false
     }
+
+    // Duplicate URL guard: check PendingIngestDao + live PC queue URLs.
+    LaunchedEffect(urls, pcOnline, cfg) {
+        if (urls.isEmpty()) {
+            duplicateUrls = emptySet()
+            return@LaunchedEffect
+        }
+        val pendingUrls = runCatching {
+            app.db.dao().getAll().mapNotNull { it.url }
+        }.getOrDefault(emptyList())
+        val pcUrls = if (pcOnline == true && cfg.isPaired) {
+            runCatching { app.api.items(cfg).mapNotNull { it.link } }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        duplicateUrls = DuplicateUrlGuard.findDuplicates(urls, pendingUrls, pcUrls)
+    }
+
+    // Probe local video duration for contextual [IN / OUT] trim slider.
+    LaunchedEffect(uris) {
+        videoDurationMs = 0L
+        trimStartMs = 0L
+        trimEndMs = 0L
+        val singleUri = uris.singleOrNull() ?: return@LaunchedEffect
+        val mime = context.contentResolver.getType(singleUri)?.lowercase().orEmpty()
+        if (!mime.startsWith("video/")) return@LaunchedEffect
+        val dur = withContext(Dispatchers.IO) {
+            runCatching {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(context, singleUri)
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }.getOrDefault(0L)
+        }
+        if (dur > 3_000L) {
+            videoDurationMs = dur
+            trimStartMs = 0L
+            trimEndMs = dur
+        }
+    }
+
+    val showTrimControl = videoDurationMs > 3_000L && (AppPrefs.TRIM in features || pcOnline == false)
 
     choosing?.let { PlaylistDialog(app, it, mode, onClose = { choosing = null }, onDone = onClose, pictures = pictures) }
 
@@ -248,6 +324,96 @@ fun SendSheet(
                     }
                 }
 
+                if (duplicateUrls.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(UpscalerRadii.Sharp)
+                            .background(UpscalerColors.Warn.copy(alpha = 0.14f))
+                            .border(1.dp, UpscalerColors.Warn.copy(alpha = 0.65f), UpscalerRadii.Sharp)
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (duplicateUrls.size == 1) "ALREADY QUEUED" else "ALREADY QUEUED (${duplicateUrls.size})",
+                            color = UpscalerColors.Warn,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp,
+                            letterSpacing = 0.5.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        CompactActionButton(
+                            label = "VIEW ON DECK",
+                            accent = false,
+                            onClick = {
+                                context.startActivity(
+                                    MainActivity.intent(context, Route.Deck).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                                onClose()
+                            },
+                        )
+                    }
+                }
+
+                if (showTrimControl) {
+                    val isTrimmed = trimStartMs > 0L || trimEndMs < videoDurationMs - 250L
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(UpscalerRadii.Sharp)
+                            .background(UpscalerColors.Bg)
+                            .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "TRIM [IN / OUT] · ${Formatters.duration(trimStartMs / 1000L)}–${Formatters.duration(trimEndMs / 1000L)}",
+                                color = if (isTrimmed) UpscalerColors.Accent else UpscalerColors.Text,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 10.sp,
+                                letterSpacing = 0.4.sp,
+                            )
+                            if (isTrimmed) {
+                                CompactActionButton(
+                                    label = "RESET",
+                                    accent = false,
+                                    enabled = !busy,
+                                    onClick = {
+                                        trimStartMs = 0L
+                                        trimEndMs = videoDurationMs
+                                    },
+                                )
+                            }
+                        }
+                        RangeSlider(
+                            value = trimStartMs.toFloat()..trimEndMs.toFloat(),
+                            onValueChange = { range ->
+                                val minSpan = 500f
+                                val s = range.start.coerceIn(0f, (videoDurationMs - minSpan).coerceAtLeast(0f))
+                                val e = range.endInclusive.coerceIn(s + minSpan, videoDurationMs.toFloat())
+                                trimStartMs = s.toLong()
+                                trimEndMs = e.toLong()
+                            },
+                            valueRange = 0f..videoDurationMs.toFloat(),
+                            enabled = !busy,
+                            colors = SliderDefaults.colors(
+                                thumbColor = UpscalerColors.Accent,
+                                activeTrackColor = UpscalerColors.Accent,
+                                inactiveTrackColor = UpscalerColors.Border,
+                            ),
+                            modifier = Modifier.fillMaxWidth().height(30.dp),
+                        )
+                    }
+                }
+
                 if (collection != null && LinkRules.namesOneVideo(collection)) {
                     CompactActionButton(label = "CHOOSE FROM THE PLAYLIST", accent = false, enabled = !busy) {
                         pictures = false
@@ -264,6 +430,16 @@ fun SendSheet(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     WishBar(app, mode)
+                    PresetChipBar(
+                        app = app,
+                        mode = mode,
+                        mediaFilter = mediaFilter,
+                        selectedPresetId = selectedPresetId,
+                        onSelect = { id ->
+                            selectedPresetId = id
+                            app.prefs.setSelectedPresetId(id)
+                        },
+                    )
                 }
 
                 error?.let {
@@ -327,8 +503,17 @@ fun SendSheet(
                                         return@launch
                                     }
                                     app.vault.updateDefaultMode(mode)
-                                    app.queueLinks(urls, mode)
-                                    val stagedCount = app.stageMedia(uris, mode)
+                                    val activePreset = selectedPresetId?.takeIf { mode != com.upscaler.companion.data.IngestMode.DOWNLOAD_ONLY }
+                                    val effectiveTrimStart = if (showTrimControl && (trimStartMs > 0L || trimEndMs < videoDurationMs - 250L)) trimStartMs else null
+                                    val effectiveTrimEnd = if (showTrimControl && (trimStartMs > 0L || trimEndMs < videoDurationMs - 250L)) trimEndMs else null
+                                    app.queueLinks(urls, mode, presetId = activePreset)
+                                    val stagedCount = app.stageMedia(
+                                        uris = uris,
+                                        mode = mode,
+                                        presetId = activePreset,
+                                        trimStartMs = effectiveTrimStart,
+                                        trimEndMs = effectiveTrimEnd,
+                                    )
                                     val total = urls.size + stagedCount
                                     val msg = if (pcOnline == true) {
                                         "Sent $total item(s) to ${cfg.pcName}"

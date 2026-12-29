@@ -224,11 +224,13 @@ class MainActivity : ComponentActivity() {
         val app = application as UpscalerApp
         app.pairWith(
             ServerConfig(
-                host = parsed.host,
+                lanHost = parsed.host,
                 port = parsed.port,
                 token = parsed.token,
                 pcName = parsed.name,
                 defaultMode = app.vault.current().defaultMode,
+                tailscaleHost = parsed.tailscaleHost,
+                spkiSha256 = parsed.spkiSha256,
             )
         )
         Toast.makeText(this, "Paired with ${parsed.name}", Toast.LENGTH_SHORT).show()
@@ -316,6 +318,7 @@ private fun CompanionCommandDeck(
     // Quick-Ingest strip state (survives rotation)
     var urlInput by rememberSaveable { mutableStateOf("") }
     var mode by remember(config.defaultMode) { mutableStateOf(config.defaultMode) }
+    val selectedPresetId by app.prefs.selectedPresetId.collectAsState()
     var inspected by remember { mutableStateOf<LinkInfo?>(null) }
     var inspecting by remember { mutableStateOf(false) }
     var ingestBusy by remember { mutableStateOf(false) }
@@ -339,7 +342,8 @@ private fun CompanionCommandDeck(
             ingestBusy = true
             ingestError = null
             try {
-                val count = app.stageMedia(uris, mode)
+                val activePreset = selectedPresetId?.takeIf { mode != com.upscaler.companion.data.IngestMode.DOWNLOAD_ONLY }
+                val count = app.stageMedia(uris, mode, presetId = activePreset)
                 val msg = if (isOnline) "Uploading $count file(s) to ${config.pcName}" else "Staged $count file(s) offline"
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             } catch (e: CancellationException) {
@@ -372,8 +376,8 @@ private fun CompanionCommandDeck(
         }
     }
 
-    LaunchedEffect(config.host, config.port, config.token) {
-        if (!config.isPaired || !LanGuard.isPrivateLanHost(config.host)) {
+    LaunchedEffect(config.lanHost, config.tailscaleHost, config.port, config.token, config.spkiSha256) {
+        if (!config.isPaired || !LanGuard.isPrivateLanHost(config.activeHost())) {
             health = null
             pcItems = emptyList()
             return@LaunchedEffect
@@ -384,8 +388,10 @@ private fun CompanionCommandDeck(
             val pause = ReconnectPause()
             try {
                 while (true) {
+                    app.router.resolve(config)
+                    val activeCfg = app.vault.current()
                     launch {
-                        health = runCatching { app.health(config) }.getOrNull()
+                        health = runCatching { app.health(activeCfg) }.getOrNull()
                         if (health != null && pending.isNotEmpty()) {
                             IngestWorker.enqueue(context)
                         }
@@ -396,7 +402,7 @@ private fun CompanionCommandDeck(
                         if (!lost.isCompleted) change()
                     }
                     val source = app.api.subscribeEvents(
-                        cfg = config,
+                        cfg = activeCfg,
                         onSnapshot = { items -> news { pcItems = items } },
                         onUpdated = { updated ->
                             news {
@@ -439,7 +445,8 @@ private fun CompanionCommandDeck(
         scope.launch {
             ingestBusy = true
             ingestError = null
-            app.queueLinks(urls, mode)
+            val activePreset = selectedPresetId?.takeIf { mode != com.upscaler.companion.data.IngestMode.DOWNLOAD_ONLY }
+            app.queueLinks(urls, mode, presetId = activePreset)
             urlInput = ""
             inspected = null
             ingestBusy = false
@@ -546,6 +553,8 @@ private fun CompanionCommandDeck(
                     mode = it
                     app.vault.updateDefaultMode(it)
                 },
+                selectedPresetId = selectedPresetId,
+                onSelectPreset = { app.prefs.setSelectedPresetId(it) },
                 online = isOnline,
                 busy = ingestBusy,
                 inspecting = inspecting,

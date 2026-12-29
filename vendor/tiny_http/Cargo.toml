@@ -13,9 +13,7 @@ publish = false
 
 [features]
 default = []
-ssl = ["ssl-openssl"]
-ssl-openssl = ["openssl", "zeroize"]
-ssl-rustls = ["rustls", "rustls-pemfile", "zeroize"]
+ssl-rustls = ["rustls"]
 
 [dependencies]
 ascii = "1.0"
@@ -23,11 +21,4 @@ chunked_transfer = "1"
 log = "0.4.4"
 httpdate = "1.0.2"
 
-openssl = { version = "0.10", optional = true }
-rustls = { version = "0.20", optional = true }
-rustls-pemfile = { version = "0.2.1", optional = true }
-zeroize = { version = "1", optional = true }
-
-[package.metadata.docs.rs]
-# Enable just one SSL implementation
-features = ["ssl-openssl"]
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
