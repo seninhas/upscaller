@@ -12,11 +12,13 @@ import java.util.UUID
 
 /** Where the paired PC takes a wake signal, plus optional Modern Standby (`S0ix`) status & hint. */
 data class WakeTarget(
-    val mac: String,
-    val broadcast: String,
+    val mac: String?,
+    val broadcast: String?,
     val status: String? = null,
     val hint: String? = null,
-)
+) {
+    val canWake: Boolean get() = !mac.isNullOrBlank()
+}
 
 /** This phone's own settings, and what was last known about the paired PC. */
 class AppPrefs internal constructor(
@@ -73,13 +75,16 @@ class AppPrefs internal constructor(
     val selectedPresetId: StateFlow<String?> = _selectedPresetId.asStateFlow()
 
     private val _wakeTarget = MutableStateFlow(
-        prefs.getString("wake_mac", null)?.let {
-            WakeTarget(
-                mac = it,
-                broadcast = prefs.getString("wake_broadcast", "").orEmpty(),
-                status = prefs.getString("wake_status", null),
-                hint = prefs.getString("wake_hint", null),
-            )
+        run {
+            val mac = prefs.getString("wake_mac", null)?.takeIf { it.isNotBlank() && it != "null" }
+            val broadcast = prefs.getString("wake_broadcast", null)?.takeIf { it.isNotBlank() && it != "null" }
+            val status = prefs.getString("wake_status", null)?.takeIf { it.isNotBlank() && it != "null" }
+            val hint = prefs.getString("wake_hint", null)?.takeIf { it.isNotBlank() && it != "null" }
+            if (mac != null || status != null || hint != null) {
+                WakeTarget(mac = mac, broadcast = broadcast, status = status, hint = hint)
+            } else {
+                null
+            }
         }
     )
     val wakeTarget: StateFlow<WakeTarget?> = _wakeTarget.asStateFlow()
@@ -157,7 +162,15 @@ class AppPrefs internal constructor(
 
     fun remember(health: PcHealth) {
         // A PC that doesn't know its card's address just now had it before.
-        val wake = health.wake ?: _wakeTarget.value
+        val prevWake = _wakeTarget.value
+        val wake = health.wake?.let { w ->
+            WakeTarget(
+                mac = w.mac ?: prevWake?.mac,
+                broadcast = w.broadcast ?: prevWake?.broadcast,
+                status = w.status,
+                hint = w.hint,
+            )
+        } ?: prevWake
         val vapid = health.vapidPublicKey ?: _vapidPublicKey.value
         prefs.edit()
             .putStringSet("features", health.features)
@@ -231,12 +244,12 @@ class AppPrefs internal constructor(
         const val GALLERY = "gallery"
 
         /** v1.0 capabilities. */
-        const val TLS = "tls"
-        const val PUSH = "push"
+        const val TLS = "tls_spki"
+        const val PUSH = "push_wakeup"
         const val TAILSCALE = "tailscale"
         const val PRESETS = "presets"
         const val TRIM = "trim"
-        const val FILM = "film"
+        const val FILM = "cubiculum_films"
         const val SAM_MASK = "sam_mask"
         const val CUBICULUM_FILMS = "cubiculum_films"
         const val ULTRAHDR = "ultrahdr"

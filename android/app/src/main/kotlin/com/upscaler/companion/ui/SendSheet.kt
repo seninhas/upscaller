@@ -4,6 +4,7 @@ import android.content.Intent
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,7 +22,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -44,7 +47,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -78,6 +83,7 @@ fun SendSheet(
     openApp: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val cfg by app.vault.config.collectAsState()
     var mode by rememberSaveable { mutableStateOf(cfg.defaultMode) }
@@ -110,8 +116,14 @@ fun SendSheet(
     }
     val collection = urls.singleOrNull()?.takeIf { openApp == null && uris.isEmpty() && pcOnline == true && canChoose(urls, features) }
 
-    LaunchedEffect(cfg.host, cfg.port, cfg.token) {
-        pcOnline = if (cfg.isPaired) app.api.ping(cfg) else false
+    BackHandler(enabled = busy) {}
+
+    LaunchedEffect(cfg.lanHost, cfg.tailscaleHost, cfg.port, cfg.token, cfg.spkiSha256) {
+        pcOnline = if (cfg.isPaired) {
+            app.router.resolve(cfg) != null || app.api.ping(cfg)
+        } else {
+            false
+        }
     }
 
     // Duplicate URL guard: check PendingIngestDao + live PC queue URLs.
@@ -180,6 +192,7 @@ fun SendSheet(
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .imePadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -409,7 +422,7 @@ fun SendSheet(
                                 activeTrackColor = UpscalerColors.Accent,
                                 inactiveTrackColor = UpscalerColors.Border,
                             ),
-                            modifier = Modifier.fillMaxWidth().height(30.dp),
+                            modifier = Modifier.fillMaxWidth().height(44.dp),
                         )
                     }
                 }
@@ -483,6 +496,7 @@ fun SendSheet(
                         ),
                         enabled = !busy && (openApp != null || urls.isNotEmpty() || uris.isNotEmpty()),
                         onClick = onClick@{
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             if (openApp != null) {
                                 openApp()
                                 return@onClick

@@ -12,6 +12,8 @@ pub mod settings;
 pub mod store;
 pub mod storyboard;
 
+pub use settings::effective_comfy_paths;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 

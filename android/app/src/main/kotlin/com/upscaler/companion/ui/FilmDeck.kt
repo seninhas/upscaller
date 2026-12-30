@@ -1,11 +1,13 @@
 package com.upscaler.companion.ui
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.ContextWrapper
-import android.net.Uri
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,19 +22,16 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -48,31 +47,32 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
 import com.upscaler.companion.UpscalerApp
+import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.FilmDetail
 import com.upscaler.companion.data.FilmShot
-import com.upscaler.companion.data.FilmSpot
 import com.upscaler.companion.data.FilmSummary
 import com.upscaler.companion.data.LibraryItem
-import com.upscaler.companion.data.MakeKind
-import com.upscaler.companion.data.MakeRequest
 import com.upscaler.companion.data.fetchFinished
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.io.File
 
 internal fun filmFitColor(fit: String): Color = when (fit.trim().lowercase()) {
     "good" -> UpscalerColors.Good
@@ -87,11 +87,14 @@ internal fun filmFitLabel(fit: String): String = when (fit.trim().lowercase()) {
     else -> "MISSING"
 }
 
-private data class TouchUpTarget(
+/** Hoisted to [CreateScreen] so [MaskBrushScreen] renders above the screen Scaffold cleanly. */
+data class FilmTouchUpRequest(
     val filmId: String,
-    val shot: FilmShot,
+    val shotId: String,
+    val shotIndex: Int,
+    val picturePrompt: String,
     val workId: String,
-    val stillFile: File,
+    val stillPath: String,
     val isPrivate: Boolean,
 )
 
@@ -104,19 +107,24 @@ private tailrec fun Context.findFilmActivity(): Activity? = when (this) {
 /**
  * Cubiculum `Film` Supervision Deck (`FILMS` tab inside [CreateScreen]).
  *
- * Renders film shot cards with live `still_fit` / `clip_fit` LEDs, 1-tap `APPROVE`,
- * `RE-ROLL STILL`, `RENDER CLIP`, `REMAKE N OUT OF DATE`, zero-reupload `TOUCH UP MASK`
- * (`source_work_id` + `film_spot`), and `PLAY DRAFT` over ExoPlayer `Range`, enforcing
- * `FLAG_SECURE` whenever viewing Private films.
+ * Renders film shot cards with live `still_fit` / `clip_fit` LEDs, biometric/PIN `PRIVATE [N]`
+ * unlock bar, 1-tap `APPROVE`, `RE-ROLL STILL`, `RENDER CLIP`, `REMAKE N OUT OF DATE`,
+ * hoisted zero-reupload `TOUCH UP MASK`, and distinct async `BUILD DRAFT` vs `PLAY DRAFT`
+ * over ExoPlayer `Range`, enforcing `FLAG_SECURE` whenever viewing Private films or shots.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FilmDeck(
     app: UpscalerApp,
     modifier: Modifier = Modifier,
+    hasBottomBar: Boolean = false,
+    externalRefreshTick: Int = 0,
+    onOpenMaskBrush: (FilmTouchUpRequest) -> Unit = {},
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findFilmActivity() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val config by app.vault.config.collectAsState()
     val features by app.prefs.features.collectAsState()
@@ -124,23 +132,63 @@ fun FilmDeck(
     val supportsMask = AppPrefs.MAKE_MASK in features
 
     var films by remember { mutableStateOf<List<FilmSummary>?>(null) }
+    var privateLockedCount by remember { mutableIntStateOf(0) }
     var selectedFilmId by rememberSaveable { mutableStateOf<String?>(null) }
     var detail by remember { mutableStateOf<FilmDetail?>(null) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var busyAction by remember { mutableStateOf<String?>(null) }
+    var buildingDraftFilmId by rememberSaveable { mutableStateOf<String?>(null) }
     var refreshTick by remember { mutableIntStateOf(0) }
 
-    // Touch-up mask workflow state: paint mask on shot still -> prompt dialog -> zero-upload POST /api/v1/make.
-    var touchUpTarget by remember { mutableStateOf<TouchUpTarget?>(null) }
-    var pendingMaskFile by remember { mutableStateOf<File?>(null) }
-    var pendingMaskTarget by remember { mutableStateOf<TouchUpTarget?>(null) }
-    var touchUpPrompt by remember { mutableStateOf("") }
+    val confirmDeviceLock = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            app.unlockPrivateGallery()
+            refreshTick++
+        }
+    }
+
+    fun requestUnlockPrivate() {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km == null || !km.isDeviceSecure) {
+            Toast.makeText(
+                context,
+                "Set a device screen lock (PIN, pattern, or biometric) in Settings to unlock Private films.",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        @Suppress("DEPRECATION")
+        val intent = km.createConfirmDeviceCredentialIntent(
+            "Unlock Private Films",
+            "Confirm device lock to view private Cubiculum films",
+        )
+        if (intent == null) {
+            Toast.makeText(
+                context,
+                "Device lock confirmation is unavailable on this phone.",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        confirmDeviceLock.launch(intent)
+    }
+
+    fun lockPrivateNow() {
+        app.lockPrivateGallery()
+        films = films?.filterNot { it.isPrivate }
+        if (detail?.isPrivate == true) {
+            detail = null
+            selectedFilmId = films?.firstOrNull()?.id
+        }
+        refreshTick++
+    }
 
     val viewingPrivate = detail?.isPrivate == true ||
+        detail?.shots?.any { it.isPrivate } == true ||
         films.orEmpty().any { it.id == selectedFilmId && it.isPrivate }
 
-    // Enforce FLAG_SECURE while supervising a Private film.
+    // Enforce FLAG_SECURE while supervising a Private film or shot.
     DisposableEffect(activity, viewingPrivate) {
         if (activity != null && viewingPrivate) {
             val window = activity.window
@@ -158,156 +206,99 @@ fun FilmDeck(
         }
     }
 
-    LaunchedEffect(config, privateUnlocked, refreshTick) {
+    // Strip private films immediately when Private is locked.
+    LaunchedEffect(privateUnlocked) {
+        if (!privateUnlocked) {
+            films = films?.filterNot { it.isPrivate }
+            if (detail?.isPrivate == true) {
+                detail = null
+                selectedFilmId = films?.firstOrNull()?.id
+            }
+        }
+    }
+
+    LaunchedEffect(
+        config.lanHost,
+        config.tailscaleHost,
+        config.port,
+        config.token,
+        config.spkiSha256,
+        privateUnlocked,
+        refreshTick,
+        externalRefreshTick,
+    ) {
         if (!config.isPaired) {
             loading = false
             error = "Pair with Officina PC first."
             return@LaunchedEffect
         }
-        try {
-            val list = app.api.cubiculumFilms(config, includePrivate = privateUnlocked)
-            films = list
-            if (selectedFilmId == null || list.none { it.id == selectedFilmId }) {
-                selectedFilmId = list.firstOrNull()?.id
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            try {
+                app.router.resolve(config)
+                val resp = app.api.cubiculumFilmList(app.vault.current(), includePrivate = privateUnlocked)
+                films = resp.films
+                privateLockedCount = resp.privateLockedCount
+                if (selectedFilmId == null || resp.films.none { it.id == selectedFilmId }) {
+                    selectedFilmId = resp.films.firstOrNull()?.id
+                }
+                error = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiClient.PcException) {
+                error = if (e.isPrivateLocked) {
+                    "Private films are locked — unlock Private above."
+                } else {
+                    e.message ?: "Could not load Cubiculum films"
+                }
+            } catch (e: Exception) {
+                error = e.message ?: "Could not load Cubiculum films"
+            } finally {
+                loading = false
             }
-            error = null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = e.message ?: "Could not load Cubiculum films"
-        } finally {
-            loading = false
         }
     }
 
-    LaunchedEffect(selectedFilmId, config, privateUnlocked, refreshTick) {
+    // Lifecycle-aware 5s shot refresh loop (2s while waiting for a newly queued draft build).
+    LaunchedEffect(
+        selectedFilmId,
+        config.lanHost,
+        config.tailscaleHost,
+        config.port,
+        config.token,
+        config.spkiSha256,
+        privateUnlocked,
+        refreshTick,
+        externalRefreshTick,
+        buildingDraftFilmId,
+    ) {
         val filmId = selectedFilmId ?: run {
             detail = null
             return@LaunchedEffect
         }
-        while (true) {
-            try {
-                detail = app.api.cubiculumFilm(config, filmId, includePrivate = privateUnlocked)
-                error = null
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                error = e.message ?: "Could not load film shots"
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                try {
+                    val fetched = app.api.cubiculumFilm(app.vault.current(), filmId, includePrivate = privateUnlocked)
+                    detail = fetched
+                    error = null
+                    if (buildingDraftFilmId == filmId && fetched.hasDraft) {
+                        buildingDraftFilmId = null
+                        Toast.makeText(context, "Draft ready to play", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ApiClient.PcException) {
+                    error = if (e.isPrivateLocked) {
+                        "Private film is locked — unlock Private above."
+                    } else {
+                        e.message ?: "Could not load film shots"
+                    }
+                } catch (e: Exception) {
+                    error = e.message ?: "Could not load film shots"
+                }
+                delay(if (buildingDraftFilmId == filmId) 2_000L else 5_000L)
             }
-            delay(5_000L)
         }
-    }
-
-    // Full-screen mask brush when touching up a shot still.
-    val activeTouchUp = touchUpTarget
-    if (activeTouchUp != null) {
-        MaskBrushScreen(
-            photoUri = Uri.fromFile(activeTouchUp.stillFile),
-            app = app,
-            sourceWorkId = activeTouchUp.workId,
-            online = true,
-            onDismiss = { touchUpTarget = null },
-            onApply = { maskFile, _ ->
-                touchUpTarget = null
-                pendingMaskTarget = activeTouchUp
-                pendingMaskFile = maskFile
-                touchUpPrompt = activeTouchUp.shot.picturePrompt
-            },
-        )
-        return
-    }
-
-    // Touch-up prompt confirmation dialog -> queues zero-photo-upload POST /api/v1/make with source_work_id + film_spot.
-    val maskTarget = pendingMaskTarget
-    val maskFile = pendingMaskFile
-    if (maskTarget != null && maskFile != null) {
-        AlertDialog(
-            onDismissRequest = {
-                runCatching { maskFile.delete() }
-                pendingMaskFile = null
-                pendingMaskTarget = null
-            },
-            containerColor = UpscalerColors.Panel,
-            titleContentColor = UpscalerColors.Text,
-            textContentColor = UpscalerColors.Weak,
-            title = {
-                Text(
-                    text = "TOUCH UP SHOT ${maskTarget.shot.index + 1}",
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "Mask will be sent directly against work ${maskTarget.workId} on PC (zero photo re-upload).",
-                        color = UpscalerColors.Weak,
-                        fontSize = 12.sp,
-                    )
-                    OutlinedTextField(
-                        value = touchUpPrompt,
-                        onValueChange = { touchUpPrompt = it.take(4000) },
-                        minLines = 2,
-                        maxLines = 5,
-                        placeholder = { Text("Describe the masked edit…", color = UpscalerColors.Weak) },
-                        textStyle = TextStyle(color = UpscalerColors.Text, fontSize = 14.sp),
-                        shape = UpscalerRadii.Sharp,
-                        colors = upscalerTextFieldColors(containerColor = UpscalerColors.Bg),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = touchUpPrompt.isNotBlank(),
-                    onClick = {
-                        val promptText = touchUpPrompt.trim()
-                        val target = maskTarget
-                        val stagedMask = maskFile
-                        pendingMaskFile = null
-                        pendingMaskTarget = null
-                        scope.launch {
-                            try {
-                                val req = MakeRequest(
-                                    prompt = promptText,
-                                    kind = MakeKind.EDIT,
-                                    photo = false,
-                                    mask = true,
-                                    sourceWorkId = target.workId,
-                                    filmSpot = FilmSpot(filmId = target.filmId, shotId = target.shot.id),
-                                )
-                                app.queueMake(
-                                    request = req,
-                                    staged = null,
-                                    maskFile = stagedMask,
-                                )
-                                Toast.makeText(context, "Mask touch-up queued on PC", Toast.LENGTH_SHORT).show()
-                                refreshTick++
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                runCatching { stagedMask.delete() }
-                                Toast.makeText(context, e.message ?: "Could not queue touch-up", Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    },
-                ) {
-                    Text("QUEUE EDIT", color = UpscalerColors.Accent, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        runCatching { maskFile.delete() }
-                        pendingMaskFile = null
-                        pendingMaskTarget = null
-                    },
-                ) {
-                    Text("CANCEL", color = UpscalerColors.Text, fontFamily = FontFamily.Monospace)
-                }
-            },
-        )
     }
 
     fun runAction(tag: String, toastDone: String, block: suspend () -> Unit) {
@@ -333,6 +324,36 @@ fun FilmDeck(
         contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        if (privateLockedCount > 0 || privateUnlocked) {
+            item(key = "private-films-bar") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (!privateUnlocked && privateLockedCount > 0) {
+                        CompactActionButton(
+                            label = "🔒 PRIVATE [$privateLockedCount]",
+                            accent = false,
+                            onClick = ::requestUnlockPrivate,
+                        )
+                    } else if (privateUnlocked) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            StatusTag(text = "PRIVATE UNLOCKED", color = UpscalerColors.Warn, dot = true)
+                            CompactActionButton(
+                                label = "LOCK",
+                                accent = false,
+                                onClick = ::lockPrivateNow,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (loading) {
             item(key = "loading") {
                 Row(
@@ -359,7 +380,11 @@ fun FilmDeck(
             item(key = "empty") {
                 UpscalerCard {
                     Text(
-                        text = "No Cubiculum films on your PC yet.",
+                        text = if (!privateUnlocked && privateLockedCount > 0) {
+                            "Only private Cubiculum films are on your PC. Tap PRIVATE above to unlock them."
+                        } else {
+                            "No Cubiculum films on your PC yet."
+                        },
                         color = UpscalerColors.Weak,
                         fontSize = 13.sp,
                     )
@@ -379,16 +404,19 @@ fun FilmDeck(
                         val active = f.id == selectedFilmId
                         Box(
                             modifier = Modifier
-                                .height(30.dp)
+                                .heightIn(min = 38.dp)
                                 .clip(UpscalerRadii.Sharp)
                                 .background(if (active) UpscalerColors.Accent else UpscalerColors.Panel)
                                 .border(1.dp, if (active) UpscalerColors.Accent else UpscalerColors.Border, UpscalerRadii.Sharp)
-                                .clickable { selectedFilmId = f.id }
-                                .padding(horizontal = 10.dp),
+                                .clickable {
+                                    if (!active) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectedFilmId = f.id
+                                }
+                                .padding(horizontal = 12.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = f.name.uppercase(),
+                                text = (if (f.isPrivate) "🔒 " else "") + f.name.uppercase(),
                                 color = if (active) UpscalerColors.OnAccent else UpscalerColors.Text,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
@@ -402,6 +430,7 @@ fun FilmDeck(
         }
 
         detail?.let { film ->
+            val isBuildingThisDraft = buildingDraftFilmId == film.id || busyAction == "draft-${film.id}"
             item(key = "film-header-${film.id}") {
                 UpscalerCard {
                     Row(
@@ -448,69 +477,85 @@ fun FilmDeck(
                                 accent = true,
                                 enabled = busyAction == null,
                                 onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     runAction("remake-${film.id}", "Queued outdated shots") {
-                                        app.api.remakeFilmOutdated(config, film.id, includePrivate = privateUnlocked)
+                                        app.api.remakeFilmOutdated(app.vault.current(), film.id, includePrivate = privateUnlocked)
                                     }
                                 },
                             )
                         }
-                        CompactActionButton(
-                            label = if (busyAction == "draft-${film.id}") "BUILDING…" else "PLAY DRAFT",
-                            accent = film.outdatedCount == 0,
-                            enabled = busyAction == null,
-                            onClick = {
-                                busyAction = "draft-${film.id}"
-                                scope.launch {
-                                    try {
-                                        if (!film.hasDraft) {
-                                            app.api.buildFilmDraft(config, film.id, includePrivate = privateUnlocked)
-                                        }
-                                        if (privateUnlocked) {
-                                            app.suppressNextStopLock.set(true)
-                                        }
-                                        context.startActivity(
-                                            PlayerActivity.intent(
-                                                context = context,
-                                                key = "${LibraryItem.FILM_DRAFT_KEY_PREFIX}${film.id}",
-                                                name = "${film.name} (Draft)",
-                                                kind = "video",
-                                                includePrivate = film.isPrivate,
-                                            )
-                                        )
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        Toast.makeText(context, e.message ?: "Draft unavailable", Toast.LENGTH_LONG).show()
-                                    } finally {
-                                        busyAction = null
+                        if (film.hasDraft) {
+                            CompactActionButton(
+                                label = "PLAY DRAFT",
+                                accent = film.outdatedCount == 0,
+                                enabled = busyAction == null,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    if (privateUnlocked) {
+                                        app.suppressNextStopLock.set(true)
                                     }
-                                }
-                            },
-                        )
+                                    context.startActivity(
+                                        PlayerActivity.intent(
+                                            context = context,
+                                            key = "${LibraryItem.FILM_DRAFT_KEY_PREFIX}${film.id}",
+                                            name = "${film.name} (Draft)",
+                                            kind = "video",
+                                            includePrivate = film.isPrivate && privateUnlocked,
+                                        )
+                                    )
+                                },
+                            )
+                        } else {
+                            CompactActionButton(
+                                label = if (isBuildingThisDraft) "BUILDING DRAFT…" else "BUILD DRAFT",
+                                accent = film.outdatedCount == 0 && !isBuildingThisDraft,
+                                enabled = busyAction == null && !isBuildingThisDraft,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    busyAction = "draft-${film.id}"
+                                    scope.launch {
+                                        try {
+                                            app.api.buildFilmDraft(app.vault.current(), film.id, includePrivate = privateUnlocked)
+                                            buildingDraftFilmId = film.id
+                                            Toast.makeText(context, "Draft render queued on PC", Toast.LENGTH_SHORT).show()
+                                            refreshTick++
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            Toast.makeText(context, e.message ?: "Could not queue draft", Toast.LENGTH_LONG).show()
+                                        } finally {
+                                            busyAction = null
+                                        }
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             }
 
             items(film.shots, key = { "${film.id}-${it.id}" }) { shot ->
+                val isShotPrivate = film.isPrivate || shot.isPrivate
                 FilmShotCard(
                     app = app,
-                    film = film,
+                    isPrivate = isShotPrivate,
                     shot = shot,
                     supportsMask = supportsMask,
                     busy = busyAction != null,
                     onApprove = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         runAction("approve-${shot.id}", "Shot ${shot.index + 1} approved") {
-                            app.api.approveFilmShot(config, film.id, shot.id, includePrivate = privateUnlocked)
+                            app.api.approveFilmShot(app.vault.current(), film.id, shot.id, includePrivate = privateUnlocked)
                         }
                     },
                     onRerollStill = {
                         runAction("reroll-${shot.id}", "Re-rolling shot ${shot.index + 1} still") {
-                            app.api.rerollFilmShotStill(config, film.id, shot.id, includePrivate = privateUnlocked)
+                            app.api.rerollFilmShotStill(app.vault.current(), film.id, shot.id, includePrivate = privateUnlocked)
                         }
                     },
                     onRenderClip = {
                         runAction("clip-${shot.id}", "Rendering shot ${shot.index + 1} clip") {
-                            app.api.renderFilmShotClip(config, film.id, shot.id, includePrivate = privateUnlocked)
+                            app.api.renderFilmShotClip(app.vault.current(), film.id, shot.id, includePrivate = privateUnlocked)
                         }
                     },
                     onTouchUpMask = shot.stillWorkId?.takeIf { supportsMask }?.let { workId ->
@@ -522,15 +567,19 @@ fun FilmDeck(
                                         app = app,
                                         key = "${LibraryItem.CUBICULUM_KEY_PREFIX}$workId",
                                         name = "shot_${shot.index + 1}.png",
-                                        includePrivate = film.isPrivate && privateUnlocked,
+                                        includePrivate = isShotPrivate && privateUnlocked,
                                         onProgress = { _, _ -> },
                                     )
-                                    touchUpTarget = TouchUpTarget(
-                                        filmId = film.id,
-                                        shot = shot,
-                                        workId = workId,
-                                        stillFile = stillFile,
-                                        isPrivate = film.isPrivate,
+                                    onOpenMaskBrush(
+                                        FilmTouchUpRequest(
+                                            filmId = film.id,
+                                            shotId = shot.id,
+                                            shotIndex = shot.index,
+                                            picturePrompt = shot.picturePrompt,
+                                            workId = workId,
+                                            stillPath = stillFile.absolutePath,
+                                            isPrivate = isShotPrivate,
+                                        )
                                     )
                                 } catch (e: CancellationException) {
                                     throw e
@@ -546,7 +595,9 @@ fun FilmDeck(
             }
         }
 
-        item(key = "film-bottom-pad") { Box(Modifier.navigationBarsPadding()) }
+        if (!hasBottomBar) {
+            item(key = "film-bottom-pad") { Box(Modifier.navigationBarsPadding()) }
+        }
     }
 }
 
@@ -554,7 +605,7 @@ fun FilmDeck(
 @Composable
 private fun FilmShotCard(
     app: UpscalerApp,
-    film: FilmDetail,
+    isPrivate: Boolean,
     shot: FilmShot,
     supportsMask: Boolean,
     busy: Boolean,
@@ -582,7 +633,7 @@ private fun FilmShotCard(
             ) {
                 if (shot.stillWorkId != null) {
                     val key = "${LibraryItem.CUBICULUM_KEY_PREFIX}${shot.stillWorkId}"
-                    val thumbModel: Any = if (film.isPrivate) {
+                    val thumbModel: Any = if (isPrivate) {
                         ImageRequest.Builder(context)
                             .data(app.api.libraryThumbUrl(cfg, key))
                             .diskCachePolicy(CachePolicy.DISABLED)
@@ -603,10 +654,9 @@ private fun FilmShotCard(
                     )
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
                             text = "SHOT %02d".format(shot.index + 1),

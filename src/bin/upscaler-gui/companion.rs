@@ -1,7 +1,8 @@
-//! Bridges the LAN companion HTTP server (`upscaler::server`) to the live `officina-gui` queue
-//! and renders the pairing QR texture for Nuntius.
+//! Bridges the LAN companion HTTP/TLS server (`upscaler::server`) to the live `officina-gui` queue
+//! and renders the `v=2` SPKI-pinned pairing QR texture + Tailscale/WoL telemetry for Nuntius.
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -17,17 +18,18 @@ use upscaler::fetch::{self, SignIn};
 use upscaler::job::{Cancel, Progress};
 use upscaler::library::Origin;
 use upscaler::options::Wish;
-use upscaler::queue::{CompanionBackend, HealthSnapshot, IngestMode, ItemSnapshot, ItemState, QueueEvent};
+use upscaler::queue::{CompanionBackend, HealthSnapshot, IngestMode, IngestTrim, ItemSnapshot, ItemState, QueueEvent};
 use upscaler::report::{self, PhoneReport};
 use upscaler::server::{self, RunningServer};
 use upscaler::tools::Tools;
+use upscaler::wake::WakeDiag;
 
 use crate::{Item, Msg, Status};
 
 /// Commands arriving from the Android companion app into the live GUI queue.
 pub enum RemoteCmd {
-    IngestLink(u64, String, IngestMode, Wish, Option<Origin>),
-    IngestFile(u64, PathBuf, IngestMode, Wish, Option<Origin>),
+    IngestLink(u64, String, IngestMode, Wish, IngestTrim, Option<Origin>),
+    IngestFile(u64, PathBuf, IngestMode, Wish, IngestTrim, Option<Origin>),
     /// From the watched folder, and where the result goes.
     IngestWatched(PathBuf, PathBuf, Wish),
     Start(u64),
@@ -206,26 +208,34 @@ impl CompanionBackend for GuiBridge {
     }
 
     fn ingest_link(&self, url: String, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot> {
+        self.ingest_link_trimmed(url, mode, wish, IngestTrim::default(), from)
+    }
+
+    fn ingest_link_trimmed(&self, url: String, mode: IngestMode, wish: Wish, trim: IngestTrim, from: Option<Origin>) -> Result<ItemSnapshot> {
         let url = url.trim().to_string();
         if !fetch::is_link(&url) {
             bail!("That is not a web link.");
         }
         // In the queue already, perhaps from another phone: then it keeps the id and name it has.
         if let Some(there) = self.items().into_iter().find(|i| i.link.as_deref() == Some(&url) && i.state != ItemState::Done) {
-            self.send_cmd(RemoteCmd::IngestLink(there.id, url, mode, wish, from));
+            self.send_cmd(RemoteCmd::IngestLink(there.id, url, mode, wish, trim, from));
             return Ok(there);
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let snap = placeholder(id, url.clone(), mode, from.as_ref());
-        self.send_cmd(RemoteCmd::IngestLink(id, url, mode, wish, from));
+        self.send_cmd(RemoteCmd::IngestLink(id, url, mode, wish, trim, from));
         Ok(snap)
     }
 
     fn ingest_file(&self, path: PathBuf, mode: IngestMode, wish: Wish, from: Option<Origin>) -> Result<ItemSnapshot> {
+        self.ingest_file_trimmed(path, mode, wish, IngestTrim::default(), from)
+    }
+
+    fn ingest_file_trimmed(&self, path: PathBuf, mode: IngestMode, wish: Wish, trim: IngestTrim, from: Option<Origin>) -> Result<ItemSnapshot> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let snap = placeholder(id, name, mode, from.as_ref());
-        self.send_cmd(RemoteCmd::IngestFile(id, path, mode, wish, from));
+        self.send_cmd(RemoteCmd::IngestFile(id, path, mode, wish, trim, from));
         Ok(snap)
     }
 
@@ -390,6 +400,44 @@ fn snapshot_of(item: &Item) -> ItemSnapshot {
     }
 }
 
+/// Extended telemetry extracted from loopback `GET /api/v1/health` (works for both embedded
+/// server and external `officina-daemon`).
+#[derive(Debug, Clone, Default)]
+pub struct LocalHealthTelemetry {
+    pub spki: Option<String>,
+    pub lan_ip: Option<String>,
+    pub tailscale_ip: Option<String>,
+    pub wake: Option<WakeDiag>,
+}
+
+/// Reads extended companion telemetry (`spki`, `endpoints`, `wake`) from loopback `/api/v1/health`.
+pub fn probe_local_telemetry(port: u16, token: &str) -> Option<LocalHealthTelemetry> {
+    let mut stream = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    write!(stream, "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").ok()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    let val: serde_json::Value = serde_json::from_str(body).ok()?;
+    let spki = val.get("spki").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+    let lan_ip = val.pointer("/endpoints/lan").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+    let tailscale_ip = val.pointer("/endpoints/tailscale").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+    let wake = val.get("wake").and_then(|v| serde_json::from_value::<WakeDiag>(v.clone()).ok());
+    Some(LocalHealthTelemetry { spki, lan_ip, tailscale_ip, wake })
+}
+
+/// Formats a 43-char base64url SPKI fingerprint into a compact pill form (`Ab3X…9zQ1`).
+pub fn short_spki(spki: &str) -> String {
+    let chars: Vec<char> = spki.chars().collect();
+    if chars.len() <= 10 {
+        return spki.to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
 /// Companion UI & server state owned by the GUI `App`.
 pub struct CompanionState {
     pub open: bool,
@@ -403,6 +451,13 @@ pub struct CompanionState {
     pub host_ip: String,
     pub host_name: String,
     pub port: u16,
+    pub require_tls: bool,
+    pub spki_b64url: String,
+    pub tailscale_ip: Option<String>,
+    pub wake: Option<WakeDiag>,
+    pub wake_checking: bool,
+    /// Set by `POST /api/v1/admin/prepare-update` on the embedded server to trigger clean GUI exit.
+    update_shutdown: Option<Arc<AtomicBool>>,
     pub qr: Option<egui::TextureHandle>,
     pub error: Option<String>,
     pub startup_note: Option<String>,
@@ -432,6 +487,12 @@ impl CompanionState {
             host_ip,
             host_name,
             port,
+            require_tls: config.companion.require_tls,
+            spki_b64url: String::new(),
+            tailscale_ip: server::tailscale_ip(),
+            wake: None,
+            wake_checking: false,
+            update_shutdown: None,
             qr: None,
             error: token_err,
             startup_note: None,
@@ -439,8 +500,14 @@ impl CompanionState {
         };
         if !st.token.is_empty() && server::probe_local(port, &st.token).is_some() {
             st.external_daemon = true;
+            st.sync_local_telemetry();
         } else if st.error.is_none() && (enabled || config.companion.enabled) {
             st.start(config, ctx);
+        }
+        if st.spki_b64url.is_empty()
+            && let Ok(id) = server::tls::load_or_create()
+        {
+            st.spki_b64url = id.spki_b64url;
         }
         if !st.token.is_empty() {
             st.rebuild_qr(ctx);
@@ -458,12 +525,101 @@ impl CompanionState {
         self.server.is_some() || self.external_daemon
     }
 
+    pub fn update_shutdown_requested(&self) -> bool {
+        self.update_shutdown.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    pub fn scheme(&self) -> &'static str {
+        if self.require_tls && !self.spki_b64url.is_empty() { "https" } else { "http" }
+    }
+
+    pub fn lan_url(&self) -> String {
+        format!("{}://{}:{}", self.scheme(), self.host_ip, self.port)
+    }
+
+    pub fn tailscale_url(&self) -> Option<String> {
+        self.tailscale_ip.as_deref().map(|ts| format!("{}://{}:{}", self.scheme(), ts, self.port))
+    }
+
     pub fn pairing_uri(&self) -> String {
-        server::pairing_uri(&self.host_name, &self.host_ip, self.port, &self.token)
+        if let Some(srv) = &self.server {
+            return srv.pairing_uri();
+        }
+        if !self.spki_b64url.is_empty() {
+            server::pairing_uri_v2(
+                &self.host_name,
+                &self.host_ip,
+                self.tailscale_ip.as_deref(),
+                self.port,
+                &self.token,
+                &self.spki_b64url,
+            )
+        } else {
+            server::pairing_uri(&self.host_name, &self.host_ip, self.port, &self.token)
+        }
+    }
+
+    /// Synchronizes `spki_b64url`, `tailscale_ip`, `host_ip`, and cached `wake` from either the
+    /// embedded server or loopback `/api/v1/health` (with local TLS/interface fallbacks).
+    pub fn sync_local_telemetry(&mut self) {
+        if let Some(srv) = &self.server {
+            if !srv.spki_b64url.is_empty() {
+                self.spki_b64url = srv.spki_b64url.clone();
+            }
+            self.tailscale_ip = srv.tailscale_ip.clone().or_else(server::tailscale_ip);
+        }
+        if self.active()
+            && !self.token.is_empty()
+            && let Some(t) = probe_local_telemetry(self.port, &self.token)
+        {
+            if let Some(spki) = t.spki {
+                self.spki_b64url = spki;
+            }
+            if let Some(lan) = t.lan_ip {
+                self.host_ip = lan;
+            }
+            if t.tailscale_ip.is_some() {
+                self.tailscale_ip = t.tailscale_ip;
+            }
+            if let Some(w) = t.wake
+                && (self.wake.is_none() || w.status != "unknown")
+            {
+                self.wake = Some(w);
+            }
+        }
+        if self.tailscale_ip.is_none() {
+            self.tailscale_ip = server::tailscale_ip();
+        }
+        if self.spki_b64url.is_empty()
+            && let Ok(id) = server::tls::load_or_create()
+        {
+            self.spki_b64url = id.spki_b64url;
+        }
+    }
+
+    /// Refreshes LAN/Tailscale/TLS/QR telemetry and kicks off background WoL diagnostics if needed.
+    pub fn refresh_for_modal(&mut self, tx: &Sender<Msg>, ctx: &egui::Context) {
+        self.load_report();
+        self.host_ip = server::local_lan_ip();
+        self.sync_local_telemetry();
+        self.rebuild_qr(ctx);
+        let need_wake = self.wake.as_ref().is_none_or(|w| w.status == "unknown");
+        if need_wake && !self.wake_checking {
+            self.wake_checking = true;
+            let ip = self.host_ip.clone();
+            let tx = tx.clone();
+            let ctx = ctx.clone();
+            let _ = std::thread::Builder::new().name("officina-wake-diag".into()).spawn(move || {
+                let diag = upscaler::wake::diagnose(&ip);
+                let _ = tx.send(Msg::WakeDiag(diag));
+                ctx.request_repaint();
+            });
+        }
     }
 
     pub fn start(&mut self, config: &Config, ctx: &egui::Context) {
         self.error = None;
+        self.require_tls = config.companion.require_tls;
         if self.server.is_some() {
             return;
         }
@@ -483,15 +639,34 @@ impl CompanionState {
         }
         if server::probe_local(self.port, &self.token).is_some() {
             self.external_daemon = true;
+            self.sync_local_telemetry();
+            self.rebuild_qr(ctx);
             return;
         }
         self.external_daemon = false;
         let c = &config.companion;
         self.own.store(true, Ordering::Release);
-        match server::start(self.bridge.clone(), &c.bind, self.port, self.token.clone(), c.default_mode, c.max_upload_bytes, c.advertise_mdns) {
+        match server::start_with_tls(
+            self.bridge.clone(),
+            &c.bind,
+            self.port,
+            self.token.clone(),
+            c.default_mode,
+            c.max_upload_bytes,
+            c.advertise_mdns,
+            c.require_tls,
+        ) {
             Ok(srv) => {
                 self.host_ip = srv.host_ip.clone();
                 self.port = srv.port;
+                self.spki_b64url = srv.spki_b64url.clone();
+                self.tailscale_ip = srv.tailscale_ip.clone().or_else(server::tailscale_ip);
+                let flag = srv.update_shutdown_flag();
+                let wake_ctx = ctx.clone();
+                srv.on_update_shutdown(move || {
+                    wake_ctx.request_repaint();
+                });
+                self.update_shutdown = Some(flag);
                 self.server = Some(srv);
                 self.rebuild_qr(ctx);
             }
@@ -504,6 +679,7 @@ impl CompanionState {
 
     pub fn stop(&mut self) {
         self.server = None;
+        self.update_shutdown = None;
         self.own.store(false, Ordering::Release);
         self.error = None;
     }
@@ -540,33 +716,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gui_bridge_reserves_real_ids_and_serves_thumbnails() {
+    fn gui_bridge_reserves_real_ids_preserves_trim_and_serves_thumbnails() {
         let (tx, rx) = mpsc::channel();
         let next_id = Arc::new(AtomicU64::new(1));
         let bridge = GuiBridge::new(Config::default(), next_id, tx, egui::Context::default());
 
+        let trim_a = IngestTrim { trim_start_ms: Some(1500), trim_end_ms: Some(9000) };
+        let trim_b = IngestTrim { trim_start_ms: Some(250), trim_end_ms: None };
         let snap1 = bridge
-            .ingest_link("https://example.com/clip.mp4".into(), IngestMode::Queue, Wish::default(), None)
+            .ingest_link_trimmed("https://example.com/clip.mp4".into(), IngestMode::Queue, Wish::default(), trim_a, None)
             .unwrap();
         let snap2 = bridge
-            .ingest_file(PathBuf::from("photo.png"), IngestMode::Upscale, Wish::default(), None)
+            .ingest_file_trimmed(PathBuf::from("photo.png"), IngestMode::Upscale, Wish::default(), trim_b, None)
             .unwrap();
         assert_eq!(snap1.id, 1);
         assert_eq!(snap2.id, 2);
 
         match rx.try_recv().unwrap() {
-            Msg::Remote(RemoteCmd::IngestLink(id, url, mode, _, _)) => {
+            Msg::Remote(RemoteCmd::IngestLink(id, url, mode, _, trim, _)) => {
                 assert_eq!(id, 1);
                 assert_eq!(url, "https://example.com/clip.mp4");
                 assert_eq!(mode, IngestMode::Queue);
+                assert_eq!(trim, trim_a);
             }
             _ => panic!("expected RemoteCmd::IngestLink"),
         }
         match rx.try_recv().unwrap() {
-            Msg::Remote(RemoteCmd::IngestFile(id, path, mode, _, _)) => {
+            Msg::Remote(RemoteCmd::IngestFile(id, path, mode, _, trim, _)) => {
                 assert_eq!(id, 2);
                 assert_eq!(path, PathBuf::from("photo.png"));
                 assert_eq!(mode, IngestMode::Upscale);
+                assert_eq!(trim, trim_b);
             }
             _ => panic!("expected RemoteCmd::IngestFile"),
         }
@@ -579,5 +759,11 @@ mod tests {
         // Pruning drops thumbnails for items no longer present.
         bridge.sync_from_app(&[], None, None, false, None);
         assert_eq!(bridge.thumbnail_png(1), None);
+    }
+
+    #[test]
+    fn short_spki_truncates_fingerprint_cleanly() {
+        assert_eq!(short_spki("Ab3X9999999999999999999999999999999999999zQ1"), "Ab3X…9zQ1");
+        assert_eq!(short_spki("short"), "short");
     }
 }

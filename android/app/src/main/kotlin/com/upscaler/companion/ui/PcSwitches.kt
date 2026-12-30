@@ -20,9 +20,26 @@ import kotlinx.coroutines.launch
 /** Switches for what the PC's version can do; nothing for an older one. */
 @Composable
 fun PcSwitches(app: UpscalerApp) {
+    val config by app.vault.config.collectAsState()
     val features by app.prefs.features.collectAsState()
     val autoSave by app.prefs.autoSave.collectAsState()
+    val cellularTailscale by app.prefs.cellularTailscale.collectAsState()
     val withGallery = rememberGalleryAccess()
+
+    if (config.isPaired) {
+        val hasTailscale = !config.tailscaleHost.isNullOrBlank() || AppPrefs.TAILSCALE in features
+        UpscalerSwitchRow(
+            title = "Cellular Tailscale Sync",
+            text = if (hasTailscale) {
+                "Allow uploads and background sync over mobile data when connected to your PC via Tailscale."
+            } else {
+                "Allow uploads over mobile data when Tailscale is configured on Officina."
+            },
+            checked = cellularTailscale,
+            onChange = app.prefs::setCellularTailscale,
+        )
+    }
+
     if (AppPrefs.LIBRARY !in features) return
     UpscalerSwitchRow(
         title = "Save finished files to this phone",
@@ -38,17 +55,18 @@ fun PcSwitches(app: UpscalerApp) {
 private fun WakeSwitch(app: UpscalerApp) {
     val on by app.prefs.wakePc.collectAsState()
     val target by app.prefs.wakeTarget.collectAsState()
+    val canWake = target?.canWake == true
     val scope = rememberCoroutineScope()
     var testing by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<String?>(null) }
 
     fun test() {
-        val wake = target ?: return
+        val wake = target?.takeIf { it.canWake } ?: return
         scope.launch {
             testing = true
             result = null
             val cfg = app.vault.current()
-            result = if (app.api.ping(cfg)) {
+            result = if (app.router.resolve(cfg) != null || app.api.ping(cfg)) {
                 "Your PC is awake now. Put it to sleep, then test again."
             } else {
                 val start = System.nanoTime()
@@ -64,13 +82,13 @@ private fun WakeSwitch(app: UpscalerApp) {
 
     UpscalerSwitchRow(
         title = "Wake the PC",
-        text = if (target == null) {
-            "Your PC hasn't said how to wake it yet. Open this app once while it is on."
+        text = if (!canWake) {
+            "Your PC hasn't reported a Wake-on-LAN MAC address yet. Open this app once while it is on."
         } else {
             "When you send something, sync or open the library and your PC is asleep, wake it first (UDP :9 & :7)."
         },
-        checked = on && target != null,
-        enabled = target != null,
+        checked = on && canWake,
+        enabled = canWake,
         onChange = app.prefs::setWakePc,
     ) {
         target?.let { wake ->
@@ -93,7 +111,7 @@ private fun WakeSwitch(app: UpscalerApp) {
                 }
             }
         }
-        if (on && target != null) {
+        if (on && canWake) {
             result?.let { Text(it, color = UpscalerColors.Text, fontSize = 12.sp) }
             CompactActionButton(label = if (testing) "WAKING YOUR PC…" else "TEST", accent = false, enabled = !testing, onClick = ::test)
         }

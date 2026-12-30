@@ -230,6 +230,13 @@ data class FilmSummary(
     val isPrivate: Boolean = false,
     val madeUnix: Long = 0L,
     val shape: String = "",
+    val style: String = "",
+)
+
+/** Films returned by `GET /api/v1/cubiculum/films`, including locked private film count. */
+data class FilmListResponse(
+    val films: List<FilmSummary>,
+    val privateLockedCount: Int = 0,
 )
 
 /** One shot inside a Cubiculum Film supervision view. */
@@ -245,6 +252,7 @@ data class FilmShot(
     /** `"Good"`, `"Changed"`, `"OutOfDate"`, or `"Missing"`. */
     val stillFit: String = "Missing",
     val clipFit: String = "Missing",
+    val isPrivate: Boolean = false,
 )
 
 /** Full film detail returned by `GET /api/v1/cubiculum/films/{id}`. */

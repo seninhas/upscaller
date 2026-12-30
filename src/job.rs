@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -22,9 +22,10 @@ use ort::value::TensorRef;
 use sha2::{Digest, Sha256};
 
 use crate::estimate;
+use crate::hdr;
 use crate::image;
 use crate::onnx::{self, Upscaler};
-use crate::options::{AiEngine, AiStyle, Container, Engine, Method, Plan, Provider};
+use crate::options::{AiEngine, AiStyle, Codec, Container, Engine, Method, Plan, Provider};
 use crate::picture::{self, AiPicture};
 use crate::smooth;
 use crate::tools::Tools;
@@ -123,6 +124,7 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
         }
         Some(smooth::Smoother::Native { .. }) | None => None,
     };
+    let orig_plan = plan;
     let upscale = smoothed.as_ref().map(|(made, _)| plan.smoothed(made.media.clone()));
     let done = smoothed.as_ref().map_or(0.0, |(_, share)| *share);
     let plan = upscale.as_ref().unwrap_or(plan);
@@ -146,12 +148,120 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
         let _ = std::fs::remove_file(&partial);
         return Err(e);
     }
+    if should_multiplex_dynamic_hdr(orig_plan)
+        && let Err(e) = multiplex_dynamic_hdr(settings, orig_plan, &partial, cancel, report)
+    {
+        if e.is::<Cancelled>() {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+        tracing::warn!(error = %e, "dynamic HDR bitstream multiplexing skipped; keeping HDR10 output");
+    }
     std::fs::rename(&partial, &plan.output).with_context(|| format!("renaming {} into place", partial.display()))?;
     if let Some((made, _)) = smoothed {
         made.finish();
     }
     tracing::info!(output = %plan.output.display(), seconds = started.elapsed().as_secs(), "done");
     Ok(plan.output.clone())
+}
+
+static DYNAMIC_HDR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Whether post-encode dynamic HDR bitstream multiplexing (Dolby Vision / HDR10+) applies to `plan`.
+pub(crate) fn should_multiplex_dynamic_hdr(plan: &Plan) -> bool {
+    plan.media.has_dynamic_hdr() && matches!(plan.choices.codec, Codec::Hevc | Codec::Av1)
+}
+
+/// Extracts dynamic HDR metadata (Dolby Vision RPUs / HDR10+ SEI/OBUs) from `plan.input`,
+/// converts Profile 7/5 → 8.1 (duplicating 2× when smoothed), extracts the encoded elementary
+/// bitstream from `partial`, interleaves in safe Rust, and remuxes back into `partial`.
+fn multiplex_dynamic_hdr(
+    settings: &Settings,
+    plan: &Plan,
+    partial: &Path,
+    cancel: &Cancel,
+    report: &mut dyn FnMut(Progress),
+) -> Result<()> {
+    cancel.check()?;
+    report(Progress { stage: "Preserving dynamic HDR metadata".into(), fraction: Some(0.98), ..Progress::default() });
+    let mut track = hdr::extract_dynamic_metadata(
+        settings.tools,
+        &plan.input,
+        &plan.media,
+        plan.choices.trim_start,
+        plan.choices.trim_end,
+    )?;
+    if track.is_empty() {
+        tracing::warn!(input = %plan.input.display(), "dynamic HDR stream yielded no RPU/HDR10+ frames; keeping HDR10 output");
+        return Ok(());
+    }
+    cancel.check()?;
+    hdr::convert_rpus_for_output(&mut track.dovi_rpus)?;
+    if plan.choices.smooth {
+        track = track.duplicate_for_smooth();
+    }
+
+    let seq = DYNAMIC_HDR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = partial.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let hdr_work = base.join(format!("upscaler-part-hdr-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&hdr_work).with_context(|| format!("creating {}", hdr_work.display()))?;
+    let _cleanup = RemoveOnDrop::temp(hdr_work.clone());
+
+    // Extract raw elementary video bitstream (HEVC Annex-B or AV1 OBU) from the encoded temp file.
+    let extract_args = hdr::extract_elementary_args(partial, plan.choices.codec)?;
+    let elementary = run_capture(settings.tools.ffmpeg().args(&extract_args), None, cancel, "extract encoded video bitstream")?;
+    if elementary.is_empty() {
+        bail!("encoded elementary bitstream was empty");
+    }
+    cancel.check()?;
+
+    // Interleave dynamic HDR metadata into the elementary bitstream in 100% safe Rust.
+    let (interleaved, raw_ext) = match plan.choices.codec {
+        Codec::Hevc => (hdr::interleave_hevc_annexb(&elementary, &track.dovi_rpus, &track.hdr10plus)?, "hevc"),
+        Codec::Av1 => (hdr::interleave_av1_obu(&elementary, &track.dovi_rpus, &track.hdr10plus)?, "obu"),
+        other => bail!("unsupported codec for dynamic HDR multiplexing: {other:?}"),
+    };
+    let interleaved_path = hdr_work.join(format!("stream.{raw_ext}"));
+    std::fs::write(&interleaved_path, &interleaved).with_context(|| format!("writing {}", interleaved_path.display()))?;
+
+    let spec = hdr::DynamicHdrSpec {
+        transfer: hdr::HdrTransfer::from_dynamic(plan.media.dynamic()).unwrap_or(hdr::HdrTransfer::Pq),
+        has_dovi: !track.dovi_rpus.is_empty(),
+        has_hdr10plus: !track.hdr10plus.is_empty(),
+        dv_profile: plan.media.dv_profile(),
+    };
+    let out_rate = if plan.choices.smooth {
+        smooth::doubled_rate(&plan.out_frame_rate())
+    } else {
+        plan.out_frame_rate()
+    };
+    let remuxed_path = hdr_work.join(format!("remuxed.{}", plan.choices.container().ext()));
+    let mux_args = hdr::mux_dynamic_hdr_args_with_rate(
+        &interleaved_path,
+        partial,
+        plan.choices.codec,
+        plan.choices.container(),
+        &spec,
+        (None, None),
+        &out_rate,
+        &remuxed_path,
+    );
+    run_capture(settings.tools.ffmpeg().args(&mux_args), None, cancel, "mux dynamic HDR metadata")?;
+
+    // Atomically swap remuxed dynamic-HDR file into `partial` on the same drive.
+    let backup_path = hdr_work.join(format!("backup.{}", plan.choices.container().ext()));
+    std::fs::rename(partial, &backup_path).with_context(|| format!("backing up {}", partial.display()))?;
+    if let Err(e) = std::fs::rename(&remuxed_path, partial) {
+        let _ = std::fs::rename(&backup_path, partial);
+        return Err(e).with_context(|| format!("moving remuxed dynamic HDR file to {}", partial.display()));
+    }
+    tracing::info!(
+        dovi_rpus = track.dovi_rpus.len(),
+        hdr10plus = track.hdr10plus.len(),
+        codec = ?plan.choices.codec,
+        "multiplexed dynamic HDR metadata"
+    );
+    Ok(())
 }
 
 /// The models' results for the last preview, Natural and Sharp, and a hash of what they were
@@ -237,6 +347,47 @@ pub fn preview_picture(settings: &Settings, plan: &picture::Plan, cancel: &Cance
     make_picture(settings, plan, true, cancel, &mut |_| {})
 }
 
+/// Whether a finished JPEG picture output should check for and reassemble a dual-plane UltraHDR
+/// gain map from the source picture.
+pub(crate) fn should_reassemble_ultrahdr(plan: &picture::Plan, preview: bool) -> bool {
+    !preview && plan.choices.format == picture::Format::Jpeg
+}
+
+/// Checks `plan.input` for an ISO 21496-1 / MPF / `hdrgm:` UltraHDR gain map and, if present,
+/// upsamples it using the zero-halo monotone clamped guided upsampler and rewrites `partial` as
+/// a dual-plane UltraHDR JPEG.
+fn maybe_reassemble_ultrahdr(
+    tools: &Tools,
+    plan: &picture::Plan,
+    partial: &Path,
+    cancel: &Cancel,
+    report: &mut dyn FnMut(Progress),
+) -> Result<()> {
+    let Some(uhdr) = picture::detect_ultrahdr(&plan.input)? else {
+        return Ok(());
+    };
+    cancel.check()?;
+    report(Progress { stage: "Preserving UltraHDR gain map".into(), fraction: Some(0.95), ..Progress::default() });
+    let sdr_jpeg = std::fs::read(partial).with_context(|| format!("reading upscaled SDR JPEG {}", partial.display()))?;
+    let mut dec_cmd = tools.ffmpeg();
+    dec_cmd
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
+        .arg(partial)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+    let mut sdr_rgb = run_capture(&mut dec_cmd, None, cancel, "read upscaled SDR JPEG for UltraHDR guide")?;
+    let need = plan.width as usize * plan.height as usize * 3;
+    if sdr_rgb.len() < need {
+        bail!("upscaled SDR JPEG decoded to {} bytes, expected {need}", sdr_rgb.len());
+    }
+    sdr_rgb.truncate(need);
+    cancel.check()?;
+    let gamut = picture::ultrahdr_gamut(&plan.media);
+    let reassembled = picture::reassemble_ultrahdr_jpeg(tools, &uhdr, &sdr_jpeg, &sdr_rgb, plan.width as usize, plan.height as usize, gamut)?;
+    std::fs::write(partial, &reassembled).with_context(|| format!("writing UltraHDR JPEG {}", partial.display()))?;
+    tracing::info!(output = %plan.output.display(), bytes = reassembled.len(), "preserved dual-plane UltraHDR gain map");
+    Ok(())
+}
+
 fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
     if let Some(dir) = plan.output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -244,7 +395,8 @@ fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel
     let plan = &plan.with_table()?;
     let partial = partial_path(&plan.output);
     let started = Instant::now();
-    tracing::info!(input = %plan.input.display(), output = %plan.output.display(), ai = plan.ai(), sharp = plan.sharp(), "starting a picture");
+    let is_heic = picture::is_heic_path(&plan.input);
+    tracing::info!(input = %plan.input.display(), output = %plan.output.display(), ai = plan.ai(), sharp = plan.sharp(), is_heic, "starting a picture");
     let stage = |s: &str, fraction: Option<f32>| Progress { stage: s.into(), fraction, ..Progress::default() };
     let result = (|| -> Result<()> {
         if cancel.is_cancelled() {
@@ -255,10 +407,21 @@ fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel
                 if let (Some(face_strength), Some(fm)) = (plan.choices.faces, settings.tools.face.as_ref()) {
                     let _turn = crate::vram::turn(cancel, report)?;
                     report(stage("Upscaling", None));
-                    let mut cmd = settings.tools.ffmpeg();
-                    cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
-                        .arg(&plan.input)
-                        .args([
+                    let mut rgb = if is_heic {
+                        let (sw, sh, src_rgb, _) = picture::decode_heic_rgb24(&plan.input)?;
+                        let mut cmd = settings.tools.ffmpeg();
+                        cmd.args([
+                            "-hide_banner",
+                            "-v",
+                            "error",
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "rgb24",
+                            "-s",
+                            &format!("{sw}x{sh}"),
+                            "-i",
+                            "-",
                             "-frames:v",
                             "1",
                             "-vf",
@@ -269,7 +432,24 @@ fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel
                             "rgb24",
                             "-",
                         ]);
-                    let mut rgb = run_capture(&mut cmd, None, cancel, "read the picture")?;
+                        run_capture(&mut cmd, Some(src_rgb), cancel, "scale the HEIC picture")?
+                    } else {
+                        let mut cmd = settings.tools.ffmpeg();
+                        cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
+                            .arg(&plan.input)
+                            .args([
+                                "-frames:v",
+                                "1",
+                                "-vf",
+                                &format!("scale={}:{}:flags=lanczos+accurate_rnd+full_chroma_int", plan.width, plan.height),
+                                "-f",
+                                "rawvideo",
+                                "-pix_fmt",
+                                "rgb24",
+                                "-",
+                            ]);
+                        run_capture(&mut cmd, None, cancel, "read the picture")?
+                    };
                     let need = plan.width as usize * plan.height as usize * 3;
                     if rgb.len() < need {
                         bail!("FFmpeg read the picture at an unexpected size");
@@ -292,8 +472,29 @@ fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel
                         bail!(Cancelled);
                     }
                     report(stage("Saving", Some(1.0)));
-                    let ai = AiPicture::Pipe(plan.width, plan.height);
-                    run_capture(settings.tools.ffmpeg().args(plan.encode_args(Some(&ai), &partial)), Some(rgb), cancel, "write the picture")?;
+                    if is_heic {
+                        run_capture(
+                            settings.tools.ffmpeg().args(plan.encode_raw_pipe_args(plan.width, plan.height, &partial)),
+                            Some(rgb),
+                            cancel,
+                            "write the picture",
+                        )?;
+                    } else {
+                        let ai = AiPicture::Pipe(plan.width, plan.height);
+                        run_capture(settings.tools.ffmpeg().args(plan.encode_args(Some(&ai), &partial)), Some(rgb), cancel, "write the picture")?;
+                    }
+                } else if is_heic {
+                    report(stage("Upscaling", None));
+                    let (sw, sh, src_rgb, _) = picture::decode_heic_rgb24(&plan.input)?;
+                    if cancel.is_cancelled() {
+                        bail!(Cancelled);
+                    }
+                    run_capture(
+                        settings.tools.ffmpeg().args(plan.encode_raw_pipe_args(sw, sh, &partial)),
+                        Some(src_rgb),
+                        cancel,
+                        "write the picture",
+                    )?;
                 } else {
                     report(stage("Upscaling", None));
                     run_capture(settings.tools.ffmpeg().args(plan.encode_args(None, &partial)), None, cancel, "write the picture")?;
@@ -303,9 +504,14 @@ fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel
                 let _turn = crate::vram::turn(cancel, report)?;
                 crate::vram::claim_picture_ai();
                 report(stage("Reading the picture", None));
-                let (w, h) = (plan.media.video.width, plan.media.video.height);
-                let rgb = run_capture(settings.tools.ffmpeg().args(plan.decode_args()), None, cancel, "read the picture")?;
-                let rgb = image::Rgb::new(w, h, rgb).context("FFmpeg read the picture at an unexpected size")?;
+                let rgb = if is_heic {
+                    let (w, h, data, _) = picture::decode_heic_rgb24(&plan.input)?;
+                    image::Rgb::new(w, h, data).context("HEIC decoder returned an unexpected size")?
+                } else {
+                    let (w, h) = (plan.media.video.width, plan.media.video.height);
+                    let rgb = run_capture(settings.tools.ffmpeg().args(plan.decode_args()), None, cancel, "read the picture")?;
+                    image::Rgb::new(w, h, rgb).context("FFmpeg read the picture at an unexpected size")?
+                };
                 report(stage("Loading the AI model", None));
                 let up = picture_ai(provider, plan, onnx::Files::of(settings.tools), &rgb, preview, cancel, &mut |f| report(stage("AI upscaling", Some(f))))?;
                 drop(rgb);
@@ -313,10 +519,27 @@ fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel
                     bail!(Cancelled);
                 }
                 report(stage("Saving", Some(1.0)));
-                let ai = AiPicture::Pipe(up.width, up.height);
-                run_capture(settings.tools.ffmpeg().args(plan.encode_args(Some(&ai), &partial)), Some(up.data), cancel, "write the picture")?;
+                if is_heic {
+                    run_capture(
+                        settings.tools.ffmpeg().args(plan.encode_raw_pipe_args(up.width, up.height, &partial)),
+                        Some(up.data),
+                        cancel,
+                        "write the picture",
+                    )?;
+                } else {
+                    let ai = AiPicture::Pipe(up.width, up.height);
+                    run_capture(settings.tools.ffmpeg().args(plan.encode_args(Some(&ai), &partial)), Some(up.data), cancel, "write the picture")?;
+                }
             }
             (true, None) => bail!("no AI runtime was found on this PC"),
+        }
+        if should_reassemble_ultrahdr(plan, preview)
+            && let Err(e) = maybe_reassemble_ultrahdr(settings.tools, plan, &partial, cancel, report)
+        {
+            if e.is::<Cancelled>() {
+                return Err(e);
+            }
+            tracing::warn!(error = %e, "UltraHDR gain-map reassembly skipped; keeping SDR JPEG output");
         }
         Ok(())
     })();
@@ -571,14 +794,13 @@ fn model_style_tag(plan: &Plan, files: onnx::Files) -> &'static str {
 }
 
 /// Adjusts [`Plan::pipe_segment_args`] for the resolved ONNX output pixel format (`nv12` / `p010le`
-/// / `yuv444p`), actual model output dimensions, and doubled framerate when native RIFE is fused.
+/// / `yuv444p`), actual model output dimensions, HDR `ICtCp` `p010le` mode (with BT.2020 PQ/HLG
+/// color tags via `plan.color_args(false)`), and doubled framerate when native RIFE is fused.
 fn segment_encode_args(plan: &Plan, segment: &Path, active_output: onnx::Output, model_out: (u32, u32), doubled_fps: bool) -> Vec<String> {
     let mut args = plan.pipe_segment_args(segment);
     let input_end = args.iter().position(|a| a == "-i").unwrap_or(args.len());
-    let pix_fmt = active_output.pix_fmt();
-    if pix_fmt != "yuv444p"
-        && let Some(pos) = args[..input_end].windows(2).position(|w| w[0] == "-pix_fmt" && w[1] == "yuv444p")
-    {
+    let pix_fmt = if plan.uses_hdr_ictcp_ai() { "p010le" } else { active_output.pix_fmt() };
+    if let Some(pos) = args[..input_end].windows(2).position(|w| w[0] == "-pix_fmt") {
         args[pos + 1] = pix_fmt.to_string();
     }
     if doubled_fps
@@ -947,8 +1169,9 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
     report(estimate("Loading the AI model", 0, None, None, None));
     let size = (plan.media.video.width, plan.media.video.height);
     let scale = if plan.use_span2x() { onnx::SpanScale::X2 } else { onnx::SpanScale::X4 };
+    let hdr_ictcp = plan.uses_hdr_ictcp_ai();
     let want_faces = plan.choices.faces.is_some() && settings.tools.face.is_some();
-    let requested_output = if !want_faces && !plan.choices.codec.for_editing() {
+    let requested_output = if hdr_ictcp || (!want_faces && !plan.choices.codec.for_editing()) {
         onnx::Output::Nv12
     } else {
         onnx::Output::Yuv
@@ -960,11 +1183,12 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
         style = ?plan.ai_style,
         scale = ?scale,
         output = ?model.active_output(),
-        preclean,
+        hdr_ictcp,
+        preclean = preclean && !hdr_ictcp,
         native_rife = plan.smoother.as_ref().is_some_and(smooth::Smoother::is_native),
         "AI model loaded"
     );
-    let mut precleaner = if preclean && !todo.is_empty() {
+    let mut precleaner = if preclean && !hdr_ictcp && !todo.is_empty() {
         match settings.tools.preclean_sd.as_deref() {
             Some(path) => Some(Precleaner::open(path, provider, settings.tools.tensorrt_rtx.as_deref(), size)?),
             None => None,
@@ -972,7 +1196,7 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
     } else {
         None
     };
-    let mut native_rife = match (&plan.smoother, todo.is_empty()) {
+    let mut native_rife = match (&plan.smoother, todo.is_empty() || hdr_ictcp) {
         (Some(smooth::Smoother::Native { model: rife_path, provider: rife_provider, tensorrt_rtx }), false) => {
             Some(smooth::NativeRife::open(rife_path, *rife_provider, tensorrt_rtx.as_deref(), size)?)
         }
@@ -983,7 +1207,13 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
         _ => None,
     };
 
-    let stage_name = if native_rife.is_some() { "AI upscaling & smoothing" } else { "AI upscaling" };
+    let stage_name = if hdr_ictcp {
+        "HDR AI upscaling (ICtCp)"
+    } else if native_rife.is_some() {
+        "AI upscaling & smoothing"
+    } else {
+        "AI upscaling"
+    };
     let started = Instant::now();
     let mut upscaled = 0u64; // in this run
     for &k in &todo {
@@ -991,24 +1221,16 @@ fn ai_span(settings: &Settings, plan: &Plan, provider: Provider, output: &Path, 
             return Err(Cancelled.into());
         }
         let part = work.join(format!("seg-{k:05}.partial.{ext}"));
-        let made = span_chunk(
-            settings.tools,
-            plan,
-            &mut model,
-            model_out_size,
-            &mut precleaner,
-            &mut native_rife,
-            &mut faces,
-            k * chunk,
-            chunk,
-            &part,
-            cancel,
-            &mut |n| {
-                let done = upscaled + n;
-                let fps = (done > 0).then(|| done as f32 / started.elapsed().as_secs_f32());
-                report(estimate(stage_name, (resumed + done).min(total), Some(total), fps, None));
-            },
-        )?;
+        let mut on_tick = |n: u64| {
+            let done = upscaled + n;
+            let fps = (done > 0).then(|| done as f32 / started.elapsed().as_secs_f32());
+            report(estimate(stage_name, (resumed + done).min(total), Some(total), fps, None));
+        };
+        let made = if hdr_ictcp {
+            span_chunk_hdr_ictcp(settings.tools, plan, &mut model, model_out_size, &mut faces, k * chunk, chunk, &part, cancel, &mut on_tick)?
+        } else {
+            span_chunk(settings.tools, plan, &mut model, model_out_size, &mut precleaner, &mut native_rife, &mut faces, k * chunk, chunk, &part, cancel, &mut on_tick)?
+        };
         if made == 0 {
             // A chunk past the end of the video (its length is rounded up).
             let _ = std::fs::remove_file(&part);
@@ -1307,6 +1529,153 @@ fn span_chunk(
     result
 }
 
+/// Frequency-decoupled BT.2100 `ICtCp` HDR AI chunk: decodes 10-bit `p010le` source frames,
+/// extracts perceptual intensity `[I, I, I]` `rgb24`, runs ONNX super-resolution, injects
+/// high-pass `I` detail onto upscaled `(I, Ct, Cp)` clamped to source peak intensity, runs
+/// optional HDR `ICtCp` face restoration (`restore_p010_hdr_cancellable`), and pipes 10-bit
+/// `p010le` into the BT.2020 PQ/HLG segment encoder.
+#[allow(clippy::too_many_arguments)]
+fn span_chunk_hdr_ictcp(
+    tools: &Tools,
+    plan: &Plan,
+    model: &mut Upscaler,
+    model_out_size: (u32, u32),
+    faces: &mut Option<(crate::face::Restorer, f32)>,
+    first: u64,
+    count: u64,
+    part: &Path,
+    cancel: &Cancel,
+    tick: &mut dyn FnMut(u64),
+) -> Result<u64> {
+    let (src_w, src_h) = (plan.media.video.width, plan.media.video.height);
+    let (mw, mh) = model_out_size;
+    let transfer = hdr::HdrTransfer::from_dynamic(plan.media.dynamic()).unwrap_or(hdr::HdrTransfer::Pq);
+    let mut dec = tools
+        .ffmpeg()
+        .args(plan.hdr_pipe_read_args(first, count))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting FFmpeg HDR decoder")?;
+    let mut enc = match tools
+        .ffmpeg()
+        .args(segment_encode_args(plan, part, onnx::Output::P010, model_out_size, false))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            kill(&mut dec);
+            return Err(e).context("starting FFmpeg HDR encoder");
+        }
+    };
+    let in_frame_len = hdr::p010_frame_bytes(src_w, src_h);
+    let y_plane_len = mw as usize * mh as usize;
+    let (dec_out, dec_err, enc_in, enc_err) = (dec.stdout.take(), dec.stderr.take(), enc.stdin.take(), enc.stderr.take());
+    let result = std::thread::scope(|scope| -> Result<u64> {
+        let dec_err = scope.spawn(move || dec_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
+        let enc_err = scope.spawn(move || enc_err.map(|e| std::io::read_to_string(e).unwrap_or_default()).unwrap_or_default());
+        const FRAME_POOL: usize = 4;
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_POOL);
+        for _ in 0..FRAME_POOL {
+            let _ = free_tx.send(vec![0u8; in_frame_len]);
+        }
+        let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_POOL);
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_POOL);
+        scope.spawn(move || {
+            let Some(mut r) = dec_out else { return };
+            while let Ok(mut buf) = free_rx.recv() {
+                if r.read_exact(&mut buf).is_err() || in_tx.send(buf).is_err() {
+                    return;
+                }
+            }
+        });
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            let Some(mut w) = enc_in else { return Ok(()) };
+            for frame in out_rx {
+                w.write_all(&frame)?;
+            }
+            Ok(())
+        });
+
+        let mut sr_out = Vec::with_capacity(model.out_len());
+        let mut n = 0u64;
+        let mut failed: Option<anyhow::Error> = None;
+
+        for frame in in_rx {
+            if cancel.is_cancelled() {
+                failed = Some(Cancelled.into());
+                break;
+            }
+            let (i_rgb24, base_frame) = match hdr::ictcp_extract_intensity_rgb24(&frame, src_w, src_h, transfer) {
+                Ok(v) => {
+                    let _ = free_tx.send(frame);
+                    v
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
+            if let Err(e) = model.run_ref_into(&i_rgb24, &mut sr_out) {
+                failed = Some(e);
+                break;
+            }
+            if sr_out.len() < y_plane_len {
+                failed = Some(anyhow::anyhow!("HDR AI model returned {} bytes, expected at least {y_plane_len}", sr_out.len()));
+                break;
+            }
+            let mut p010_out = match hdr::ictcp_reconstruct_p010_from_y_plane(&base_frame, &sr_out[..y_plane_len], mw, mh) {
+                Ok(v) => v,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
+            if let Some((restorer, strength)) = faces.as_mut()
+                && let Err(e) = restorer.restore_p010_hdr_cancellable(&mut p010_out, mw, mh, transfer, *strength, cancel)
+            {
+                failed = Some(e);
+                break;
+            }
+            if out_tx.send(p010_out).is_err() {
+                break;
+            }
+            n += 1;
+            if n.is_multiple_of(15) {
+                tick(n);
+            }
+        }
+        drop(free_tx);
+        drop(out_tx);
+        if failed.is_some() {
+            kill(&mut dec);
+            kill(&mut enc);
+        }
+        let wrote = writer.join().unwrap_or(Ok(()));
+        let dec_status = dec.wait();
+        let enc_status = enc.wait();
+        let (dec_err, enc_err) = (dec_err.join().unwrap_or_default(), enc_err.join().unwrap_or_default());
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        tick(n);
+        if !dec_status.as_ref().is_ok_and(|s| s.success()) {
+            bail!("FFmpeg could not read the HDR video: {}", dec_err.trim());
+        }
+        if n > 0 && (wrote.is_err() || !enc_status.as_ref().is_ok_and(|s| s.success())) {
+            bail!("FFmpeg could not encode the HDR upscaled frames: {}", enc_err.trim());
+        }
+        Ok(n)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(part);
+    }
+    result
+}
+
 /// Names the scratch folder for a job, so a job started again finds its finished segments,
 /// and a changed source or setting starts afresh.
 fn job_key(plan: &Plan, model: &str) -> u64 {
@@ -1324,7 +1693,12 @@ fn job_key(plan: &Plan, model: &str) -> u64 {
     plan.ai_chunk().hash(&mut h);
     plan.pipe_segment_args(Path::new("out")).hash(&mut h);
     // The table's file has another name each time; what is in it counts.
-    Plan { table: None, ..plan.clone() }.pipe_read_args(0, 1).hash(&mut h);
+    let no_table = Plan { table: None, ..plan.clone() };
+    if plan.uses_hdr_ictcp_ai() {
+        no_table.hdr_pipe_read_args(0, 1).hash(&mut h);
+    } else {
+        no_table.pipe_read_args(0, 1).hash(&mut h);
+    }
     plan.choices.colours.mark().hash(&mut h);
     plan.choices.faces.map(|s| (s.clamp(0.0, 1.0) * 100.0).round() as u8).hash(&mut h);
     h.finish()
@@ -1444,6 +1818,10 @@ pub(crate) struct RemoveOnDrop {
 impl RemoveOnDrop {
     pub(crate) fn resumable(path: PathBuf) -> Self {
         Self { path, remove_all: false }
+    }
+
+    pub(crate) fn temp(path: PathBuf) -> Self {
+        Self { path, remove_all: true }
     }
 
     pub(crate) fn finish(&mut self) {
@@ -1622,6 +2000,53 @@ mod tests {
         assert!(fast_enc.contains("-pix_fmt rgb24 -s 854x480 -framerate 48000/1001 -i pipe:0"), "{fast_enc}");
         assert!(fast_enc.contains("scale_cuda=w="), "{fast_enc}");
         assert!(fast_enc.contains("-split_encode_mode 2"), "{fast_enc}");
+    }
+
+    #[test]
+    fn hdr_ictcp_segment_args_dynamic_hdr_gating_and_ultrahdr_gating() {
+        use crate::media::Color;
+        use crate::options::tests::{media, rtx};
+        use crate::options::{Choices, Offer};
+
+        let mut hdr_media = media(1920, 1080);
+        hdr_media.video.pix_fmt = "yuv420p10le".into();
+        hdr_media.video.bit_depth = 10;
+        hdr_media.video.color = Color {
+            primaries: Some("bt2020".into()),
+            transfer: Some("smpte2084".into()),
+            space: Some("bt2020nc".into()),
+            range: Some("tv".into()),
+        };
+        hdr_media.video.dv_profile = Some(7);
+        hdr_media.video.has_hdr10plus = true;
+
+        let o = Offer::new(&hdr_media, &rtx(), Some(AiEngine::Span(Provider::TensorRtRtx))).unwrap();
+        let hdr_ai_plan = o.plan(&Choices { method: Method::Ai, codec: Codec::Hevc, ..o.recommended }, "o.mkv".into()).unwrap();
+        assert!(hdr_ai_plan.uses_hdr_ictcp_ai());
+        assert!(should_multiplex_dynamic_hdr(&hdr_ai_plan));
+
+        let seg_args = segment_encode_args(&hdr_ai_plan, Path::new("seg.mkv"), onnx::Output::Nv12, hdr_ai_plan.ai_out_size(), false).join(" ");
+        assert!(seg_args.contains("-pix_fmt p010le"), "HDR ICtCp segment encoder must accept p010le: {seg_args}");
+        assert!(
+            seg_args.contains("-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv"),
+            "HDR ICtCp segment encoder must preserve BT.2020 PQ tags: {seg_args}"
+        );
+        assert!(!seg_args.contains("-color_primaries bt709"), "must not emit SDR BT.709 tags: {seg_args}");
+
+        // SDR video does not trigger dynamic HDR multiplexing.
+        let sdr_o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
+        let sdr_plan = sdr_o.plan(&sdr_o.recommended, "o.mkv".into()).unwrap();
+        assert!(!should_multiplex_dynamic_hdr(&sdr_plan));
+
+        // UltraHDR reassembly triggers for non-preview JPEG outputs only.
+        let pic_json = br#"{"streams":[{"codec_type":"video","codec_name":"mjpeg","width":800,"height":600,"pix_fmt":"yuvj420p"}],"format":{"format_name":"image2"}}"#;
+        let pic_media = crate::media::Media::parse(pic_json).unwrap();
+        let po = picture::Offer::new(&pic_media, None).unwrap();
+        let jpg_plan = po.plan(&picture::Choices { format: picture::Format::Jpeg, ..po.recommended }, "out.jpg".into()).unwrap();
+        let png_plan = po.plan(&picture::Choices { format: picture::Format::Png, ..po.recommended }, "out.png".into()).unwrap();
+        assert!(should_reassemble_ultrahdr(&jpg_plan, false));
+        assert!(!should_reassemble_ultrahdr(&jpg_plan, true));
+        assert!(!should_reassemble_ultrahdr(&png_plan, false));
     }
 
     /// The AI's frames as it hands them over, without a graphics card: encoded in two segments and

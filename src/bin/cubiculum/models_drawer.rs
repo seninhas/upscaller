@@ -7,14 +7,14 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, Margin, RichText, Stroke};
+use eframe::egui::{self, Margin, RichText, Stroke, Vec2};
 
 use upscaler::comfy::Comfy;
 use upscaler::face;
 use upscaler::job::{Cancel, Cancelled};
 use upscaler::models::{self, DownloadProgress, LocalScan, ModelEntry, ModelPrefs, ModelStatus, Registry, Slot, SlotModel};
 use upscaler::tools::Tools;
-use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, ACCENT_SOFT, BAD, BORDER, DIVIDER, GOOD, RADIUS, SURFACE, TEXT, WARN, WEAK};
+use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, ACCENT_SOFT, BAD, BORDER, GOOD, MUTED, RADIUS, SURFACE, TEXT, WARN, WARN_SOFT, WEAK};
 use upscaler::units;
 
 use crate::{App, Msg};
@@ -125,7 +125,7 @@ pub fn start_download(app: &mut App, slot: Slot, model_id: &str) {
         since: Instant::now(),
     });
 
-    // Special case: ONNX face restoration models install into Upscaler's `models/` directory.
+    // Special case: ONNX face restoration models install into Officina's `models/` directory.
     if entry.id == "yunet+gfpgan-1.4" {
         let configured = (!app.config.models.as_os_str().is_empty()).then(|| app.config.models.clone());
         let ctx = app.ctx.clone();
@@ -206,16 +206,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 
     let mut close = false;
     let mut trigger_scan = false;
-    let mut trigger_free_gpu = false;
-    let mut trigger_copy_diag = false;
-    let mut trigger_open_logs = false;
     let mut trigger_download: Option<(Slot, String)> = None;
     let mut trigger_pin: Option<(Slot, String)> = None;
     let mut trigger_cancel = false;
-    let is_busy_working = app.is_busy_working();
 
     let modal = egui::Modal::new(egui::Id::unique("models-drawer")).show(ui.ctx(), |ui| {
-        ui.set_width(720.0);
+        let modal_w = (ui.ctx().content_rect().width() - 48.0).clamp(480.0, 720.0);
+        ui.set_width(modal_w);
         let max_h = (ui.ctx().content_rect().height() * 0.80).clamp(380.0, 740.0);
 
         // Header bar
@@ -248,7 +245,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         {
             ui.add_space(4.0);
             egui::Frame::new()
-                .fill(Color32::from_rgb(46, 34, 14))
+                .fill(WARN_SOFT)
                 .stroke(Stroke::new(1.0, WARN))
                 .corner_radius(RADIUS)
                 .inner_margin(Margin::symmetric(10, 6))
@@ -260,36 +257,23 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 
         ui.add_space(6.0);
 
-        // Controls toolbar: backup toggle + GPU memory / diagnostics + Scan button
-        ui.horizontal_wrapped(|ui| {
+        // Clean single-row toolbar: backup toggle + model status | SCAN LOCAL MODELS
+        ui.horizontal(|ui| {
             ui.checkbox(&mut app.models_drawer.keep_backup, RichText::new("Keep previous version (.bak)").size(12.0))
                 .on_hover_text("Renames an existing weight file to .bak before atomically moving an updated download into place.");
+            if let Some(reg) = &app.models_drawer.registry {
+                let installed = reg.models.iter().filter(|m| m.status == ModelStatus::Installed).count();
+                ui.label(theme::mono(format!("{installed} / {} READY", reg.models.len()), 10.5, WEAK));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
                 let scanning = app.models_drawer.scanning;
                 let btn_lbl = if scanning { "SCANNING…" } else { "SCAN LOCAL MODELS" };
-                if ui.add_enabled(!scanning, theme::micro_button(btn_lbl)).on_hover_text("Rescan ComfyUI model folders and check LoRA layer compatibility").clicked() {
-                    trigger_scan = true;
-                }
-                if theme::micro_btn(ui, "OPEN LOGS")
-                    .on_hover_text("Open Cubiculum's rolling logs folder in Explorer")
-                    .clicked()
-                {
-                    trigger_open_logs = true;
-                }
-                if theme::micro_btn(ui, "COPY DIAGNOSTICS")
-                    .on_hover_text("Copy a privacy-safe system health summary (no prompts, file names, or paths) to the clipboard")
-                    .clicked()
-                {
-                    trigger_copy_diag = true;
-                }
                 if ui
-                    .add_enabled(!is_busy_working, theme::micro_button("FREE GPU MEMORY"))
-                    .on_hover_text("Unload cached ONNX sessions and ComfyUI models from VRAM")
-                    .on_disabled_hover_text("Wait until active work finishes before unloading GPU memory")
+                    .add_enabled(!scanning, theme::micro_button(btn_lbl))
+                    .on_hover_text("Rescan ComfyUI model folders and check LoRA layer compatibility")
                     .clicked()
                 {
-                    trigger_free_gpu = true;
+                    trigger_scan = true;
                 }
             });
         });
@@ -393,7 +377,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                     for l in scan.loras.iter().take(20) {
                         let col = if l.usable { GOOD } else { WEAK };
                         ui.horizontal(|ui| {
-                            ui.label(theme::mono(if l.usable { "●" } else { "○" }, 10.0, col));
+                            theme::led(ui, col);
                             ui.label(theme::mono(&l.name, 10.5, TEXT));
                             ui.label(theme::mono(format!("{}/{} layers", l.fits, l.layers), 10.0, col));
                         });
@@ -415,15 +399,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 
     if trigger_cancel {
         app.models_drawer.cancel_download();
-    }
-    if trigger_free_gpu {
-        app.free_gpu_memory();
-    }
-    if trigger_copy_diag {
-        app.copy_diagnostics(ui.ctx());
-    }
-    if trigger_open_logs {
-        app.open_logs();
     }
     if trigger_scan {
         scan_local(app);
@@ -454,6 +429,15 @@ fn model_card(
     trigger_download: &mut Option<(Slot, String)>,
 ) {
     let border = if m.is_active { ACCENT } else { BORDER };
+    let (led_col, status_txt, status_hover) = match m.status {
+        ModelStatus::Installed => (GOOD, "INSTALLED".to_string(), "Installed and ready on this PC".to_string()),
+        ModelStatus::Available => (WEAK, "AVAILABLE".to_string(), "Not installed yet".to_string()),
+        ModelStatus::RamInsufficient { need_mb, have_mb } => (
+            WARN,
+            format!("NEEDS {:.0} GB FREE RAM", need_mb as f64 / 1024.0),
+            format!("Requires {:.1} GB free system RAM; {:.1} GB currently free", need_mb as f64 / 1024.0, have_mb as f64 / 1024.0),
+        ),
+    };
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, border))
@@ -461,39 +445,8 @@ fn model_card(
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // Row 1: LED + strong(label) + ACTIVE badge (left) | USE / DOWNLOAD / UPDATE actions (right)
             ui.horizontal(|ui| {
-                // Status LED + label
-                let (led_col, status_txt, status_hover) = match m.status {
-                    ModelStatus::Installed => (GOOD, "INSTALLED".to_string(), "Installed and ready on this PC".to_string()),
-                    ModelStatus::Available => (WEAK, "AVAILABLE".to_string(), "Not installed yet".to_string()),
-                    ModelStatus::RamInsufficient { need_mb, have_mb } => (
-                        WARN,
-                        format!("NEEDS {:.0} GB FREE RAM", need_mb as f64 / 1024.0),
-                        format!("Requires {:.1} GB free system RAM; {:.1} GB currently free", need_mb as f64 / 1024.0, have_mb as f64 / 1024.0),
-                    ),
-                };
-                ui.label(theme::mono("●", 11.0, led_col)).on_hover_text(&status_hover);
-                ui.label(theme::strong(&m.label, 13.0));
-                if m.is_active {
-                    theme::pill(ui, "ACTIVE", ACCENT_HI);
-                }
-                theme::pill(ui, &status_txt, led_col).on_hover_text(status_hover);
-
-                if let Some(mb) = m.size_mb {
-                    let size_txt = if mb >= 1024 { format!("{:.1} GB", mb as f64 / 1024.0) } else { format!("{mb} MB") };
-                    theme::pill(ui, size_txt, WEAK);
-                }
-                if !m.license.is_empty() {
-                    let lic_col = if m.license.contains("MIT") || m.license.contains("Apache") || m.license.contains("BSD") {
-                        GOOD
-                    } else if m.license.contains("Non-Commercial") || m.license.contains("Research") {
-                        WARN
-                    } else {
-                        WEAK
-                    };
-                    theme::pill(ui, &m.license, lic_col);
-                }
-
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let can_download = m.url.as_deref().is_some_and(|u| !u.is_empty());
@@ -515,16 +468,44 @@ fn model_card(
                     if m.status == ModelStatus::Installed
                         && !m.is_active
                         && !matches!(m.slot, Slot::Tracker | Slot::Finishing)
-                        && theme::micro_btn(ui, "USE").on_hover_text("Pin this model as active for this slot").clicked()
+                        && theme::micro_primary(ui, "USE", true).on_hover_text("Pin this model as active for this slot").clicked()
                     {
                         *trigger_pin = Some((m.slot, m.id.clone()));
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        theme::led(ui, led_col).on_hover_text(&status_hover);
+                        ui.add(egui::Label::new(theme::strong(&m.label, 13.0)).truncate());
+                        if m.is_active {
+                            theme::pill(ui, "ACTIVE", ACCENT_HI);
+                        }
+                    });
                 });
             });
+            // Row 2: concise blurb
             if !m.blurb.is_empty() {
                 ui.add_space(2.0);
                 ui.label(theme::weak(&m.blurb).size(11.5));
             }
-            ui.label(theme::mono(format!("{}/{}", m.subfolder, m.filename), 10.0, DIVIDER.gamma_multiply(2.0)));
+            // Row 3: compact telemetry pills (STATUS, SIZE, LICENSE, filename)
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                theme::pill(ui, &status_txt, led_col).on_hover_text(status_hover);
+                if let Some(mb) = m.size_mb {
+                    let size_txt = if mb >= 1024 { format!("{:.1} GB", mb as f64 / 1024.0) } else { format!("{mb} MB") };
+                    theme::pill(ui, size_txt, WEAK);
+                }
+                if !m.license.is_empty() {
+                    let lic_col = if m.license.contains("MIT") || m.license.contains("Apache") || m.license.contains("BSD") {
+                        GOOD
+                    } else if m.license.contains("Non-Commercial") || m.license.contains("Research") {
+                        WARN
+                    } else {
+                        WEAK
+                    };
+                    theme::pill(ui, &m.license, lic_col);
+                }
+                ui.label(theme::mono(format!("{}/{}", m.subfolder, m.filename), 10.0, MUTED));
+            });
         });
 }

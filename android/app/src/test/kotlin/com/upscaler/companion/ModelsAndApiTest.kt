@@ -266,7 +266,8 @@ class ModelsAndApiTest {
         val pc = { code: Int -> ApiClient.PcException(code, "") }
         assertTrue(listOf(400, 413, 415, 422).all { pc(it).isFinal })
         assertTrue(listOf(401, 403, 404, 429, 500, 503).none { pc(it).isFinal })
-        assertTrue(pc(401).isPairingRefused && !pc(422).isPairingRefused)
+        assertTrue(pc(401).isPairingRefused && !pc(403).isPairingRefused && !pc(422).isPairingRefused)
+        assertTrue(pc(403).isPrivateLocked && !pc(401).isPrivateLocked)
     }
 
     @Test

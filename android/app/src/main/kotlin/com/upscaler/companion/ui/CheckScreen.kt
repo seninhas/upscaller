@@ -77,14 +77,31 @@ fun CheckScreen(app: UpscalerApp, onBack: () -> Unit) {
                     shape = UpscalerRadii.Sharp,
                     colors = ButtonDefaults.buttonColors(containerColor = UpscalerColors.Accent, contentColor = UpscalerColors.OnAccent),
                     onClick = app::startPhoneCheck,
-                ) { Text(stringResource(if (state.report == null) R.string.check_run else R.string.check_again)) }
+                ) {
+                    Text(
+                        text = stringResource(if (state.report == null) R.string.check_run else R.string.check_again).uppercase(),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        letterSpacing = 0.5.sp,
+                    )
+                }
                 state.report?.let { report ->
                     OutlinedButton(
                         modifier = Modifier.weight(1f).height(44.dp),
                         shape = UpscalerRadii.Sharp,
                         border = BorderStroke(1.dp, UpscalerColors.Border),
                         onClick = { share(report) },
-                    ) { Text(stringResource(R.string.check_share), color = UpscalerColors.Text) }
+                    ) {
+                        Text(
+                            text = stringResource(R.string.check_share).uppercase(),
+                            color = UpscalerColors.Text,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            letterSpacing = 0.5.sp,
+                        )
+                    }
                 }
             }
 

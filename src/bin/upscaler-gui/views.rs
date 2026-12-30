@@ -18,42 +18,91 @@ use upscaler::report::{CheckStatus, PhoneReport};
 use upscaler::share;
 use upscaler::units;
 
-use crate::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, DIVIDER, GOOD, RAISED, RADIUS, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
+use crate::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, CANVAS, DIVIDER, GOOD, MUTED, RAISED, RADIUS, SIDEBAR, SURFACE, TEXT, TOP_BAR_HEIGHT, WARN, WEAK};
 use crate::{Action, App, Item, QueueFilter, Status, auto, colours, compare, presets};
 
 // ---------------------------------------------------------------------------------------
 // Shared UI temp state helpers
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EngineChoice {
+enum PictureEngineChoice {
     Fast,
     AiNatural,
     AiSharp,
+}
+
+struct TrimCommit {
+    changed: bool,
+    parsed_start: Result<Option<f64>, String>,
+    parsed_end: Result<Option<f64>, String>,
+}
+
+/// Parses and commits trim text fields into `choices.trim_start` / `choices.trim_end` on the
+/// same frame after `TextEdit` or `IN`/`OUT`/`×` buttons mutate the strings.
+fn commit_trim_text(
+    start_text: &str,
+    end_text: &str,
+    trim_edited: bool,
+    trim_start: &mut Option<f64>,
+    trim_end: &mut Option<f64>,
+) -> TrimCommit {
+    let parsed_start = if start_text.trim().is_empty() {
+        Ok(None)
+    } else {
+        units::parse_timestamp(start_text).map(Some).map_err(|e| format!("{e:#}"))
+    };
+    let parsed_end = if end_text.trim().is_empty() {
+        Ok(None)
+    } else {
+        units::parse_timestamp(end_text).map(Some).map_err(|e| format!("{e:#}"))
+    };
+    let mut changed = false;
+    if trim_edited {
+        if let Ok(s) = parsed_start
+            && *trim_start != s
+        {
+            *trim_start = s;
+            changed = true;
+        }
+        if let Ok(e) = parsed_end
+            && *trim_end != e
+        {
+            *trim_end = e;
+            changed = true;
+        }
+    }
+    TrimCommit { changed, parsed_start, parsed_end }
 }
 
 // ---------------------------------------------------------------------------------------
 // Top bar
 
 pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
-    let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(14, 8)).stroke(Stroke::new(1.0, BORDER));
-    egui::Panel::top("top").frame(frame).show(ui, |ui| {
-        ui.horizontal(|ui| {
+    egui::Panel::top("top").frame(theme::top_bar_frame()).exact_size(TOP_BAR_HEIGHT).show(ui, |ui| {
+        ui.horizontal_centered(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
             ui.painter().rect_filled(rect, RADIUS, ACCENT);
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "⬆", egui::FontId::proportional(13.5), Color32::WHITE);
             ui.add_space(2.0);
-            ui.label(theme::strong("OFFICINA", 14.5));
+            ui.label(theme::strong("OFFICINA", 14.0));
             ui.label(theme::mono("STUDIO", 11.0, WEAK));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                let settings_busy = app.settings.open || app.settings.ai_setup_running.is_some() || app.settings.update_running.is_some();
+                if theme::pill_button(ui, "SETTINGS", ACCENT, settings_busy)
+                    .on_hover_text("AI runtime & models, signed updates, GPU memory, logs & diagnostics")
+                    .clicked()
+                {
+                    actions.push(Action::ToggleSettingsModal);
+                }
                 let lan_label = if app.companion.active() {
                     format!("LAN :{}", app.companion.port)
                 } else {
                     "LAN OFF".into()
                 };
                 if theme::pill_button(ui, lan_label, ACCENT, app.companion.active())
-                    .on_hover_text("Nuntius Android companion proxy & QR pairing")
+                    .on_hover_text("Nuntius Android companion proxy, TLS/SPKI & QR pairing")
                     .clicked()
                 {
                     actions.push(Action::ToggleCompanionModal);
@@ -78,7 +127,7 @@ pub fn top_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                         theme::pill_dot(ui, ai_lbl, ai_col).on_hover_text(match tools.ai {
                             Some(AiEngine::Span(Provider::TensorRtRtx)) => "SPAN running on NVIDIA TensorRT-RTX.".to_string(),
                             Some(AiEngine::Span(Provider::DirectMl)) => format!(
-                                "SPAN running on DirectML. Add TensorRT-RTX in \"{}\" for ~2× speed.",
+                                "SPAN running on DirectML. Use SETTINGS -> Setup AI Runtime for ~2× speed via TensorRT-RTX (\"{}\").",
                                 upscaler::tools::TENSORRT_RTX_FOLDER
                             ),
                             None => "No AI runtime found.".to_string(),
@@ -241,7 +290,7 @@ fn thumbnail(ui: &mut egui::Ui, item: &Item, size: Vec2) -> egui::Response {
 }
 
 pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
-    let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(10)).stroke(Stroke::new(1.0, BORDER));
+    let frame = theme::panel_frame(SIDEBAR).inner_margin(Margin::same(10));
     egui::Panel::left("queue").frame(frame).resizable(false).exact_size(274.0).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(theme::mono(format!("QUEUE [{}]", app.items.len()), 11.5, TEXT));
@@ -362,7 +411,7 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     if pointer_released
                         && let Some(from_id) = dragging_id.take()
                     {
-                        actions.push(Action::Reorder(from_id, item.id));
+                        actions.push(Action::Reorder(from_id, item.id, !top_half));
                     }
                 }
                 if selected {
@@ -371,10 +420,10 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                 } else if r.hovered() && dragging_id.is_none() {
                     ui.painter().rect_stroke(r.rect, RADIUS, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
                 }
-                // Hover remove button in top-right corner.
+                // Hover remove button in top-right corner (hidden on active Working cards so users cannot 1-click abort).
                 let close = egui::Rect::from_center_size(r.rect.right_top() + Vec2::new(-11.0, 11.0), Vec2::splat(16.0));
                 let mut removed = false;
-                if dragging_id.is_none() && (r.hovered() || ui.rect_contains_pointer(close)) {
+                if !matches!(item.status, Status::Working(_)) && dragging_id.is_none() && (r.hovered() || ui.rect_contains_pointer(close)) {
                     let c = ui.interact(close, ui.scope_id().with(("remove", item.id)), egui::Sense::click());
                     if c.hovered() {
                         ui.painter().rect_filled(close, 3, ACCENT);
@@ -382,7 +431,6 @@ pub fn queue_panel(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                     let col = if c.hovered() { Color32::WHITE } else { WEAK };
                     ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(10.0), col);
                     let tip = match item.status {
-                        Status::Working(_) => "Cancel current job",
                         Status::Downloading(_) => "Stop download and remove",
                         _ => "Remove (Delete)",
                     };
@@ -414,61 +462,90 @@ pub fn bottom_bar(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
     if app.items.is_empty() && app.auto.server.as_ref().is_none_or(|s| s.items.is_empty()) {
         return;
     }
-    let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(14, 8)).stroke(Stroke::new(1.0, BORDER));
+    let frame = theme::panel_frame(SIDEBAR).inner_margin(Margin::same(0));
     egui::Panel::bottom("bottom").frame(frame).show(ui, |ui| {
-        // Pictures make do with what is left.
-        let with_ai = app.items.iter().filter(|i| matches!(i.status, Status::Ready) && i.pic.is_none() && i.choices.method == Method::Ai);
-        if !app.running && let Some(needs) = with_ai.map(|i| upscaler::vram::video_needs_mb(i.choices.sharp)).max() {
-            upscaler::ui::crowded(ui, needs);
+        let ready: Vec<&Item> = app.items.iter().filter(|i| matches!(i.status, Status::Ready) && i.blocker(&app.config).is_none()).collect();
+        let queued: Vec<&Item> = app.items.iter().filter(|i| matches!(i.status, Status::Queued)).collect();
+        let done = app.items.iter().filter(|i| matches!(i.status, Status::Done(_))).count();
+        let working = app.working();
+        let batch_total = done + usize::from(working.is_some()) + queued.len();
+
+        // 3 px aggregate batch progress bar painted cleanly along the top edge of bottom_bar while running.
+        if app.running && batch_total > 0 {
+            let active_frac = working
+                .and_then(|it| match &it.status {
+                    Status::Working(w) => w.progress.fraction,
+                    _ => None,
+                })
+                .unwrap_or(0.0);
+            let agg = ((done as f32 + active_frac) / batch_total as f32).clamp(0.0, 1.0);
+            let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), egui::Sense::hover());
+            let painter = ui.painter_at(bar_rect);
+            painter.rect_filled(bar_rect, 0, RAISED);
+            let fill_rect = egui::Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * agg, bar_rect.height()));
+            painter.rect_filled(fill_rect, 0, ACCENT);
         }
-        ui.horizontal(|ui| {
-            let ready: Vec<&Item> = app.items.iter().filter(|i| matches!(i.status, Status::Ready) && i.blocker(&app.config).is_none()).collect();
-            let queued: Vec<&Item> = app.items.iter().filter(|i| matches!(i.status, Status::Queued)).collect();
-            let done = app.items.iter().filter(|i| matches!(i.status, Status::Done(_))).count();
-            let ahead: Vec<&Item> = if app.running { queued.clone() } else { ready.clone() };
-            let time: Duration = ahead.iter().filter_map(|i| i.estimate.map(|e| e.time)).sum();
-            let bytes: u64 = ahead.iter().filter_map(|i| i.estimate.map(|e| e.bytes)).sum();
 
-            if let Some(w_item) = app.working()
-                && let Status::Working(w) = &w_item.status
-            {
-                let pct = w.progress.fraction.map(|f| format!("{:.0}%", f * 100.0)).unwrap_or_else(|| "RUN".into());
-                let eta = w.progress.eta.map(|e| format!(" · {} LEFT", units::duration(e.as_secs_f64()))).unwrap_or_default();
-                let q = if queued.is_empty() { String::new() } else { format!(" · +{} QUEUED", queued.len()) };
-                ui.label(theme::mono(format!("ACTIVE: {} · {pct}{eta}{q}", w_item.name()), 11.5, TEXT));
-            } else if ahead.is_empty() {
-                let text = if done > 0 { format!("{done} DONE") } else { "IDLE".into() };
-                ui.label(theme::mono(text, 11.5, if done > 0 { GOOD } else { WEAK }));
-            } else {
-                ui.label(theme::mono(
-                    format!("{} READY · ≈ {} · ≈ {}", ahead.len(), units::bytes(bytes), units::duration(time.as_secs_f64())),
-                    11.5,
-                    TEXT,
-                ));
+        egui::Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
+            // Pictures make do with what is left.
+            let with_ai = app.items.iter().filter(|i| matches!(i.status, Status::Ready) && i.pic.is_none() && i.choices.method == Method::Ai);
+            if !app.running && let Some(needs) = with_ai.map(|i| upscaler::vram::video_needs_mb_for_style(i.effective_ai_style())).max() {
+                upscaler::ui::crowded(ui, needs);
             }
+            ui.horizontal(|ui| {
+                let ahead: Vec<&Item> = if app.running { queued.clone() } else { ready.clone() };
+                let time: Duration = ahead.iter().filter_map(|i| i.estimate.map(|e| e.time)).sum();
+                let bytes: u64 = ahead.iter().filter_map(|i| i.estimate.map(|e| e.bytes)).sum();
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let setup_ok = matches!(app.setup, Some(Ok(_)));
-                if app.running {
-                    if theme::danger(ui, "Stop all").on_hover_text("Cancel current job and unqueue rest").clicked() {
-                        actions.push(Action::StopAll);
-                    }
-                    if theme::secondary(ui, "Cancel").clicked() {
-                        actions.push(Action::CancelCurrent);
-                    }
-                    if !ready.is_empty() && theme::primary(ui, &format!("Queue +{}", ready.len()), true).clicked() {
-                        actions.push(Action::Start);
-                    }
+                let (status_text, status_col) = if let Some(w_item) = working
+                    && let Status::Working(w) = &w_item.status
+                {
+                    let pct = w.progress.fraction.map(|f| format!("{:.0}%", f * 100.0)).unwrap_or_else(|| "RUN".into());
+                    let eta = w.progress.eta.map(|e| format!(" · {} LEFT", units::duration(e.as_secs_f64()))).unwrap_or_default();
+                    let idx_tag = if batch_total > 1 {
+                        format!("{} / {} · ", done + 1, batch_total)
+                    } else {
+                        String::new()
+                    };
+                    (format!("{idx_tag}{} · {pct}{eta}", w_item.name()), TEXT)
+                } else if ahead.is_empty() {
+                    let text = if done > 0 { format!("{done} DONE") } else { "IDLE".into() };
+                    (text, if done > 0 { GOOD } else { WEAK })
                 } else {
-                    let label = if ready.len() > 1 { format!("Start queue ({})", ready.len()) } else { "Start".into() };
-                    if theme::primary(ui, &label, setup_ok && !ready.is_empty()).on_hover_text("Start upscaling (Ctrl+Enter)").clicked() {
-                        actions.push(Action::Start);
+                    (
+                        format!("{} READY · ≈ {} · ≈ {}", ahead.len(), units::bytes(bytes), units::duration(time.as_secs_f64())),
+                        TEXT,
+                    )
+                };
+
+                // Lay out right-aligned actions first so narrow 1040 px windows truncate telemetry cleanly instead of clipping buttons.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let setup_ok = matches!(app.setup, Some(Ok(_)));
+                    if app.running {
+                        if theme::danger(ui, "Stop all").on_hover_text("Cancel current job and unqueue rest").clicked() {
+                            actions.push(Action::StopAll);
+                        }
+                        if theme::secondary(ui, "Cancel").clicked() {
+                            actions.push(Action::CancelCurrent);
+                        }
+                        if !ready.is_empty() && theme::primary(ui, &format!("Queue +{}", ready.len()), true).clicked() {
+                            actions.push(Action::Start);
+                        }
+                    } else {
+                        let label = if ready.len() > 1 { format!("Start queue ({})", ready.len()) } else { "Start".into() };
+                        if theme::primary(ui, &label, setup_ok && !ready.is_empty()).on_hover_text("Start upscaling (Ctrl+Enter)").clicked() {
+                            actions.push(Action::Start);
+                        }
                     }
-                }
-                if done > 0 && theme::secondary(ui, "Clear done").clicked() {
-                    actions.push(Action::ClearFinished);
-                }
-                auto::when_done_menu(ui, app, actions);
+                    if done > 0 && theme::secondary(ui, "Clear done").clicked() {
+                        actions.push(Action::ClearFinished);
+                    }
+                    auto::when_done_menu(ui, app, actions);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(theme::mono(&status_text, 11.5, status_col)).truncate())
+                            .on_hover_text(&status_text);
+                    });
+                });
             });
         });
     });
@@ -496,7 +573,7 @@ pub fn inspector_panel(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Actio
     let item_count = app.items.iter().filter(|i| i.editable() && i.is_picture() == is_pic).count();
     let config = app.config.clone();
 
-    let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(0)).stroke(Stroke::new(1.0, BORDER));
+    let frame = theme::panel_frame(SIDEBAR).inner_margin(Margin::same(0));
     egui::Panel::right("inspector").frame(frame).resizable(false).exact_size(336.0).show(ui, |ui| {
         presets::row(ui, app, actions);
         let item = &mut app.items[index];
@@ -612,7 +689,7 @@ fn video_inspector(
                         .collect();
                     changed |= theme::segmented(ui, &mut choices.resolution, &res_segs);
 
-                    // ENGINE (unified 3-way: FAST | AI NAT | AI SHARP)
+                    // ENGINE (clean 2-way: FAST | AI) + unified AI Style row + Pre-clean SD (1×)
                     ui.add_space(6.0);
                     let fits = free_scratch.is_none_or(|f| upscaler::job::scratch_fits(scratch, f));
                     let ai_enabled = match &offer.ai {
@@ -620,84 +697,106 @@ fn video_inspector(
                         Ok(()) => Err(format!("Needs {} free scratch; only {} free.", units::bytes(scratch), units::bytes(free_scratch.unwrap_or(0)))),
                         Err(why) => Err(why.clone()),
                     };
-                    let engine_readout = match (choices.method, choices.sharp && offer.sharp_ok) {
-                        (Method::Fast, _) => match offer.engine {
+                    let mut active_style = overrides.style.unwrap_or(if choices.sharp && offer.sharp_ok {
+                        if offer.plksr_tiny_model { AiStyle::Sharp } else { AiStyle::LegacyX4 }
+                    } else {
+                        AiStyle::Natural
+                    });
+                    if active_style == AiStyle::LegacyX4 && offer.plksr_tiny_model {
+                        active_style = AiStyle::Sharp;
+                    }
+                    let engine_readout = match choices.method {
+                        Method::Fast => match offer.engine {
                             Engine::Nvidia => "NVENC LANCZOS",
                             Engine::Cpu => "CPU LANCZOS",
                         },
-                        (Method::Ai, true) => "ESRGAN X4PLUS",
-                        (Method::Ai, false) => match offer.ai_engine {
-                            Some(AiEngine::Span(Provider::TensorRtRtx)) => "SPAN · TRT",
-                            Some(AiEngine::Span(Provider::DirectMl)) => "SPAN · DML",
-                            _ => "AI NEURAL",
+                        Method::Ai => match active_style {
+                            AiStyle::Natural => match offer.ai_engine {
+                                Some(AiEngine::Span(Provider::TensorRtRtx)) => "SPAN · TRT",
+                                Some(AiEngine::Span(Provider::DirectMl)) => "SPAN · DML",
+                                _ => "AI NEURAL",
+                            },
+                            AiStyle::Balanced => "SRVGG · BAL",
+                            AiStyle::Sharp => "PLKSR · SHARP",
+                            AiStyle::Temporal => "TEMP · SPAN",
+                            AiStyle::LegacyX4 => "ESRGAN X4PLUS",
                         },
                     };
                     theme::spec_header(ui, "Engine", engine_readout);
-                    let mut eng = match (choices.method, choices.sharp && offer.sharp_ok) {
-                        (Method::Fast, _) => EngineChoice::Fast,
-                        (Method::Ai, false) => EngineChoice::AiNatural,
-                        (Method::Ai, true) => EngineChoice::AiSharp,
-                    };
-                    let mut eng_segs = vec![
+                    let eng_segs = [
                         theme::Segment {
-                            value: EngineChoice::Fast,
+                            value: Method::Fast,
                             label: "FAST".into(),
                             enabled: Ok(()),
                             hover: "Lanczos GPU scaling + hardware encode. Multi-realtime speed.".into(),
                             recommended: rec.method == Method::Fast,
                         },
                         theme::Segment {
-                            value: EngineChoice::AiNatural,
-                            label: if offer.sharp_ok { "AI NAT".into() } else { "AI".into() },
-                            enabled: ai_enabled.clone(),
-                            hover: "SPAN neural upscale: faithful detail without hallucinated texture (~40 fps 720p→4K on TRT).".into(),
-                            recommended: rec.method == Method::Ai && !rec.sharp,
+                            value: Method::Ai,
+                            label: "AI".into(),
+                            enabled: ai_enabled,
+                            hover: "Neural upscaling on GPU. Choose style below (Natural, Balanced, Sharp/ESRGAN, Temporal).".into(),
+                            recommended: rec.method == Method::Ai,
                         },
                     ];
-                    if offer.sharp_ok {
-                        let sharp_ok = ai_enabled.and_then(|()| offer.sharp_model.clone());
-                        eng_segs.push(theme::Segment {
-                            value: EngineChoice::AiSharp,
-                            label: "AI SHARP".into(),
-                            enabled: sharp_ok,
-                            hover: "Real-ESRGAN x4plus: crisp edges for soft/compressed footage (~10× slower).".into(),
-                            recommended: rec.method == Method::Ai && rec.sharp,
-                        });
-                    }
-                    if theme::segmented(ui, &mut eng, &eng_segs) {
-                        match eng {
-                            EngineChoice::Fast => {
-                                choices.method = Method::Fast;
+                    if theme::segmented(ui, &mut choices.method, &eng_segs) {
+                        match choices.method {
+                            Method::Fast => {
                                 choices.faces = None;
                                 overrides.style = None;
+                                overrides.preclean = false;
                             }
-                            EngineChoice::AiNatural => {
-                                choices.method = Method::Ai;
-                                choices.sharp = false;
-                                overrides.style = Some(AiStyle::Natural);
-                            }
-                            EngineChoice::AiSharp => {
-                                choices.method = Method::Ai;
-                                choices.sharp = true;
-                                overrides.style = None;
+                            Method::Ai => {
+                                let default_style = if rec.sharp && offer.plksr_tiny_model {
+                                    AiStyle::Sharp
+                                } else if rec.sharp && offer.sharp_ok && offer.sharp_model.is_ok() {
+                                    AiStyle::LegacyX4
+                                } else {
+                                    AiStyle::Natural
+                                };
+                                overrides.style = Some(default_style);
+                                choices.sharp = matches!(default_style, AiStyle::LegacyX4);
                             }
                         }
                         changed = true;
                     }
 
-                    // AI STYLE (v1.0 optional model matrix: NAT | BAL | SHARP | TEMP)
-                    let has_v1_models = offer.srvgg_balanced_model || offer.plksr_tiny_model || offer.temporal_span_model;
-                    if choices.method == Method::Ai && has_v1_models {
+                    // AI STYLE (single unified row: NAT | BAL | SHARP/ESRGAN | TEMP)
+                    if choices.method == Method::Ai {
                         ui.add_space(4.0);
-                        let mut active_style = overrides.style.unwrap_or(if choices.sharp && offer.sharp_ok { AiStyle::LegacyX4 } else { AiStyle::Natural });
                         theme::spec_header(ui, "AI Style", &active_style.label().to_uppercase());
+                        let sharp_seg = if offer.plksr_tiny_model {
+                            theme::Segment {
+                                value: AiStyle::Sharp,
+                                label: "SHARP".into(),
+                                enabled: Ok(()),
+                                hover: AiStyle::Sharp.blurb().into(),
+                                recommended: rec.sharp,
+                            }
+                        } else if offer.sharp_ok {
+                            theme::Segment {
+                                value: AiStyle::LegacyX4,
+                                label: "ESRGAN".into(),
+                                enabled: offer.sharp_model.clone(),
+                                hover: AiStyle::LegacyX4.blurb().into(),
+                                recommended: rec.sharp,
+                            }
+                        } else {
+                            theme::Segment {
+                                value: AiStyle::Sharp,
+                                label: "SHARP".into(),
+                                enabled: Err(format!("Requires {} in \"{}\".", upscaler::onnx::PLKSR_TINY_FILE, upscaler::tools::MODELS_FOLDER)),
+                                hover: AiStyle::Sharp.blurb().into(),
+                                recommended: false,
+                            }
+                        };
                         let style_segs = [
                             theme::Segment {
                                 value: AiStyle::Natural,
                                 label: "NAT".into(),
                                 enabled: Ok(()),
                                 hover: AiStyle::Natural.blurb().into(),
-                                recommended: true,
+                                recommended: !rec.sharp,
                             },
                             theme::Segment {
                                 value: AiStyle::Balanced,
@@ -710,17 +809,7 @@ fn video_inspector(
                                 hover: AiStyle::Balanced.blurb().into(),
                                 recommended: false,
                             },
-                            theme::Segment {
-                                value: AiStyle::Sharp,
-                                label: "SHARP".into(),
-                                enabled: if offer.plksr_tiny_model {
-                                    Ok(())
-                                } else {
-                                    Err(format!("Requires {} in \"{}\".", upscaler::onnx::PLKSR_TINY_FILE, upscaler::tools::MODELS_FOLDER))
-                                },
-                                hover: AiStyle::Sharp.blurb().into(),
-                                recommended: false,
-                            },
+                            sharp_seg,
                             theme::Segment {
                                 value: AiStyle::Temporal,
                                 label: "TEMP".into(),
@@ -738,12 +827,33 @@ fn video_inspector(
                             choices.sharp = matches!(active_style, AiStyle::LegacyX4);
                             changed = true;
                         }
+
+                        // Pre-clean SD (1×) for SD sources (<= 576p)
+                        if offer.media.short_side() <= 576 {
+                            ui.add_space(3.0);
+                            let preclean_tip = if offer.preclean_model {
+                                "Runs a 1× neural de-blocking pass before upscaling to clean compressed SD artifacts.".to_string()
+                            } else {
+                                format!(
+                                    "Requires {} in \"{}\" to de-block compressed SD video before upscaling.",
+                                    upscaler::onnx::PRECLEAN_SD_FILE,
+                                    upscaler::tools::MODELS_FOLDER
+                                )
+                            };
+                            let cb = ui
+                                .add_enabled(offer.preclean_model, egui::Checkbox::new(&mut overrides.preclean, "Pre-clean SD (1×)"))
+                                .on_hover_text(&preclean_tip)
+                                .on_disabled_hover_text(&preclean_tip);
+                            if cb.changed() {
+                                changed = true;
+                            }
+                        }
                     }
 
                     // FACES
                     ui.add_space(6.0);
                     let video_can_faces = if choices.method != Method::Ai {
-                        Err("Switch Engine to AI NAT or AI SHARP to restore faces on video.".into())
+                        Err("Switch Engine to AI to restore faces on video.".into())
                     } else {
                         offer.can_faces()
                     };
@@ -834,7 +944,7 @@ fn video_inspector(
                         }
                     }
 
-                    // TRIM (inline right in inspector)
+                    // TRIM (inline right in inspector; parses AFTER widget/button mutation so IN/OUT/× commit same-frame)
                     ui.add_space(6.0);
                     let start_id = egui::Id::unique(("trim-start", item_id));
                     let end_id = egui::Id::unique(("trim-end", item_id));
@@ -844,8 +954,6 @@ fn video_inspector(
                     let mut end_text: String = ui.ctx().data(|d| {
                         d.get_temp(end_id).unwrap_or_else(|| choices.trim_end.map(units::duration).unwrap_or_default())
                     });
-                    let parsed_start = if start_text.trim().is_empty() { Ok(None) } else { units::parse_timestamp(&start_text).map(Some) };
-                    let parsed_end = if end_text.trim().is_empty() { Ok(None) } else { units::parse_timestamp(&end_text).map(Some) };
                     let trim_readout = if choices.trim_start.is_some() || choices.trim_end.is_some() {
                         let s = choices.trim_start.unwrap_or(0.0);
                         let e = match (offer.media.duration, choices.trim_end) {
@@ -861,15 +969,18 @@ fn video_inspector(
                     theme::spec_header(ui, "Trim (In / Out)", &trim_readout);
                     let preview_at = upscaler::preview::moment(&offer.media, f64::from(preview.at));
                     let mut trim_edited = false;
+                    let (mut r1_focused, mut r2_focused) = (false, false);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let r1 = ui.add(egui::TextEdit::singleline(&mut start_text).hint_text("0:00").font(egui::TextStyle::Monospace).desired_width(68.0));
+                        r1_focused = r1.has_focus();
                         if theme::micro_btn(ui, "IN").on_hover_text(format!("Set In to preview ({})", units::duration(preview_at))).clicked() {
                             start_text = units::duration(preview_at.floor());
                             trim_edited = true;
                         }
                         let end_hint = offer.media.duration.map(units::duration).unwrap_or_else(|| "end".into());
                         let r2 = ui.add(egui::TextEdit::singleline(&mut end_text).hint_text(end_hint).font(egui::TextStyle::Monospace).desired_width(68.0));
+                        r2_focused = r2.has_focus();
                         if theme::micro_btn(ui, "OUT").on_hover_text(format!("Set Out to preview ({})", units::duration(preview_at))).clicked() {
                             end_text = units::duration(preview_at.ceil());
                             trim_edited = true;
@@ -883,20 +994,27 @@ fn video_inspector(
                             trim_edited = true;
                         }
                     });
-                    if trim_edited {
-                        if let Ok(s) = parsed_start
-                            && choices.trim_start != s
-                        {
-                            choices.trim_start = s;
-                            changed = true;
-                        }
-                        if let Ok(e) = parsed_end
-                            && choices.trim_end != e
-                        {
-                            choices.trim_end = e;
-                            changed = true;
+                    // Sync external updates (e.g. phone trim ingest) when user is not actively typing.
+                    if !trim_edited && !r1_focused {
+                        let cur_parsed = if start_text.trim().is_empty() { Ok(None) } else { units::parse_timestamp(&start_text).map(Some) };
+                        if cur_parsed.is_ok_and(|v| v != choices.trim_start) {
+                            start_text = choices.trim_start.map(units::duration).unwrap_or_default();
                         }
                     }
+                    if !trim_edited && !r2_focused {
+                        let cur_parsed = if end_text.trim().is_empty() { Ok(None) } else { units::parse_timestamp(&end_text).map(Some) };
+                        if cur_parsed.is_ok_and(|v| v != choices.trim_end) {
+                            end_text = choices.trim_end.map(units::duration).unwrap_or_default();
+                        }
+                    }
+                    let TrimCommit { changed: trim_changed, parsed_start, parsed_end } = commit_trim_text(
+                        &start_text,
+                        &end_text,
+                        trim_edited,
+                        &mut choices.trim_start,
+                        &mut choices.trim_end,
+                    );
+                    changed |= trim_changed;
                     let range_err = match (choices.trim_start, choices.trim_end) {
                         (Some(s), Some(e)) if e <= s => Some("End must be after start.".to_string()),
                         (None, Some(e)) if e <= 0.0 => Some("End must be after 0:00.".to_string()),
@@ -1086,14 +1204,14 @@ fn picture_inspector(
                 };
                 theme::spec_header(ui, "Engine", eng_lbl);
                 let mut eng = match (c.method, c.sharp && offer.styles) {
-                    (Method::Fast, _) => EngineChoice::Fast,
-                    (Method::Ai, false) => EngineChoice::AiNatural,
-                    (Method::Ai, true) => EngineChoice::AiSharp,
+                    (Method::Fast, _) => PictureEngineChoice::Fast,
+                    (Method::Ai, false) => PictureEngineChoice::AiNatural,
+                    (Method::Ai, true) => PictureEngineChoice::AiSharp,
                 };
                 let mut eng_segs = vec![
-                    theme::Segment { value: EngineChoice::Fast, label: "FAST".into(), enabled: Ok(()), hover: "Instant Lanczos scaling.".into(), recommended: rec.method == Method::Fast },
+                    theme::Segment { value: PictureEngineChoice::Fast, label: "FAST".into(), enabled: Ok(()), hover: "Instant Lanczos scaling.".into(), recommended: rec.method == Method::Fast },
                     theme::Segment {
-                        value: EngineChoice::AiNatural,
+                        value: PictureEngineChoice::AiNatural,
                         label: if offer.styles { "AI NAT".into() } else { "AI".into() },
                         enabled: offer.ai.clone(),
                         hover: "SPAN neural upscale: faithful detail, under a second for most photos.".into(),
@@ -1103,7 +1221,7 @@ fn picture_inspector(
                 if offer.styles {
                     let sharp_ok = offer.ai.clone().and_then(|()| offer.sharp_model.clone());
                     eng_segs.push(theme::Segment {
-                        value: EngineChoice::AiSharp,
+                        value: PictureEngineChoice::AiSharp,
                         label: "AI SHARP".into(),
                         enabled: sharp_ok,
                         hover: "Real-ESRGAN x4plus: crisp redrawn texture for soft/small photos.".into(),
@@ -1112,12 +1230,12 @@ fn picture_inspector(
                 }
                 if theme::segmented(ui, &mut eng, &eng_segs) {
                     match eng {
-                        EngineChoice::Fast => c.method = Method::Fast,
-                        EngineChoice::AiNatural => {
+                        PictureEngineChoice::Fast => c.method = Method::Fast,
+                        PictureEngineChoice::AiNatural => {
                             c.method = Method::Ai;
                             c.sharp = false;
                         }
-                        EngineChoice::AiSharp => {
+                        PictureEngineChoice::AiSharp => {
                             c.method = Method::Ai;
                             c.sharp = true;
                         }
@@ -1224,7 +1342,7 @@ fn picture_inspector(
 
 fn estimate_footer(ui: &mut egui::Ui, item: &Item, config: &Config) {
     let Some(e) = item.estimate else { return };
-    egui::Frame::new().fill(theme::BG).inner_margin(Margin::symmetric(12, 8)).stroke(Stroke::new(1.0, BORDER)).show(ui, |ui| {
+    theme::panel_frame(theme::BG).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(theme::mono(format!("≈ {}", units::bytes(e.bytes)), 11.5, TEXT));
@@ -1298,18 +1416,22 @@ fn welcome(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
                 ui.add_space(4.0);
                 ui.label(theme::mono("VIDEOS · PICTURES · WEB URLS · PHONE LAN", 11.5, WEAK));
                 ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    let row_w = 370.0_f32.min(ui.available_width());
-                    ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
-                    if theme::primary(ui, "+ Files", true).on_hover_text("Ctrl+O").clicked() {
-                        actions.push(Action::Pick);
-                    }
-                    if theme::secondary(ui, "+ Folder").clicked() {
-                        actions.push(Action::PickFolder);
-                    }
-                    if theme::secondary(ui, "From URL").clicked() {
-                        toggle_link_box(ui);
-                    }
+                ui.columns(3, |cols| {
+                    cols[0].vertical_centered(|ui| {
+                        if theme::primary(ui, "+ Files", true).on_hover_text("Ctrl+O").clicked() {
+                            actions.push(Action::Pick);
+                        }
+                    });
+                    cols[1].vertical_centered(|ui| {
+                        if theme::secondary(ui, "+ Folder").clicked() {
+                            actions.push(Action::PickFolder);
+                        }
+                    });
+                    cols[2].vertical_centered(|ui| {
+                        if theme::secondary(ui, "From URL").clicked() {
+                            toggle_link_box(ui);
+                        }
+                    });
                 });
                 ui.add_space(10.0);
                 ui.label(theme::mono("CTRL+O BROWSE · CTRL+V PASTE URLS/FILES · ↑/↓ NAVIGATE", 10.5, WEAK));
@@ -1432,52 +1554,22 @@ fn center_stage(ui: &mut egui::Ui, item: &mut Item, sign_in: &SignIn, actions: &
 fn spec_bar(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
     egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(RADIUS).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        let narrow = ui.available_width() < 470.0;
+        // Row 1: Right-aligned action controls laid out first so long filenames truncate cleanly at 1040×660.
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let title_r = ui
-                    .add(egui::Label::new(theme::strong(item.name(), 14.0)).truncate().sense(egui::Sense::click()))
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!("{}\nClick to show in Explorer", item.path.display()));
-                if title_r.clicked() && item.path.exists() {
-                    crate::reveal(&item.path);
-                }
-                if let Some(p) = &item.pic {
-                    let m = &p.offer.media;
-                    let v = &m.video;
-                    let codec = if v.codec == "mjpeg" { "JPEG".to_string() } else { v.codec.to_uppercase() };
-                    let alpha = if v.alpha { " · ALPHA" } else { "" };
-                    ui.label(theme::mono(
-                        format!("{}×{} · {:.1} MP · {codec} {}-BIT{alpha} · {}", v.width, v.height, f64::from(v.width) * f64::from(v.height) / 1e6, v.bit_depth, units::bytes(m.file_size)),
-                        11.0,
-                        WEAK,
-                    ));
-                } else if let Some(offer) = &item.offer {
-                    let m = &offer.media;
-                    let v = &m.video;
-                    let dur = m.duration.map(|d| format!(" · {}", units::duration(d))).unwrap_or_default();
-                    let dyn_tag = match m.dynamic() {
-                        Dynamic::Sdr => "",
-                        Dynamic::Hdr10 => " · HDR10",
-                        Dynamic::Hlg => " · HLG",
-                    };
-                    let intl = if v.interlaced { "i" } else { "" };
-                    ui.label(theme::mono(
-                        format!("{}×{}{intl} · {} FPS{dur} · {} {}-BIT{dyn_tag} · {}", v.width, v.height, units::fps(v.fps), v.codec.to_uppercase(), v.bit_depth, units::bytes(m.file_size)),
-                        11.0,
-                        WEAK,
-                    ));
-                }
-            });
-
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if !matches!(item.status, Status::Working(_)) && theme::micro_btn(ui, "×").on_hover_text("Remove (Delete)").clicked() {
                     actions.push(Action::Remove(item.id));
                 }
-                if !matches!(item.status, Status::Working(_))
-                    && theme::micro_btn(ui, "EDIT IN CUBICULUM").on_hover_text("Change it by saying what you want, fill in a place, or turn a picture into a clip. Opens the finished file if there is one.").clicked()
-                {
-                    actions.push(Action::OpenInCubiculum(item.id));
+                if !matches!(item.status, Status::Working(_)) {
+                    let cub_lbl = if narrow { "CUBICULUM" } else { "EDIT IN CUBICULUM" };
+                    if theme::micro_btn(ui, cub_lbl)
+                        .on_hover_text("Change it by saying what you want, fill in a place, or turn a picture into a clip. Opens the finished file if there is one.")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenInCubiculum(item.id));
+                    }
                 }
                 if let Some(p) = &item.pic
                     && upscaler::preview::is_large_picture(p.offer.media.video.width, p.offer.media.video.height)
@@ -1487,14 +1579,60 @@ fn spec_bar(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
                         theme::Segment { value: true, label: "1:1".into(), enabled: Ok(()), hover: "Fast 768×768 center crop at 1:1".into(), recommended: false },
                         theme::Segment { value: false, label: "FULL".into(), enabled: Ok(()), hover: "Render full picture (reused on Start)".into(), recommended: false },
                     ];
-                    ui.allocate_ui(Vec2::new(112.0, 28.0), |ui| {
+                    ui.allocate_ui(Vec2::new(104.0, 26.0), |ui| {
                         if theme::segmented(ui, &mut mode, &segs) {
                             actions.push(Action::ToggleQuickCrop(item.id));
                         }
                     });
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let title_r = ui
+                        .add(egui::Label::new(theme::strong(item.name(), 14.0)).truncate().sense(egui::Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("{}\nClick to show in Explorer", item.path.display()));
+                    if title_r.clicked() && item.path.exists() {
+                        crate::reveal(&item.path);
+                    }
+                });
             });
         });
+
+        // Row 2: Full-width truncated monospace specs.
+        if let Some(p) = &item.pic {
+            let m = &p.offer.media;
+            let v = &m.video;
+            let codec = if v.codec == "mjpeg" { "JPEG".to_string() } else { v.codec.to_uppercase() };
+            let alpha = if v.alpha { " · ALPHA" } else { "" };
+            let meta = format!(
+                "{}×{} · {:.1} MP · {codec} {}-BIT{alpha} · {}",
+                v.width,
+                v.height,
+                f64::from(v.width) * f64::from(v.height) / 1e6,
+                v.bit_depth,
+                units::bytes(m.file_size)
+            );
+            ui.add(egui::Label::new(theme::mono(&meta, 11.0, WEAK)).truncate()).on_hover_text(meta);
+        } else if let Some(offer) = &item.offer {
+            let m = &offer.media;
+            let v = &m.video;
+            let dur = m.duration.map(|d| format!(" · {}", units::duration(d))).unwrap_or_default();
+            let dyn_tag = match m.dynamic() {
+                Dynamic::Sdr => "",
+                Dynamic::Hdr10 => " · HDR10",
+                Dynamic::Hlg => " · HLG",
+            };
+            let intl = if v.interlaced { "i" } else { "" };
+            let meta = format!(
+                "{}×{}{intl} · {} FPS{dur} · {} {}-BIT{dyn_tag} · {}",
+                v.width,
+                v.height,
+                units::fps(v.fps),
+                v.codec.to_uppercase(),
+                v.bit_depth,
+                units::bytes(m.file_size)
+            );
+            ui.add(egui::Label::new(theme::mono(&meta, 11.0, WEAK)).truncate()).on_hover_text(meta);
+        }
     });
 }
 
@@ -1503,29 +1641,43 @@ fn working_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
     egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, ACCENT)).corner_radius(RADIUS).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let p = &w.progress;
+        let stage = if w.cancelling { "STOPPING…" } else if p.stage.is_empty() { "STARTING…" } else { &p.stage };
+        let mut facts = vec![units::duration(w.started.elapsed().as_secs_f64())];
+        if let Some(eta) = p.eta {
+            facts.push(format!("{} left", units::duration(eta.as_secs_f64())));
+        }
+        if let Some(fps) = p.fps {
+            facts.push(format!("{fps:.0} fps"));
+        }
+        if let Some(speed) = p.speed {
+            facts.push(format!("{speed:.1}× RT"));
+        }
+        let facts_line = facts.join(" · ");
+
         ui.horizontal(|ui| {
-            let stage = if w.cancelling { "STOPPING…" } else if p.stage.is_empty() { "STARTING…" } else { &p.stage };
-            ui.label(theme::mono(stage.to_uppercase(), 11.5, TEXT));
-            let mut facts = vec![units::duration(w.started.elapsed().as_secs_f64())];
-            if let Some(eta) = p.eta {
-                facts.push(format!("{} left", units::duration(eta.as_secs_f64())));
-            }
-            if let Some(fps) = p.fps {
-                facts.push(format!("{fps:.0} fps"));
-            }
-            if let Some(speed) = p.speed {
-                facts.push(format!("{speed:.1}× RT"));
-            }
-            ui.label(theme::mono(facts.join(" · "), 11.0, WEAK));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!w.cancelling, egui::Button::new(theme::mono("CANCEL", 11.0, TEXT)).corner_radius(RADIUS).min_size(Vec2::new(0.0, 22.0))).clicked() {
+                if ui
+                    .add_enabled(
+                        !w.cancelling,
+                        egui::Button::new(theme::mono("CANCEL", 11.0, TEXT))
+                            .fill(RAISED)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(RADIUS)
+                            .min_size(Vec2::new(0.0, 22.0)),
+                    )
+                    .clicked()
+                {
                     actions.push(Action::CancelCurrent);
                 }
                 if let Some(f) = p.fraction {
                     ui.label(theme::mono(format!("{:.0}%", f * 100.0), 12.5, ACCENT_HI));
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(theme::mono(stage.to_uppercase(), 11.5, TEXT)).truncate());
+                });
             });
         });
+        ui.add(egui::Label::new(theme::mono(&facts_line, 10.5, WEAK)).truncate()).on_hover_text(facts_line);
         ui.add_space(4.0);
         theme::progress(ui, p.fraction, 4.0);
     });
@@ -1535,44 +1687,81 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
     let Status::Done(d) = &item.status else { return };
     egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, GOOD.gamma_multiply(0.65))).corner_radius(RADIUS).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            let secs = d.took.as_secs_f64().max(0.001);
-            let mut facts = vec![units::bytes(d.bytes), units::duration(secs)];
-            if let Some(offer) = &item.offer
-                && let Some(len) = offer.media.duration
-            {
-                facts.push(format!("{:.1}× RT", len / secs));
+        let narrow = ui.available_width() < 560.0;
+        let secs = d.took.as_secs_f64().max(0.001);
+        let mut facts = vec![units::bytes(d.bytes), units::duration(secs)];
+        if let Some(offer) = &item.offer
+            && let Some(len) = offer.media.duration
+        {
+            facts.push(format!("{:.1}× RT", len / secs));
+        }
+        let text = if d.output == item.path {
+            format!("ORIGINAL SAVED · {}", units::bytes(d.bytes))
+        } else {
+            format!("DONE · {}", facts.join(" · "))
+        };
+        let draw_actions = |ui: &mut egui::Ui, actions: &mut Vec<Action>| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if theme::micro_primary(ui, if item.is_picture() { "OPEN" } else { "▶ PLAY" }, true).clicked() {
+                crate::play(&d.output);
             }
-            let text = if d.output == item.path { format!("● ORIGINAL SAVED · {}", units::bytes(d.bytes)) } else { format!("● DONE · {}", facts.join(" · ")) };
-            ui.label(theme::mono(text, 11.5, GOOD));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if !d.original_gone && !d.deleting && d.output != item.path && d.output_is_file && theme::micro_btn(ui, "TRASH ORIG").on_hover_text("Move original to Recycle Bin").clicked() {
-                    actions.push(Action::AskDeleteOriginal(item.id));
-                }
-                if !d.original_gone && !d.deleting && (item.offer.is_some() || item.pic.is_some()) && theme::micro_btn(ui, "REDO").clicked() {
-                    actions.push(Action::Redo(item.id));
-                }
-                if theme::micro_btn(ui, "FOLDER").clicked() {
-                    crate::reveal(&d.output);
-                }
-                if d.output_is_file && item.copy.as_ref().is_none_or(|c| c.result.is_some()) {
-                    egui::containers::menu::MenuButton::from_button(theme::micro_button("SMALL COPY")).ui(ui, |ui| {
-                        for p in share::Preset::ALL {
-                            if ui.button(p.label()).clicked() {
-                                actions.push(Action::Copy(item.id, p));
-                            }
+            if d.output_is_file && item.copy.as_ref().is_none_or(|c| c.result.is_some()) {
+                egui::containers::menu::MenuButton::from_button(theme::micro_button("SMALL COPY")).ui(ui, |ui| {
+                    for p in share::Preset::ALL {
+                        if ui.button(p.label()).clicked() {
+                            actions.push(Action::Copy(item.id, p));
                         }
-                    });
-                }
-                if ui
-                    .add(egui::Button::new(theme::mono(if item.is_picture() { "OPEN" } else { "▶ PLAY" }, 11.0, Color32::WHITE)).fill(ACCENT).stroke(Stroke::NONE).corner_radius(RADIUS).min_size(Vec2::new(0.0, 24.0)))
-                    .clicked()
-                {
-                    crate::play(&d.output);
-                }
+                    }
+                });
+            }
+            if theme::micro_btn(ui, "FOLDER").clicked() {
+                crate::reveal(&d.output);
+            }
+            if !d.original_gone && !d.deleting && (item.offer.is_some() || item.pic.is_some()) && theme::micro_btn(ui, "REDO").clicked() {
+                actions.push(Action::Redo(item.id));
+            }
+            if !d.original_gone && !d.deleting && d.output != item.path && d.output_is_file && theme::micro_btn(ui, "TRASH ORIG").on_hover_text("Move original to Recycle Bin").clicked() {
+                actions.push(Action::AskDeleteOriginal(item.id));
+            }
+        };
+
+        if narrow {
+            ui.horizontal(|ui| {
+                theme::led(ui, GOOD);
+                ui.add(egui::Label::new(theme::mono(&text, 11.5, GOOD)).truncate()).on_hover_text(&text);
             });
-        });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| draw_actions(ui, actions));
+        } else {
+            ui.horizontal(|ui| {
+                theme::led(ui, GOOD);
+                ui.add(egui::Label::new(theme::mono(&text, 11.5, GOOD)).truncate()).on_hover_text(&text);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if !d.original_gone && !d.deleting && d.output != item.path && d.output_is_file && theme::micro_btn(ui, "TRASH ORIG").on_hover_text("Move original to Recycle Bin").clicked() {
+                        actions.push(Action::AskDeleteOriginal(item.id));
+                    }
+                    if !d.original_gone && !d.deleting && (item.offer.is_some() || item.pic.is_some()) && theme::micro_btn(ui, "REDO").clicked() {
+                        actions.push(Action::Redo(item.id));
+                    }
+                    if theme::micro_btn(ui, "FOLDER").clicked() {
+                        crate::reveal(&d.output);
+                    }
+                    if d.output_is_file && item.copy.as_ref().is_none_or(|c| c.result.is_some()) {
+                        egui::containers::menu::MenuButton::from_button(theme::micro_button("SMALL COPY")).ui(ui, |ui| {
+                            for p in share::Preset::ALL {
+                                if ui.button(p.label()).clicked() {
+                                    actions.push(Action::Copy(item.id, p));
+                                }
+                            }
+                        });
+                    }
+                    if theme::micro_primary(ui, if item.is_picture() { "OPEN" } else { "▶ PLAY" }, true).clicked() {
+                        crate::play(&d.output);
+                    }
+                });
+            });
+        }
         if d.deleting {
             ui.label(theme::mono("MOVING ORIGINAL TO RECYCLE BIN…", 10.5, WEAK));
         } else if d.original_gone {
@@ -1606,12 +1795,12 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
 
 /// The comparison, with the marked place outlined. Some when the user has just marked another
 /// one (none if the box was too small to be meant).
-fn show_marking(ui: &mut egui::Ui, view: &mut compare::View, pair: &compare::Pair, max_height: f32, area: Option<Area>, size: (u32, u32)) -> Option<Option<Area>> {
+fn show_marking(ui: &mut egui::Ui, view: &mut compare::View, pair: &compare::ModePair, max_height: f32, area: Option<Area>, size: (u32, u32)) -> Option<Option<Area>> {
     if !view.marking {
         let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
         view.marked = area.map(|a| egui::Rect::from_min_size(egui::pos2(a.x as f32 / w, a.y as f32 / h), Vec2::new(a.w as f32 / w, a.h as f32 / h)));
     }
-    let marked = compare::show(ui, view, pair, max_height);
+    let marked = compare::show_with_modes(ui, view, pair, max_height);
     marked.then(|| view.marked.and_then(|r| Area::between(r.min.into(), r.max.into(), size)))
 }
 
@@ -1659,7 +1848,7 @@ fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
             };
             let after_label = format!("{method} · {}", short_name(key.resolution));
             let fast = preview.fast_tex.as_ref().filter(|(fk, _)| *fk == *key).map(|(_, t)| t.id());
-            let pair = compare::Pair {
+            let pair = compare::ModePair {
                 before: Some(before.id()),
                 fast,
                 after: after.id(),
@@ -1678,7 +1867,7 @@ fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
         }
         None => {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), canvas_h), egui::Sense::hover());
-            ui.painter().rect_filled(rect, RADIUS, Color32::from_rgb(10, 11, 13));
+            ui.painter().rect_filled(rect, RADIUS, CANVAS);
             ui.painter().rect_stroke(rect, RADIUS, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
             let msg = if preview.error.is_some() { "NO PREVIEW" } else { "RENDERING PREVIEW FRAME…" };
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::new(12.0, egui::FontFamily::Monospace), WEAK);
@@ -1753,7 +1942,7 @@ fn picture_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) 
                 (Method::Ai, false) => "AI",
             };
             let after_label = if key.quick_crop { format!("{method} · 1:1 CROP") } else { format!("{method} · {}PX", key.resolution) };
-            let pair = compare::Pair {
+            let pair = compare::ModePair {
                 before: Some(before.id()),
                 fast: None,
                 after: after.id(),
@@ -1763,11 +1952,11 @@ fn picture_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) 
                 overlay: None,
                 is_ai: key.method == Method::Ai,
             };
-            compare::show(ui, &mut item.preview.view, &pair, canvas_h);
+            compare::show_with_modes(ui, &mut item.preview.view, &pair, canvas_h);
         }
         None => {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), canvas_h), egui::Sense::hover());
-            ui.painter().rect_filled(rect, RADIUS, Color32::from_rgb(10, 11, 13));
+            ui.painter().rect_filled(rect, RADIUS, CANVAS);
             ui.painter().rect_stroke(rect, RADIUS, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
             let msg = if item.preview.error.is_some() { "NO PREVIEW" } else { "RENDERING PREVIEW…" };
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::new(12.0, egui::FontFamily::Monospace), WEAK);
@@ -1852,7 +2041,8 @@ fn sign_in_picker(ui: &mut egui::Ui, (current, installed): &SignIn, salt: &str, 
     let mut pick_file = false;
     ui.horizontal(|ui| {
         ui.label(theme::mono("COOKIES", 10.5, WEAK));
-        egui::ComboBox::from_id_salt(("sign-in", salt)).selected_text(name(&picked)).width(170.0).show_ui(ui, |ui| {
+        let combo_w = (ui.available_width() - 4.0).clamp(96.0, 170.0);
+        egui::ComboBox::from_id_salt(("sign-in", salt)).selected_text(name(&picked)).width(combo_w).truncate().show_ui(ui, |ui| {
             ui.selectable_value(&mut picked, None, "Guest");
             for b in &choices {
                 ui.selectable_value(&mut picked, Some(Who::Browser(*b)), b.label());
@@ -1978,11 +2168,11 @@ pub fn confirm_delete(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
         ui.label(theme::weak("Moves the original to the Windows Recycle Bin. Only the upscaled copy remains."));
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if theme::primary(ui, "Recycle original", true).clicked() {
-                actions.push(Action::DeleteOriginal(id));
-            }
             if theme::secondary(ui, "Cancel").clicked() {
                 actions.push(Action::CancelDelete);
+            }
+            if theme::danger(ui, "Recycle original").clicked() {
+                actions.push(Action::DeleteOriginal(id));
             }
         });
     });
@@ -1996,11 +2186,15 @@ pub fn companion_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) 
         return;
     }
     let c = &app.companion;
-    let copied_id = egui::Id::unique("companion-copied-at");
+    let copied_url_id = egui::Id::unique("companion-copied-url-at");
+    let copied_uri_id = egui::Id::unique("companion-copied-uri-at");
+    let confirm_rotate_id = egui::Id::unique("companion-confirm-rotate");
+    let mut confirm_rotate = ui.ctx().data(|d| d.get_temp::<bool>(confirm_rotate_id).unwrap_or(false));
+
     let modal = egui::Modal::new(egui::Id::unique("phone-companion")).show(ui.ctx(), |ui| {
-        ui.set_width(420.0);
+        ui.set_width(456.0);
         ui.horizontal(|ui| {
-            ui.label(theme::mono("NUNTIUS COMPANION · LAN", 13.0, TEXT));
+            ui.label(theme::mono("NUNTIUS COMPANION · PAIRING", 13.0, TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if c.external_daemon {
                     theme::pill_dot(ui, "DAEMON", GOOD);
@@ -2021,29 +2215,101 @@ pub fn companion_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) 
             ui.label(theme::mono("OFFICINA-DAEMON ACTIVE ON THIS PORT", 11.0, GOOD));
         }
         ui.add_space(8.0);
+        let lan_url = c.lan_url();
         if let Some(qr) = &c.qr {
-            let lan_url = format!("http://{}:{}", c.host_ip, c.port);
             ui.vertical_centered(|ui| {
                 egui::Frame::new().fill(Color32::WHITE).corner_radius(RADIUS).inner_margin(Margin::same(8)).show(ui, |ui| {
-                    ui.add(egui::Image::new((qr.id(), Vec2::splat(196.0))));
+                    ui.add(egui::Image::new((qr.id(), Vec2::splat(192.0))));
                 });
-                ui.add_space(6.0);
-                ui.label(theme::mono(&lan_url, 12.5, TEXT));
-                ui.add_space(4.0);
-                let just_copied = ui.ctx().data(|d| d.get_temp::<std::time::Instant>(copied_id)).is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-                ui.horizontal(|ui| {
-                    ui.add_space(82.0);
-                    if theme::micro_btn(ui, if just_copied { "COPIED" } else { "COPY URL" }).clicked() {
-                        ui.ctx().copy_text(lan_url);
-                        ui.ctx().data_mut(|d| d.insert_temp(copied_id, std::time::Instant::now()));
+            });
+            ui.add_space(8.0);
+            let url_copied = ui.ctx().data(|d| d.get_temp::<std::time::Instant>(copied_url_id)).is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+            let uri_copied = ui.ctx().data(|d| d.get_temp::<std::time::Instant>(copied_uri_id)).is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+            ui.columns(2, |cols| {
+                cols[0].vertical_centered(|ui| {
+                    if theme::micro_btn(ui, if url_copied { "COPIED URL" } else { "COPY URL" }).clicked() {
+                        ui.ctx().copy_text(lan_url.clone());
+                        ui.ctx().data_mut(|d| d.insert_temp(copied_url_id, std::time::Instant::now()));
                     }
-                    if theme::micro_btn(ui, "COPY PAIR URI").clicked() {
+                });
+                cols[1].vertical_centered(|ui| {
+                    if theme::micro_btn(ui, if uri_copied { "COPIED PAIR URI" } else { "COPY PAIR URI" }).clicked() {
                         ui.ctx().copy_text(c.pairing_uri());
-                        ui.ctx().data_mut(|d| d.insert_temp(copied_id, std::time::Instant::now()));
+                        ui.ctx().data_mut(|d| d.insert_temp(copied_uri_id, std::time::Instant::now()));
                     }
                 });
             });
+            ui.add_space(8.0);
         }
+
+        // Structured 3-row telemetry block: LAN + TLS 1.3 SPKI, TAILSCALE, WAKE-ON-LAN (S0ix).
+        egui::Frame::new().fill(theme::BG).stroke(Stroke::new(1.0, DIVIDER)).corner_radius(RADIUS).inner_margin(Margin::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Row 1: LAN + TLS 1.3 SPKI pin
+            ui.horizontal(|ui| {
+                ui.add_sized([76.0, 18.0], egui::Label::new(theme::mono("LAN", 10.5, WEAK)).halign(egui::Align::Min));
+                ui.add(egui::Label::new(theme::mono(&lan_url, 11.5, TEXT)).truncate());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if c.require_tls && !c.spki_b64url.is_empty() {
+                        let pin = crate::companion::short_spki(&c.spki_b64url);
+                        theme::pill(ui, format!("TLS 1.3 · {pin}"), GOOD)
+                            .on_hover_text(format!("Pinned SHA-256 SPKI fingerprint (v=2 QR):\n{}", c.spki_b64url));
+                    } else if !c.require_tls {
+                        theme::pill(ui, "HTTP ONLY", WARN).on_hover_text("TLS is disabled in config (companion.require_tls = false).");
+                    } else {
+                        theme::pill(ui, "TLS INIT", WEAK);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            // Row 2: Tailscale
+            ui.horizontal(|ui| {
+                ui.add_sized([76.0, 18.0], egui::Label::new(theme::mono("TAILSCALE", 10.5, WEAK)).halign(egui::Align::Min));
+                if let Some(ts_url) = c.tailscale_url() {
+                    ui.add(egui::Label::new(theme::mono(&ts_url, 11.5, TEXT)).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::pill(ui, "ACTIVE", GOOD).on_hover_text("Included in v=2 QR (&ts=) for remote Tailscale access.");
+                    });
+                } else {
+                    ui.label(theme::mono("No CGNAT 100.64.0.0/10 interface", 11.0, MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::pill(ui, "NOT DETECTED", MUTED);
+                    });
+                }
+            });
+            ui.add_space(4.0);
+
+            // Row 3: Wake-on-LAN (S0ix)
+            ui.horizontal(|ui| {
+                ui.add_sized([76.0, 18.0], egui::Label::new(theme::mono("WAKE-ON-LAN", 10.5, WEAK)).halign(egui::Align::Min));
+                if let Some(diag) = &c.wake {
+                    let (lbl, col) = match diag.status.as_str() {
+                        "ready" => ("READY", GOOD),
+                        "s0ix_disconnected" => ("S0IX DISCONNECTED", WARN),
+                        "magic_packet_disabled" => ("WOL DISABLED", WARN),
+                        _ => ("UNKNOWN", MUTED),
+                    };
+                    if let Some(mac) = &diag.mac {
+                        ui.label(theme::mono(mac, 11.0, WEAK));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::pill(ui, lbl, col);
+                    });
+                } else {
+                    ui.spinner();
+                    ui.label(theme::mono("Checking adapter & S0ix power state…", 11.0, WEAK));
+                }
+            });
+            if let Some(diag) = &c.wake
+                && !diag.hint.is_empty()
+            {
+                let hint_col = if diag.status == "ready" { WEAK } else { WARN };
+                ui.add_space(3.0);
+                ui.add(egui::Label::new(RichText::new(&diag.hint).size(11.0).color(hint_col)).wrap());
+            }
+        });
+
         if let Some(err) = &c.error {
             ui.add_space(6.0);
             ui.label(theme::mono(err, 11.0, BAD));
@@ -2059,21 +2325,217 @@ pub fn companion_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) 
         ui.separator();
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            if theme::micro_btn(ui, "ROTATE TOKEN").on_hover_text("Generate new pairing QR & invalidate old tokens").clicked() {
-                actions.push(Action::RotateCompanionToken);
+            if confirm_rotate {
+                if theme::micro_primary(ui, "CONFIRM ROTATE?", true)
+                    .on_hover_text("Invalidates all paired phones immediately and generates a new QR token")
+                    .clicked()
+                {
+                    confirm_rotate = false;
+                    actions.push(Action::RotateCompanionToken);
+                }
+                if theme::micro_btn(ui, "CANCEL").clicked() {
+                    confirm_rotate = false;
+                }
+            } else if theme::micro_btn(ui, "ROTATE TOKEN").on_hover_text("Generate new pairing QR & invalidate old tokens").clicked() {
+                confirm_rotate = true;
             }
             if theme::micro_btn(ui, "INSTALL DAEMON").on_hover_text("Run officina-daemon.exe silently on Windows login").clicked() {
                 actions.push(Action::InstallCompanionDaemon);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::micro_btn(ui, "CLOSE").clicked() {
+                    confirm_rotate = false;
                     actions.push(Action::ToggleCompanionModal);
                 }
             });
         });
     });
     if modal.should_close() {
+        confirm_rotate = false;
         actions.push(Action::ToggleCompanionModal);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(confirm_rotate_id, confirm_rotate));
+}
+
+pub fn settings_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
+    if !app.settings.open {
+        return;
+    }
+    let st = &app.settings;
+    let modal = egui::Modal::new(egui::Id::unique("settings-ai")).show(ui.ctx(), |ui| {
+        ui.set_width(520.0);
+        ui.horizontal(|ui| {
+            ui.label(theme::mono("SETTINGS & AI RUNTIME", 13.0, TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::pill(ui, format!("v{}", env!("CARGO_PKG_VERSION")), WEAK);
+            });
+        });
+        ui.add_space(8.0);
+
+        // 1) AI Runtime & ONNX Model Matrix
+        egui::Frame::new().fill(theme::BG).stroke(Stroke::new(1.0, DIVIDER)).corner_radius(RADIUS).inner_margin(Margin::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let engine_tag = match app.tools().and_then(|t| t.ai) {
+                Some(AiEngine::Span(Provider::TensorRtRtx)) => "TENSORRT-RTX",
+                Some(AiEngine::Span(Provider::DirectMl)) => "DIRECTML",
+                None => "NOT FOUND",
+            };
+            theme::spec_header(ui, "AI Runtime & Models", engine_tag);
+            ui.add_space(4.0);
+            if let Some((_, prog)) = &st.ai_setup_running {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let label = if prog.stage.is_empty() { "Working…" } else { &prog.stage };
+                    ui.add(egui::Label::new(theme::mono(label, 11.0, TEXT)).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::micro_btn(ui, "CANCEL").clicked() {
+                            actions.push(Action::CancelSetupAi);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                theme::progress(ui, prog.fraction, 4.0);
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    if theme::micro_primary(ui, "SETUP AI RUNTIME & MODELS", true)
+                        .on_hover_text("Installs NVIDIA TensorRT-RTX ONNX Runtime EP from PyPI and scans local models")
+                        .clicked()
+                    {
+                        actions.push(Action::RunSetupAi { models_only: false });
+                    }
+                    if theme::micro_btn(ui, "RESCAN MODELS").on_hover_text("Rescan local ONNX model folders without downloading").clicked() {
+                        actions.push(Action::RunSetupAi { models_only: true });
+                    }
+                });
+            }
+
+            if let Some(report) = &st.ai_report {
+                ui.add_space(6.0);
+                match report {
+                    Ok(r) => {
+                        let installed = r.models.iter().filter(|m| m.installed.is_some()).count();
+                        let trt_note = match (&r.tensorrt_rtx_dir, &r.tensorrt_rtx_version) {
+                            (Some(_), Some(v)) => format!("TRT-RTX v{v} READY"),
+                            (Some(_), None) => "TRT-RTX DETECTED".into(),
+                            (None, _) => "DIRECTML FALLBACK".into(),
+                        };
+                        ui.label(theme::mono(format!("{trt_note} · {installed}/{} MODELS INSTALLED", r.models.len()), 10.5, if installed > 0 { GOOD } else { WARN }));
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical().id_salt("settings-models").max_height(148.0).auto_shrink([false, true]).show(ui, |ui| {
+                            for m in &r.models {
+                                ui.horizontal(|ui| {
+                                    let ok = m.installed.is_some();
+                                    theme::led(ui, if ok { GOOD } else { MUTED });
+                                    let lbl = ui.add(egui::Label::new(theme::mono(m.name, 10.5, if ok { TEXT } else { WEAK })).truncate());
+                                    if let Some(p) = &m.installed {
+                                        lbl.on_hover_text(p.display().to_string());
+                                    } else {
+                                        lbl.on_hover_text(format!("Missing {}\nBuild/install: {}", m.file, m.build_hint));
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(theme::mono(if ok { "READY" } else { "MISSING" }, 10.0, if ok { GOOD } else { MUTED }));
+                                    });
+                                });
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        ui.add(egui::Label::new(RichText::new(e).size(11.5).color(BAD)).wrap());
+                    }
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // 2) Signed Updates
+        egui::Frame::new().fill(theme::BG).stroke(Stroke::new(1.0, DIVIDER)).corner_radius(RADIUS).inner_margin(Margin::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::spec_header(ui, "Updates", "ED25519 SIGNED");
+            ui.add_space(4.0);
+            if let Some((_, prog)) = &st.update_running {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let label = if prog.stage.is_empty() { "Checking for updates…" } else { &prog.stage };
+                    ui.add(egui::Label::new(theme::mono(label, 11.0, TEXT)).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::micro_btn(ui, "CANCEL").clicked() {
+                            actions.push(Action::CancelUpdate);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                theme::progress(ui, prog.fraction, 4.0);
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    if theme::micro_btn(ui, "CHECK FOR UPDATES").clicked() {
+                        actions.push(Action::CheckForUpdates { apply: false });
+                    }
+                    let can_apply = st.update_status.as_ref().is_some_and(|r| {
+                        r.as_ref().is_ok_and(|m| m.starts_with("Update available:") && !m.contains("Unsigned build"))
+                    });
+                    if can_apply && theme::micro_primary(ui, "APPLY UPDATE", true).clicked() {
+                        actions.push(Action::CheckForUpdates { apply: true });
+                    }
+                });
+            }
+            if let Some(status) = &st.update_status {
+                ui.add_space(4.0);
+                match status {
+                    Ok(msg) => ui.add(egui::Label::new(RichText::new(msg).size(11.5).color(GOOD)).wrap()),
+                    Err(err) => ui.add(egui::Label::new(RichText::new(err).size(11.5).color(BAD)).wrap()),
+                };
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // 3) GPU Memory, Logs & Diagnostics
+        egui::Frame::new().fill(theme::BG).stroke(Stroke::new(1.0, DIVIDER)).corner_radius(RADIUS).inner_margin(Margin::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::spec_header(ui, "Maintenance & Diagnostics", "");
+            ui.add_space(4.0);
+            let diag_copied = st.diag_copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+            ui.horizontal_wrapped(|ui| {
+                if theme::micro_btn(ui, "FREE GPU MEMORY").on_hover_text("Release cached ONNX sessions and resident ComfyUI models from VRAM").clicked() {
+                    actions.push(Action::FreeGpuMemory);
+                }
+                if theme::micro_btn(ui, "OPEN LOGS").on_hover_text("Open Officina rolling logs folder in Explorer").clicked() {
+                    actions.push(Action::OpenLogsFolder);
+                }
+                if theme::micro_btn(ui, if diag_copied { "DIAGNOSTICS COPIED" } else { "COPY DIAGNOSTICS" })
+                    .on_hover_text("Copy privacy-scrubbed GPU, runtime, companion, and recent error log summary")
+                    .clicked()
+                {
+                    actions.push(Action::CopyDiagnostics);
+                }
+            });
+            if let Some(note) = &st.gpu_freed_note {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(note).size(11.5).color(GOOD)).wrap());
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // 4) Global Preferences
+        let mut updates = !app.prefs.no_ytdlp_updates;
+        if ui.checkbox(&mut updates, "Keep yt-dlp up to date (once a day, and when a download fails)").changed() {
+            actions.push(Action::Auto(auto::Auto::SetYtdlpUpdates(updates)));
+        }
+        app.news.switch(ui);
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::secondary(ui, "Close").clicked() {
+                actions.push(Action::ToggleSettingsModal);
+            }
+        });
+    });
+    if modal.should_close() {
+        actions.push(Action::ToggleSettingsModal);
     }
 }
 
@@ -2150,7 +2612,7 @@ mod tests {
             thumb: None,
             offer: Some(Box::new(offer)),
             choices,
-            overrides: PlanOverrides { style, preclean: false, target_vmaf },
+            overrides: PlanOverrides { style, preclean: false, target_vmaf, cq_override: None },
             pic: None,
             output: PathBuf::from("clip (upscaled 3840x2160).mkv"),
             output_exists: false,
@@ -2164,6 +2626,7 @@ mod tests {
             hand_error: None,
             remote_mode: None,
             wish: Default::default(),
+            pending_trim: Default::default(),
             from: None,
             recorded: false,
             kept: (None, None),
@@ -2186,5 +2649,28 @@ mod tests {
 
         let fast_vmaf = sample_video_item(Method::Fast, None, Some(TargetVmaf { score: 95 }));
         assert_eq!(card_badges(&fast_vmaf), vec!["4K", "AV1", "FAST", "VMAF 95"]);
+    }
+
+    #[test]
+    fn commit_trim_text_parses_and_commits_on_same_frame() {
+        let (mut start, mut end) = (None, None);
+        // Clicking IN sets start_text to "0:12" and trim_edited = true -> commits immediately on same frame.
+        let r = commit_trim_text("0:12", "", true, &mut start, &mut end);
+        assert!(r.changed);
+        assert_eq!((start, end), (Some(12.0), None));
+        assert_eq!(r.parsed_start, Ok(Some(12.0)));
+        assert_eq!(r.parsed_end, Ok(None));
+
+        // Clicking OUT sets end_text to "0:45" -> commits immediately on same frame.
+        let r = commit_trim_text("0:12", "0:45", true, &mut start, &mut end);
+        assert!(r.changed);
+        assert_eq!((start, end), (Some(12.0), Some(45.0)));
+        assert_eq!((r.parsed_start, r.parsed_end), (Ok(Some(12.0)), Ok(Some(45.0))));
+
+        // Clicking × clears both strings -> commits None on same frame.
+        let r = commit_trim_text("", "", true, &mut start, &mut end);
+        assert!(r.changed);
+        assert_eq!((start, end), (None, None));
+        assert_eq!((r.parsed_start, r.parsed_end), (Ok(None), Ok(None)));
     }
 }

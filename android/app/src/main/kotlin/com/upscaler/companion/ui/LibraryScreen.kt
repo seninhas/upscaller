@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -60,9 +61,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
@@ -104,8 +107,14 @@ private enum class LibraryTab { PHONE, CUBICULUM }
 
 /** What this phone sent and the PC has finished, plus the PC's Cubiculum gallery when available. */
 @Composable
-fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
+fun LibraryScreen(
+    app: UpscalerApp,
+    onBack: () -> Unit,
+    hasBottomBar: Boolean = false,
+    bottomBar: @Composable () -> Unit = {},
+) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val config by app.vault.config.collectAsState()
     val features by app.prefs.features.collectAsState()
@@ -129,6 +138,7 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
     var sort by rememberSaveable { mutableStateOf(LibrarySort.NEWEST) }
     var picking by rememberSaveable { mutableStateOf(false) }
     var picked by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var confirmBatchRemove by remember { mutableStateOf(false) }
     val withGallery = rememberGalleryAccess()
 
     val currentItems = if (activeTab == LibraryTab.CUBICULUM) cubiculumItems else phoneItems
@@ -306,8 +316,28 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
         }
     }
 
+    if (confirmBatchRemove && chosen.isNotEmpty()) {
+        val count = chosen.size
+        ConfirmActionDialog(
+            title = if (count == 1) "REMOVE 1 ITEM?" else "REMOVE $count ITEMS?",
+            message = "Remove selected items from your phone's library list? The files stay on your PC.",
+            confirmLabel = "REMOVE",
+            onConfirm = {
+                val gone = chosen
+                confirmBatchRemove = false
+                stopPicking()
+                act { cfg ->
+                    gone.forEach { app.api.removeFromLibrary(cfg, it.key) }
+                    Toast.makeText(context, "Off the list. The files stay on your PC.", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismiss = { confirmBatchRemove = false },
+        )
+    }
+
     Scaffold(
         containerColor = UpscalerColors.Bg,
+        bottomBar = bottomBar,
         topBar = {
             UpscalerTopBar(
                 title = if (picking) "${chosen.size} selected" else "Library",
@@ -348,14 +378,7 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
                             label = "REMOVE",
                             accent = false,
                             enabled = chosen.isNotEmpty(),
-                            onClick = {
-                                val gone = chosen
-                                stopPicking()
-                                act { cfg ->
-                                    gone.forEach { app.api.removeFromLibrary(cfg, it.key) }
-                                    Toast.makeText(context, "Off the list. The files stay on your PC.", Toast.LENGTH_SHORT).show()
-                                }
-                            },
+                            onClick = { confirmBatchRemove = true },
                         )
                     }
                 } else if (!currentItems.isNullOrEmpty()) {
@@ -465,7 +488,7 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
                             if (activeTab == LibraryTab.CUBICULUM) {
                                 Box(
                                     modifier = Modifier
-                                        .height(32.dp)
+                                        .heightIn(min = 40.dp)
                                         .clip(UpscalerRadii.Sharp)
                                         .background(if (favsOnly) UpscalerColors.Accent else UpscalerColors.Bg)
                                         .border(
@@ -473,8 +496,11 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
                                             if (favsOnly) UpscalerColors.Accent else UpscalerColors.Border,
                                             UpscalerRadii.Sharp,
                                         )
-                                        .clickable(role = Role.Checkbox) { favsOnly = !favsOnly }
-                                        .padding(horizontal = 9.dp),
+                                        .clickable(role = Role.Checkbox) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            favsOnly = !favsOnly
+                                        }
+                                        .padding(horizontal = 10.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
@@ -571,15 +597,18 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
                             )
                         )
                     },
-                    onCompare = if (!isCubiculum && item.isImage && item.isReady && item.hasSource) {
+                    onCompare = if (item.isImage && item.isReady && item.hasSource) {
                         {
+                            if (privateUnlocked) {
+                                app.suppressNextStopLock.set(true)
+                            }
                             context.startActivity(
                                 PlayerActivity.intent(
                                     context = context,
                                     key = item.key,
                                     name = item.name,
                                     kind = item.kind,
-                                    includePrivate = false,
+                                    includePrivate = allowPrivate,
                                     hasSource = true,
                                     startCompare = true,
                                 )
@@ -613,7 +642,9 @@ fun LibraryScreen(app: UpscalerApp, onBack: () -> Unit) {
                     onToggleFavourite = if (isCubiculum) { { toggleFavourite(item) } } else null,
                 )
             }
-            item(key = "end") { Box(Modifier.navigationBarsPadding()) }
+            if (!hasBottomBar) {
+                item(key = "end") { Box(Modifier.navigationBarsPadding()) }
+            }
         }
     }
 }
@@ -662,6 +693,7 @@ private fun LibraryRow(
     onToggleFavourite: (() -> Unit)?,
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     var sharing by remember { mutableStateOf<Float?>(null) }
     var copyMenu by remember { mutableStateOf(false) }
@@ -671,7 +703,14 @@ private fun LibraryRow(
         color = UpscalerColors.Panel,
         border = BorderStroke(1.dp, if (picked == true) UpscalerColors.Accent else UpscalerColors.Border),
         modifier = if (picked == null) {
-            Modifier.combinedClickable(onLongClickLabel = "Select", onLongClick = onPick, onClick = {})
+            Modifier.combinedClickable(
+                onLongClickLabel = "Select",
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onPick()
+                },
+                onClick = {},
+            )
         } else {
             Modifier.toggleable(value = picked, role = Role.Checkbox, onValueChange = { onPick() })
         },
@@ -694,8 +733,13 @@ private fun LibraryRow(
                                 Modifier
                             } else {
                                 Modifier.combinedClickable(
-                                    onClickLabel = "Play", onLongClickLabel = "Select",
-                                    onLongClick = onPick, onClick = { if (item.isReady) onPlay() },
+                                    onClickLabel = "Play",
+                                    onLongClickLabel = "Select",
+                                    onLongClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onPick()
+                                    },
+                                    onClick = { if (item.isReady) onPlay() },
                                 )
                             }
                         ),
@@ -738,7 +782,7 @@ private fun LibraryRow(
                         if (onToggleFavourite != null && picked == null) {
                             Box(
                                 modifier = Modifier
-                                    .size(28.dp)
+                                    .size(40.dp)
                                     .clip(UpscalerRadii.Sharp)
                                     .background(if (item.favourite) UpscalerColors.AccentSoft else UpscalerColors.SurfaceAlt)
                                     .border(
@@ -749,14 +793,17 @@ private fun LibraryRow(
                                     .clickable(
                                         role = Role.Button,
                                         onClickLabel = if (item.favourite) "Unfavourite" else "Favourite",
-                                        onClick = onToggleFavourite,
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onToggleFavourite()
+                                        },
                                     ),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
                                     text = if (item.favourite) "★" else "☆",
                                     color = if (item.favourite) UpscalerColors.Accent else UpscalerColors.Weak,
-                                    fontSize = 14.sp,
+                                    fontSize = 16.sp,
                                     fontWeight = FontWeight.Bold,
                                 )
                             }

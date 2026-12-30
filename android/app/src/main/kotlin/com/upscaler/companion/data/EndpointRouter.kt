@@ -73,6 +73,9 @@ class EndpointRouter(
         return cfg.activeHost()
     }
 
+    /** Returns the base URL (`http(s)://<active-host>:<port>`) for the currently preferred endpoint. */
+    fun activeBaseUrl(config: ServerConfig): String = config.baseUrlFor(currentHost(config))
+
     /**
      * Resolves the fastest reachable endpoint for [cfg], caching the winner for [cacheTtlMs].
      * Returns `null` if no configured endpoint is reachable.

@@ -39,7 +39,7 @@ pub const SUITE_BINARIES: &[&str] = &[
 ];
 
 /// Default release manifest URL checked by `officina update`.
-pub const DEFAULT_MANIFEST_URL: &str = "https://github.com/tasp2/upscaller/releases/latest/download/manifest.json";
+pub const DEFAULT_MANIFEST_URL: &str = "https://github.com/seninhas/upscaller/releases/latest/download/manifest.json";
 
 /// Upper bound on any single decompressed executable (256 MiB) to guard against zip/zstd bombs.
 pub const MAX_BINARY_BYTES: usize = 256 * 1024 * 1024;
@@ -49,11 +49,16 @@ const DELTA_MAGIC: &[u8; 6] = b"OFFD1\0";
 /// Standard RFC 8878 Zstandard frame magic bytes (`0xFD2FB528` little-endian).
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
-/// Default embedded Ed25519 release verification key (override in dev/CI via `OFFICINA_UPDATE_PUBKEY`).
-pub const DEFAULT_PUBLIC_KEY: [u8; 32] = [
+/// Public RFC 8032 Test Vector #1 Ed25519 public key — explicitly denylisted so production builds
+/// can never accept signatures forged with the well-known public test key.
+pub const RFC8032_TEST_VECTOR_PUBKEY: [u8; 32] = [
     0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
     0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
 ];
+
+/// Message reported when no trusted Ed25519 release verification key is configured.
+pub const UNSIGNED_BUILD_NOTICE: &str =
+    "Unsigned build: no release verification key configured; pass --public-key <HEX> or download from GitHub Releases";
 
 /// Signed release manifest (`manifest.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +79,10 @@ pub struct BinaryArtifact {
     pub delta_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_from_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_sha256: Option<String>,
     pub full_url: String,
     pub size: u64,
 }
@@ -225,6 +234,9 @@ pub fn verify_manifest_with_key(
     current_version: &str,
     last_published_unix: u64,
 ) -> Result<UpdateManifest> {
+    if *public_key == RFC8032_TEST_VECTOR_PUBKEY {
+        bail!("refusing RFC 8032 test vector public key; configure a real release Ed25519 key");
+    }
     let pk = PublicKey::new(*public_key);
     pk.validate().map_err(|e| anyhow::anyhow!("invalid Ed25519 update public key: {e}"))?;
     let sig = Signature::from_slice(sig_bytes).map_err(|_| anyhow::anyhow!("manifest signature must be 64 bytes"))?;
@@ -267,8 +279,24 @@ pub fn verify_manifest_with_key(
         {
             bail!("invalid delta_from_sha256 for binary {:?}", bin.name);
         }
-        if bin.full_url.trim().is_empty() {
-            bail!("missing full_url for binary {:?}", bin.name);
+        if let Some(arch_url) = &bin.archive_url {
+            if arch_url.trim().is_empty() {
+                bail!("empty archive_url for binary {:?}", bin.name);
+            }
+            let arch_sha = bin
+                .archive_sha256
+                .as_deref()
+                .with_context(|| format!("missing archive_sha256 for binary {:?}", bin.name))?;
+            if !is_valid_sha256(arch_sha) {
+                bail!("invalid archive_sha256 for binary {:?}", bin.name);
+            }
+        } else if let Some(arch_sha) = &bin.archive_sha256
+            && !is_valid_sha256(arch_sha)
+        {
+            bail!("invalid archive_sha256 for binary {:?}", bin.name);
+        }
+        if bin.full_url.trim().is_empty() && bin.archive_url.is_none() {
+            bail!("missing full_url and archive_url for binary {:?}", bin.name);
         }
     }
     if let Some(arch) = &manifest.fallback_archive {
@@ -282,14 +310,37 @@ pub fn verify_manifest_with_key(
     Ok(manifest)
 }
 
-/// Resolves the active Ed25519 public key (`OFFICINA_UPDATE_PUBKEY` env override, else embedded).
-pub fn active_public_key() -> Result<[u8; 32]> {
-    if let Ok(raw) = std::env::var("OFFICINA_UPDATE_PUBKEY")
-        && !raw.trim().is_empty()
-    {
-        return decode_32_byte_key(&raw);
+fn resolve_trusted_public_key_from(
+    cli_public_key: Option<&str>,
+    runtime_env: Option<&str>,
+    compile_env: Option<&str>,
+) -> Result<Option<[u8; 32]>> {
+    let chosen = cli_public_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| runtime_env.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| compile_env.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(raw) = chosen else {
+        return Ok(None);
+    };
+    let key = decode_32_byte_key(raw)?;
+    if key == RFC8032_TEST_VECTOR_PUBKEY {
+        bail!("refusing RFC 8032 test vector public key; configure a real release Ed25519 key");
     }
-    Ok(DEFAULT_PUBLIC_KEY)
+    Ok(Some(key))
+}
+
+/// Resolves the trusted Ed25519 release verification key in strict priority order:
+/// `--public-key <HEX>` -> `OFFICINA_UPDATE_PUBKEY` runtime env -> compile-time `OFFICINA_UPDATE_PUBKEY`.
+/// Rejects the public RFC 8032 Test Vector #1 key. Returns `Ok(None)` for unsigned local builds.
+pub fn resolve_trusted_public_key(cli_public_key: Option<&str>) -> Result<Option<[u8; 32]>> {
+    let runtime = std::env::var("OFFICINA_UPDATE_PUBKEY").ok();
+    resolve_trusted_public_key_from(cli_public_key, runtime.as_deref(), option_env!("OFFICINA_UPDATE_PUBKEY"))
+}
+
+/// Resolves the active Ed25519 public key from runtime/compile-time configuration.
+pub fn active_public_key() -> Result<Option<[u8; 32]>> {
+    resolve_trusted_public_key(None)
 }
 
 /// Compresses `raw` into a standard RFC 8878 Zstandard frame using pure safe-Rust `yolowzstd`.
@@ -652,9 +703,61 @@ fn sibling_sig_source(manifest_source: &str) -> String {
     format!("{manifest_source}.sig")
 }
 
+struct UnpackCleanup(Vec<PathBuf>);
+
+impl Drop for UnpackCleanup {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Downloads, SHA-256 verifies, and unpacks a release `.zip` archive at most once per run,
+/// caching the unpacked directory by `(url, expected_sha256)` so multiple suite binaries inside
+/// the same archive (e.g. the 3 Officina exes in `officina-*.zip`) only fetch and extract once.
+fn ensure_archive_unpacked(
+    cache: &mut HashMap<(String, String), PathBuf>,
+    cleanup: &mut UnpackCleanup,
+    staged_dir: &Path,
+    url: &str,
+    expected_sha256: &str,
+    cancel: &Cancel,
+    report: &mut dyn FnMut(Progress),
+) -> Result<PathBuf> {
+    let key = (url.to_string(), expected_sha256.to_ascii_lowercase());
+    if let Some(dir) = cache.get(&key) {
+        return Ok(dir.clone());
+    }
+    report(Progress { stage: "Downloading release archive".into(), fraction: Some(0.5), ..Default::default() });
+    let arch_bytes = fetch_bytes(url, cancel)?;
+    let got_arch = sha256_bytes(&arch_bytes);
+    if !got_arch.eq_ignore_ascii_case(expected_sha256) {
+        bail!("release archive SHA-256 mismatch for {url} (expected {expected_sha256}, got {got_arch})");
+    }
+    let unpack = staged_dir.join(format!("archive-unpack-{}", cache.len()));
+    let _ = std::fs::remove_dir_all(&unpack);
+    std::fs::create_dir_all(&unpack)?;
+    cleanup.0.push(unpack.clone());
+    let arch_file = unpack.join("release-archive.zip");
+    std::fs::write(&arch_file, &arch_bytes)?;
+    let mut tar = if cfg!(windows) {
+        crate::ffmpeg::windows_tool("tar.exe", &unpack)
+    } else {
+        let mut c = crate::tools::command(Path::new("tar"));
+        c.current_dir(&unpack);
+        c
+    };
+    tar.args(["-xf", "release-archive.zip"]);
+    crate::ffmpeg::run(tar, cancel, &mut || {}).context("extracting release archive with tar -xf")?;
+    cache.insert(key, unpack.clone());
+    Ok(unpack)
+}
+
 /// Stages all installed suite binaries for `manifest` into `staged_dir`, preferring delta
-/// reconstruction when `delta_from_sha256` matches the installed binary, falling back to full
-/// binary download (`.zst` or raw), and finally `fallback_archive` via `tar.exe -xf`.
+/// reconstruction when `delta_from_sha256` matches the installed binary, else extracting from
+/// `archive_url` (caching each verified `.zip` once per run), else `full_url` (`.zst` or raw),
+/// and finally `fallback_archive`.
 pub fn stage_manifest(
     manifest: &UpdateManifest,
     exe_dir: &Path,
@@ -673,6 +776,8 @@ pub fn stage_manifest(
         bail!("no installed suite binaries in {} match manifest {}", exe_dir.display(), manifest.version);
     }
 
+    let mut archive_cache: HashMap<(String, String), PathBuf> = HashMap::new();
+    let mut unpack_cleanup = UnpackCleanup(Vec::new());
     let mut fallback_needed = Vec::new();
     for (idx, bin) in installed.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -697,53 +802,58 @@ pub fn stage_manifest(
             staged_ok = true;
         }
 
-        // 2) Fall back to full_url (Zstd-compressed or raw binary).
+        // 2) Extract from per-binary `archive_url` (cached once per unique verified zip).
+        if !staged_ok
+            && let (Some(arch_url), Some(arch_sha)) = (&bin.archive_url, &bin.archive_sha256)
+        {
+            let unpack = ensure_archive_unpacked(&mut archive_cache, &mut unpack_cleanup, staged_dir, arch_url, arch_sha, cancel, report)?;
+            let extracted = find_file_recursive(&unpack, &bin.name)
+                .with_context(|| format!("release archive {arch_url} did not contain {}", bin.name))?;
+            let got = sha256_file(&extracted)?;
+            if !got.eq_ignore_ascii_case(&target_sha) {
+                bail!("extracted {} SHA-256 mismatch (expected {target_sha}, got {got})", bin.name);
+            }
+            move_file_cross_device(&extracted, &dest)?;
+            staged_ok = true;
+        }
+
+        // 3) Fall back to `full_url` (Zstd-compressed or raw binary).
         if !staged_ok {
-            match fetch_bytes(&bin.full_url, cancel) {
-                Ok(raw) => {
-                    let payload = if raw.starts_with(&ZSTD_MAGIC) || bin.full_url.to_ascii_lowercase().ends_with(".zst") {
-                        decompress_zstd(&raw, MAX_BINARY_BYTES)?
-                    } else {
-                        raw
-                    };
-                    let got = sha256_bytes(&payload);
-                    if got != target_sha {
-                        bail!("SHA-256 mismatch for {} (expected {target_sha}, got {got})", bin.name);
-                    }
-                    atomic_write(&dest, &payload)?;
-                }
-                Err(e) if manifest.fallback_archive.is_some() => {
-                    tracing::warn!(binary = %bin.name, "direct download failed ({e:#}); will try fallback archive");
+            if bin.full_url.trim().is_empty() {
+                if manifest.fallback_archive.is_some() {
                     fallback_needed.push(*bin);
+                } else {
+                    bail!("no download source available for {}", bin.name);
                 }
-                Err(e) => return Err(e),
+            } else {
+                match fetch_bytes(&bin.full_url, cancel) {
+                    Ok(raw) => {
+                        let payload = if raw.starts_with(&ZSTD_MAGIC) || bin.full_url.to_ascii_lowercase().ends_with(".zst") {
+                            decompress_zstd(&raw, MAX_BINARY_BYTES)?
+                        } else {
+                            raw
+                        };
+                        let got = sha256_bytes(&payload);
+                        if got != target_sha {
+                            bail!("SHA-256 mismatch for {} (expected {target_sha}, got {got})", bin.name);
+                        }
+                        atomic_write(&dest, &payload)?;
+                    }
+                    Err(e) if manifest.fallback_archive.is_some() => {
+                        tracing::warn!(binary = %bin.name, "direct download failed ({e:#}); will try fallback archive");
+                        fallback_needed.push(*bin);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         expected_hashes.insert(bin.name.clone(), target_sha);
     }
 
-    // 3) Fallback archive extraction via Windows System32 tar.exe -xf.
+    // 4) Legacy fallback archive extraction via Windows System32 tar.exe -xf.
     if !fallback_needed.is_empty() {
         let arch = manifest.fallback_archive.as_ref().context("missing fallback_archive")?;
-        report(Progress { stage: "Downloading fallback archive".into(), fraction: Some(0.5), ..Default::default() });
-        let arch_bytes = fetch_bytes(&arch.url, cancel)?;
-        let got_arch = sha256_bytes(&arch_bytes);
-        if !got_arch.eq_ignore_ascii_case(&arch.sha256) {
-            bail!("fallback archive SHA-256 mismatch (expected {}, got {got_arch})", arch.sha256);
-        }
-        let unpack = staged_dir.join("archive-unpack");
-        std::fs::create_dir_all(&unpack)?;
-        let arch_file = unpack.join("release-archive.zip");
-        std::fs::write(&arch_file, &arch_bytes)?;
-        let mut tar = if cfg!(windows) {
-            crate::ffmpeg::windows_tool("tar.exe", &unpack)
-        } else {
-            let mut c = crate::tools::command(Path::new("tar"));
-            c.current_dir(&unpack);
-            c
-        };
-        tar.args(["-xf", "release-archive.zip"]);
-        crate::ffmpeg::run(tar, cancel, &mut || {}).context("extracting fallback archive with tar -xf")?;
+        let unpack = ensure_archive_unpacked(&mut archive_cache, &mut unpack_cleanup, staged_dir, &arch.url, &arch.sha256, cancel, report)?;
         for bin in fallback_needed {
             let extracted = find_file_recursive(&unpack, &bin.name)
                 .with_context(|| format!("fallback archive did not contain {}", bin.name))?;
@@ -753,7 +863,6 @@ pub fn stage_manifest(
             }
             move_file_cross_device(&extracted, &staged_dir.join(&bin.name))?;
         }
-        let _ = std::fs::remove_dir_all(&unpack);
     }
     Ok(expected_hashes)
 }
@@ -813,22 +922,46 @@ pub fn prepare_daemon_for_update(port: u16, token: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// High-level entry point for `officina update [--manifest <url_or_path>] [--check-only]`.
+/// High-level entry point for `officina update [--manifest <url_or_path>] [--public-key <hex>] [--check-only]`.
 pub fn run_cli_update(
     manifest_source: Option<&str>,
+    public_key: Option<&str>,
     check_only: bool,
     cancel: &Cancel,
     report: &mut dyn FnMut(Progress),
 ) -> Result<String> {
     let source = manifest_source.unwrap_or(DEFAULT_MANIFEST_URL);
+    let trusted_pk = resolve_trusted_public_key(public_key)?;
+    let current = env!("CARGO_PKG_VERSION");
+
+    if trusted_pk.is_none() && !check_only {
+        bail!("{UNSIGNED_BUILD_NOTICE}");
+    }
+
     report(Progress { stage: "Fetching update manifest".into(), ..Default::default() });
     let manifest_bytes = fetch_bytes(source, cancel)?;
+
+    let Some(pk) = trusted_pk else {
+        // Check-only on an unsigned build: still check version availability and report unsigned status.
+        let manifest: UpdateManifest = serde_json::from_slice(&manifest_bytes).context("parsing manifest.json")?;
+        let new_ver = parse_semver(&manifest.version).context("parsing manifest version")?;
+        let cur_ver = parse_semver(current).context("parsing current version")?;
+        return if new_ver > cur_ver {
+            Ok(format!(
+                "Update available: {} -> {} ({} binaries). {UNSIGNED_BUILD_NOTICE}",
+                current,
+                manifest.version,
+                manifest.binaries.len()
+            ))
+        } else {
+            Ok(format!("Already up to date ({current}). {UNSIGNED_BUILD_NOTICE}"))
+        };
+    };
+
     let sig_bytes = fetch_bytes(&sibling_sig_source(source), cancel)
         .with_context(|| format!("fetching detached Ed25519 signature for {source}"))?;
-    let pk = active_public_key()?;
     let state_path = updates_dir().join("state.json");
     let state = load_state(&state_path);
-    let current = env!("CARGO_PKG_VERSION");
 
     report(Progress { stage: "Verifying Ed25519 manifest signature".into(), ..Default::default() });
     let manifest = verify_manifest_with_key(&manifest_bytes, &sig_bytes, &pk, current, state.last_published_unix)?;
@@ -899,6 +1032,8 @@ mod tests {
                 sha256: "a".repeat(64),
                 delta_url: None,
                 delta_from_sha256: None,
+                archive_url: None,
+                archive_sha256: None,
                 full_url: format!("https://example.com/{name}.zst"),
                 size: 1234,
             }],
@@ -906,16 +1041,24 @@ mod tests {
         }
     }
 
+    fn fresh_test_keypair() -> ([u8; 32], [u8; 32]) {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let rng = SystemRandom::new();
+        let mut seed = [0u8; 32];
+        rng.fill(&mut seed).unwrap();
+        let kp = KeyPair::from_seed(Seed::new(seed));
+        let pk: [u8; 32] = kp.pk.as_ref().try_into().unwrap();
+        (seed, pk)
+    }
+
     #[test]
     fn ed25519_sign_verify_tampered_rejection_and_rollback_protection() {
-        let seed = [0x42u8; 32];
-        let kp = KeyPair::from_seed(Seed::new(seed));
-        let mut pk_bytes = [0u8; 32];
-        pk_bytes.copy_from_slice(kp.pk.as_ref());
+        let (seed_arr, pk_bytes) = fresh_test_keypair();
+        assert_ne!(pk_bytes, RFC8032_TEST_VECTOR_PUBKEY);
 
         let m = sample_manifest("1.1.0", 1_750_000_000, "officina.exe");
         let bytes = serde_json::to_vec(&m).unwrap();
-        let sig = sign_manifest(&bytes, &seed);
+        let sig = sign_manifest(&bytes, &seed_arr);
 
         // Valid signature + strictly newer semver + strictly newer timestamp succeeds.
         let verified = verify_manifest_with_key(&bytes, &sig, &pk_bytes, "1.0.0", 1_740_000_000).unwrap();
@@ -932,10 +1075,25 @@ mod tests {
         assert!(verify_manifest_with_key(&bytes, &bad_sig, &pk_bytes, "1.0.0", 1_740_000_000).is_err());
 
         // Wrong public key is rejected.
-        let wrong_kp = KeyPair::from_seed(Seed::new([0x99u8; 32]));
-        let mut wrong_pk = [0u8; 32];
-        wrong_pk.copy_from_slice(wrong_kp.pk.as_ref());
+        let (_, wrong_pk) = fresh_test_keypair();
         assert!(verify_manifest_with_key(&bytes, &sig, &wrong_pk, "1.0.0", 1_740_000_000).is_err());
+
+        // RFC 8032 Test Vector #1 public key MUST ALWAYS be rejected (both key resolver & verifier)!
+        let rfc8032_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let rfc8032_seed = decode_32_byte_key("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap();
+        let rfc8032_sig = sign_manifest(&bytes, &rfc8032_seed);
+        assert!(verify_manifest_with_key(&bytes, &rfc8032_sig, &RFC8032_TEST_VECTOR_PUBKEY, "1.0.0", 1_740_000_000).is_err());
+        assert!(resolve_trusted_public_key_from(Some(rfc8032_hex), None, None).is_err());
+        assert!(resolve_trusted_public_key_from(None, Some(rfc8032_hex), None).is_err());
+        assert!(resolve_trusted_public_key_from(None, None, Some(rfc8032_hex)).is_err());
+
+        // Key resolution priority: CLI -> runtime env -> compile env -> None.
+        let pk_hex: String = pk_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let wrong_hex: String = wrong_pk.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(resolve_trusted_public_key_from(Some(&pk_hex), Some(&wrong_hex), None).unwrap(), Some(pk_bytes));
+        assert_eq!(resolve_trusted_public_key_from(None, Some(&pk_hex), Some(&wrong_hex)).unwrap(), Some(pk_bytes));
+        assert_eq!(resolve_trusted_public_key_from(None, None, Some(&pk_hex)).unwrap(), Some(pk_bytes));
+        assert_eq!(resolve_trusted_public_key_from(None, None, None).unwrap(), None);
 
         // Downgrade and equal-version updates are rejected.
         assert!(verify_manifest_with_key(&bytes, &sig, &pk_bytes, "1.1.0", 1_740_000_000).is_err());
@@ -948,12 +1106,187 @@ mod tests {
         // Path traversal / unrecognized binary name is rejected even with valid signature.
         let evil = sample_manifest("1.1.0", 1_750_000_001, "../evil.exe");
         let evil_bytes = serde_json::to_vec(&evil).unwrap();
-        let evil_sig = sign_manifest(&evil_bytes, &seed);
+        let evil_sig = sign_manifest(&evil_bytes, &seed_arr);
         assert!(verify_manifest_with_key(&evil_bytes, &evil_sig, &pk_bytes, "1.0.0", 1_740_000_000).is_err());
 
         // Pre-release ordering: 1.1.0 > 1.1.0-rc.1 > 1.0.0.
         assert!(parse_semver("1.1.0").unwrap() > parse_semver("1.1.0-rc.1").unwrap());
         assert!(parse_semver("1.1.0-rc.1").unwrap() > parse_semver("1.0.0").unwrap());
+        assert_eq!(DEFAULT_MANIFEST_URL, "https://github.com/seninhas/upscaller/releases/latest/download/manifest.json");
+    }
+
+    #[test]
+    fn unsigned_build_check_only_reports_notice_and_apply_refuses() {
+        let root = temp_dir("unsigned");
+        let m = sample_manifest("99.0.0", 1_900_000_000, "officina.exe");
+        let manifest_path = root.join("manifest.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&m).unwrap()).unwrap();
+        let src = manifest_path.display().to_string();
+
+        if std::env::var_os("OFFICINA_UPDATE_PUBKEY").is_none() && option_env!("OFFICINA_UPDATE_PUBKEY").is_none() {
+            let msg = run_cli_update(Some(&src), None, true, &Cancel::default(), &mut |_| {}).unwrap();
+            assert!(msg.contains("99.0.0"), "{msg}");
+            assert!(msg.contains(UNSIGNED_BUILD_NOTICE), "{msg}");
+            let err = run_cli_update(Some(&src), None, false, &Cancel::default(), &mut |_| {}).unwrap_err();
+            assert!(err.to_string().contains(UNSIGNED_BUILD_NOTICE), "{err:#}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Minimal pure-Rust uncompressed ZIP writer for offline dual-zip staging tests.
+    fn write_store_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32(data);
+            let len = data.len() as u32;
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // store
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+            // Central directory header
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+        // End of central directory record
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn dual_zip_staging_supports_officina_only_and_full_five_exe_installs_with_archive_caching() {
+        let root = temp_dir("dual-zip");
+        let off_zip = root.join("officina-v1.1.0-win64.zip");
+        let cub_zip = root.join("cubiculum-v1.1.0-win64.zip");
+
+        let payloads: [(&str, &[u8]); 5] = [
+            ("officina-gui.exe", b"NEW-OFFICINA-GUI-PAYLOAD"),
+            ("officina.exe", b"NEW-OFFICINA-CLI-PAYLOAD"),
+            ("officina-daemon.exe", b"NEW-OFFICINA-DAEMON-PAYLOAD"),
+            ("cubiculum.exe", b"NEW-CUBICULUM-GUI-PAYLOAD"),
+            ("cubiculum-cli.exe", b"NEW-CUBICULUM-CLI-PAYLOAD"),
+        ];
+        write_store_zip(&off_zip, &payloads[..3]);
+        write_store_zip(&cub_zip, &payloads[3..]);
+        let off_zip_sha = sha256_file(&off_zip).unwrap();
+        let cub_zip_sha = sha256_file(&cub_zip).unwrap();
+
+        let binaries: Vec<BinaryArtifact> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, data))| {
+                let (arch_path, arch_sha) = if i < 3 { (&off_zip, &off_zip_sha) } else { (&cub_zip, &cub_zip_sha) };
+                BinaryArtifact {
+                    name: name.into(),
+                    sha256: sha256_bytes(data),
+                    delta_url: None,
+                    delta_from_sha256: None,
+                    archive_url: Some(arch_path.display().to_string()),
+                    archive_sha256: Some(arch_sha.clone()),
+                    full_url: root.join(format!("missing-{name}")).display().to_string(),
+                    size: data.len() as u64,
+                }
+            })
+            .collect();
+        let manifest = UpdateManifest {
+            version: "1.1.0".into(),
+            published_unix: 1_750_000_200,
+            binaries,
+            fallback_archive: None,
+        };
+
+        // Case 1: Officina-only (3-exe) install downloads/unpacks officina.zip ONLY ONCE and ignores cubiculum.zip.
+        let off_exe_dir = root.join("exe-officina");
+        let off_staged = root.join("staged-officina");
+        std::fs::create_dir_all(&off_exe_dir).unwrap();
+        for &(name, _) in &payloads[..3] {
+            std::fs::write(off_exe_dir.join(name), format!("old-{name}")).unwrap();
+        }
+        let mut dl_count = 0usize;
+        let hashes = stage_manifest(&manifest, &off_exe_dir, &off_staged, &Cancel::default(), &mut |p| {
+            if p.stage == "Downloading release archive" {
+                dl_count += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(dl_count, 1, "officina.zip must be downloaded and unpacked only once for 3 exes");
+        assert_eq!(hashes.len(), 3);
+        for &(name, data) in &payloads[..3] {
+            assert_eq!(std::fs::read(off_staged.join(name)).unwrap(), data);
+        }
+        assert!(!off_staged.join("cubiculum.exe").exists());
+
+        // Case 2: Full 5-exe install downloads/unpacks each zip once (total 2) and stages all 5 exes!
+        let full_exe_dir = root.join("exe-full");
+        let full_staged = root.join("staged-full");
+        std::fs::create_dir_all(&full_exe_dir).unwrap();
+        for &(name, _) in &payloads {
+            std::fs::write(full_exe_dir.join(name), format!("old-{name}")).unwrap();
+        }
+        let mut full_dl_count = 0usize;
+        let full_hashes = stage_manifest(&manifest, &full_exe_dir, &full_staged, &Cancel::default(), &mut |p| {
+            if p.stage == "Downloading release archive" {
+                full_dl_count += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(full_dl_count, 2, "officina.zip + cubiculum.zip must each unpack once");
+        assert_eq!(full_hashes.len(), 5);
+        for &(name, data) in &payloads {
+            assert_eq!(std::fs::read(full_staged.join(name)).unwrap(), data);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1005,6 +1338,8 @@ mod tests {
                 sha256: sha256_bytes(&target),
                 delta_url: Some(delta_path.display().to_string()),
                 delta_from_sha256: Some(sha256_bytes(&base)),
+                archive_url: None,
+                archive_sha256: None,
                 full_url: root.join("missing-full.zst").display().to_string(),
                 size: target.len() as u64,
             }],

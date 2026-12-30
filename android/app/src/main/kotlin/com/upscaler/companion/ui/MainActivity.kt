@@ -7,9 +7,11 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -48,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,8 +60,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -120,17 +126,37 @@ class MainActivity : ComponentActivity() {
     private var requestedRoute by mutableStateOf<Route?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         super.onCreate(savedInstanceState)
         handleIncomingIntent(intent)
         setContent {
             UpscalerTheme {
                 val app = application as UpscalerApp
+                val config by app.vault.config.collectAsState()
+                val features by app.prefs.features.collectAsState()
+                val pending by app.db.dao().observeAll().collectAsState(initial = emptyList())
+                var pcQueueCount by rememberSaveable { mutableIntStateOf(0) }
                 var backStackKeys by rememberSaveable { mutableStateOf(listOf(Route.Deck.key)) }
                 var pairFeedback by remember { mutableStateOf<String?>(null) }
 
                 fun push(route: Route) {
                     if (backStackKeys.lastOrNull() != route.key) {
                         backStackKeys = backStackKeys + route.key
+                    }
+                }
+
+                fun selectTopDestination(route: Route) {
+                    if (route != Route.Deck && !config.isPaired) {
+                        Toast.makeText(this@MainActivity, "Pair with PC first", Toast.LENGTH_SHORT).show()
+                        return
+                    }
+                    backStackKeys = if (route == Route.Deck) {
+                        listOf(Route.Deck.key)
+                    } else {
+                        listOf(Route.Deck.key, route.key)
                     }
                 }
 
@@ -152,15 +178,42 @@ class MainActivity : ComponentActivity() {
 
                 BackHandler(enabled = backStackKeys.size > 1) { pop() }
 
-                when (Route.fromKey(backStackKeys.lastOrNull())) {
+                val currentRoute = Route.fromKey(backStackKeys.lastOrNull())
+                val showCreateTab = config.isPaired || AppPrefs.MAKE in features || AppPrefs.CUBICULUM_FILMS in features
+                val showLibraryTab = config.isPaired || AppPrefs.LIBRARY in features
+                val totalQueueCount = pcQueueCount + pending.size
+
+                val bottomBar: @Composable () -> Unit = {
+                    NuntiusBottomBar(
+                        activeRoute = currentRoute,
+                        queueCount = totalQueueCount,
+                        showCreate = showCreateTab,
+                        showLibrary = showLibraryTab,
+                        onSelect = ::selectTopDestination,
+                    )
+                }
+
+                when (currentRoute) {
                     Route.Deck -> CompanionCommandDeck(
                         app = app,
                         externalSheetNote = pairFeedback,
                         onConsumeExternalSheetNote = { pairFeedback = null },
                         onNavigate = ::push,
+                        onPcQueueCountChanged = { pcQueueCount = it },
+                        bottomBar = bottomBar,
                     )
-                    Route.Library -> LibraryScreen(app = app, onBack = ::pop)
-                    Route.Create -> CreateScreen(app = app, onBack = ::pop)
+                    Route.Library -> LibraryScreen(
+                        app = app,
+                        onBack = ::pop,
+                        hasBottomBar = true,
+                        bottomBar = bottomBar,
+                    )
+                    Route.Create -> CreateScreen(
+                        app = app,
+                        onBack = ::pop,
+                        hasBottomBar = true,
+                        bottomBar = bottomBar,
+                    )
                     Route.Check -> CheckScreen(app = app, onBack = ::pop)
                     Route.Pair -> PairScreen(
                         onResult = { raw ->
@@ -268,6 +321,8 @@ private fun CompanionCommandDeck(
     externalSheetNote: String?,
     onConsumeExternalSheetNote: () -> Unit,
     onNavigate: (Route) -> Unit,
+    onPcQueueCountChanged: (Int) -> Unit,
+    bottomBar: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -279,6 +334,8 @@ private fun CompanionCommandDeck(
     val features by app.prefs.features.collectAsState()
     var choosing by rememberSaveable { mutableStateOf<String?>(null) }
     var pictures by rememberSaveable { mutableStateOf(false) }
+    var ingestExpanded by rememberSaveable { mutableStateOf(true) }
+    var pendingDeleteItem by remember { mutableStateOf<PcQueueItem?>(null) }
 
     // Collect SaveWorker states once for all PC queue cards.
     val allSaves by remember(context) {
@@ -314,6 +371,10 @@ private fun CompanionCommandDeck(
     val reconnect = remember { Channel<Unit>(Channel.CONFLATED) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val isOnline = sseConnected || health != null
+
+    LaunchedEffect(pcItems.size) {
+        onPcQueueCountChanged(pcItems.size)
+    }
 
     // Quick-Ingest strip state (survives rotation)
     var urlInput by rememberSaveable { mutableStateOf("") }
@@ -504,17 +565,26 @@ private fun CompanionCommandDeck(
         }, pictures = pictures)
     }
 
+    pendingDeleteItem?.let { target ->
+        ConfirmActionDialog(
+            title = "REMOVE FROM QUEUE?",
+            message = "Remove \"${target.name.ifBlank { "Item #${target.id}" }}\" from the PC queue?",
+            confirmLabel = "REMOVE",
+            onConfirm = {
+                pendingDeleteItem = null
+                scope.launch { runCatching { app.api.removeItem(config, target.id) } }
+            },
+            onDismiss = { pendingDeleteItem = null },
+        )
+    }
+
     Scaffold(
         containerColor = UpscalerColors.Bg,
+        bottomBar = bottomBar,
         topBar = {
             CommandDeckTopBar(
                 subtitle = if (config.isPaired) (health?.hostName ?: config.pcName).uppercase() else "UNPAIRED",
                 online = isOnline,
-                onOpenLibrary = if (config.isPaired && AppPrefs.LIBRARY in features) {
-                    { onNavigate(Route.Library) }
-                } else {
-                    null
-                },
                 onOpenPcSheet = {
                     openSheetManualExpanded = !config.isPaired
                     showPcSheet = true
@@ -523,8 +593,10 @@ private fun CompanionCommandDeck(
                     reconnect.trySend(Unit)
                     scope.launch {
                         if (config.isPaired) {
-                            health = runCatching { app.health(config) }.getOrNull()
-                            pcItems = runCatching { app.api.items(config) }.getOrDefault(pcItems)
+                            app.router.resolve(config, forceRefresh = true)
+                            val activeCfg = app.vault.current()
+                            health = runCatching { app.health(activeCfg) }.getOrNull()
+                            pcItems = runCatching { app.api.items(activeCfg) }.getOrDefault(pcItems)
                             if (pending.isNotEmpty()) IngestWorker.enqueue(context)
                         } else {
                             Toast.makeText(context, "Pair with PC first", Toast.LENGTH_SHORT).show()
@@ -539,9 +611,11 @@ private fun CompanionCommandDeck(
                 .fillMaxSize()
                 .padding(pad),
         ) {
-            // Pinned Quick-Ingest Command Strip
+            // Collapsible Quick-Ingest Command Strip
             QuickIngestCommandStrip(
                 app = app,
+                expanded = ingestExpanded,
+                onToggleExpanded = { ingestExpanded = !ingestExpanded },
                 urlInput = urlInput,
                 onUrlChange = {
                     urlInput = it
@@ -583,11 +657,6 @@ private fun CompanionCommandDeck(
                         pictures = false
                         choosing = collection
                     }
-                } else {
-                    null
-                },
-                onCreate = if (config.isPaired && AppPrefs.MAKE in features) {
-                    { onNavigate(Route.Create) }
                 } else {
                     null
                 },
@@ -732,12 +801,12 @@ private fun CompanionCommandDeck(
                     val filename = item.outputName ?: item.name.ifBlank { "upscaled_${item.id}" }
                     PcQueueItemCard(
                         item = item,
-                        config = config,
+                        thumbnailUrl = if (item.hasThumbnail) app.api.thumbnailUrl(config, item.id) else null,
                         saveState = saveStates[saveWorkKey],
                         onStart = { scope.launch { runCatching { app.api.startItem(config, item.id) }.onSuccess { followAgain(item) } } },
                         onCancel = { scope.launch { runCatching { app.api.cancelItem(config, item.id) } } },
                         onRetry = { scope.launch { runCatching { app.api.retryItem(config, item.id) }.onSuccess { followAgain(item) } } },
-                        onRemove = { scope.launch { runCatching { app.api.removeItem(config, item.id) } } },
+                        onRemove = { pendingDeleteItem = item },
                         onPlay = ownedKey?.let { key ->
                             { context.startActivity(PlayerActivity.intent(context, key, filename, item.kind)) }
                         },
@@ -802,11 +871,147 @@ private fun CompanionCommandDeck(
     }
 }
 
+/**
+ * Crisp 52dp matte Cold Steel 3-destination industrial bottom navigation bar (`DECK` · `CREATE` · `LIBRARY`).
+ */
+@Composable
+private fun NuntiusBottomBar(
+    activeRoute: Route,
+    queueCount: Int,
+    showCreate: Boolean,
+    showLibrary: Boolean,
+    onSelect: (Route) -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    Surface(color = UpscalerColors.Panel) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding(),
+        ) {
+            HorizontalDivider(thickness = 1.dp, color = UpscalerColors.Divider)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BottomNavItem(
+                    label = "DECK",
+                    badgeCount = queueCount,
+                    selected = activeRoute == Route.Deck,
+                    enabled = true,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        if (activeRoute != Route.Deck) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelect(Route.Deck)
+                        }
+                    },
+                )
+                if (showCreate) {
+                    BottomNavItem(
+                        label = "CREATE",
+                        badgeCount = 0,
+                        selected = activeRoute == Route.Create,
+                        enabled = true,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            if (activeRoute != Route.Create) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelect(Route.Create)
+                            }
+                        },
+                    )
+                }
+                if (showLibrary) {
+                    BottomNavItem(
+                        label = "LIBRARY",
+                        badgeCount = 0,
+                        selected = activeRoute == Route.Library,
+                        enabled = true,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            if (activeRoute != Route.Library) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelect(Route.Library)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomNavItem(
+    label: String,
+    badgeCount: Int,
+    selected: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .height(52.dp)
+            .clickable(enabled = enabled, onClick = onClick),
+    ) {
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth(0.56f)
+                    .height(2.dp)
+                    .background(UpscalerColors.Accent),
+            )
+        }
+        Row(
+            modifier = Modifier.align(Alignment.Center),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                color = if (selected) UpscalerColors.Text else UpscalerColors.Weak,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                fontSize = 11.sp,
+                letterSpacing = 0.8.sp,
+                maxLines = 1,
+            )
+            if (badgeCount > 0) {
+                Box(
+                    modifier = Modifier
+                        .clip(UpscalerRadii.InnerSegment)
+                        .background(if (selected) UpscalerColors.Accent else UpscalerColors.AccentSoft)
+                        .border(
+                            1.dp,
+                            if (selected) UpscalerColors.Accent else UpscalerColors.Accent.copy(alpha = 0.55f),
+                            UpscalerRadii.InnerSegment,
+                        )
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (badgeCount > 99) "99+" else "$badgeCount",
+                        color = if (selected) UpscalerColors.OnAccent else UpscalerColors.Accent,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun CommandDeckTopBar(
     subtitle: String,
     online: Boolean,
-    onOpenLibrary: (() -> Unit)?,
     onOpenPcSheet: () -> Unit,
     onRefresh: () -> Unit,
 ) {
@@ -849,30 +1054,9 @@ private fun CommandDeckTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    onOpenLibrary?.let { open ->
-                        Row(
-                            modifier = Modifier
-                                .height(34.dp)
-                                .clip(UpscalerRadii.Sharp)
-                                .background(UpscalerColors.SurfaceAlt)
-                                .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
-                                .clickable(onClick = open)
-                                .padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "LIBRARY",
-                                color = UpscalerColors.Text,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.5.sp,
-                            )
-                        }
-                    }
                     Row(
                         modifier = Modifier
-                            .height(34.dp)
+                            .height(38.dp)
                             .clip(UpscalerRadii.Sharp)
                             .background(UpscalerColors.SurfaceAlt)
                             .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
@@ -898,7 +1082,7 @@ private fun CommandDeckTopBar(
                     }
                     Box(
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(38.dp)
                             .clip(UpscalerRadii.Sharp)
                             .background(UpscalerColors.SurfaceAlt)
                             .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
@@ -909,7 +1093,7 @@ private fun CommandDeckTopBar(
                             imageVector = Icons.Default.Refresh,
                             contentDescription = "Refresh",
                             tint = UpscalerColors.Weak,
-                            modifier = Modifier.size(17.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }

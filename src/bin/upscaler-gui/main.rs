@@ -27,7 +27,6 @@
 mod auto;
 mod colours;
 mod companion;
-mod compare;
 mod presets;
 mod views;
 
@@ -40,7 +39,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use upscaler::shell::{play, recycle, reveal};
-use upscaler::ui::theme;
+use upscaler::ui::{compare, theme};
 use upscaler::comfy;
 use upscaler::config::Config;
 use upscaler::estimate::{self, Estimate};
@@ -61,6 +60,11 @@ use upscaler::tools::{self, Tools};
 
 fn main() -> eframe::Result {
     upscaler::logging::init(upscaler::APP_NAME);
+    if let Ok(me) = std::env::current_exe()
+        && let Some(dir) = me.parent()
+    {
+        upscaler::update::sweep_previous(dir);
+    }
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(|a| std::path::absolute(&a).unwrap_or_else(|_| a.into())).filter(|p| p.exists()).collect();
     let window = match prefs::data_dir().map(|d| Window::claim(&d).map(|w| (d, w))) {
         // There is a window already: it gets the files, and comes to the front.
@@ -77,12 +81,18 @@ fn main() -> eframe::Result {
         }
         None => None,
     };
+    let saved_prefs = prefs::Prefs::load();
+    let init_size = saved_prefs
+        .window_size
+        .map(|[w, h]| [w.max(1040.0), h.max(660.0)])
+        .unwrap_or([1280.0, 860.0]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(upscaler::APP_NAME)
             .with_icon(upscaler::ui::icon(include_bytes!("../../../assets/icons/upscaler.png")))
-            .with_inner_size([1280.0, 860.0])
-            .with_min_inner_size([980.0, 640.0])
+            .with_inner_size(init_size)
+            .with_min_inner_size([1040.0, 660.0])
+            .with_maximized(saved_prefs.window_maximized)
             .with_drag_and_drop(true),
         ..Default::default()
     };
@@ -114,6 +124,12 @@ pub enum Msg {
     OriginalRecycled(u64, Result<(), String>),
     CopyProgress(u64, Option<f32>),
     Copied(u64, Result<(PathBuf, u64), String>),
+    WakeDiag(upscaler::wake::WakeDiag),
+    AiSetupProgress(Progress),
+    AiSetupDone(Result<tools::SetupAiReport, String>),
+    UpdateProgress(Progress),
+    UpdateDone(Result<String, String>),
+    GpuMemoryFreed(String),
     Remote(companion::RemoteCmd),
     Auto(auto::News),
 }
@@ -141,6 +157,7 @@ pub struct PreviewKey {
     pub deinterlace: bool,
     pub sharp: bool,
     pub ai_style: options::AiStyle,
+    pub preclean: bool,
     /// Picture only: how much of the Sharp style.
     pub strength: u8,
     /// A picture's format: its preview is the finished file, so that Start can save it.
@@ -316,6 +333,8 @@ pub struct Item {
     pub remote_mode: Option<IngestMode>,
     /// And how the phone wants it.
     wish: Wish,
+    /// Optional trim points sent from Nuntius (`X-Trim-Start-Ms` / `X-Trim-End-Ms`), applied once probed.
+    pub pending_trim: queue::IngestTrim,
     /// The phone that sent it, if one did.
     pub from: Option<Origin>,
     /// That phone's library has it.
@@ -483,6 +502,7 @@ impl Item {
                 deinterlace: false,
                 sharp: p.choices.sharp,
                 ai_style: options::AiStyle::from_legacy_sharp(p.choices.sharp),
+                preclean: false,
                 strength: p.choices.strength,
                 format: if quick_crop { None } else { Some(p.choices.format) },
                 quick_crop,
@@ -500,6 +520,7 @@ impl Item {
             deinterlace: self.choices.deinterlace,
             sharp: self.choices.sharp,
             ai_style: self.effective_ai_style(),
+            preclean: self.overrides.preclean,
             strength: picture::FULL,
             format: None,
             quick_crop: false,
@@ -569,8 +590,8 @@ pub enum Action {
     Preview(u64),
     /// Instant lightweight scrub frame while dragging the timeline slider.
     ScrubPreview(u64, f32),
-    /// Reorders a `Ready` queue item to another `Ready` item's slot without disturbing `Working`/`Done` items.
-    Reorder(u64, u64),
+    /// Reorders a `Ready` queue item before or after another `Ready` item without disturbing `Working`/`Done` items.
+    Reorder(u64, u64, bool),
     /// Switches a picture between the fast 1:1 center-crop preview and full-picture preview.
     ToggleQuickCrop(u64),
     RetrySetup,
@@ -590,6 +611,24 @@ pub enum Action {
     RotateCompanionToken,
     /// Registers and starts the background `officina-daemon.exe` on Windows login.
     InstallCompanionDaemon,
+    /// Opens or closes the Settings & AI Runtime modal.
+    ToggleSettingsModal,
+    /// Opens Settings & AI modal and starts checking for signed updates.
+    OpenSettingsAndUpdate,
+    /// Runs `upscaler::tools::setup_ai` on a background thread.
+    RunSetupAi { models_only: bool },
+    /// Cancels an active `setup_ai` download/extraction.
+    CancelSetupAi,
+    /// Checks for (or applies) a signed release update via `upscaler::update`.
+    CheckForUpdates { apply: bool },
+    /// Cancels an active update check/download.
+    CancelUpdate,
+    /// Unloads resident ONNX and ComfyUI models from GPU memory.
+    FreeGpuMemory,
+    /// Opens Officina's rolling logs directory in Explorer.
+    OpenLogsFolder,
+    /// Copies a privacy-scrubbed diagnostics report to the clipboard.
+    CopyDiagnostics,
     /// Makes a small copy of a finished item.
     Copy(u64, share::Preset),
     CancelCopy(u64),
@@ -602,9 +641,32 @@ pub enum Action {
     SetQueueFilter(QueueFilter),
 }
 
+/// Link queued before startup setup finished; started once tools are ready.
+struct PendingLink {
+    url: String,
+    mode: Option<IngestMode>,
+    wish: Wish,
+    trim: queue::IngestTrim,
+    from: Option<Origin>,
+}
+
+/// State for the top-bar `SETTINGS & AI` modal.
+#[derive(Default)]
+pub struct SettingsState {
+    pub open: bool,
+    pub ai_setup_running: Option<(Cancel, Progress)>,
+    pub ai_report: Option<Result<tools::SetupAiReport, String>>,
+    pub update_running: Option<(Cancel, Progress)>,
+    pub update_status: Option<Result<String, String>>,
+    pub gpu_freed_note: Option<String>,
+    pub diag_copied_at: Option<Instant>,
+}
+
 pub struct App {
     pub config: Config,
     pub prefs: prefs::Prefs,
+    /// Last persisted window geometry `(size, maximized)` so idle frames never write `settings.toml`.
+    last_saved_window: (Option<[f32; 2]>, bool),
     /// Browsers with a profile on this PC, for "Use my sign-in from".
     pub browsers: Vec<fetch::Browser>,
     pub setup: Option<Result<(Tools, Gpu), String>>,
@@ -621,7 +683,7 @@ pub struct App {
     /// A delete waiting for the user's yes.
     pub confirm: Option<u64>,
     /// Links given before the start-up check finished; they start once it has.
-    pending_links: Vec<(String, Option<IngestMode>, Wish, Option<Origin>)>,
+    pending_links: Vec<PendingLink>,
     watcher: notify::Watcher,
     /// ComfyUI is there, for smoother motion.
     comfy: bool,
@@ -629,6 +691,7 @@ pub struct App {
     window: Option<Window>,
     looked_for_mail: Instant,
     pub companion: companion::CompanionState,
+    pub settings: SettingsState,
     pub news: upscaler::ui::news::Notice,
     pub auto: auto::AutoState,
     pub presets: presets::PresetState,
@@ -649,11 +712,13 @@ impl App {
         let scratch = job::scratch_dir(&config.work_dir);
         let _ = std::thread::Builder::new().name("upscaler-sweep".into()).spawn(move || sweep_previews(&scratch));
         let prefs = prefs::Prefs::load();
+        let last_saved_window = (prefs.window_size, prefs.window_maximized);
         let next_id = Arc::new(AtomicU64::new(1));
         let companion = companion::CompanionState::new(&config, prefs.companion_enabled, Arc::clone(&next_id), tx.clone(), ctx);
         let mut app = Self {
             config,
             prefs,
+            last_saved_window,
             browsers: fetch::Browser::installed(),
             setup: None,
             get_ffmpeg: Default::default(),
@@ -673,6 +738,7 @@ impl App {
             news: Default::default(),
             _chores: upscaler::chores::start(companion.bridge.clone(), prefs::Prefs::load),
             companion,
+            settings: SettingsState::default(),
             auto: auto::AutoState::default(),
             presets: presets::PresetState::load(),
             tx,
@@ -692,7 +758,13 @@ impl App {
                 restore_files.push(p.clone());
                 from_before.push(prefs::SavedItem { path: Some(p), ..s });
             } else if let Some(l) = s.link.filter(|l| fetch::is_link(l)) {
-                restore_links.push((l, s.download_only.then_some(IngestMode::DownloadOnly), s.wish, s.from));
+                restore_links.push(PendingLink {
+                    url: l,
+                    mode: s.download_only.then_some(IngestMode::DownloadOnly),
+                    wish: s.wish,
+                    trim: queue::IngestTrim::default(),
+                    from: s.from,
+                });
             }
         }
         // Videos dropped on the .exe, or opened with "Open with", arrive as arguments.
@@ -723,13 +795,17 @@ impl App {
             }
         }
         app.save_queue();
-        restore_links.extend(links.iter().map(|l| (l.to_string_lossy().into_owned(), None, Wish::default(), None)));
+        restore_links.extend(links.iter().map(|l| PendingLink {
+            url: l.to_string_lossy().into_owned(),
+            mode: None,
+            wish: Wish::default(),
+            trim: queue::IngestTrim::default(),
+            from: None,
+        }));
         app.pending_links = restore_links;
         if open_pair {
             app.companion.open = true;
-            app.companion.load_report();
-            app.companion.host_ip = upscaler::server::local_lan_ip();
-            app.companion.rebuild_qr(ctx);
+            app.companion.refresh_for_modal(&app.tx, ctx);
         }
         app
     }
@@ -890,6 +966,7 @@ impl App {
                 hand_error: None,
                 remote_mode: None,
                 wish: Wish::default(),
+                pending_trim: queue::IngestTrim::default(),
                 from: None,
                 recorded: false,
                 kept: (None, None),
@@ -951,14 +1028,21 @@ impl App {
     /// Adds a video from a web link: it is downloaded first, then read like a dropped file.
     /// `mode` and `wish` are what the phone asked for, if it came from there.
     fn add_link(&mut self, url: String, mode: Option<IngestMode>, wish: Wish, from: Option<Origin>) {
-        self.add_link_with_id(None, url, mode, wish, from);
+        self.add_link_with_id(None, url, mode, wish, queue::IngestTrim::default(), from);
     }
 
-    fn add_link_with_id(&mut self, reserved_id: Option<u64>, url: String, mode: Option<IngestMode>, wish: Wish, from: Option<Origin>) {
+    fn add_link_with_id(&mut self, reserved_id: Option<u64>, url: String, mode: Option<IngestMode>, wish: Wish, trim: queue::IngestTrim, from: Option<Origin>) {
         let url = url.trim().to_string();
         if let Some(item) = self.items.iter_mut().find(|i| i.link.as_deref() == Some(url.as_str()) && !matches!(i.status, Status::Done(_))) {
             if item.from.is_none() {
                 item.from = from;
+            }
+            if !trim.is_none() {
+                if item.offer.is_some() {
+                    trim.apply_to(&mut item.choices);
+                } else {
+                    item.pending_trim = trim;
+                }
             }
             // Sent again after it failed: try again, the way it is asked for now.
             if mode.is_some() && matches!(item.status, Status::DownloadFailed(_)) {
@@ -1006,6 +1090,7 @@ impl App {
             hand_error: None,
             remote_mode: mode,
             wish,
+            pending_trim: trim,
             from,
             recorded: false,
             kept: (None, None),
@@ -1132,8 +1217,8 @@ impl App {
                     for id in waiting {
                         self.download(id);
                     }
-                    for (link, mode, wish, from) in std::mem::take(&mut self.pending_links) {
-                        self.add_link(link, mode, wish, from);
+                    for p in std::mem::take(&mut self.pending_links) {
+                        self.add_link_with_id(None, p.url, p.mode, p.wish, p.trim, p.from);
                     }
                 }
                 Msg::Downloaded(id, result) => {
@@ -1175,6 +1260,8 @@ impl App {
                                 Analysis::Video(offer) => {
                                     let kept = item.kept.0.take().and_then(|was| offer.choices_again(&was));
                                     item.choices = kept.unwrap_or_else(|| queue::video_choices(&offer, &saved, &item.wish, &config));
+                                    item.pending_trim.apply_to(&mut item.choices);
+                                    item.pending_trim = queue::IngestTrim::default();
                                     item.offer = Some(offer);
                                 }
                                 Analysis::Picture(offer) => {
@@ -1327,6 +1414,36 @@ impl App {
                         }
                     }
                 }
+                Msg::WakeDiag(diag) => {
+                    self.companion.wake_checking = false;
+                    self.companion.wake = Some(diag);
+                }
+                Msg::AiSetupProgress(p) => {
+                    if let Some((_, prog)) = &mut self.settings.ai_setup_running {
+                        *prog = p;
+                    }
+                }
+                Msg::AiSetupDone(res) => {
+                    let ok = res.is_ok();
+                    self.settings.ai_setup_running = None;
+                    self.settings.ai_report = Some(res);
+                    if ok {
+                        self.setup = None;
+                        self.check_setup();
+                    }
+                }
+                Msg::UpdateProgress(p) => {
+                    if let Some((_, prog)) = &mut self.settings.update_running {
+                        *prog = p;
+                    }
+                }
+                Msg::UpdateDone(res) => {
+                    self.settings.update_running = None;
+                    self.settings.update_status = Some(res);
+                }
+                Msg::GpuMemoryFreed(msg) => {
+                    self.settings.gpu_freed_note = Some(msg);
+                }
                 Msg::Remote(cmd) => self.handle_remote(cmd),
                 Msg::Auto(news) => self.auto_news(news),
             }
@@ -1381,15 +1498,15 @@ impl App {
     fn handle_remote(&mut self, cmd: companion::RemoteCmd) {
         use companion::RemoteCmd;
         match cmd {
-            RemoteCmd::IngestLink(id, url, mode, wish, from) => {
-                self.add_link_with_id(Some(id), url, Some(mode), wish, from);
+            RemoteCmd::IngestLink(id, url, mode, wish, trim, from) => {
+                self.add_link_with_id(Some(id), url, Some(mode), wish, trim, from);
             }
-            RemoteCmd::IngestFile(id, path, mode, wish, from) => {
+            RemoteCmd::IngestFile(id, path, mode, wish, trim, from) => {
                 if let Some(added_id) = self.add_with_reserved_id(vec![path], Some(id))
                     && let Some(item) = self.item_mut(added_id)
                 {
                     item.remote_mode = Some(mode);
-                    (item.wish, item.from) = (wish, from);
+                    (item.wish, item.pending_trim, item.from) = (wish, trim, from);
                     self.save_queue();
                 }
             }
@@ -1520,11 +1637,7 @@ impl App {
                             backend = res.backend.label(),
                             "Target VMAF search converged"
                         );
-                        let nearest = [options::Quality::Balanced, options::Quality::High, options::Quality::Maximum]
-                            .into_iter()
-                            .min_by_key(|&q| res.cq.abs_diff(options::nvenc_cq(plan.choices.codec, q)))
-                            .unwrap_or(plan.choices.quality);
-                        plan.choices.quality = nearest;
+                        plan = plan.with_cq_override(res.cq);
                     }
                     Err(e) if e.is::<Cancelled>() => {
                         let _ = tx.send(Msg::Finished(id, Err(CANCELLED.to_string())));
@@ -1903,8 +2016,8 @@ impl App {
             }
             Action::Preview(id) => self.request_preview(id),
             Action::ScrubPreview(id, at) => self.request_scrub_preview(id, at),
-            Action::Reorder(from_id, to_id) => {
-                if reorder_ready_item(&mut self.items, from_id, to_id) {
+            Action::Reorder(from_id, to_id, insert_after) => {
+                if reorder_ready_item(&mut self.items, from_id, to_id, insert_after) {
                     self.save_queue();
                 }
             }
@@ -1955,9 +2068,7 @@ impl App {
             Action::ToggleCompanionModal => {
                 self.companion.open = !self.companion.open;
                 if self.companion.open {
-                    self.companion.load_report();
-                    self.companion.host_ip = upscaler::server::local_lan_ip();
-                    self.companion.rebuild_qr(&self.ctx);
+                    self.companion.refresh_for_modal(&self.tx, &self.ctx);
                 }
             }
             Action::SetCompanionEnabled(on) => {
@@ -1987,7 +2098,127 @@ impl App {
                     Err(e) => self.companion.error = Some(format!("{e:#}")),
                 }
             }
+            Action::ToggleSettingsModal => {
+                self.settings.open = !self.settings.open;
+                if self.settings.open && self.settings.ai_report.is_none() && self.settings.ai_setup_running.is_none() {
+                    self.start_setup_ai(true);
+                }
+            }
+            Action::OpenSettingsAndUpdate => {
+                self.settings.open = true;
+                if self.settings.ai_report.is_none() && self.settings.ai_setup_running.is_none() {
+                    self.start_setup_ai(true);
+                }
+                if self.settings.update_running.is_none() {
+                    self.start_update_check(true);
+                }
+            }
+            Action::RunSetupAi { models_only } => {
+                if self.settings.ai_setup_running.is_none() {
+                    self.start_setup_ai(models_only);
+                }
+            }
+            Action::CancelSetupAi => {
+                if let Some((cancel, _)) = &self.settings.ai_setup_running {
+                    cancel.cancel();
+                }
+            }
+            Action::CheckForUpdates { apply } => {
+                if self.settings.update_running.is_none() {
+                    self.start_update_check(!apply);
+                }
+            }
+            Action::CancelUpdate => {
+                if let Some((cancel, _)) = &self.settings.update_running {
+                    cancel.cancel();
+                }
+            }
+            Action::FreeGpuMemory => {
+                self.settings.gpu_freed_note = Some("Releasing GPU memory…".into());
+                self.spawn("officina-free-vram", |tx| {
+                    let freed = upscaler::vram::free_all_gpu_memory();
+                    let _ = tx.send(Msg::GpuMemoryFreed(freed.message));
+                });
+            }
+            Action::OpenLogsFolder => {
+                if let Some(dir) = upscaler::logging::log_dir(upscaler::APP_NAME) {
+                    let _ = std::fs::create_dir_all(&dir);
+                    play(&dir);
+                }
+            }
+            Action::CopyDiagnostics => {
+                let text = self.diagnostics_text();
+                self.ctx.copy_text(text);
+                self.settings.diag_copied_at = Some(Instant::now());
+            }
         }
+    }
+
+    fn start_setup_ai(&mut self, models_only: bool) {
+        let cancel = Cancel::default();
+        self.settings.ai_setup_running = Some((cancel.clone(), Progress { stage: if models_only { "Scanning AI models…".into() } else { "Starting AI runtime setup…".into() }, ..Default::default() }));
+        let ctx = self.ctx.clone();
+        self.spawn("officina-setup-ai", move |tx| {
+            let ptx = tx.clone();
+            let pctx = ctx.clone();
+            let res = tools::setup_ai(models_only, &cancel, &mut |p| {
+                let _ = ptx.send(Msg::AiSetupProgress(p));
+                pctx.request_repaint();
+            })
+            .map_err(|e| if e.is::<Cancelled>() { "AI setup cancelled.".into() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::AiSetupDone(res));
+        });
+    }
+
+    fn start_update_check(&mut self, check_only: bool) {
+        let cancel = Cancel::default();
+        self.settings.update_running = Some((cancel.clone(), Progress { stage: if check_only { "Checking for updates…".into() } else { "Downloading signed update…".into() }, ..Default::default() }));
+        let ctx = self.ctx.clone();
+        self.spawn("officina-update", move |tx| {
+            let ptx = tx.clone();
+            let pctx = ctx.clone();
+            let res = upscaler::update::run_cli_update(None, None, check_only, &cancel, &mut |p| {
+                let _ = ptx.send(Msg::UpdateProgress(p));
+                pctx.request_repaint();
+            })
+            .map_err(|e| if e.is::<Cancelled>() { "Update cancelled.".into() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::UpdateDone(res));
+        });
+    }
+
+    fn diagnostics_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("Officina Studio v{}\n", env!("CARGO_PKG_VERSION")));
+        out.push_str(&format!("OS: {} ({})\n", std::env::consts::OS, std::env::consts::ARCH));
+        match &self.setup {
+            Some(Ok((t, g))) => {
+                out.push_str(&format!("GPU: {} (NVENC: {})\n", g.summary(), if g.has_nvenc() { "yes" } else { "no" }));
+                out.push_str(&format!("AI Engine: {}\n", t.ai.map(|a| a.label()).unwrap_or_else(|| "none".into())));
+                out.push_str(&format!("FFmpeg: {}\n", t.ffmpeg_version()));
+                out.push_str(&format!("yt-dlp: {} | gallery-dl: {}\n", t.ytdlp.is_some(), t.gallery_dl.is_some()));
+            }
+            Some(Err(e)) => out.push_str(&format!("Setup error: {e}\n")),
+            None => out.push_str("Setup: probing…\n"),
+        }
+        let c = &self.companion;
+        out.push_str(&format!(
+            "Companion: {} (port {}, TLS={}, SPKI={}, Tailscale={}, WoL={})\n",
+            if c.external_daemon { "external-daemon" } else if c.server.is_some() { "embedded" } else { "off" },
+            c.port,
+            c.require_tls,
+            if c.spki_b64url.is_empty() { "none".into() } else { companion::short_spki(&c.spki_b64url) },
+            c.tailscale_ip.is_some(),
+            c.wake.as_ref().map(|w| w.status.as_str()).unwrap_or("unknown"),
+        ));
+        let recent = upscaler::logging::recent_error_lines(upscaler::APP_NAME, 25);
+        if !recent.is_empty() {
+            out.push_str("\nRecent log warnings/errors:\n");
+            for line in recent {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        out
     }
 
     fn update_title(&mut self) {
@@ -2053,6 +2284,14 @@ impl eframe::App for App {
         self.receive();
         self.take_mail();
         self.auto_tick(ctx);
+        if self.companion.update_shutdown_requested() && !self.auto.close_anyway {
+            tracing::info!("Update shutdown requested via /api/v1/admin/prepare-update; closing cleanly");
+            self.handle(Action::StopAll);
+            self.companion.stop();
+            self.save_queue();
+            self.auto.close_anyway = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.publish();
         let busy = self.setup.is_none()
             || self.items.iter().any(|i| {
@@ -2062,7 +2301,9 @@ impl eframe::App for App {
                     || i.preview.debounce_until.is_some()
             })
             || self.ytdlp_update.as_ref().is_some_and(Option::is_none)
-            || self.get_face.is_working();
+            || self.get_face.is_working()
+            || self.settings.ai_setup_running.is_some()
+            || self.settings.update_running.is_some();
         let debouncing = self.items.iter().any(|i| i.preview.debounce_until.is_some());
         if debouncing {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -2074,13 +2315,27 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut actions = Vec::new();
 
+        // Track current window geometry in memory (persisted cleanly on exit without dirtying idle frames).
+        let (vp_rect, vp_max, vp_min) = ui.ctx().input(|i| (i.viewport().inner_rect, i.viewport().maximized, i.viewport().minimized));
+        if !vp_min.unwrap_or(false) {
+            let max = vp_max.unwrap_or(false);
+            self.prefs.window_maximized = max;
+            if !max
+                && let Some(r) = vp_rect
+                && r.width() >= 640.0
+                && r.height() >= 480.0
+            {
+                self.prefs.window_size = Some([r.width().round(), r.height().round()]);
+            }
+        }
+
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
             actions.push(Action::Add(dropped));
         }
         // Global Ctrl+V multi-line URL & file path paste, plus desktop keyboard shortcuts when no text box is focused.
-        let modal_open = self.confirm.is_some() || self.companion.open || self.auto_modal_open();
-        if !modal_open && ui.ctx().memory(|m| m.focused().is_none()) {
+        let modal_open = self.confirm.is_some() || self.companion.open || self.settings.open || self.auto_modal_open();
+        if !modal_open && !ui.ctx().egui_wants_keyboard_input() {
             let mut pasted: Vec<String> = ui.ctx().input(|i| {
                 i.events.iter().filter_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }).collect()
             });
@@ -2110,7 +2365,7 @@ impl eframe::App for App {
             });
             if open_files {
                 actions.push(Action::Pick);
-            } else if start_run && !self.running && matches!(self.setup, Some(Ok(_))) {
+            } else if start_run && matches!(self.setup, Some(Ok(_))) {
                 let has_ready = self.items.iter().any(|it| matches!(it.status, Status::Ready) && it.blocker(&self.config).is_none());
                 if has_ready {
                     actions.push(Action::Start);
@@ -2144,7 +2399,9 @@ impl eframe::App for App {
         }
 
         views::top_bar(ui, self, &mut actions);
-        self.news.show(ui);
+        if self.news.show_with_update(ui) {
+            actions.push(Action::OpenSettingsAndUpdate);
+        }
         views::bottom_bar(ui, self, &mut actions);
         if !self.items.is_empty() || self.auto.server.as_ref().is_some_and(|s| !s.items.is_empty()) {
             views::queue_panel(ui, self, &mut actions);
@@ -2153,6 +2410,7 @@ impl eframe::App for App {
         views::central(ui, self, &mut actions);
         views::confirm_delete(ui, self, &mut actions);
         views::companion_modal(ui, self, &mut actions);
+        views::settings_modal(ui, self, &mut actions);
         auto::modals(ui, self, &mut actions);
         upscaler::ui::drop_overlay(ui, "DROP TO QUEUE");
 
@@ -2167,6 +2425,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if (self.prefs.window_size, self.prefs.window_maximized) != self.last_saved_window {
+            self.prefs.save();
+            self.last_saved_window = (self.prefs.window_size, self.prefs.window_maximized);
+        }
         self.companion.stop();
         self.save_queue();
         for i in &mut self.items {
@@ -2261,10 +2523,11 @@ fn read_clipboard_text_fallback() -> Option<String> {
     }
 }
 
-/// Reorders a `Status::Ready` item (`dragged_id`) to another `Status::Ready` item's slot
-/// (`target_id`), shifting ONLY `Ready` items so `Working`, `Queued`, and `Done` items stay
-/// pinned at their exact original indices. Returns `true` if the order changed.
-pub fn reorder_ready_item(items: &mut [Item], dragged_id: u64, target_id: u64) -> bool {
+/// Reorders a `Status::Ready` item (`dragged_id`) immediately before (`insert_after == false`)
+/// or after (`insert_after == true`) another `Status::Ready` item (`target_id`), shifting ONLY
+/// `Ready` items so `Working`, `Queued`, and `Done` items stay pinned at their exact original
+/// indices. Returns `true` if the order changed.
+pub fn reorder_ready_item(items: &mut [Item], dragged_id: u64, target_id: u64, insert_after: bool) -> bool {
     if dragged_id == target_id {
         return false;
     }
@@ -2272,8 +2535,15 @@ pub fn reorder_ready_item(items: &mut [Item], dragged_id: u64, target_id: u64) -
     let Some(from_rank) = ready_slots.iter().position(|&idx| items[idx].id == dragged_id) else {
         return false;
     };
-    let Some(to_rank) = ready_slots.iter().position(|&idx| items[idx].id == target_id) else {
+    let Some(target_rank) = ready_slots.iter().position(|&idx| items[idx].id == target_id) else {
         return false;
+    };
+    let to_rank = if from_rank < target_rank {
+        if insert_after { target_rank } else { target_rank - 1 }
+    } else if insert_after {
+        target_rank + 1
+    } else {
+        target_rank
     };
     if from_rank == to_rank {
         return false;
@@ -2331,6 +2601,7 @@ mod tests {
             hand_error: None,
             remote_mode: None,
             wish: Wish::default(),
+            pending_trim: queue::IngestTrim::default(),
             from: None,
             recorded: false,
             kept: (None, None),
@@ -2403,19 +2674,31 @@ mod tests {
         ];
 
         // Moving Working or Done items is rejected.
-        assert!(!reorder_ready_item(&mut items, 1, 2));
-        assert!(!reorder_ready_item(&mut items, 2, 3));
-        assert!(!reorder_ready_item(&mut items, 2, 2));
-        assert!(!reorder_ready_item(&mut items, 99, 2));
+        assert!(!reorder_ready_item(&mut items, 1, 2, false));
+        assert!(!reorder_ready_item(&mut items, 2, 3, true));
+        assert!(!reorder_ready_item(&mut items, 2, 2, false));
+        assert!(!reorder_ready_item(&mut items, 99, 2, false));
 
-        // Dragging Ready(5) onto Ready(2) moves only Ready slots; Working(1) and Done(3) stay pinned.
-        assert!(reorder_ready_item(&mut items, 5, 2));
+        // Dropping Ready(5) onto upper half of Ready(2) places 5 BEFORE 2; Working(1) and Done(3) stay pinned.
+        assert!(reorder_ready_item(&mut items, 5, 2, false));
         let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
         assert_eq!(ids, vec![1, 5, 3, 2, 4]);
 
-        // Dragging Ready(5) down onto Ready(4) shifts Ready slots downward cleanly.
-        assert!(reorder_ready_item(&mut items, 5, 4));
+        // Dropping Ready(5) onto upper half of Ready(4) places 5 BEFORE 4 (between 2 and 4).
+        assert!(reorder_ready_item(&mut items, 5, 4, false));
+        let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 5, 4]);
+
+        // Dropping Ready(5) onto lower half of Ready(4) places 5 AFTER 4.
+        assert!(reorder_ready_item(&mut items, 5, 4, true));
         let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
         assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+
+        // Dropping Ready(2) onto upper half of Ready(4) is a no-op since 2 is already before 4.
+        assert!(!reorder_ready_item(&mut items, 2, 4, false));
+        // Dropping Ready(2) onto lower half of Ready(4) places 2 AFTER 4.
+        assert!(reorder_ready_item(&mut items, 2, 4, true));
+        let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec![1, 4, 3, 2, 5]);
     }
 }

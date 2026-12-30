@@ -319,6 +319,11 @@ fn start_within(
     let stop = Arc::new(AtomicBool::new(false));
     let makes = Makes::open(backend.makes_file(), Some(backend.download_dir()));
     let push = push_store.unwrap_or_else(push::PushStore::open);
+    let initial_phone_tags: HashMap<String, String> = push
+        .phone_ids()
+        .into_iter()
+        .map(|pid| (crate::library::phone_tag(&pid), pid))
+        .collect();
     makes.set_push(Arc::clone(&push));
     makes.set_cubiculum_dir(cubiculum_dir.clone());
     makes.kick(&backend);
@@ -341,7 +346,7 @@ fn start_within(
         cubiculum_dir,
         presets_path: Mutex::new(None),
         comfy_override: Mutex::new(None),
-        phone_tags: Mutex::new(HashMap::new()),
+        phone_tags: Mutex::new(initial_phone_tags),
         last_request: Mutex::new(None),
         wake: Mutex::new(wake::WakeDiag::unknown()),
         sse_wakers: Mutex::new(Vec::new()),
@@ -537,6 +542,51 @@ impl ServerCtx {
     }
 }
 
+/// Detects `(phone_tag, item_key)` pairs for items newly transitioning into `ItemState::Done`.
+/// The first `QueueEvent::Snapshot` establishes the startup baseline without firing notifications;
+/// subsequent `QueueEvent::Snapshot` (emitted by `GuiBridge` in `officina-gui`) and
+/// `QueueEvent::Updated` events fire for every item that newly reaches `Done`.
+fn detect_newly_done(
+    ev: QueueEvent,
+    initialized: &mut bool,
+    seen_done: &mut HashSet<u64>,
+) -> Vec<(String, String)> {
+    let mut newly_done = Vec::new();
+    match ev {
+        QueueEvent::Snapshot { items } => {
+            let mut present_done = HashSet::new();
+            for it in items {
+                if it.state == crate::queue::ItemState::Done {
+                    present_done.insert(it.id);
+                    if seen_done.insert(it.id) && *initialized
+                        && let (Some(tag), Some(key)) = (it.phone, it.key)
+                    {
+                        newly_done.push((tag, key));
+                    }
+                }
+            }
+            seen_done.retain(|id| present_done.contains(id));
+            *initialized = true;
+        }
+        QueueEvent::Updated { item } => {
+            *initialized = true;
+            if item.state == crate::queue::ItemState::Done {
+                if seen_done.insert(item.id)
+                    && let (Some(tag), Some(key)) = (item.phone, item.key)
+                {
+                    newly_done.push((tag, key));
+                }
+            } else {
+                seen_done.remove(&item.id);
+            }
+        }
+        QueueEvent::Removed { id } => {
+            seen_done.remove(&id);
+        }
+    }
+    newly_done
+}
+
 /// Watches queue item completion events (event-driven, zero polling) and fires RFC 8291 + VAPID
 /// Web Push wakeups for items submitted by phones with a registered UnifiedPush endpoint.
 fn spawn_push_completion_watcher(ctx: &Arc<ServerCtx>) {
@@ -546,31 +596,16 @@ fn spawn_push_completion_watcher(ctx: &Arc<ServerCtx>) {
     c.backend.subscribe_into(tx);
     let _ = std::thread::Builder::new().name("officina-push-watch".into()).spawn(move || {
         let mut seen_done: HashSet<u64> = HashSet::new();
+        let mut initialized = false;
         while !c.stop.load(Ordering::Acquire) {
             let Ok(ev) = rx.recv() else { break };
             if c.stop.load(Ordering::Acquire) {
                 break;
             }
-            match ev {
-                QueueEvent::Snapshot { items } => {
-                    for it in items {
-                        if it.state == crate::queue::ItemState::Done {
-                            seen_done.insert(it.id);
-                        }
-                    }
-                }
-                QueueEvent::Updated { item } => {
-                    if item.state == crate::queue::ItemState::Done && seen_done.insert(item.id)
-                        && let (Some(tag), Some(key)) = (&item.phone, &item.key)
-                    {
-                        let phone_id = c.phone_tags.lock().unwrap_or_else(|e| e.into_inner()).get(tag).cloned();
-                        if let Some(pid) = phone_id {
-                            c.push.notify_done(&pid, key);
-                        }
-                    }
-                }
-                QueueEvent::Removed { id } => {
-                    seen_done.remove(&id);
+            for (tag, key) in detect_newly_done(ev, &mut initialized, &mut seen_done) {
+                let phone_id = c.phone_tags.lock().unwrap_or_else(|e| e.into_inner()).get(&tag).cloned();
+                if let Some(pid) = phone_id {
+                    c.push.notify_done(&pid, &key);
                 }
             }
         }
@@ -2767,7 +2802,169 @@ mod tests {
         assert!(srv.update_shutdown_flag().load(Ordering::Acquire));
         assert!(cb_fired.load(Ordering::Acquire));
 
+        // 9) Wire-parity assertions:
+        //    - DELETE /api/v1/push/register unregisters cleanly
+        let (code, _, body) = raw_http_full(
+            srv.port,
+            &format!("DELETE /api/v1/push/register HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nX-Phone-Id: {phone_a}\r\nConnection: close\r\n\r\n"),
+        );
+        assert_eq!((code, body.as_str()), (200, r#"{"ok":true}"#));
+        assert!(push_store.get(phone_a).is_none());
+
+        //    - GET /api/v1/cubiculum/works/{id}/source parity + Dual-Vault 403 + Cache-Control: no-store
+        let (code, _, body) = req_get("/api/v1/cubiculum/works/pubwork0000000001/source", "");
+        assert_eq!((code, body.as_str()), (200, "BEFORE-PUBLIC-BYTES"));
+        let (code, _, _) = req_get("/api/v1/cubiculum/works/privwrk0000000002/source", "");
+        assert_eq!(code, 403);
+        let (code, hdrs, body) = req_get("/api/v1/cubiculum/works/privwrk0000000002/source", "X-Cubiculum-Private: 1\r\n");
+        assert_eq!((code, body.as_str()), (200, "BEFORE-PRIVATE-BYTES"));
+        assert!(hdrs.to_ascii_lowercase().contains("cache-control: no-store"), "{hdrs}");
+
+        //    - has_source on GET /api/v1/library AND GET /api/v1/cubiculum/works + no-store on private works & favourite
+        let (code, _, body) = req_get("/api/v1/library", &format!("X-Phone-Id: {phone_a}\r\n"));
+        assert_eq!(code, 200, "{body}");
+        let lib_v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let src_entry = lib_v["items"].as_array().unwrap().iter().find(|i| i["key"] == "key-src00000000001").unwrap();
+        assert_eq!(src_entry["has_source"], true);
+
+        let (code, hdrs, body) = req_get("/api/v1/cubiculum/works", "X-Cubiculum-Private: 1\r\n");
+        assert_eq!(code, 200, "{body}");
+        assert!(hdrs.to_ascii_lowercase().contains("cache-control: no-store"), "{hdrs}");
+        let cw_v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(cw_v["items"].as_array().unwrap().iter().all(|i| i["has_source"] == true));
+
+        let (code, hdrs, body) = req_post("/api/v1/cubiculum/works/privwrk0000000002/favourite", "X-Cubiculum-Private: 1\r\n", "");
+        assert_eq!(code, 200, "{body}");
+        assert!(hdrs.to_ascii_lowercase().contains("cache-control: no-store"), "{hdrs}");
+
+        //    - auto-mask accepts fallback x/y JSON fields, X-Mask-X/X-Mask-Y headers, and ?x=&y= query params
+        {
+            let _vram_guard = crate::vram::TEST_VRAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _lease = crate::vram::claim_video_upscale();
+            let (code, _, _) = req_post(
+                "/api/v1/make/auto-mask",
+                "",
+                r#"{"source_work_id":"pubwork0000000001","x":0.25,"y":0.75}"#,
+            );
+            assert_eq!(code, 409, "x/y JSON fallback must reach GPU busy check, not 400");
+            let (code, _, _) = req_post(
+                "/api/v1/make/auto-mask?x=0.3&y=0.4",
+                "Content-Type: image/jpeg\r\nX-Mask-X: 0.3\r\nX-Mask-Y: 0.4\r\n",
+                "FAKEJPEG",
+            );
+            assert_eq!(code, 409, "X-Mask-X/Y + ?x=&y= fallback must reach GPU busy check, not 400");
+        }
+
+        //    - films list & detail include shape, style, has_draft; remake-outdated includes queued count
+        let (code, _, body) = req_get("/api/v1/cubiculum/films", "");
+        assert_eq!(code, 200, "{body}");
+        let fl: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(fl["films"][0]["shape"].as_str(), Some("wide"));
+        assert!(fl["films"][0]["style"].is_string());
+        assert_eq!(fl["films"][0]["has_draft"], true);
+        let (code, _, body) = req_get(&format!("/api/v1/cubiculum/films/{pub_film_id}"), "");
+        assert_eq!(code, 200, "{body}");
+        let fd: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(fd["shape"].as_str(), Some("wide"));
+        assert!(fd["style"].is_string());
+        assert_eq!(fd["has_draft"], true);
+        assert_eq!(fd["shots"][0]["shot_id"].as_str(), Some(pub_shot_id.as_str()));
+        assert_eq!(fd["shots"][0]["still_approved"], true);
+
+        let (code, _, body) = req_post(&format!("/api/v1/cubiculum/films/{pub_film_id}/remake-outdated"), "", "");
+        assert_eq!(code, 202, "{body}");
+        let ro: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(ro["queued"].as_u64(), Some(ro["items"].as_array().unwrap().len() as u64));
+
         srv.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_ipv4_mapped_and_push_startup_seeding_and_snapshot_done_detection() {
+        // 1) IPv4-mapped IPv6 loopback detection.
+        assert!(routes::is_loopback_ip("127.0.0.1".parse().unwrap()));
+        assert!(routes::is_loopback_ip("::1".parse().unwrap()));
+        assert!(routes::is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!routes::is_loopback_ip("192.168.1.10".parse().unwrap()));
+        assert!(!routes::is_loopback_ip("::ffff:192.168.1.10".parse().unwrap()));
+
+        // 2) Startup seeding of ctx.phone_tags from persisted PushStore subscriptions.
+        let dir = std::env::temp_dir().join(format!("officina-push-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let push_store = push::PushStore::open_at(dir.join("vapid.key"), dir.join("push-endpoints.json")).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let ua_priv = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng).unwrap();
+        let ua_pub = ua_priv.compute_public_key().unwrap();
+        use base64::Engine as _;
+        let phone_id = "phone-seed12345678";
+        push_store
+            .register(
+                phone_id,
+                push::PushSubscription {
+                    endpoint: "https://ntfy.sh/seeded-topic".into(),
+                    p256dh: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ua_pub.as_ref()),
+                    auth: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([5u8; 16]),
+                },
+            )
+            .unwrap();
+        let reloaded = push::PushStore::open_at(dir.join("vapid.key"), dir.join("push-endpoints.json")).unwrap();
+        let backend = DummyBackend::new(&dir);
+        let srv = start_within(
+            Limits::default(),
+            backend,
+            "127.0.0.1",
+            0,
+            "0123456789abcdef0123456789abcdef".into(),
+            IngestMode::Queue,
+            1 << 20,
+            false,
+            None,
+            None,
+            false,
+            Some(reloaded),
+        )
+        .unwrap();
+        let expected_tag = crate::library::phone_tag(phone_id);
+        assert_eq!(srv.ctx.phone_tags.lock().unwrap().get(&expected_tag).map(String::as_str), Some(phone_id));
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3) detect_newly_done ignores initial Snapshot baseline, then fires on post-baseline Snapshot & Updated transitions.
+        let mk_item = |id: u64, state: ItemState, key: &str| {
+            let mut it = ItemSnapshot::placeholder(id, format!("item-{id}"), IngestMode::Queue);
+            it.state = state;
+            it.phone = Some(expected_tag.clone());
+            it.key = Some(key.to_string());
+            it
+        };
+        let mut init = false;
+        let mut seen = HashSet::new();
+        // Initial baseline snapshot: item 1 already Done -> must NOT notify.
+        let r0 = detect_newly_done(
+            QueueEvent::Snapshot { items: vec![mk_item(1, ItemState::Done, "k1"), mk_item(2, ItemState::Working, "k2")] },
+            &mut init,
+            &mut seen,
+        );
+        assert!(r0.is_empty());
+        assert!(init);
+        // Subsequent Snapshot (GuiBridge): item 2 transitions to Done -> MUST notify for k2 only!
+        let r1 = detect_newly_done(
+            QueueEvent::Snapshot { items: vec![mk_item(1, ItemState::Done, "k1"), mk_item(2, ItemState::Done, "k2")] },
+            &mut init,
+            &mut seen,
+        );
+        assert_eq!(r1, vec![(expected_tag.clone(), "k2".to_string())]);
+        // Duplicate Snapshot: no duplicate notifications.
+        let r2 = detect_newly_done(
+            QueueEvent::Snapshot { items: vec![mk_item(1, ItemState::Done, "k1"), mk_item(2, ItemState::Done, "k2")] },
+            &mut init,
+            &mut seen,
+        );
+        assert!(r2.is_empty());
+        // Updated transition to Done for item 3 -> notifies once.
+        let r3 = detect_newly_done(QueueEvent::Updated { item: Box::new(mk_item(3, ItemState::Done, "k3")) }, &mut init, &mut seen);
+        assert_eq!(r3, vec![(expected_tag, "k3".to_string())]);
     }
 }

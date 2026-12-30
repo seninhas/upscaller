@@ -17,7 +17,7 @@ use upscaler::studio::film::{CastKind, Film, Films, Fit, MAX_CAST_REFS, MAX_INJE
 use upscaler::studio::gallery::Work;
 use upscaler::studio::queue::State;
 use upscaler::studio::{self, Request, Studio};
-use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, ACCENT_SOFT, BAD, BORDER, DIVIDER, GOOD, RADIUS, RAISED, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
+use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, ACCENT_SOFT, BAD, BORDER, CANVAS, DIVIDER, GOOD, GOOD_SOFT, RADIUS, RAISED, SIDEBAR, SURFACE, TEXT, WARN, WEAK};
 use upscaler::{animate, shell, units};
 
 use crate::{App, Ask, IngestDest, Mode, Msg, Stage, StudioIntent, TargetKind, Want, canvas, name_of, panels, works};
@@ -262,7 +262,7 @@ impl App {
         self.spawn(move |tx| {
             let found = Media::probe(&tools, &path).map_err(|e| format!("{e:#}")).and_then(|m| match m {
                 m if m.is_image() => Err(format!("{} is a picture. Shots of your own are videos.", name_of(&path))),
-                m if m.dynamic() != Dynamic::Sdr => Err(format!("{} is an HDR video, and films are made in SDR. Turn it into SDR in Upscaler first.", name_of(&path))),
+                m if m.dynamic() != Dynamic::Sdr => Err(format!("{} is an HDR video, and films are made in SDR. Turn it into SDR in Officina first.", name_of(&path))),
                 m => Ok(studio::video_seconds(&m)),
             });
             let _ = tx.send(Msg::OwnClip(spot, path, found));
@@ -409,18 +409,30 @@ fn chooser(ui: &mut egui::Ui, app: &mut App) {
         ui.horizontal(|ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut app.room.name).id_salt("film name").hint_text("Name of a new film").desired_width(260.0));
             let entered = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if theme::micro_btn(ui, "NEW FILM").clicked() || entered {
+            if theme::primary(ui, "New Film", true).clicked() || entered {
                 let name = std::mem::take(&mut app.room.name);
                 app.room.start(Film::new(if name.trim().is_empty() { "New film" } else { &name }));
             }
         });
-        if let Some(why) = &app.problem {
-            ui.label(RichText::new(why).color(BAD).size(11.5));
-        }
         for why in &app.room.broken {
             ui.label(RichText::new(why).color(WARN).size(11.5));
         }
         ui.add_space(10.0);
+        if list.is_empty() {
+            ui.set_max_width(580.0);
+            theme::card(ui, |ui| {
+                ui.label(theme::mono("FILM ROOM · WORKFLOW", 10.5, ACCENT_HI));
+                ui.add_space(4.0);
+                ui.label(theme::strong("Plan Shots → Approve Stills → Cut & Export", 15.0));
+                ui.add_space(6.0);
+                ui.label(theme::weak(
+                    "1. Plan Shots: describe each shot's frame & motion, and attach reusable Cast & Locations (@Name) references.\n\
+                     2. Approve Stills: generate quick keyframe pictures for each shot and approve the takes you like before animating.\n\
+                     3. Cut & Export: turn approved shots into clips, drag shot edges to trim, grade in Oklab, and export MP4, ProRes, or DNxHR.",
+                ).size(12.0));
+            });
+            return;
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for Listed { film: f, about, face } in &list {
                 egui::Frame::new().fill(SIDEBAR).stroke(Stroke::new(1.0, DIVIDER)).corner_radius(RADIUS).inner_margin(Margin::same(10)).show(ui, |ui| {
@@ -471,7 +483,7 @@ fn face_of(f: &Film, n: usize, works: &Works) -> Option<Face> {
 /// Fills `rect` with it, and cuts off evenly what sticks out.
 fn paint(ui: &egui::Ui, app: &mut App, rect: Rect, face: Option<&Face>) {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, RADIUS, Color32::from_rgb(10, 11, 13));
+    painter.rect_filled(rect, RADIUS, CANVAS);
     let Some(face) = face else { return };
     let (file, hidden) = match face {
         Face::Work(w) => (w.file.clone(), app.hidden(w)),
@@ -511,7 +523,7 @@ fn state(app: &App, f: &Film, n: usize, works: &Works) -> (&'static str, Color32
 const SECOND: f32 = 34.0;
 
 fn strip(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
-    let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(12, 8)).stroke(Stroke::new(1.0, DIVIDER));
+    let frame = theme::panel_frame(SIDEBAR).inner_margin(Margin::symmetric(12, 8));
     egui::Panel::bottom("shots").frame(frame).exact_size(148.0).show(ui, |ui| {
         let total: f64 = (0..f.shots.len()).map(|n| f.seconds(n, works)).sum();
         ui.horizontal(|ui| {
@@ -522,7 +534,7 @@ fn strip(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
                 app.room.tab = Tab::Shot;
                 app.set_stage(Stage::Source);
             }
-            ui.label(theme::weak("Drag a shot to move it, or its edges to trim it.").size(11.0));
+            ui.label(theme::weak("Drag a shot to move it, or its edges to trim it. ← / → step shots.").size(11.0));
         });
         egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -534,20 +546,21 @@ fn strip(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
                     let (rect, r) = ui.allocate_exact_size(Vec2::new(width, 88.0), Sense::click_and_drag());
                     places.push(rect);
                     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if ui.is_rect_visible(rect) {
-                        tile(ui, app, f, n, works, rect, seconds, r.hovered());
-                    }
-                    let edge = |x: f32| (r.interact_pointer_pos().or(r.hover_pos())).is_some_and(|p| (p.x - x).abs() < 8.0);
                     let can_trim = f.file(n, works).is_some_and(|(_, l)| l.is_some());
+                    if ui.is_rect_visible(rect) {
+                        tile(ui, app, f, n, works, rect, seconds, r.hovered(), can_trim);
+                    }
+                    let edge_zone = if width <= 84.0 { 6.0 } else { 8.0 };
+                    let edge = |x: f32| (r.interact_pointer_pos().or(r.hover_pos())).is_some_and(|p| (p.x - x).abs() < edge_zone);
                     if can_trim && r.hovered() && (edge(rect.left()) || edge(rect.right())) {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     }
                     if r.drag_started() {
                         // Where it was pressed, as it has moved a little by now.
                         let at = ui.input(|i| i.pointer.press_origin()).map_or(rect.center().x, |p| p.x);
-                        app.room.drag = Some(if can_trim && (at - rect.left()).abs() < 8.0 {
+                        app.room.drag = Some(if can_trim && (at - rect.left()).abs() < edge_zone {
                             Drag::Start(n)
-                        } else if can_trim && (at - rect.right()).abs() < 8.0 {
+                        } else if can_trim && (at - rect.right()).abs() < edge_zone {
                             Drag::End(n)
                         } else {
                             Drag::Move(n)
@@ -605,7 +618,7 @@ fn trim(f: &mut Film, n: usize, works: &Works, start: f64, end: f64) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tile(ui: &egui::Ui, app: &mut App, f: &Film, n: usize, works: &Works, rect: Rect, seconds: f64, hovered: bool) {
+fn tile(ui: &egui::Ui, app: &mut App, f: &Film, n: usize, works: &Works, rect: Rect, seconds: f64, hovered: bool, can_trim: bool) {
     paint(ui, app, rect, face_of(f, n, works).as_ref());
     let painter = ui.painter_at(rect);
     let on = app.room.shot == n;
@@ -621,6 +634,14 @@ fn tile(ui: &egui::Ui, app: &mut App, f: &Film, n: usize, works: &Works, rect: R
         if off > 0.0 {
             painter.vline(x, rect.y_range(), Stroke::new(4.0, WARN));
         }
+    }
+    // Subtle hover trim-grip ticks on left & right edges when the shot can be trimmed.
+    if hovered && can_trim {
+        let mid_y = (rect.top() + bar.top()) * 0.5;
+        let grip_range = (mid_y - 7.0)..=(mid_y + 7.0);
+        let grip_stroke = Stroke::new(1.5, TEXT.gamma_multiply(0.65));
+        painter.vline(rect.left() + 4.0, grip_range.clone(), grip_stroke);
+        painter.vline(rect.right() - 4.0, grip_range, grip_stroke);
     }
     let stroke = if on { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.0, if hovered { theme::BORDER_HI } else { BORDER }) };
     painter.rect_stroke(rect, RADIUS, stroke, egui::StrokeKind::Inside);
@@ -677,23 +698,25 @@ fn middle(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
         }
         ui.add_space(4.0);
         if takes.len() > 1 {
-            ui.horizontal(|ui| {
-                for t in &takes {
-                    let (rect, r) = ui.allocate_exact_size(Vec2::new(104.0, 60.0), Sense::click());
-                    paint(ui, app, rect, Some(&Face::Work(t.clone())));
-                    let on = shown.as_ref().is_some_and(|w| w.id == t.id);
-                    ui.painter().rect_stroke(rect, RADIUS, if on { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.0, BORDER) }, egui::StrokeKind::Inside);
-                    if r.on_hover_text("Use this take").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        if clips {
-                            if shown.as_ref().map(|w| w.id.as_str()) != Some(t.id.as_str()) {
-                                f.shots[n].clip = Some(t.id.clone());
-                                (f.shots[n].off_start, f.shots[n].off_end) = (0.0, 0.0);
+            egui::ScrollArea::horizontal().id_salt(("film-takes", n, clips)).auto_shrink([false, false]).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for t in &takes {
+                        let (rect, r) = ui.allocate_exact_size(Vec2::new(104.0, 60.0), Sense::click());
+                        paint(ui, app, rect, Some(&Face::Work(t.clone())));
+                        let on = shown.as_ref().is_some_and(|w| w.id == t.id);
+                        ui.painter().rect_stroke(rect, RADIUS, if on { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.0, BORDER) }, egui::StrokeKind::Inside);
+                        if r.on_hover_text("Use this take").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            if clips {
+                                if shown.as_ref().map(|w| w.id.as_str()) != Some(t.id.as_str()) {
+                                    f.shots[n].clip = Some(t.id.clone());
+                                    (f.shots[n].off_start, f.shots[n].off_end) = (0.0, 0.0);
+                                }
+                            } else {
+                                f.shots[n].still = Some(t.id.clone());
                             }
-                        } else {
-                            f.shots[n].still = Some(t.id.clone());
                         }
                     }
-                }
+                });
             });
             ui.add_space(4.0);
         }
@@ -705,7 +728,7 @@ fn middle(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
 
 fn own_view(ui: &mut egui::Ui, app: &mut App, file: &Path, height: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height - 28.0), Sense::hover());
-    ui.painter().rect_filled(rect, RADIUS, Color32::from_rgb(10, 11, 13));
+    ui.painter().rect_filled(rect, RADIUS, CANVAS);
     let want = Want::Full(file.to_path_buf(), 0);
     match app.look(&want) {
         Some(t) => {
@@ -775,7 +798,7 @@ fn shot_actions(ui: &mut egui::Ui, app: &mut App, f: &mut Film, n: usize, works:
 }
 
 fn right(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
-    let frame = egui::Frame::new().fill(SIDEBAR).stroke(Stroke::new(1.0, DIVIDER));
+    let frame = theme::panel_frame(SIDEBAR);
     egui::Panel::right("film").frame(frame).resizable(false).exact_size(336.0).show(ui, |ui| {
         egui::Panel::bottom("make").frame(egui::Frame::new().inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, DIVIDER))).show(ui, |ui| make_row(ui, app, f, works));
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -875,9 +898,8 @@ fn shot_panel(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
         ui.checkbox(&mut f.shots[n].own_colours, RichText::new("leave this shot's colours alone").size(12.0));
     }
     ui.add_space(12.0);
-    if f.shots.len() > 1 && theme::micro_btn(ui, "REMOVE THIS SHOT").on_hover_text("What was made for it stays in the gallery").clicked() {
-        f.shots.remove(n);
-        app.room.shot = n.saturating_sub(1);
+    if f.shots.len() > 1 && theme::micro_btn(ui, "REMOVE THIS SHOT").on_hover_text("Ask before removing this shot; generated works stay in your Gallery").clicked() {
+        app.ask = Some(Ask::DeleteShot { index: n, label: format!("Shot {}", n + 1) });
     }
 }
 
@@ -968,9 +990,6 @@ fn film_panel(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
 
 fn make_row(ui: &mut egui::Ui, app: &mut App, f: &mut Film, works: &Works) {
     ui.set_width(ui.available_width());
-    if let Some(why) = &app.problem {
-        ui.label(RichText::new(why).color(BAD).size(11.5));
-    }
     let ready = panels::ready(app).is_ok();
     let free = |n: &usize, clip: bool| !is_busy(app, &f.spot(*n), clip);
     let stills: Vec<usize> = f.stills_to_make(works).into_iter().filter(|n| free(n, false)).collect();
@@ -1043,29 +1062,31 @@ fn cast_section(ui: &mut egui::Ui, app: &mut App, f: &mut Film) {
         .id_salt(("film-cast-section", &f.id))
         .default_open(!f.cast.is_empty())
         .show(ui, |ui| {
-            // Quick creator bar
+            // 2-row compact Cast quick-creator inside the 336 px panel
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut app.room.cast_draft_name)
+                    .id_salt("cast-draft-name")
+                    .hint_text("Name (e.g. Elena, Noir Diner)")
+                    .desired_width(f32::INFINITY),
+            );
+            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let can_add = !app.room.cast_draft_name.trim().is_empty();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut app.room.cast_draft_name)
-                        .id_salt("cast-draft-name")
-                        .hint_text("Name (e.g. Elena, Noir Diner)")
-                        .desired_width((ui.available_width() - 140.0).max(90.0)),
-                );
                 egui::ComboBox::from_id_salt("cast-draft-kind")
-                    .width(78.0)
-                    .selected_text(theme::mono(app.room.cast_draft_kind.label().to_uppercase(), 9.5, TEXT))
+                    .width(116.0)
+                    .selected_text(theme::mono(app.room.cast_draft_kind.label().to_uppercase(), 10.0, TEXT))
                     .show_ui(ui, |ui| {
                         for k in CastKind::ALL {
                             ui.selectable_value(&mut app.room.cast_draft_kind, k, k.label());
                         }
                     });
-                let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let can_add = !app.room.cast_draft_name.trim().is_empty();
-                if ui.add_enabled(can_add, theme::micro_button("+ ADD")).clicked() || (entered && can_add) {
-                    let name = std::mem::take(&mut app.room.cast_draft_name);
-                    f.add_cast(&name, app.room.cast_draft_kind);
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(can_add, theme::micro_button("+ ADD")).clicked() || (entered && can_add) {
+                        let name = std::mem::take(&mut app.room.cast_draft_name);
+                        f.add_cast(&name, app.room.cast_draft_kind);
+                    }
+                });
             });
 
             if f.cast.is_empty() {
@@ -1084,7 +1105,7 @@ fn cast_section(ui: &mut egui::Ui, app: &mut App, f: &mut Film) {
                 .collect();
 
             ui.add_space(4.0);
-            let mut remove_member: Option<String> = None;
+            let mut remove_member: Option<(String, String)> = None;
             let mut ingest_ref_for: Option<(usize, PathBuf)> = None;
 
             for idx in 0..f.cast.len() {
@@ -1112,8 +1133,13 @@ fn cast_section(ui: &mut egui::Ui, app: &mut App, f: &mut Film) {
                                     .hint_text("Name")
                                     .desired_width((ui.available_width() - 32.0).max(80.0)),
                             );
-                            if theme::micro_btn(ui, "×").on_hover_text("Remove cast member").clicked() {
-                                remove_member = Some(member_id.clone());
+                            if theme::micro_btn(ui, "×").on_hover_text("Remove cast member…").clicked() {
+                                let display = if f.cast[idx].name.trim().is_empty() {
+                                    format!("Cast #{}", idx + 1)
+                                } else {
+                                    f.cast[idx].name.trim().to_string()
+                                };
+                                remove_member = Some((member_id.clone(), display));
                             }
                         });
                         ui.add_space(3.0);
@@ -1134,18 +1160,37 @@ fn cast_section(ui: &mut egui::Ui, app: &mut App, f: &mut Film) {
                             for (ridx, rpath) in refs_snapshot.iter().enumerate() {
                                 let (rect, r) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
                                 let painter = ui.painter_at(rect);
-                                painter.rect_filled(rect, RADIUS, Color32::from_rgb(10, 11, 13));
+                                painter.rect_filled(rect, RADIUS, CANVAS);
                                 if let Some(t) = app.look(&Want::Thumb(rpath.clone())) {
                                     let [tw, th] = t.size();
                                     painter.image(t.id(), rect, works::cover_uv((tw as u32, th as u32), rect), Color32::WHITE);
                                 }
-                                painter.rect_stroke(rect, RADIUS, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
-                                works::badge(&painter, rect.left_top() + Vec2::splat(2.0), "×", false);
-                                if r.on_hover_text(format!("{}\nClick to remove reference", rpath.display()))
+                                let x_rect = Rect::from_min_size(rect.right_top() + Vec2::new(-15.0, 1.0), Vec2::splat(14.0));
+                                let over_x = r.hover_pos().is_some_and(|p| x_rect.contains(p));
+                                painter.rect_stroke(rect, RADIUS, Stroke::new(1.0, if r.hovered() { theme::BORDER_HI } else { BORDER }), egui::StrokeKind::Inside);
+                                if r.hovered() {
+                                    painter.rect_filled(
+                                        x_rect,
+                                        2.0,
+                                        if over_x { ACCENT } else { Color32::from_rgba_unmultiplied(15, 16, 18, 220) },
+                                    );
+                                    painter.text(x_rect.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::monospace(10.0), Color32::WHITE);
+                                }
+                                let tip = if over_x {
+                                    "Remove this reference".to_string()
+                                } else {
+                                    format!("{}\nClick to open preview · click corner × to remove", rpath.display())
+                                };
+                                let click_pos = r.interact_pointer_pos();
+                                if r.on_hover_text(tip)
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
-                                    remove_ref = Some(ridx);
+                                    if click_pos.is_some_and(|p| x_rect.contains(p)) {
+                                        remove_ref = Some(ridx);
+                                    } else {
+                                        shell::play(rpath);
+                                    }
                                 }
                             }
                             if f.cast[idx].refs.len() < MAX_CAST_REFS {
@@ -1180,8 +1225,8 @@ fn cast_section(ui: &mut egui::Ui, app: &mut App, f: &mut Film) {
                 ui.add_space(4.0);
             }
 
-            if let Some(id) = remove_member {
-                f.remove_cast(&id);
+            if let Some((id, name)) = remove_member {
+                app.ask = Some(Ask::DeleteCast { id, name });
             }
             if let Some((idx, path)) = ingest_ref_for {
                 app.ingest(IngestSource::File(path), IngestDest::FilmCast(idx));
@@ -1199,12 +1244,7 @@ fn shot_cast_chips(ui: &mut egui::Ui, f: &mut Film, shot_idx: usize) {
     let readout = if injected.is_empty() {
         String::new()
     } else {
-        format!(
-            "{} REF{} -> GPU CACHE (MAX {})",
-            injected.len(),
-            if injected.len() == 1 { "" } else { "S" },
-            MAX_INJECTED_REFS
-        )
+        format!("{} / {} REFS ACTIVE", injected.len(), MAX_INJECTED_REFS)
     };
     ui.add_space(4.0);
     theme::spec_header(ui, "Active Cast", &readout);
@@ -1219,7 +1259,7 @@ fn shot_cast_chips(ui: &mut egui::Ui, f: &mut Film, shot_idx: usize) {
             let display_name = if member.name.trim().is_empty() { "Unnamed" } else { member.name.trim() };
             let label = format!("@{display_name}");
             let (fill, stroke, text_col) = if is_detected {
-                (Color32::from_rgb(18, 44, 34), GOOD, GOOD)
+                (GOOD_SOFT, GOOD, GOOD)
             } else if is_explicit {
                 (ACCENT_SOFT, ACCENT, Color32::WHITE)
             } else {

@@ -72,6 +72,10 @@ fn run_raw(mut cmd: Command, width: u32, height: u32) -> Result<Picture> {
 
 /// One frame of `input` at `at` seconds through `filter`, scaled to `width` × `height`.
 fn grab(tools: &Tools, input: &Path, at: f64, filter: &str, scale: &str, width: u32, height: u32) -> Result<Picture> {
+    if crate::picture::is_heic_path(input) {
+        let (sw, sh, rgb, _) = crate::picture::decode_heic_rgb24(input)?;
+        return pipe_raw_to_rgba(tools, &rgb, "rgb24", (sw, sh), filter, scale, (width, height));
+    }
     let mut cmd = tools.ffmpeg();
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
     // A seek, even to 0, leaves FFmpeg with no frame from a JPEG.
@@ -86,6 +90,34 @@ fn grab(tools: &Tools, input: &Path, at: f64, filter: &str, scale: &str, width: 
     vf.push_str(&format!("{scale},format=rgba"));
     cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "pipe:1"]);
     run_raw(cmd, width, height)
+}
+
+/// Pipes a raw frame (`pix_fmt` at `in_size`) through optional `filter` + `scale` to RGBA `(ow, oh)`.
+fn pipe_raw_to_rgba(tools: &Tools, raw: &[u8], pix_fmt: &str, (w, h): (u32, u32), filter: &str, scale: &str, (ow, oh): (u32, u32)) -> Result<Picture> {
+    use std::io::Write;
+    let mut vf = filter.to_string();
+    if !vf.is_empty() {
+        vf.push(',');
+    }
+    vf.push_str(&format!("{scale},format=rgba"));
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", pix_fmt, "-s", &format!("{w}x{h}"), "-i", "pipe:0"]);
+    cmd.args(["-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "pipe:1"]);
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting FFmpeg")?;
+    let mut stdin = child.stdin.take().context("FFmpeg's input")?;
+    let out = std::thread::scope(|s| {
+        let writer = s.spawn(move || stdin.write_all(raw));
+        let out = child.wait_with_output().context("running FFmpeg");
+        let _ = writer.join();
+        out
+    })?;
+    let need = ow as usize * oh as usize * 4;
+    if !out.status.success() || out.stdout.len() < need {
+        bail!("FFmpeg could not process the frame: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut rgba = out.stdout;
+    rgba.truncate(need);
+    Ok(Picture { width: ow, height: oh, rgba })
 }
 
 /// A small picture of the video at a tenth of its length, fitting in `max_w` × `max_h`.
@@ -504,6 +536,26 @@ fn rgb_to_rgba(rgb: &crate::image::Rgb) -> Picture {
     Picture { width: rgb.width, height: rgb.height, rgba }
 }
 
+/// Crops a `(x0, y0, cw, ch)` rectangle from an `rgb24` buffer of size `(src_w, src_h)`.
+pub(crate) fn crop_rgb24(rgb: &[u8], src_w: u32, src_h: u32, x0: u32, y0: u32, cw: u32, ch: u32) -> Vec<u8> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let x0 = (x0 as usize).min(sw);
+    let y0 = (y0 as usize).min(sh);
+    let cw = (cw as usize).min(sw.saturating_sub(x0));
+    let ch = (ch as usize).min(sh.saturating_sub(y0));
+    let mut out = vec![0u8; cw * ch * 3];
+    let row_bytes = cw * 3;
+    for row in 0..ch {
+        let src_off = ((y0 + row) * sw + x0) * 3;
+        let dst_off = row * row_bytes;
+        if src_off + row_bytes <= rgb.len() {
+            out[dst_off..dst_off + row_bytes].copy_from_slice(&rgb[src_off..src_off + row_bytes]);
+        }
+    }
+    out
+}
+
 /// Fast 1:1 center-crop preview for a large picture: crops up to 768 × 768 source pixels from
 /// the centre (about a second even for a large picture with Sharp) and returns `(before, after)` at the
 /// chosen upscale ratio.
@@ -527,27 +579,45 @@ fn crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Res
     let y0 = (sh - ch) / 2;
     let (ow, oh) = crop_out_size((sw, sh), (cw, ch), (plan.width, plan.height));
 
+    let is_heic = crate::picture::is_heic_path(&plan.input);
+
     if !plan.ai() {
-        let show = |flags: &str| {
-            let mut cmd = tools.ffmpeg();
-            cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
-            cmd.arg(&plan.input);
-            cmd.args([
-                "-frames:v",
-                "1",
-                "-vf",
-                &format!("crop={cw}:{ch}:{x0}:{y0}:exact=1,scale={ow}:{oh}:flags={flags}:out_range=full,format=rgba"),
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ]);
-            run_raw(cmd, ow, oh)
+        let (before, mut after) = if is_heic {
+            let (dw, dh, src_rgb, _) = crate::picture::decode_heic_rgb24(&plan.input)?;
+            let cw = dw.min(SIDE);
+            let ch = dh.min(SIDE);
+            let x0 = (dw - cw) / 2;
+            let y0 = (dh - ch) / 2;
+            let cropped = crop_rgb24(&src_rgb, dw, dh, x0, y0, cw, ch);
+            let before = resize_raw_to_rgba(tools, &cropped, "rgb24", (cw, ch), (ow, oh), "flags=bicubic:out_range=full")?;
+            if cancel.is_cancelled() {
+                return Err(Cancelled.into());
+            }
+            let after = resize_raw_to_rgba(tools, &cropped, "rgb24", (cw, ch), (ow, oh), "flags=lanczos+accurate_rnd+full_chroma_int:out_range=full")?;
+            (before, after)
+        } else {
+            let show = |flags: &str| {
+                let mut cmd = tools.ffmpeg();
+                cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
+                cmd.arg(&plan.input);
+                cmd.args([
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    &format!("crop={cw}:{ch}:{x0}:{y0}:exact=1,scale={ow}:{oh}:flags={flags}:out_range=full,format=rgba"),
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ]);
+                run_raw(cmd, ow, oh)
+            };
+            let before = show("bicubic")?;
+            if cancel.is_cancelled() {
+                return Err(Cancelled.into());
+            }
+            let after = show("lanczos+accurate_rnd+full_chroma_int")?;
+            (before, after)
         };
-        let before = show("bicubic")?;
-        if cancel.is_cancelled() {
-            return Err(Cancelled.into());
-        }
-        let mut after = show("lanczos+accurate_rnd+full_chroma_int")?;
         if let (Some(strength), Some(fm)) = (plan.choices.faces, tools.face.as_ref()) {
             let mut rgb = Vec::with_capacity(ow as usize * oh as usize * 3);
             for &[r, g, b, _] in after.rgba.as_chunks::<4>().0 {
@@ -568,33 +638,47 @@ fn crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Res
         Some(AiEngine::Span(provider)) => {
             let _turn = crate::vram::turn(cancel, &mut |_| {})?;
             crate::vram::claim_picture_ai();
-            let has_alpha = plan.media.video.alpha;
-            let pix_fmt = if has_alpha { "rgba" } else { "rgb24" };
-            let bpp = if has_alpha { 4 } else { 3 };
-            let mut cmd = tools.ffmpeg();
-            cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
-            cmd.arg(&plan.input);
-            cmd.args(["-frames:v", "1", "-vf", &format!("crop={cw}:{ch}:{x0}:{y0}:exact=1"), "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"]);
-            let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
-            if cancel.is_cancelled() {
-                return Err(Cancelled.into());
-            }
-            let need = cw as usize * ch as usize * bpp;
-            if !out.status.success() || out.stdout.len() < need {
-                bail!("FFmpeg could not read the picture: {}", String::from_utf8_lossy(&out.stderr).trim());
-            }
-            let mut raw = out.stdout;
-            raw.truncate(need);
-            let (before, crop) = if has_alpha {
-                let mut rgb = Vec::with_capacity(cw as usize * ch as usize * 3);
-                for &[r, g, b, _] in raw.as_chunks::<4>().0 {
-                    rgb.extend_from_slice(&[r, g, b]);
+            let has_alpha = plan.media.video.alpha && !is_heic;
+            let (before, crop) = if is_heic {
+                let (dw, dh, src_rgb, _) = crate::picture::decode_heic_rgb24(&plan.input)?;
+                if cancel.is_cancelled() {
+                    return Err(Cancelled.into());
                 }
-                let crop = crate::image::Rgb::new(cw, ch, rgb).context("FFmpeg read the picture crop at an unexpected size")?;
-                (Picture { width: cw, height: ch, rgba: raw }, crop)
-            } else {
-                let crop = crate::image::Rgb::new(cw, ch, raw).context("FFmpeg read the picture crop at an unexpected size")?;
+                let cw = dw.min(SIDE);
+                let ch = dh.min(SIDE);
+                let x0 = (dw - cw) / 2;
+                let y0 = (dh - ch) / 2;
+                let cropped = crop_rgb24(&src_rgb, dw, dh, x0, y0, cw, ch);
+                let crop = crate::image::Rgb::new(cw, ch, cropped).context("HEIC picture crop had an unexpected size")?;
                 (rgb_to_rgba(&crop), crop)
+            } else {
+                let pix_fmt = if has_alpha { "rgba" } else { "rgb24" };
+                let bpp = if has_alpha { 4 } else { 3 };
+                let mut cmd = tools.ffmpeg();
+                cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
+                cmd.arg(&plan.input);
+                cmd.args(["-frames:v", "1", "-vf", &format!("crop={cw}:{ch}:{x0}:{y0}:exact=1"), "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"]);
+                let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
+                if cancel.is_cancelled() {
+                    return Err(Cancelled.into());
+                }
+                let need = cw as usize * ch as usize * bpp;
+                if !out.status.success() || out.stdout.len() < need {
+                    bail!("FFmpeg could not read the picture: {}", String::from_utf8_lossy(&out.stderr).trim());
+                }
+                let mut raw = out.stdout;
+                raw.truncate(need);
+                if has_alpha {
+                    let mut rgb = Vec::with_capacity(cw as usize * ch as usize * 3);
+                    for &[r, g, b, _] in raw.as_chunks::<4>().0 {
+                        rgb.extend_from_slice(&[r, g, b]);
+                    }
+                    let crop = crate::image::Rgb::new(cw, ch, rgb).context("FFmpeg read the picture crop at an unexpected size")?;
+                    (Picture { width: cw, height: ch, rgba: raw }, crop)
+                } else {
+                    let crop = crate::image::Rgb::new(cw, ch, raw).context("FFmpeg read the picture crop at an unexpected size")?;
+                    (rgb_to_rgba(&crop), crop)
+                }
             };
             let up = crate::job::picture_ai(provider, plan, onnx::Files::of(tools), &crop, true, cancel, &mut |_| {})?;
             if cancel.is_cancelled() {
@@ -710,6 +794,14 @@ fn screen_scale(media: &Media, w: u32, h: u32) -> String {
 fn picture_at(tools: &Tools, input: &Path, (w, h): (u32, u32), flags: &str) -> Result<Picture> {
     let k = (f64::from(PICTURE_PREVIEW_MAX) / f64::from(w.max(h).max(1))).min(1.0);
     let (dw, dh) = (((f64::from(w) * k).round() as u32).max(1), ((f64::from(h) * k).round() as u32).max(1));
+    if crate::picture::is_heic_path(input) {
+        let (sw, sh, rgb, _) = crate::picture::decode_heic_rgb24(input)?;
+        if (sw, sh) == (dw, dh) {
+            let rgb = crate::image::Rgb::new(sw, sh, rgb).context("HEIC decode size mismatch")?;
+            return Ok(rgb_to_rgba(&rgb));
+        }
+        return resize_raw_to_rgba(tools, &rgb, "rgb24", (sw, sh), (dw, dh), &format!("flags={flags}:out_range=full"));
+    }
     let mut cmd = tools.ffmpeg();
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]);
     cmd.arg(input);
@@ -883,5 +975,18 @@ mod tests {
         assert_eq!(at(3, 3), &[0, 0, 0, 0]);
         assert_eq!(at(4, 3), &[0, 1, 2, 255]);
         assert_eq!(at(6, 4), &[15, 16, 17, 255]);
+    }
+
+    #[test]
+    fn crop_rgb24_extracts_exact_subregion_for_heic_preview() {
+        let (w, h) = (4u32, 3u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.extend_from_slice(&[x as u8, y as u8, (y * w + x) as u8]);
+            }
+        }
+        let crop = crop_rgb24(&rgb, w, h, 1, 1, 2, 2);
+        assert_eq!(crop, vec![1, 1, 5, 2, 1, 6, 1, 2, 9, 2, 2, 10]);
     }
 }

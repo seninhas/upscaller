@@ -91,7 +91,10 @@ class PlayerActivity : ComponentActivity() {
     private var isPrivateItem: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge(SystemBarStyle.dark(0), SystemBarStyle.dark(0))
+        enableEdgeToEdge(
+            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         super.onCreate(savedInstanceState)
         val key = intent.getStringExtra(KEY)
         if (key == null) {
@@ -225,34 +228,61 @@ private fun Viewer(
 
     Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
         when {
-            busy != null -> Working(busy.orEmpty())
-            trouble != null -> Column(
-                modifier = Modifier.padding(28.dp).navigationBarsPadding(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                Text(
-                    when (trouble) {
-                        Trouble.FORMAT -> if (isCubiculum) {
-                            "This phone can't play this format directly."
-                        } else {
-                            "This phone can't play this format. Your PC can make a small copy that it can."
-                        }
-                        Trouble.GONE -> "This file isn't on your PC any more."
-                        Trouble.LOCKED -> "Private gallery is locked — unlock it in Library first."
-                        Trouble.NO_ROOM -> "This phone can't store the picture. Is there enough free space?"
-                        else -> "Your PC doesn't answer. Is it on, with Officina running?"
-                    },
-                    color = UpscalerColors.Text, fontSize = 15.sp, textAlign = TextAlign.Center,
+            busy != null -> {
+                Working(busy.orEmpty())
+                PlayerCloseButton(
+                    onClose = onClose,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                 )
-                note?.let { Text(it, color = UpscalerColors.Bad, fontSize = 13.sp, textAlign = TextAlign.Center) }
-                if (trouble != Trouble.GONE && trouble != Trouble.LOCKED && !(trouble == Trouble.FORMAT && isCubiculum)) {
-                    Button(
-                        shape = UpscalerRadii.Sharp,
-                        colors = ButtonDefaults.buttonColors(containerColor = UpscalerColors.Accent, contentColor = UpscalerColors.OnAccent),
-                        onClick = { if (trouble == Trouble.FORMAT) makeCopy() else attempt++ },
-                    ) { Text(if (trouble == Trouble.FORMAT) "Make a small copy" else "Try again") }
+            }
+            trouble != null -> {
+                Column(
+                    modifier = Modifier.padding(28.dp).navigationBarsPadding(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Text(
+                        when (trouble) {
+                            Trouble.FORMAT -> if (isCubiculum) {
+                                "This phone can't play this format directly."
+                            } else {
+                                "This phone can't play this format. Your PC can make a small copy that it can."
+                            }
+                            Trouble.GONE -> "This file isn't on your PC any more."
+                            Trouble.LOCKED -> "Private gallery is locked — unlock it in Library first."
+                            Trouble.NO_ROOM -> "This phone can't store the picture. Is there enough free space?"
+                            else -> "Your PC doesn't answer. Is it on, with Officina running?"
+                        },
+                        color = UpscalerColors.Text, fontSize = 15.sp, textAlign = TextAlign.Center,
+                    )
+                    note?.let { Text(it, color = UpscalerColors.Bad, fontSize = 13.sp, textAlign = TextAlign.Center) }
+                    if (trouble != Trouble.GONE && trouble != Trouble.LOCKED && !(trouble == Trouble.FORMAT && isCubiculum)) {
+                        Button(
+                            modifier = Modifier.height(42.dp),
+                            shape = UpscalerRadii.Sharp,
+                            colors = ButtonDefaults.buttonColors(containerColor = UpscalerColors.Accent, contentColor = UpscalerColors.OnAccent),
+                            onClick = { if (trouble == Trouble.FORMAT) makeCopy() else attempt++ },
+                        ) {
+                            Text(
+                                text = if (trouble == Trouble.FORMAT) "MAKE A SMALL COPY" else "TRY AGAIN",
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                letterSpacing = 0.5.sp,
+                            )
+                        }
+                    }
                 }
+                PlayerCloseButton(
+                    onClose = onClose,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                )
             }
             ready && image -> Picture(
                 app = app,
@@ -283,7 +313,7 @@ private fun Picture(
     val scope = rememberCoroutineScope()
     var file by remember(key) { mutableStateOf<File?>(null) }
     var percent by remember(key) { mutableStateOf<Int?>(null) }
-    val canHaveSource = !key.startsWith(LibraryItem.CUBICULUM_KEY_PREFIX) && !key.startsWith(LibraryItem.FILM_DRAFT_KEY_PREFIX)
+    val canHaveSource = !key.startsWith(LibraryItem.FILM_DRAFT_KEY_PREFIX)
     var sourceAvailable by remember(key) { mutableStateOf(canHaveSource && hasSourceHint) }
     var compareActive by remember(key) { mutableStateOf(canHaveSource && initialCompare) }
     var sourceFile by remember(key) { mutableStateOf<File?>(null) }
@@ -298,11 +328,17 @@ private fun Picture(
                 includePrivate = includePrivate,
             ) { done, total -> if (total > 0) percent = (done * 100 / total).toInt() }
             if (canHaveSource && !sourceAvailable) {
-                sourceAvailable = app.api.probeLibrarySource(app.vault.current(), key)
+                sourceAvailable = app.api.probeLibrarySource(
+                    cfg = app.vault.current(),
+                    key = key,
+                    includePrivate = includePrivate,
+                )
             }
             if (compareActive && sourceAvailable && sourceFile == null) {
                 loadingSource = true
-                sourceFile = runCatching { fetchSource(app, key, name) }.getOrNull()
+                sourceFile = runCatching {
+                    fetchSource(app, key, name, includePrivate = includePrivate)
+                }.getOrNull()
                 if (sourceFile == null) compareActive = false
                 loadingSource = false
             }
@@ -321,7 +357,16 @@ private fun Picture(
         }
     }
     when (val f = file) {
-        null -> Working("Getting the picture…" + percent?.let { " $it%" }.orEmpty())
+        null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Working("Getting the picture…" + percent?.let { " $it%" }.orEmpty())
+            PlayerCloseButton(
+                onClose = onClose,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            )
+        }
         else -> Box(Modifier.fillMaxSize()) {
             ZoomablePicture(
                 file = f,
@@ -355,7 +400,9 @@ private fun Picture(
                             } else {
                                 loadingSource = true
                                 scope.launch {
-                                    val fetched = runCatching { fetchSource(app, key, name) }.getOrNull()
+                                    val fetched = runCatching {
+                                        fetchSource(app, key, name, includePrivate = includePrivate)
+                                    }.getOrNull()
                                     sourceFile = fetched
                                     compareActive = fetched != null
                                     if (fetched == null) sourceAvailable = false
@@ -365,19 +412,24 @@ private fun Picture(
                         },
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(UpscalerRadii.Sharp)
-                        .background(UpscalerColors.Bg.copy(alpha = 0.82f))
-                        .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
-                        .clickable(onClick = onClose),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Default.Close, contentDescription = "Close viewer", tint = UpscalerColors.Text, modifier = Modifier.size(16.dp))
-                }
+                PlayerCloseButton(onClose = onClose)
             }
         }
+    }
+}
+
+@Composable
+private fun PlayerCloseButton(onClose: () -> Unit, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .size(40.dp)
+            .clip(UpscalerRadii.Sharp)
+            .background(UpscalerColors.Bg.copy(alpha = 0.84f))
+            .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
+            .clickable(onClick = onClose),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(Icons.Default.Close, contentDescription = "Close viewer", tint = UpscalerColors.Text, modifier = Modifier.size(18.dp))
     }
 }
 
@@ -604,7 +656,7 @@ private fun VideoTransportOverlay(
                     modifier = Modifier.weight(1f),
                 )
                 CompactActionButton(label = if (isMuted) "MUTED" else "AUDIO", accent = isMuted, onClick = onToggleMute)
-                IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
                     Icon(Icons.Default.Close, contentDescription = "Close player", tint = UpscalerColors.Text)
                 }
             }
@@ -634,7 +686,7 @@ private fun VideoTransportOverlay(
                         activeTrackColor = UpscalerColors.Accent,
                         inactiveTrackColor = UpscalerColors.Border,
                     ),
-                    modifier = Modifier.fillMaxWidth().height(28.dp),
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -643,12 +695,12 @@ private fun VideoTransportOverlay(
                 ) {
                     Box(
                         modifier = Modifier
-                            .height(30.dp)
+                            .height(40.dp)
                             .clip(UpscalerRadii.Sharp)
                             .background(UpscalerColors.Accent)
                             .border(1.dp, UpscalerColors.Accent, UpscalerRadii.Sharp)
                             .clickable(onClick = onTogglePlay)
-                            .padding(horizontal = 14.dp),
+                            .padding(horizontal = 16.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(

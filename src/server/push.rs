@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -163,6 +163,11 @@ impl PushStore {
         self.subs.lock().unwrap_or_else(|e| e.into_inner()).get(phone_id).cloned()
     }
 
+    /// Returns all persisted phone IDs currently registered in this push store.
+    pub fn phone_ids(&self) -> Vec<String> {
+        self.subs.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect()
+    }
+
     /// Encrypts `payload` with RFC 8291 (`aes128gcm`) and signs an RFC 8292 VAPID JWT for
     /// `phone_id`. Returns `Ok(None)` when `phone_id` has no registered subscription.
     pub fn prepare_request(&self, phone_id: &str, payload: &[u8]) -> Result<Option<PreparedPush>> {
@@ -222,8 +227,30 @@ impl PushStore {
 }
 
 fn send_via_curl(push: &PreparedPush) -> Result<()> {
+    send_via_curl_inner(push, false)
+}
+
+fn send_via_curl_inner(push: &PreparedPush, allow_loopback_http: bool) -> Result<()> {
+    let parsed = parse_endpoint(&push.endpoint, allow_loopback_http)?;
+    let resolved_ips = resolve_and_validate_parsed(&parsed, allow_loopback_http)?;
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut child = crate::tools::command(Path::new(curl))
+    let mut cmd = crate::tools::command(Path::new(curl));
+    if !allow_loopback_http && !parsed.is_ip_literal {
+        // Pin curl to the validated resolved IP to eliminate DNS rebinding TOCTOU between
+        // ToSocketAddrs validation and curl's connection attempt.
+        let pinned = resolved_ips
+            .iter()
+            .copied()
+            .find(|ip| ip.is_ipv4())
+            .or_else(|| resolved_ips.first().copied())
+            .context("no validated IP addresses resolved for push endpoint")?;
+        let ip_fmt = match pinned {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        cmd.args(["--resolve", &format!("{}:{}:{ip_fmt}", parsed.host, parsed.port)]);
+    }
+    let mut child = cmd
         .args([
             "--silent",
             "--show-error",
@@ -263,9 +290,14 @@ fn send_via_curl(push: &PreparedPush) -> Result<()> {
     Ok(())
 }
 
-/// Validates a push endpoint URL (HTTPS required, blocks SSRF private/loopback/link-local hosts)
-/// and returns its RFC 8292 `aud` origin (`scheme://host[:port]`).
-pub fn validate_endpoint(raw: &str, allow_loopback_http: bool) -> Result<String> {
+struct ParsedEndpoint {
+    host: String,
+    port: u16,
+    aud: String,
+    is_ip_literal: bool,
+}
+
+fn parse_endpoint(raw: &str, allow_loopback_http: bool) -> Result<ParsedEndpoint> {
     let url = raw.trim();
     if url.is_empty() || url.len() > 2048 || url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
         bail!("Invalid push endpoint URL");
@@ -297,12 +329,16 @@ pub fn validate_endpoint(raw: &str, allow_loopback_http: bool) -> Result<String>
     if host.is_empty() {
         bail!("Empty host in push endpoint");
     }
+    let parsed_ip = host.parse::<IpAddr>().ok();
+    let numeric_v4 = if parsed_ip.is_none() { parse_numeric_ipv4(&host) } else { None };
+    let is_ip_literal = parsed_ip.is_some() || numeric_v4.is_some();
     let is_loopback_host = host == "localhost"
         || host.ends_with(".localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| match ip {
+        || parsed_ip.is_some_and(|ip| match ip {
             IpAddr::V4(v4) => v4.is_loopback(),
-            IpAddr::V6(v6) => v6.is_loopback(),
-        });
+            IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        })
+        || numeric_v4.is_some_and(|v4| v4.is_loopback());
     if scheme == "http" && !is_loopback_host {
         bail!("Plaintext HTTP push endpoints are only permitted for loopback tests");
     }
@@ -310,11 +346,11 @@ pub fn validate_endpoint(raw: &str, allow_loopback_http: bool) -> Result<String>
         if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
             bail!("Local push endpoints are not allowed");
         }
-        if let Ok(ip) = host.parse::<IpAddr>() {
+        if let Some(ip) = parsed_ip {
             if is_disallowed_push_ip(ip) {
                 bail!("Private, loopback, or link-local IP addresses are not allowed for push endpoints");
             }
-        } else if let Some(v4) = parse_numeric_ipv4(&host)
+        } else if let Some(v4) = numeric_v4
             && is_disallowed_push_ip(IpAddr::V4(v4))
         {
             bail!("Private, loopback, or link-local IP addresses are not allowed for push endpoints");
@@ -322,11 +358,57 @@ pub fn validate_endpoint(raw: &str, allow_loopback_http: bool) -> Result<String>
     }
 
     let default_port = if scheme == "https" { 443 } else { 80 };
-    let host_fmt = if host.contains(':') { format!("[{host}]") } else { host };
-    Ok(match port_opt {
+    let port = port_opt.unwrap_or(default_port);
+    let host_fmt = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+    let aud = match port_opt {
         Some(p) if p != default_port => format!("{scheme}://{host_fmt}:{p}"),
         _ => format!("{scheme}://{host_fmt}"),
-    })
+    };
+    Ok(ParsedEndpoint { host, port, aud, is_ip_literal })
+}
+
+fn validate_resolved_ips(ips: &[IpAddr], allow_loopback_http: bool) -> Result<()> {
+    if ips.is_empty() {
+        bail!("Push endpoint hostname resolved to no IP addresses");
+    }
+    if !allow_loopback_http && ips.iter().any(|&ip| is_disallowed_push_ip(ip)) {
+        bail!("Push endpoint hostname resolved to a disallowed private, loopback, CGNAT, link-local, or ULA IP address");
+    }
+    Ok(())
+}
+
+fn resolve_and_validate_parsed(parsed: &ParsedEndpoint, allow_loopback_http: bool) -> Result<Vec<IpAddr>> {
+    if parsed.is_ip_literal {
+        let ip = parsed
+            .host
+            .parse::<IpAddr>()
+            .ok()
+            .or_else(|| parse_numeric_ipv4(&parsed.host).map(IpAddr::V4))
+            .context("invalid IP literal in push endpoint")?;
+        let ips = vec![ip];
+        validate_resolved_ips(&ips, allow_loopback_http)?;
+        return Ok(ips);
+    }
+    let addrs = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .with_context(|| format!("resolving push endpoint host {}", parsed.host))?;
+    let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+    validate_resolved_ips(&ips, allow_loopback_http)?;
+    Ok(ips)
+}
+
+/// Validates a push endpoint URL (HTTPS required, blocks SSRF private/loopback/link-local hosts)
+/// and returns its RFC 8292 `aud` origin (`scheme://host[:port]`).
+pub fn validate_endpoint(raw: &str, allow_loopback_http: bool) -> Result<String> {
+    Ok(parse_endpoint(raw, allow_loopback_http)?.aud)
+}
+
+/// Validates a push endpoint URL and resolves non-IP hostnames via `ToSocketAddrs`, rejecting
+/// any DNS response containing loopback, RFC 1918, CGNAT `100.64.0.0/10`, link-local
+/// `169.254.0.0/16`, or ULA IPv6 addresses (blocking DNS rebinding SSRF).
+pub fn resolve_and_validate_endpoint(raw: &str, allow_loopback_http: bool) -> Result<Vec<IpAddr>> {
+    let parsed = parse_endpoint(raw, allow_loopback_http)?;
+    resolve_and_validate_parsed(&parsed, allow_loopback_http)
 }
 
 fn is_disallowed_push_ip(ip: IpAddr) -> bool {
@@ -670,7 +752,41 @@ mod tests {
         // Receiver decrypts the exact prepared body back to the JSON payload!
         let plain = decrypt_aes128gcm(ua_priv, ua_pub.as_ref(), &auth, &prepared.body).unwrap();
         assert_eq!(plain, payload);
+        assert_eq!(reloaded.phone_ids(), vec!["phone-aaaaaaaaaaaa".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dns_rebinding_ssrf_rejects_disallowed_resolved_ips_and_allows_loopback_helper() {
+        let disallowed = [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.10",
+            "100.64.0.1",
+            "100.127.255.254",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+        ];
+        for raw in disallowed {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(validate_resolved_ips(&[ip], false).is_err(), "must reject {raw}");
+            // Mixed public + private DNS response must also be rejected!
+            let pub_ip: IpAddr = "93.184.216.34".parse().unwrap();
+            assert!(validate_resolved_ips(&[pub_ip, ip], false).is_err(), "must reject mixed [public, {raw}]");
+        }
+        assert!(validate_resolved_ips(&[], false).is_err());
+        assert!(validate_resolved_ips(&["93.184.216.34".parse().unwrap()], false).is_ok());
+        assert!(validate_resolved_ips(&["2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()], false).is_ok());
+
+        // Loopback test helper remains cleanly testable when allow_loopback_http=true.
+        assert!(resolve_and_validate_endpoint("https://127.0.0.1/up", false).is_err());
+        assert!(resolve_and_validate_endpoint("http://127.0.0.1:9999/up", true).is_ok());
     }
 }

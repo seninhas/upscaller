@@ -3,9 +3,9 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use eframe::egui::{self, Margin, Stroke};
+use eframe::egui::{self, Margin};
 
-use super::theme::{self, ACCENT_HI, BORDER, RAISED, TEXT};
+use super::theme::{self, ACCENT_HI, RAISED, TEXT};
 use crate::news::{self, News};
 
 /// How often to see whether a day has passed since GitHub was last asked.
@@ -39,11 +39,29 @@ impl Notice {
 
     /// One line with a button to the release page, when there is something newer.
     pub fn show(&self, ui: &mut egui::Ui) {
-        let Some(version) = lock(&self.news).newer() else { return };
-        let frame = egui::Frame::new().fill(RAISED).inner_margin(Margin::symmetric(14, 6)).stroke(Stroke::new(1.0, BORDER));
+        let _ = self.show_inner(ui, false);
+    }
+
+    /// Like [`Self::show`], plus an inline `"UPDATE NOW"` button that returns `true` when clicked
+    /// so the host window can open or trigger its in-app update flow.
+    pub fn show_with_update(&self, ui: &mut egui::Ui) -> bool {
+        self.show_inner(ui, true)
+    }
+
+    fn show_inner(&self, ui: &mut egui::Ui, offer_update: bool) -> bool {
+        let Some(version) = lock(&self.news).newer() else { return false };
+        let mut update_clicked = false;
+        let frame = theme::panel_frame(RAISED).inner_margin(Margin::symmetric(14, 6));
         egui::Panel::top("news").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(theme::mono(format!("Version {version} is out."), 11.5, TEXT));
+                if offer_update
+                    && theme::micro_primary(ui, "UPDATE NOW", true)
+                        .on_hover_text("Check and apply signed release update in Settings")
+                        .clicked()
+                {
+                    update_clicked = true;
+                }
                 if theme::micro_btn(ui, "SEE WHAT'S NEW").on_hover_text("Opens the download page. Nothing is installed by itself.").clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(version.page()));
                 }
@@ -55,6 +73,7 @@ impl Notice {
                 });
             });
         });
+        update_clicked
     }
 
     pub fn switch(&self, ui: &mut egui::Ui) {

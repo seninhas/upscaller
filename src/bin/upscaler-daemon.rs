@@ -187,7 +187,19 @@ fn run() -> Result<()> {
     // Lazy GPU detection (None): keeps daemon VRAM at 0 MB and startup instant when idle.
     let queue = Queue::new(config.clone(), tools, None, Prefs::load);
     let c = &config.companion;
-    let srv = server::start(Arc::new(queue.clone()), &c.bind, c.port, token, c.default_mode, c.max_upload_bytes, c.advertise_mdns)?;
+    let srv = server::start_with_tls(
+        Arc::new(queue.clone()),
+        &c.bind,
+        c.port,
+        token,
+        c.default_mode,
+        c.max_upload_bytes,
+        c.advertise_mdns,
+        c.require_tls,
+    )?;
+    let tls_active = c.require_tls && !srv.spki_b64url.is_empty();
+    let scheme = if tls_active { "https" } else { "http" };
+    tracing::info!(lan_url = %format!("{scheme}://{}:{}", srv.host_ip, srv.port), tailscale_ip = ?srv.tailscale_ip, tls_active, "officina-daemon companion ready");
 
     if let Some(path) = Queue::store_path()
         && let Err(e) = queue.keep_in(&path)
@@ -196,13 +208,13 @@ fn run() -> Result<()> {
     }
 
     let _chores = upscaler::chores::start(Arc::new(queue.clone()), Prefs::load);
-    run_loop(queue.clone(), srv)?;
+    run_loop(queue.clone(), srv, tls_active)?;
     queue.shutdown();
     Ok(())
 }
 
 #[cfg(windows)]
-fn run_loop(queue: Arc<Queue>, srv: server::RunningServer) -> Result<()> {
+fn run_loop(queue: Arc<Queue>, srv: server::RunningServer, tls_active: bool) -> Result<()> {
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
     use winit::application::ApplicationHandler;
@@ -253,7 +265,8 @@ fn run_loop(queue: Arc<Queue>, srv: server::RunningServer) -> Result<()> {
     let show_qr = MenuItem::new("Show Pairing QR…", true, None);
     let open_downloads = MenuItem::new("Open Downloads Folder", true, None);
     let start_queued = MenuItem::new("Start Queued Jobs", initial.ready > 0, None);
-    let copy_url = MenuItem::new(format!("Copy LAN URL (http://{}:{})", srv.host_ip, srv.port), true, None);
+    let scheme = if tls_active { "https" } else { "http" };
+    let copy_url = MenuItem::new(format!("Copy LAN URL ({scheme}://{}:{})", srv.host_ip, srv.port), true, None);
     let startup_toggle = CheckMenuItem::new("Start with Windows", true, server::is_startup_installed(), None);
     let exit_item = MenuItem::new("Exit Daemon", true, None);
 
@@ -289,6 +302,7 @@ fn run_loop(queue: Arc<Queue>, srv: server::RunningServer) -> Result<()> {
         srv: server::RunningServer,
         host_ip: String,
         port: u16,
+        scheme: &'static str,
         idle_icon: Icon,
         active_icon: Icon,
         was_active: bool,
@@ -372,7 +386,7 @@ fn run_loop(queue: Arc<Queue>, srv: server::RunningServer) -> Result<()> {
                         let _ = self.queue.start_all();
                         self.refresh();
                     } else if ev.id == self.id_copy_url {
-                        let url = format!("http://{}:{}", self.host_ip, self.port);
+                        let url = format!("{}://{}:{}", self.scheme, self.host_ip, self.port);
                         if let Ok(mut cb) = arboard::Clipboard::new() {
                             let _ = cb.set_text(url);
                         }
@@ -405,6 +419,7 @@ fn run_loop(queue: Arc<Queue>, srv: server::RunningServer) -> Result<()> {
         srv,
         host_ip,
         port,
+        scheme,
         idle_icon,
         active_icon,
         was_active: initial.active,
@@ -428,7 +443,7 @@ fn run_loop(queue: Arc<Queue>, srv: server::RunningServer) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn run_loop(_queue: Arc<Queue>, mut srv: server::RunningServer) -> Result<()> {
+fn run_loop(_queue: Arc<Queue>, mut srv: server::RunningServer, _tls_active: bool) -> Result<()> {
     let flag = srv.update_shutdown_flag();
     while !flag.load(std::sync::atomic::Ordering::Acquire) {
         std::thread::sleep(std::time::Duration::from_millis(200));

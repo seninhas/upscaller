@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.upscaler.companion.data.ApiClient
+import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.EndpointRouter
 import com.upscaler.companion.data.IdentityProof
 import com.upscaler.companion.data.IngestMode
@@ -233,10 +234,15 @@ class Wave1CTest {
         val elapsed = System.currentTimeMillis() - startMs
         assertTrue("Expected fast Tailscale fallback, took ${elapsed}ms", elapsed < 2_000L)
         assertEquals(listOf("192.168.1.99"), healed)
+        assertEquals("https://100.88.12.34:7865", tsRouter.activeBaseUrl(cfg))
+        val tsApi = ApiClient(hostResolver = tsRouter::currentHost)
+        assertEquals("https://100.88.12.34:7865", tsApi.activeBaseUrl(cfg))
+        assertEquals("https://100.88.12.34:7865/api/v1/items/42/thumbnail", tsApi.thumbnailUrl(cfg, 42L))
 
-        // Invalidation clears cache.
+        // Invalidation clears cache -> falls back to LAN host.
         tsRouter.invalidate()
         assertEquals("192.168.1.50", tsRouter.currentHost(cfg))
+        assertEquals("https://192.168.1.50:7865", tsRouter.activeBaseUrl(cfg))
     }
 
     @Test
@@ -324,7 +330,7 @@ class Wave1CTest {
                     "vapid_public_key":"BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U",
                     "endpoints":{"lan":"192.168.1.50","tailscale":"100.88.12.34"},
                     "wake":{"mac":"D8:43:AE:01:02:0F","broadcast":"192.168.1.255","status":"s0ix_warning","hint":"Enable Wake on Magic Packet in BIOS"},
-                    "features":["library","tls","push","tailscale"]
+                    "features":["library","tls_spki","push_wakeup","cubiculum_films","tailscale"]
                 }"""
             )
         )
@@ -332,9 +338,14 @@ class Wave1CTest {
         assertNotNull(health.vapidPublicKey)
         assertEquals("192.168.1.50", health.endpoints?.lan)
         assertEquals("100.88.12.34", health.endpoints?.tailscale)
+        assertEquals("D8:43:AE:01:02:0F", health.wake?.mac)
+        assertEquals("192.168.1.255", health.wake?.broadcast)
         assertEquals("s0ix_warning", health.wake?.status)
         assertEquals("Enable Wake on Magic Packet in BIOS", health.wake?.hint)
-        assertTrue("tls" in health.features && "push" in health.features)
+        assertEquals("tls_spki", AppPrefs.TLS)
+        assertEquals("push_wakeup", AppPrefs.PUSH)
+        assertEquals("cubiculum_films", AppPrefs.FILM)
+        assertTrue(AppPrefs.TLS in health.features && AppPrefs.PUSH in health.features && AppPrefs.FILM in health.features)
 
         assertArrayEquals(intArrayOf(9, 7), PcWaker.WOL_PORTS)
 
@@ -343,6 +354,36 @@ class Wave1CTest {
         TransferCoordinator.release("item-lock-1")
         assertTrue(TransferCoordinator.tryAcquire("item-lock-1"))
         TransferCoordinator.release("item-lock-1")
+    }
+
+    @Test
+    fun wakeDiagNullFieldsNeverBecomeLiteralNullStringAnd403IsPrivateLockedNotPairingRefused() {
+        val health = ApiClient.parseHealth(
+            JSONObject(
+                """{
+                    "app":"Officina",
+                    "host_name":"StudioPC",
+                    "gpu":"RTX 5070 Ti",
+                    "wake":{"mac":null,"broadcast":null,"status":"s0ix_warning","hint":"WoL unavailable on Wi-Fi"}
+                }"""
+            )
+        )
+        assertNotNull(health.wake)
+        assertNull(health.wake!!.mac)
+        assertNull(health.wake!!.broadcast)
+        assertFalse(health.wake!!.canWake)
+        assertEquals("s0ix_warning", health.wake!!.status)
+        assertEquals("WoL unavailable on Wi-Fi", health.wake!!.hint)
+
+        val err403 = ApiClient.PcException(403, "Private Cubiculum works are locked")
+        assertTrue(err403.isPrivateLocked)
+        assertFalse(err403.isPairingRefused)
+        assertFalse(err403.isFinal)
+
+        val err401 = ApiClient.PcException(401, "Unauthorized")
+        assertTrue(err401.isPairingRefused)
+        assertFalse(err401.isPrivateLocked)
+        assertFalse(err401.isFinal)
     }
 
     private fun Connection.asRoom() = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SupportSQLiteDatabase::class.java)) { _, method, args ->

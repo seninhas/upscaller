@@ -14,15 +14,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -34,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -46,6 +50,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
@@ -292,12 +298,12 @@ internal fun CompactActionButton(
     }
     Box(
         modifier = Modifier
-            .height(28.dp)
+            .heightIn(min = 36.dp)
             .clip(UpscalerRadii.Sharp)
             .background(bg)
             .border(1.dp, borderColor, UpscalerRadii.Sharp)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 9.dp),
+            .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -396,12 +402,12 @@ private fun PresetChip(
     val fg = if (selected) UpscalerColors.OnAccent else UpscalerColors.Text
     Row(
         modifier = Modifier
-            .height(28.dp)
+            .heightIn(min = 36.dp)
             .clip(UpscalerRadii.Sharp)
             .background(bg)
             .border(1.dp, border, UpscalerRadii.Sharp)
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp),
+            .padding(horizontal = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -445,12 +451,12 @@ internal fun <T> ChoiceButton(text: String, all: List<T>, chosen: T, label: (T) 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(32.dp)
+                .heightIn(min = 40.dp)
                 .clip(UpscalerRadii.Sharp)
                 .background(UpscalerColors.Bg)
                 .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
                 .clickable(role = Role.DropdownList) { open = true }
-                .padding(horizontal = 9.dp),
+                .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -502,9 +508,10 @@ fun SegmentedModeBar(
 /** A few choices side by side, one of them taken. */
 @Composable
 internal fun <T> Segments(all: List<Pair<T, String>>, selected: T, modifier: Modifier = Modifier, onSelect: (T) -> Unit) {
+    val haptic = LocalHapticFeedback.current
     Row(
         modifier = modifier
-            .height(36.dp)
+            .height(40.dp)
             .clip(UpscalerRadii.Sharp)
             .background(UpscalerColors.Bg)
             .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
@@ -517,10 +524,13 @@ internal fun <T> Segments(all: List<Pair<T, String>>, selected: T, modifier: Mod
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(30.dp)
+                    .height(34.dp)
                     .clip(UpscalerRadii.InnerSegment)
                     .background(if (active) UpscalerColors.Accent else Color.Transparent)
-                    .clickable { onSelect(value) },
+                    .clickable {
+                        if (!active) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSelect(value)
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -537,6 +547,115 @@ internal fun <T> Segments(all: List<Pair<T, String>>, selected: T, modifier: Mod
             }
         }
     }
+}
+
+/** Horizontally scrollable industrial tab strip so 5+ choices never truncate on 360dp phones. */
+@Composable
+internal fun <T> ScrollableSegments(all: List<Pair<T, String>>, selected: T, modifier: Modifier = Modifier, onSelect: (T) -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(40.dp)
+            .clip(UpscalerRadii.Sharp)
+            .background(UpscalerColors.Bg)
+            .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
+            .horizontalScroll(rememberScrollState())
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        all.forEach { (value, label) ->
+            val active = value == selected
+            Box(
+                modifier = Modifier
+                    .widthIn(min = 72.dp)
+                    .height(34.dp)
+                    .clip(UpscalerRadii.InnerSegment)
+                    .background(if (active) UpscalerColors.Accent else Color.Transparent)
+                    .clickable {
+                        if (!active) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSelect(value)
+                    }
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    color = if (active) UpscalerColors.OnAccent else UpscalerColors.Weak,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                    letterSpacing = 0.4.sp,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+    }
+}
+
+/** Concise industrial confirmation dialog for destructive actions (UNPAIR, DELETE, REMOVE). */
+@Composable
+internal fun ConfirmActionDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = UpscalerColors.Panel,
+        titleContentColor = UpscalerColors.Text,
+        textContentColor = UpscalerColors.Weak,
+        title = {
+            Text(
+                text = title.uppercase(),
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                letterSpacing = 0.6.sp,
+            )
+        },
+        text = {
+            Text(
+                text = message,
+                color = UpscalerColors.Weak,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onConfirm()
+                },
+            ) {
+                Text(
+                    text = confirmLabel.uppercase(),
+                    color = UpscalerColors.Bad,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = "CANCEL",
+                    color = UpscalerColors.Text,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp,
+                )
+            }
+        },
+    )
 }
 
 fun prettyState(state: String): Pair<String, Color> = when (state) {

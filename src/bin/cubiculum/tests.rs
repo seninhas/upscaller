@@ -51,7 +51,7 @@ fn whole_window_makes_edits_and_remembers() {
     let data = var("APPDATA");
     assert!(data.contains("scratchpad"), "this would use your own gallery");
     let mut s = Screen::new();
-    s.wait("● READY");
+    s.wait("READY");
     let before = s.app.works.len();
 
     // Two takes of a picture from text, side by side.
@@ -75,7 +75,7 @@ fn whole_window_makes_edits_and_remembers() {
     assert_eq!(s.app.mode, Mode::Studio);
     assert_eq!(s.app.intent, StudioIntent::EditImage);
     s.until("the picture", 25, |s| s.app.source().is_some_and(|p| p.media.is_some()) && s.shows("ORIGINAL"));
-    s.click("PAINT");
+    s.click("MASK BRUSH");
     assert!(s.app.brush.on);
     let middle = egui::pos2(236.0 + (1380.0 - 236.0 - 348.0) / 2.0, 340.0);
     s.press(middle - Vec2::new(60.0, 0.0), middle + Vec2::new(60.0, 0.0));
@@ -1290,4 +1290,188 @@ fn officina_exe_for_prefers_officina_gui_and_falls_back_to_upscaler_gui() {
     assert_eq!(officina_exe_for(&cur), dir.join("officina-gui.exe"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn collapsible_queue_rail_starts_collapsed_and_auto_expands_on_enqueue() {
+    let mut s = Screen::new();
+    s.frame(vec![]);
+    assert!(!s.app.queue_rail_open, "empty queue rail starts collapsed to reclaim canvas space");
+    assert!(s.shows("QUEUE [0]"));
+
+    // Clicking the header QUEUE pill expands the rail; clicking ◀ inside the rail collapses it.
+    s.click("QUEUE [0]");
+    assert!(s.app.queue_rail_open);
+    assert!(s.shows("Queue is idle."));
+    s.click("◀");
+    assert!(!s.app.queue_rail_open);
+
+    // Enqueueing a job via Msg::Checked auto-expands the Queue rail.
+    let req = Request {
+        task: Task::Picture(create::PictureChoices { prompt: "steel bridge".into(), ..Default::default() }),
+        source: None,
+        group: None,
+        finish: Default::default(),
+        film: None,
+    };
+    let _ = s.app.tx.send(Msg::Checked(vec![req], Ok(())));
+    s.frame(vec![]);
+    assert!(s.app.queue_rail_open, "enqueuing a job must auto-expand the Queue rail");
+    assert_eq!(s.app.queue.jobs.len(), 1);
+    assert!(s.shows("QUEUE [1]"));
+}
+
+#[test]
+fn gallery_media_type_filter_filters_images_and_videos_cleanly() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, None);
+    app.s = Settings::default();
+    let mk = |id: &str, is_clip: bool| {
+        Arc::new(Work {
+            id: id.into(),
+            file: PathBuf::from(if is_clip { format!("{id}.mp4") } else { format!("{id}.png") }),
+            sha256: id.into(),
+            made_unix: 1,
+            task: if is_clip {
+                Task::Clip(create::ClipChoices { prompt: id.into(), ..Default::default() })
+            } else {
+                Task::Picture(create::PictureChoices { prompt: id.into(), ..Default::default() })
+            },
+            source: None,
+            group: None,
+            parents: vec![],
+            imported: false,
+            adult: false,
+            minor: false,
+            favourite: false,
+            width: 512,
+            height: 512,
+            seconds: is_clip.then_some(3.0),
+            bytes: 10,
+            model: String::new(),
+            warning: None,
+            span: None,
+            place: None,
+            finish: None,
+            film: None,
+        })
+    };
+    app.works = vec![mk("img1", false), mk("vid1", true), mk("img2", false)];
+    app.works_version = app.works_version.wrapping_add(1);
+
+    app.media_filter = works::MediaFilter::All;
+    let all: Vec<String> = works::shown(&mut app).into_iter().map(|w| w.id.clone()).collect();
+    assert_eq!(all, vec!["img2", "vid1", "img1"]);
+
+    app.media_filter = works::MediaFilter::Images;
+    let imgs: Vec<String> = works::shown(&mut app).into_iter().map(|w| w.id.clone()).collect();
+    assert_eq!(imgs, vec!["img2", "img1"]);
+
+    app.media_filter = works::MediaFilter::Videos;
+    let vids: Vec<String> = works::shown(&mut app).into_iter().map(|w| w.id.clone()).collect();
+    assert_eq!(vids, vec!["vid1"]);
+}
+
+#[test]
+fn comfyui_settings_fallback_path_is_used_when_config_is_unset() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, None);
+    app.config = Config::default();
+    app.s.comfyui_dir = Some(PathBuf::from("D:\\MissingComfyRoot"));
+    app.s.comfyui_models_dir = Some(PathBuf::from("D:\\MissingComfyModels"));
+
+    let (root, models) = studio::effective_comfy_paths(&app.config, &app.s);
+    assert_eq!(root, PathBuf::from("D:\\MissingComfyRoot"));
+    assert_eq!(models, PathBuf::from("D:\\MissingComfyModels"));
+
+    // Models::find probes the Settings fallback path when Config has no explicit comfyui override.
+    let probed = Models::find(&app.config, &app.s);
+    assert!(probed.comfy.is_err());
+
+    // An explicit officina.toml Config path still takes priority over Settings fallback.
+    app.config.comfyui = PathBuf::from("C:\\ConfigComfy");
+    let (root2, models2) = studio::effective_comfy_paths(&app.config, &app.s);
+    assert_eq!(root2, PathBuf::from("C:\\ConfigComfy"));
+    assert_eq!(models2, PathBuf::from("D:\\MissingComfyModels"));
+}
+
+#[test]
+fn film_shot_and_cast_deletions_require_confirmation() {
+    let mut s = Screen::new();
+    let mut f = Film::new("Test Cut");
+    f.shots.push(upscaler::studio::film::Shot::default());
+    f.add_cast("Elena", CastKind::Character);
+    assert_eq!(f.shots.len(), 2);
+    assert_eq!(f.cast.len(), 1);
+
+    s.app.room.start(f);
+    s.app.switch_mode(Mode::Film);
+    s.frame(vec![]);
+
+    // Clicking the Cast member's × button opens Ask::DeleteCast instead of deleting immediately.
+    let x_pos = s.texts.iter().find(|(t, _)| t == "×").expect("cast × button").1.center();
+    let down = egui::Event::PointerButton { pos: x_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    let up = egui::Event::PointerButton { pos: x_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+    s.frame(vec![egui::Event::PointerMoved(x_pos)]);
+    s.frame(vec![down]);
+    s.frame(vec![up]);
+    assert!(matches!(&s.app.ask, Some(Ask::DeleteCast { name, .. }) if name == "Elena"));
+    assert_eq!(s.app.room.open.as_ref().unwrap().cast.len(), 1);
+
+    // Cancelling preserves Elena; confirming removes Elena.
+    s.wait("REMOVE CAST MEMBER");
+    s.click("CANCEL");
+    assert!(s.app.ask.is_none());
+    assert_eq!(s.app.room.open.as_ref().unwrap().cast.len(), 1);
+
+    let x_pos = s.texts.iter().find(|(t, _)| t == "×").expect("cast × button").1.center();
+    let down = egui::Event::PointerButton { pos: x_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    let up = egui::Event::PointerButton { pos: x_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+    s.frame(vec![egui::Event::PointerMoved(x_pos)]);
+    s.frame(vec![down]);
+    s.frame(vec![up]);
+    s.wait("REMOVE CAST MEMBER");
+    s.click("REMOVE");
+    assert!(s.app.ask.is_none());
+    assert!(s.app.room.open.as_ref().unwrap().cast.is_empty());
+
+    // Collapse CAST & LOCATIONS so REMOVE THIS SHOT is above the ScrollArea fold.
+    s.click("CAST & LOCATIONS");
+    s.frame(vec![]);
+
+    // Clicking REMOVE THIS SHOT opens Ask::DeleteShot instead of deleting immediately.
+    s.click("REMOVE THIS SHOT");
+    assert!(matches!(s.app.ask, Some(Ask::DeleteShot { index: 0, .. })));
+    assert_eq!(s.app.room.open.as_ref().unwrap().shots.len(), 2);
+
+    // Cancelling preserves both shots.
+    s.wait("REMOVE SHOT");
+    s.click("CANCEL");
+    assert!(s.app.ask.is_none());
+    assert_eq!(s.app.room.open.as_ref().unwrap().shots.len(), 2);
+
+    // Confirming removes the shot cleanly.
+    s.click("REMOVE THIS SHOT");
+    s.wait("REMOVE SHOT");
+    s.click("REMOVE");
+    assert!(s.app.ask.is_none());
+    assert_eq!(s.app.room.open.as_ref().unwrap().shots.len(), 1);
+}
+
+#[test]
+fn gallery_shows_global_error_bar_and_shortcuts_button_opens_expanded() {
+    let mut s = Screen::new();
+    s.app.switch_mode(Mode::Gallery);
+    s.app.problem = Some("Clipboard copy failed in Gallery".into());
+    s.frame(vec![]);
+    assert!(s.shows("ERROR"));
+    assert!(s.shows("Clipboard copy failed in Gallery"));
+
+    // Clicking ? opens Settings with KEYBOARD SHORTCUTS expanded immediately.
+    s.app.problem = None;
+    s.frame(vec![]);
+    s.click("?");
+    assert!(matches!(s.app.ask, Some(Ask::Settings { .. })));
+    s.frame(vec![]);
+    assert!(s.shows("Ctrl+1 / 2 / 3"));
 }

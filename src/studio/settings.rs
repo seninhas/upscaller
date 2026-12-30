@@ -52,6 +52,25 @@ pub struct Settings {
     /// Last active top-level room (`"studio" | "film" | "gallery"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_mode: Option<String>,
+    /// Optional ComfyUI root directory fallback when `comfyui` is unset in `officina.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comfyui_dir: Option<PathBuf>,
+    /// Optional ComfyUI models directory fallback when `comfyui_models` is unset in `officina.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comfyui_models_dir: Option<PathBuf>,
+}
+
+/// Resolves effective `(comfyui_root, comfyui_models)` paths, preferring explicit non-empty
+/// paths in `officina.toml` (`cfg`) and falling back to Cubiculum `settings.json` (`s`).
+pub fn effective_comfy_paths(cfg: &crate::config::Config, s: &Settings) -> (PathBuf, PathBuf) {
+    let pick = |primary: &PathBuf, fallback: &Option<PathBuf>| -> PathBuf {
+        if !primary.as_os_str().is_empty() {
+            primary.clone()
+        } else {
+            fallback.as_ref().filter(|p| !p.as_os_str().is_empty()).cloned().unwrap_or_default()
+        }
+    };
+    (pick(&cfg.comfyui, &s.comfyui_dir), pick(&cfg.comfyui_models, &s.comfyui_models_dir))
 }
 
 impl Settings {
@@ -135,5 +154,38 @@ mod tests {
         assert_eq!(clamp_window_size([1600.0, 1000.0]), [1600.0, 1000.0]);
         assert_eq!(clamp_window_size([f32::NAN, f32::INFINITY]), DEFAULT_WINDOW_SIZE);
         assert_eq!(clamp_window_size([f32::NEG_INFINITY, 800.0]), [DEFAULT_WINDOW_SIZE[0], 800.0]);
+    }
+
+    #[test]
+    fn comfy_paths_fallback_persists_and_prefers_config() {
+        let mut s = Settings {
+            comfyui_dir: Some(PathBuf::from("D:/ComfyUI")),
+            comfyui_models_dir: Some(PathBuf::from("D:/ComfyModels")),
+            ..Default::default()
+        };
+        s.picture.prompt = "temporary".into();
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("comfyui_dir") && json.contains("comfyui_models_dir"), "{json}");
+        let kept = serde_json::from_str::<Settings>(&json).unwrap().without_content();
+        assert_eq!(kept.comfyui_dir, Some(PathBuf::from("D:/ComfyUI")));
+        assert_eq!(kept.comfyui_models_dir, Some(PathBuf::from("D:/ComfyModels")));
+
+        // Default omits optional comfyui fields.
+        let def_json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!def_json.contains("comfyui_dir") && !def_json.contains("comfyui_models_dir"), "{def_json}");
+
+        // Empty Config falls back to Settings; non-empty Config wins per field.
+        let empty_cfg = crate::config::Config::default();
+        assert_eq!(effective_comfy_paths(&empty_cfg, &kept), (PathBuf::from("D:/ComfyUI"), PathBuf::from("D:/ComfyModels")));
+
+        let partial_cfg = crate::config::Config { comfyui: PathBuf::from("C:/OverrideComfy"), ..Default::default() };
+        assert_eq!(effective_comfy_paths(&partial_cfg, &kept), (PathBuf::from("C:/OverrideComfy"), PathBuf::from("D:/ComfyModels")));
+
+        let full_cfg = crate::config::Config {
+            comfyui: PathBuf::from("C:/OverrideComfy"),
+            comfyui_models: PathBuf::from("C:/OverrideModels"),
+            ..Default::default()
+        };
+        assert_eq!(effective_comfy_paths(&full_cfg, &kept), (PathBuf::from("C:/OverrideComfy"), PathBuf::from("C:/OverrideModels")));
     }
 }

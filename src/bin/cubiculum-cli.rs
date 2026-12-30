@@ -475,6 +475,11 @@ fn film(s: &Studio, command: FilmCmd) -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        upscaler::update::sweep_previous(dir);
+    }
     let filter = tracing_subscriber::EnvFilter::try_from_env("OFFICINA_LOG")
         .or_else(|_| tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG"))
         .unwrap_or_else(|_| "warn".into());
@@ -489,6 +494,11 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn effective_comfy(config: &Config) -> (PathBuf, PathBuf) {
+    let settings = Settings::load().unwrap_or_default();
+    studio::effective_comfy_paths(config, &settings)
 }
 
 fn pick_lora(all: impl FnOnce() -> Vec<LoraFile>, common: &Common, picture_model: bool) -> Result<Option<Lora>> {
@@ -525,9 +535,10 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 fn run_models(config: &Config, action: ModelsCmd) -> Result<()> {
+    let (comfy_root, comfy_models) = effective_comfy(config);
     match action {
         ModelsCmd::List => {
-            let comfy = Comfy::find(&config.comfyui, &config.comfyui_models).ok();
+            let comfy = Comfy::find(&comfy_root, &comfy_models).ok();
             let tools = Tools::find(config).ok();
             let reg = models::inventory(comfy.as_ref(), tools.as_ref());
             println!(
@@ -564,7 +575,7 @@ fn run_models(config: &Config, action: ModelsCmd) -> Result<()> {
             Ok(())
         }
         ModelsCmd::Scan => {
-            let comfy = Comfy::find(&config.comfyui, &config.comfyui_models)?;
+            let comfy = Comfy::find(&comfy_root, &comfy_models)?;
             let active_diff = models::inventory(Some(&comfy), None)
                 .active_for(Slot::ImageEdit)
                 .map(|m| m.filename.clone());
@@ -628,7 +639,7 @@ fn run_models(config: &Config, action: ModelsCmd) -> Result<()> {
             if entry.url.is_empty() {
                 bail!("{} ({}) is bundled or manually installed and has no download URL.", entry.label, entry.id);
             }
-            let comfy = Comfy::find(&config.comfyui, &config.comfyui_models)?;
+            let comfy = Comfy::find(&comfy_root, &comfy_models)?;
             let mut last_stage = String::new();
             let mut last_bucket = 0u64;
             let mut report_dl = |p: models::DownloadProgress| {
@@ -685,7 +696,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Models { action } => return run_models(&config, action),
         _ => {}
     }
-    let comfy = Comfy::find(&config.comfyui, &config.comfyui_models)?;
+    let (comfy_root, comfy_models) = effective_comfy(&config);
+    let comfy = Comfy::find(&comfy_root, &comfy_models)?;
     match cli.command {
         Cmd::InstallFaceModels | Cmd::Models { .. } => unreachable!("handled before Comfy::find"),
         Cmd::Film { command } => {

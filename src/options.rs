@@ -322,6 +322,7 @@ pub struct PlanOverrides {
     pub style: Option<AiStyle>,
     pub preclean: bool,
     pub target_vmaf: Option<TargetVmaf>,
+    pub cq_override: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -1254,6 +1255,8 @@ impl Offer {
             ai_style,
             preclean: overrides.preclean,
             target_vmaf: overrides.target_vmaf,
+            cq_override: overrides.cq_override,
+            libplacebo: self.libplacebo,
             software_hevc_mf: self.hevc_mf && !self.has_libx265,
             software_h264_mf: self.h264_mf && !self.has_libx264,
             split_encode: self.engine == Engine::Nvidia && self.split_encode.contains(&choices.codec),
@@ -1352,6 +1355,11 @@ pub struct Plan {
     pub preclean: bool,
     /// Optional perceptual VMAF target overriding fixed encoder presets.
     pub target_vmaf: Option<TargetVmaf>,
+    /// Optional exact NVENC CQ (`18..=38`) from a closed-loop Target-VMAF search, overriding the
+    /// 3-preset CQ table verbatim.
+    pub cq_override: Option<u8>,
+    /// Whether this FFmpeg build exposes `libplacebo` (used for Dolby Vision Profile 5 reshaping).
+    pub libplacebo: bool,
     /// Whether CPU fallback should use Windows Media Foundation `hevc_mf` (LGPL FFmpeg).
     pub software_hevc_mf: bool,
     /// Whether CPU fallback should use Windows Media Foundation `h264_mf` (LGPL FFmpeg).
@@ -1382,6 +1390,12 @@ impl Plan {
     /// This plan with its colour table written out, which FFmpeg needs before it runs any of it.
     pub fn with_table(&self) -> Result<Plan> {
         Ok(Plan { table: self.choices.colours.file()?, ..self.clone() })
+    }
+
+    /// This plan with an exact NVENC CQ override (`18..=38`, e.g. from Target-VMAF search).
+    pub fn with_cq_override(mut self, cq: u8) -> Self {
+        self.cq_override = Some(cq.clamp(18, 38));
+        self
     }
 
     /// Applies the colours to full-range RGB, with a comma after it; empty without any.
@@ -1461,11 +1475,11 @@ impl Plan {
                     Quality::High => ("p6", &["-multipass", "qres", "-rc-lookahead", "32", "-spatial-aq", "1", "-temporal-aq", "1"]),
                     Quality::Maximum => ("p7", &["-multipass", "fullres", "-rc-lookahead", "48", "-spatial-aq", "1", "-temporal-aq", "1"]),
                 };
-                let (tune, cq) = if self.smaller() {
-                    // One CQ step lower keeps the quality of the normal setting.
-                    ("uhq", nvenc_cq(self.choices.codec, q) - 1)
-                } else {
-                    ("hq", nvenc_cq(self.choices.codec, q))
+                let tune = if self.smaller() { "uhq" } else { "hq" };
+                let cq = match self.cq_override {
+                    Some(cq) => cq.clamp(18, 38),
+                    None if self.smaller() => nvenc_cq(self.choices.codec, q) - 1,
+                    None => nvenc_cq(self.choices.codec, q),
                 };
                 let cq = cq.to_string();
                 a.extend(s(&["-preset", preset, "-tune", tune, "-rc", "vbr", "-cq", &cq, "-b:v", "0"]));
@@ -1611,23 +1625,30 @@ impl Plan {
         self.choices.method == Method::Ai && self.media.dynamic() != Dynamic::Sdr
     }
 
-    /// Colour tags for the output: the source's for the fast method, BT.709 for the AI one.
-    fn color_args(&self, bt709: bool) -> Vec<String> {
+    /// Colour tags for the output: the source's for the fast method and HDR AI, BT.709 for SDR AI.
+    pub fn color_args(&self, bt709: bool) -> Vec<String> {
         if bt709 {
             return s(&["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]);
         }
         let c = &self.media.video.color;
         // Untagged SD video is BT.601, as players assume at that size; at HD sizes they assume
         // BT.709, so the fast method (which keeps the pixels' colours as they are) has to say
-        // BT.601 or the colours shift: greens and skin tones most.
+        // BT.601 or the colours shift: greens and skin tones most. For HDR (including DV Profile 5
+        // which omits static transfer tags), fall back to BT.2020 PQ/HLG defaults when absent.
         let sd = self.sd_tags();
-        let pick = |v: &Option<String>, sd_value: Option<&str>| v.clone().or_else(|| sd_value.map(str::to_string));
+        let hdr_defaults = match self.media.dynamic() {
+            Dynamic::Hdr10 => Some(("bt2020", "smpte2084", "bt2020nc")),
+            Dynamic::Hlg => Some(("bt2020", "arib-std-b67", "bt2020nc")),
+            Dynamic::Sdr => None,
+        };
+        let fallback = hdr_defaults.or(sd);
+        let pick = |v: &Option<String>, fb: Option<&str>| v.clone().or_else(|| fb.map(str::to_string));
         let mut a = Vec::new();
         for (flag, v) in [
-            ("-color_primaries", pick(&c.primaries, sd.map(|s| s.0))),
-            ("-color_trc", pick(&c.transfer, sd.map(|s| s.1))),
-            ("-colorspace", pick(&c.space, sd.map(|s| s.2))),
-            ("-color_range", pick(&c.range, sd.map(|_| "tv"))),
+            ("-color_primaries", pick(&c.primaries, fallback.map(|s| s.0))),
+            ("-color_trc", pick(&c.transfer, fallback.map(|s| s.1))),
+            ("-colorspace", pick(&c.space, fallback.map(|s| s.2))),
+            ("-color_range", pick(&c.range, fallback.map(|_| "tv"))),
         ] {
             if let Some(v) = v {
                 a.push(flag.to_string());
@@ -1838,6 +1859,38 @@ impl Plan {
         a
     }
 
+    /// Decodes HDR source chunks as 10-bit `p010le` on the constant-rate grid for frequency-decoupled
+    /// BT.2100 `ICtCp` AI super-resolution. Inserts `libplacebo` Dolby Vision Profile 5 reshaping
+    /// (`IPTPQc2` → BT.2020 PQ `p010le`) when `self.media.is_dv_profile5()` and `self.libplacebo`.
+    pub fn hdr_pipe_read_args(&self, first: u64, count: u64) -> Vec<String> {
+        let rate = self.ai_rate();
+        let trim_start = self.choices.trim_start.unwrap_or(0.0).max(0.0);
+        let base_time = self.media.start_time + trim_start;
+        let origin = (base_time * rate).round();
+        let mut a = s(&["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats"]);
+        if first > 0 || trim_start > 0.0 {
+            a.extend(["-noaccurate_seek".to_string(), "-ss".to_string(), format!("{:.6}", ((origin + first as f64) / rate - 1.0).max(0.0))]);
+        }
+        a.extend(s(&["-copyts", "-i"]));
+        a.push(self.input.display().to_string());
+        a.extend(s(&["-map", "0:v:0", "-vf"]));
+        let deint = if self.choices.deinterlace { "bwdif=mode=send_field," } else { "" };
+        let from = (origin + first as f64 - 0.5) / rate;
+        let mut to = (origin + (first + count) as f64 - 0.5) / rate;
+        if let Some(end) = self.choices.trim_end {
+            to = to.min(self.media.start_time + end);
+        }
+        let start = if first == 0 { format!(":start_time={base_time:.6}") } else { String::new() };
+        let fmt_stage = if self.media.is_dv_profile5() && self.libplacebo {
+            "libplacebo=apply_dolbyvision=true:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:format=p010le"
+        } else {
+            "format=p010le"
+        };
+        a.push(format!("{deint}fps={}{start},select='gte(t,{from:.6})*lt(t,{to:.6})',{fmt_stage}", self.out_frame_rate()));
+        a.extend(s(&["-fps_mode", "passthrough", "-frames:v", &count.to_string(), "-f", "rawvideo", "-pix_fmt", "p010le", "pipe:1"]));
+        a
+    }
+
     /// The frames smoother motion starts from: [`Plan::pipe_read_args`], with 16 bits per
     /// colour when the source has more than 8.
     pub fn smooth_read_args(&self, first: u64, count: u64) -> Vec<String> {
@@ -1894,11 +1947,13 @@ impl Plan {
         if self.choices.codec.for_editing() { "mov" } else { "mkv" }
     }
 
-    /// The SPAN engine's output: frames at the final size as raw yuv444p (BT.709, limited
-    /// range) on standard input, encoded to a video-only segment.
+    /// The SPAN engine's output: frames at the final size as raw `yuv444p` (BT.709, limited
+    /// range) for SDR or 10-bit `p010le` (BT.2020 PQ/HLG) for HDR `ICtCp` AI on standard input,
+    /// encoded to a video-only segment.
     pub fn pipe_segment_args(&self, segment: &Path) -> Vec<String> {
         let mut a = Self::common();
         let fmt = self.pixel_format();
+        let hdr = self.uses_hdr_ictcp_ai();
         let (mw, mh) = self.ai_out_size();
         let resize = (mw, mh) != (self.width, self.height);
         let vf = match self.engine {
@@ -1913,18 +1968,24 @@ impl Plan {
             // It has to be said what these are, or a DNxHR encoder has them converted.
             Engine::Cpu if self.choices.codec.for_editing() => {
                 let resize = if resize { format!("scale={}:{}:flags=lanczos,", self.width, self.height) } else { String::new() };
-                format!("{BT709_TAGS},{resize}format={fmt}")
+                if hdr {
+                    let trc = if self.media.dynamic() == Dynamic::Hlg { "arib-std-b67" } else { "smpte2084" };
+                    format!("setparams=color_primaries=bt2020:color_trc={trc}:colorspace=bt2020nc:range=tv,{resize}format={fmt}")
+                } else {
+                    format!("{BT709_TAGS},{resize}format={fmt}")
+                }
             }
             Engine::Cpu if resize => format!("scale={}:{}:flags=lanczos,format={fmt}", self.width, self.height),
             Engine::Cpu => format!("format={fmt}"),
         };
+        let in_pix_fmt = if hdr { "p010le" } else { "yuv444p" };
         let size = format!("{mw}x{mh}");
-        a.extend(s(&["-f", "rawvideo", "-pix_fmt", "yuv444p", "-s", &size, "-framerate", &self.out_frame_rate(), "-i", "pipe:0"]));
+        a.extend(s(&["-f", "rawvideo", "-pix_fmt", in_pix_fmt, "-s", &size, "-framerate", &self.out_frame_rate(), "-i", "pipe:0"]));
         a.extend(s(&["-map", "0:v:0", "-vf", &vf]));
         let enc = self.encoder_args();
         let tag = enc.iter().position(|x| x == "-tag:v");
         a.extend(enc.iter().enumerate().filter(|(i, _)| tag.is_none_or(|t| *i != t && *i != t + 1)).map(|(_, x)| x.clone()));
-        a.extend(self.color_args(true));
+        a.extend(self.color_args(!hdr));
         a.push(segment.display().to_string());
         a
     }
@@ -2628,7 +2689,7 @@ pub(crate) mod tests {
         assert!(o.supports_style(AiStyle::Sharp));
         assert!(o.supports_style(AiStyle::Temporal));
         assert!(o.supports_target_vmaf());
-        let overrides = PlanOverrides { style: Some(AiStyle::Sharp), preclean: true, target_vmaf: Some(TargetVmaf::new(95).unwrap()) };
+        let overrides = PlanOverrides { style: Some(AiStyle::Sharp), preclean: true, target_vmaf: Some(TargetVmaf::new(95).unwrap()), ..Default::default() };
         let plan = o.plan_with(&Choices { method: Method::Ai, ..o.recommended }, overrides, PathBuf::from("o.mkv")).unwrap();
         assert_eq!(plan.ai_style, AiStyle::Sharp);
         assert!(plan.preclean);
@@ -2636,5 +2697,68 @@ pub(crate) mod tests {
         assert_eq!(plan.encoder_name(), "hevc_mf");
         let enc_args = plan.encoder_args().join(" ");
         assert!(enc_args.contains("-c:v hevc_mf -rate_control quality -quality 85"), "{enc_args}");
+    }
+
+    #[test]
+    fn cq_override_emits_exact_cq_on_all_nvenc_codecs_and_clamps() {
+        let gpu = Gpu { av1_uhq: true, ..rtx() };
+        let o = Offer::new(&media(1920, 1080), &gpu, None).unwrap();
+        for (codec, enc) in [(Codec::Av1, "av1_nvenc"), (Codec::Hevc, "hevc_nvenc"), (Codec::H264, "h264_nvenc")] {
+            let overrides = PlanOverrides { cq_override: Some(29), ..Default::default() };
+            let choices = Choices { codec, quality: Quality::High, smaller: codec == Codec::Av1, ..o.recommended };
+            let plan = o.plan_with(&choices, overrides, PathBuf::from("o.mkv")).unwrap();
+            let args = plan.encoder_args().join(" ");
+            assert!(args.contains(&format!("-c:v {enc}")), "{args}");
+            assert!(args.contains("-cq 29"), "expected exact -cq 29 for {enc}, got: {args}");
+
+            // Clamping bounds [18..=38].
+            let lo = plan.clone().with_cq_override(5).encoder_args().join(" ");
+            assert!(lo.contains("-cq 18"), "low clamp failed for {enc}: {lo}");
+            let hi = plan.with_cq_override(55).encoder_args().join(" ");
+            assert!(hi.contains("-cq 38"), "high clamp failed for {enc}: {hi}");
+        }
+    }
+
+    #[test]
+    fn hdr_pipe_read_args_emits_p010le_and_libplacebo_for_dv_profile5() {
+        let span = Some(AiEngine::Span(Provider::TensorRtRtx));
+        // Standard HDR10 source.
+        let mut hdr10 = media(1920, 1080);
+        hdr10.video.pix_fmt = "yuv420p10le".into();
+        hdr10.video.bit_depth = 10;
+        hdr10.video.color = Color { primaries: Some("bt2020".into()), transfer: Some("smpte2084".into()), space: Some("bt2020nc".into()), range: Some("tv".into()) };
+        let o = Offer::new(&hdr10, &Gpu { libplacebo: true, ..rtx() }, span).unwrap();
+        let plan = o.plan(&Choices { method: Method::Ai, ..o.recommended }, PathBuf::from("o.mkv")).unwrap();
+        let read = plan.hdr_pipe_read_args(0, 60).join(" ");
+        assert!(read.contains("format=p010le"), "{read}");
+        assert!(read.contains("-pix_fmt p010le pipe:1"), "{read}");
+        assert!(!read.contains("libplacebo"), "{read}");
+        let seg = plan.pipe_segment_args(Path::new("seg.mkv")).join(" ");
+        assert!(seg.contains("-pix_fmt p010le"), "{seg}");
+        assert!(seg.contains("-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv"), "{seg}");
+        assert!(!seg.contains("-color_primaries bt709"), "{seg}");
+
+        // Dolby Vision Profile 5 with libplacebo enabled inserts reshaping filter and BT.2020 PQ output tags.
+        let mut dv5 = media(1920, 1080);
+        dv5.video.pix_fmt = "yuv420p10le".into();
+        dv5.video.bit_depth = 10;
+        dv5.video.color = Color::default();
+        dv5.video.dv_profile = Some(5);
+        let o_dv5 = Offer::new(&dv5, &Gpu { libplacebo: true, ..rtx() }, span).unwrap();
+        let plan_dv5 = o_dv5.plan(&Choices { method: Method::Ai, ..o_dv5.recommended }, PathBuf::from("o.mkv")).unwrap();
+        let read_dv5 = plan_dv5.hdr_pipe_read_args(0, 60).join(" ");
+        assert!(
+            read_dv5.contains("libplacebo=apply_dolbyvision=true:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:format=p010le"),
+            "{read_dv5}"
+        );
+        assert!(read_dv5.contains("-pix_fmt p010le pipe:1"), "{read_dv5}");
+        let seg_dv5 = plan_dv5.pipe_segment_args(Path::new("seg.mkv")).join(" ");
+        assert!(seg_dv5.contains("-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv"), "{seg_dv5}");
+
+        // Without libplacebo support in FFmpeg, falls back to format=p010le.
+        let o_no_lp = Offer::new(&dv5, &Gpu { libplacebo: false, ..rtx() }, span).unwrap();
+        let plan_no_lp = o_no_lp.plan(&Choices { method: Method::Ai, ..o_no_lp.recommended }, PathBuf::from("o.mkv")).unwrap();
+        let read_no_lp = plan_no_lp.hdr_pipe_read_args(0, 60).join(" ");
+        assert!(!read_no_lp.contains("libplacebo") && read_no_lp.contains("format=p010le"), "{read_no_lp}");
     }
 }
