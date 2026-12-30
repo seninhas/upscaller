@@ -113,6 +113,7 @@ pub mod logging;
 pub mod look;
 pub mod make;
 pub mod media;
+pub mod mkv;
 pub mod models;
 pub mod news;
 pub mod notify;

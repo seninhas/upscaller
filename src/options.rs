@@ -1833,10 +1833,10 @@ impl Plan {
         // Standard output carries the frames, so no `-progress pipe:1`.
         let mut a = s(&["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats"]);
         if first > 0 || trim_start > 0.0 {
-            // Seek to a second before the chunk; the decoder starts at the keyframe before that.
+            // Seek to before the chunk; the decoder starts at the keyframe before that.
             // What it reads from there must reach `fps` too: when the picture stands still for
-            // longer than that second, the frame that fills the chunk's start comes before it.
-            a.extend(["-noaccurate_seek".to_string(), "-ss".to_string(), format!("{:.6}", ((origin + first as f64) / rate - 1.0).max(0.0))]);
+            // longer than that, the frame that fills the chunk's start comes before it.
+            a.extend(["-noaccurate_seek".to_string(), "-ss".to_string(), format!("{:.6}", self.seek_before((origin + first as f64) / rate))]);
         }
         a.extend(s(&["-copyts", "-i"]));
         a.push(self.input.display().to_string());
@@ -1847,8 +1847,10 @@ impl Plan {
         if let Some(end) = self.choices.trim_end {
             to = to.min(self.media.start_time + end);
         }
-        // Only the first chunk pads from the start of the file; later ones start mid-stream.
-        let start = if first == 0 { format!(":start_time={base_time:.6}") } else { String::new() };
+        // Only the first chunk pads from the start of the file; later ones start mid-stream. `fps`
+        // rounds from this time, so it has to be a slot's, or the first chunk's frames would be
+        // off against the others'.
+        let start = if first == 0 { format!(":start_time={:.6}", origin / rate) } else { String::new() };
         a.push(format!(
             "{deint}fps={}{start},select='gte(t,{from:.6})*lt(t,{to:.6})',scale=in_color_matrix={}:out_range=full,{}format=rgb24",
             self.out_frame_rate(),
@@ -1857,6 +1859,14 @@ impl Plan {
         ));
         a.extend(s(&["-fps_mode", "passthrough", "-frames:v", &count.to_string(), "-f", "rawvideo", "pipe:1"]));
         a
+    }
+
+    /// The position for `-ss` to get the frame shown at `time` on the file's own clock, and what it
+    /// takes to decode it. `-ss` counts from where the file starts.
+    fn seek_before(&self, time: f64) -> f64 {
+        // MPEG streams have no index: FFmpeg can land after a keyframe and has to wait for the next.
+        let lead = if self.media.container.starts_with("MPEG-") { 10.0 } else { 1.0 };
+        (time - self.media.start_time - lead).max(0.0)
     }
 
     /// Decodes HDR source chunks as 10-bit `p010le` on the constant-rate grid for frequency-decoupled
@@ -1869,7 +1879,7 @@ impl Plan {
         let origin = (base_time * rate).round();
         let mut a = s(&["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats"]);
         if first > 0 || trim_start > 0.0 {
-            a.extend(["-noaccurate_seek".to_string(), "-ss".to_string(), format!("{:.6}", ((origin + first as f64) / rate - 1.0).max(0.0))]);
+            a.extend(["-noaccurate_seek".to_string(), "-ss".to_string(), format!("{:.6}", self.seek_before((origin + first as f64) / rate))]);
         }
         a.extend(s(&["-copyts", "-i"]));
         a.push(self.input.display().to_string());
@@ -1880,7 +1890,7 @@ impl Plan {
         if let Some(end) = self.choices.trim_end {
             to = to.min(self.media.start_time + end);
         }
-        let start = if first == 0 { format!(":start_time={base_time:.6}") } else { String::new() };
+        let start = if first == 0 { format!(":start_time={:.6}", origin / rate) } else { String::new() };
         let fmt_stage = if self.media.is_dv_profile5() && self.libplacebo {
             "libplacebo=apply_dolbyvision=true:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:format=p010le"
         } else {
@@ -2424,6 +2434,20 @@ pub(crate) mod tests {
         let x = plan.pipe_read_args(240, 100).join(" ");
         assert!(x.contains("-noaccurate_seek -ss 9.010000 -copyts"), "{x}");
         assert!(x.contains("select='gte(t,9.989146)*lt(t,14.159979)'"), "{x}");
+        // A recording whose clock doesn't start at zero: `-ss` still counts from its start.
+        let mut late = plan.clone();
+        (late.media.start_time, late.media.container) = (5001.4, "MPEG-TS (MPEG-2 Transport Stream)".into());
+        for x in [late.pipe_read_args(480, 100), late.hdr_pipe_read_args(480, 100)] {
+            let ss: f64 = x[x.iter().position(|a| a == "-ss").unwrap() + 1].parse().unwrap();
+            assert!((ss - 10.02).abs() < 0.05, "{x:?}");
+            assert!(x.join(" ").contains("select='gte(t,5021."), "{x:?}");
+        }
+        // Slot 24 is at 1.001 s.
+        let mut trimmed = plan.clone();
+        trimmed.choices.trim_start = Some(0.99);
+        for x in [trimmed.pipe_read_args(0, 100), trimmed.hdr_pipe_read_args(0, 100)] {
+            assert!(x.join(" ").contains("start_time=1.001000,select='gte(t,0.980146)"), "{x:?}");
+        }
         let e = plan.pipe_segment_args(Path::new("s.mkv")).join(" ");
         assert!(e.contains("-f rawvideo -pix_fmt yuv444p -s 1920x1440 -framerate 24000/1001 -i pipe:0"), "{e}");
         assert!(!e.contains("0:a"), "{e}");

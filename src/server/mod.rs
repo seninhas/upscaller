@@ -2352,7 +2352,7 @@ mod tests {
         );
         assert_eq!(code, 426, "expected 426 Upgrade Required: {head}\n{body}");
         assert!(head.to_ascii_lowercase().contains("connection: close"), "{head}");
-        assert_eq!(body, r#"{"error":"tls_required"}"#);
+        assert_eq!(body, r#"{"error":"This PC only takes encrypted connections. Update the phone app.","code":"tls_required"}"#);
         assert!(started.elapsed() < Duration::from_secs(2), "426 hung: {:?}", started.elapsed());
 
         // TLS on the exact same strict port succeeds with 200 OK!

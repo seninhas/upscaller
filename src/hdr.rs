@@ -4,18 +4,22 @@
 //! All bitstream parsing, interleaving, and perceptual color math run in 100% safe Rust
 //! (`#![forbid(unsafe_code)]`) using `dolby_vision` and `hdr10plus`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Stdio;
 
 use anyhow::{Context, Result, bail, ensure};
 use dolby_vision::rpu::ConversionMode;
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
+use dolby_vision::rpu::extension_metadata::{CmV40DmData, DmData};
+use dolby_vision::rpu::rpu_data_mapping::RpuDataMapping;
+use dolby_vision::rpu::rpu_data_nlq::DoviELType;
+use dolby_vision::rpu::vdr_dm_data::VdrDmData;
 use dolby_vision::utils::{add_start_code_emulation_prevention_3_byte, clear_start_code_emulation_prevention_3_byte};
 use hdr10plus::metadata::{Hdr10PlusMetadata, Hdr10PlusMetadataEncOpts};
 
-use crate::media::{Dynamic, Media};
+use crate::media::Dynamic;
+use crate::mkv;
 use crate::options::{Codec, Container};
-use crate::tools::Tools;
 
 /// ITU-T T.35 country code (United States) shared by Dolby Vision and HDR10+ metadata.
 pub const ITU_T35_COUNTRY_CODE_US: u8 = 0xB5;
@@ -32,61 +36,171 @@ pub const AV1_TRAILING_BITS_BYTE: u8 = 0x80;
 pub const ICTCP_HIGHPASS_SIGMA: f32 = 3.0;
 
 // ---------------------------------------------------------------------------------------------
-// Dynamic HDR metadata track, conversion, and smooth duplication
+// Dynamic HDR metadata of a video, by the time each frame is shown
 
-/// Extracted per-frame dynamic HDR metadata for one video stream.
+/// One frame's metadata, as short as the file had it: a film has some 200,000 of these.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FrameMetadata {
+    /// When the frame is shown, in seconds.
+    at: f64,
+    /// An HEVC `UNSPEC62` NALU, already converted to Profile 8.1.
+    dovi: Option<Box<[u8]>>,
+    /// A T.35 payload.
+    hdr10plus: Option<Box<[u8]>>,
+}
+
+impl FrameMetadata {
+    /// Into the frame of an HEVC stream, whose NALUs have a length of `len` bytes in front:
+    /// HDR10+ before the picture, Dolby Vision after it. Older metadata makes way.
+    fn put_in_hevc(&self, frame: &[u8], len: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(frame.len() + 1024);
+        let mut push = |nalu: &[u8]| -> Result<()> {
+            ensure!(len == 4 || nalu.len() < 1 << (8 * len), "the metadata doesn't fit in this HEVC stream");
+            out.extend_from_slice(&(nalu.len() as u32).to_be_bytes()[4 - len..]);
+            out.extend_from_slice(nalu);
+            Ok(())
+        };
+        let nalus = hevc_nalus(frame, len)?;
+        let is_vcl = |n: &&[u8]| hevc_nal_type(n).is_some_and(is_hevc_vcl);
+        let (first, last) = (nalus.iter().position(is_vcl), nalus.iter().rposition(is_vcl));
+        for (i, nalu) in nalus.iter().enumerate() {
+            if Some(i) == first
+                && let Some(t35) = &self.hdr10plus
+            {
+                push(&hevc_prefix_sei(t35))?;
+            }
+            let replaced = match hevc_nal_type(nalu) {
+                Some(HEVC_NAL_UNSPEC63) => true,
+                Some(HEVC_NAL_UNSPEC62) => self.dovi.is_some(),
+                Some(HEVC_NAL_PREFIX_SEI) => self.hdr10plus.is_some() && hdr10plus_in_sei(nalu).is_some(),
+                _ => false,
+            };
+            if !replaced {
+                push(nalu)?;
+            }
+            if Some(i) == last
+                && let Some(rpu) = &self.dovi
+            {
+                push(rpu)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Into the frame of an AV1 stream: after the sequence header, before the picture.
+    fn put_in_av1(&self, frame: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(frame.len() + 1024);
+        let (head, rest): (Vec<_>, Vec<_>) =
+            parse_av1_obus(frame)?.into_iter().partition(|o| matches!(o.obu_type, AV1_OBU_TEMPORAL_DELIMITER | AV1_OBU_SEQUENCE_HEADER));
+        for obu in head {
+            out.extend_from_slice(obu.raw);
+        }
+        if let Some(t35) = &self.hdr10plus {
+            out.extend(wrap_av1_t35_metadata_obu(t35));
+        }
+        if let Some(nalu) = &self.dovi {
+            let rpu = DoviRpu::parse_unspec62_nalu(nalu).context("reading the Dolby Vision metadata again")?;
+            let t35 = rpu.write_av1_rpu_metadata_obu_t35_complete().context("writing the Dolby Vision metadata for AV1")?;
+            out.extend(wrap_av1_t35_metadata_obu(&t35));
+        }
+        for obu in rest {
+            let replaced = obu.obu_type == AV1_OBU_METADATA
+                && match classify_av1_metadata_obu(obu.payload) {
+                    Av1T35Kind::Dovi(_) => self.dovi.is_some(),
+                    Av1T35Kind::Hdr10Plus(_) => self.hdr10plus.is_some(),
+                    Av1T35Kind::Other => false,
+                };
+            if !replaced {
+                out.extend_from_slice(obu.raw);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The dynamic HDR metadata of a video, in the order its frames are shown.
 #[derive(Debug, Clone, Default)]
 pub struct DynamicHdrTrack {
-    pub dovi_rpus: Vec<DoviRpu>,
-    pub hdr10plus: Vec<Hdr10PlusMetadata>,
-    pub source_dv_profile: Option<u8>,
+    frames: Vec<FrameMetadata>,
 }
 
 impl DynamicHdrTrack {
+    /// Reads it from the video stream of a file, as [`read_video_args`] gives it. `tick` is
+    /// called for every frame and can stop it with an error.
+    pub fn read(from: impl std::io::Read, codec: &str, mut tick: impl FnMut() -> Result<()>) -> Result<Self> {
+        let hevc = match codec {
+            "hevc" => true,
+            "av1" => false,
+            other => bail!("dynamic HDR metadata can be kept from HEVC and AV1 video (got {other})"),
+        };
+        let mut frames = Vec::new();
+        let mut dovi = DoviSoFar::default();
+        mkv::rewrite(from, std::io::sink(), |stream, at, data| {
+            tick()?;
+            let mut found = if hevc { from_hevc(data, nalu_length(stream), &mut dovi)? } else { from_av1(data, &mut dovi)? };
+            if found.dovi.is_some() || found.hdr10plus.is_some() {
+                found.at = at;
+                frames.push(found);
+            }
+            Ok(None)
+        })?;
+        // They are stored in the order they are decoded in, which B-frames make a different one.
+        frames.sort_by(|a, b| a.at.total_cmp(&b.at));
+        Ok(Self { frames })
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.dovi_rpus.is_empty() && self.hdr10plus.is_empty()
+        self.frames.is_empty()
     }
 
-    /// Duplicates every frame's metadata (`M_t -> M_t, M_t`) to stay locked to a 2× smoothed
-    /// frame-rate output.
-    pub fn duplicate_for_smooth(&self) -> Self {
-        Self {
-            dovi_rpus: duplicate_for_smooth(&self.dovi_rpus),
-            hdr10plus: duplicate_for_smooth(&self.hdr10plus),
-            source_dv_profile: self.source_dv_profile,
-        }
+    pub fn has_dovi(&self) -> bool {
+        self.frames.iter().any(|f| f.dovi.is_some())
     }
-}
 
-/// Summary of dynamic HDR metadata used when building FFmpeg mux arguments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DynamicHdrSpec {
-    pub transfer: HdrTransfer,
-    pub has_dovi: bool,
-    pub has_hdr10plus: bool,
-    pub dv_profile: Option<u8>,
-}
+    pub fn has_hdr10plus(&self) -> bool {
+        self.frames.iter().any(|f| f.hdr10plus.is_some())
+    }
 
-impl DynamicHdrSpec {
-    pub fn from_media(media: &Media) -> Option<Self> {
-        let transfer = HdrTransfer::from_dynamic(media.dynamic())?;
-        Some(Self {
-            transfer,
-            has_dovi: media.dv_profile().is_some(),
-            has_hdr10plus: media.has_hdr10plus(),
-            dv_profile: media.dv_profile(),
+    /// The metadata for picture `n` of an output that starts at `start` in the source and has
+    /// `rate` pictures a second. It picks the source's frame as FFmpeg's `fps` filter does.
+    fn at_picture(&self, n: u64, to: &Timeline) -> Option<&FrameMetadata> {
+        // Matroska's times are up to half a millisecond off.
+        let cut = if to.cut { self.frames.partition_point(|f| f.at < to.start - 0.0006) } else { 0 };
+        let after = self.frames.partition_point(|f| ((f.at - to.start) * to.rate).round() <= n as f64);
+        self.frames.get(after.saturating_sub(1).max(cut)).or(self.frames.last())
+    }
+
+    /// Puts the metadata into an encoded video stream on its way from `from` to `out`. Each frame
+    /// gets that of the source's frame shown at the same time.
+    pub fn write(&self, from: impl std::io::Read, out: impl std::io::Write, to: &Timeline, mut tick: impl FnMut() -> Result<()>) -> Result<()> {
+        let mut first = None;
+        mkv::rewrite(from, out, |stream, at, data| {
+            tick()?;
+            // The encoder starts with the frame that is shown first.
+            let first = *first.get_or_insert(at);
+            let n = ((at - first) * to.rate * to.repeats as f64).round().max(0.0) as u64 / to.repeats;
+            let Some(meta) = self.at_picture(n, to) else { return Ok(None) };
+            Ok(Some(match to.codec {
+                Codec::Hevc => meta.put_in_hevc(data, nalu_length(stream))?,
+                Codec::Av1 => meta.put_in_av1(data)?,
+                other => bail!("{other:?} can't carry dynamic HDR metadata"),
+            }))
         })
     }
 }
 
-/// Duplicates per-frame dynamic metadata (`M_t -> M_t, M_t`) for 2× motion-smoothed outputs.
-pub fn duplicate_for_smooth<T: Clone>(frames: &[T]) -> Vec<T> {
-    let mut out = Vec::with_capacity(frames.len().saturating_mul(2));
-    for item in frames {
-        out.push(item.clone());
-        out.push(item.clone());
-    }
-    out
+/// How an output's frames follow from the source's.
+#[derive(Debug, Clone, Copy)]
+pub struct Timeline {
+    pub codec: Codec,
+    /// The time in the source that the output starts at, in seconds.
+    pub start: f64,
+    /// Frames before that were dropped, even one that is nearest to the first picture's time.
+    pub cut: bool,
+    /// Pictures a second, before smoothing.
+    pub rate: f64,
+    /// 2 when smoothing made a second picture after each; it takes the first one's metadata.
+    pub repeats: u64,
 }
 
 /// Converts a Dolby Vision RPU for single-layer HDR10-compatible output (Profile 8.1):
@@ -103,54 +217,82 @@ pub fn convert_rpu_to_profile81(rpu: &mut DoviRpu) -> Result<()> {
     Ok(())
 }
 
-/// Converts every Profile 5 or Profile 7 RPU in `rpus` to Profile 8.1 in place.
-pub fn convert_rpus_for_output(rpus: &mut [DoviRpu]) -> Result<()> {
-    for rpu in rpus {
-        if matches!(rpu.dovi_profile, 5 | 7) {
-            convert_rpu_to_profile81(rpu)?;
+/// What Dolby Vision metadata refers back to. To save space a frame's may say that a part is as
+/// before; by itself, or after another frame's, it would mean something else or nothing.
+#[derive(Default)]
+struct DoviSoFar {
+    mappings: BTreeMap<u64, (RpuDataMapping, Option<DoviELType>)>,
+    display: Option<VdrDmData>,
+}
+
+impl DoviSoFar {
+    /// Fills in what `rpu`, the next one in the stream, refers to. False: that wasn't there.
+    fn complete(&mut self, rpu: &mut DoviRpu) -> bool {
+        if rpu.header.use_prev_vdr_rpu_flag {
+            let Some((mapping, el_type)) = self.mappings.get(&rpu.header.prev_vdr_rpu_id) else { return false };
+            (rpu.rpu_data_mapping, rpu.el_type) = (Some(mapping.clone()), el_type.clone());
+            rpu.header.use_prev_vdr_rpu_flag = false;
+            rpu.modified = true;
+        } else if let Some(mapping) = &rpu.rpu_data_mapping {
+            self.mappings.insert(mapping.vdr_rpu_id, (mapping.clone(), rpu.el_type.clone()));
         }
+        if let Some(new) = rpu.vdr_dm_data.as_mut() {
+            if new.compressed {
+                let Some(old) = &self.display else { return false };
+                let mut whole = VdrDmData {
+                    scene_refresh_flag: new.scene_refresh_flag,
+                    cmv29_metadata: new.cmv29_metadata.take(),
+                    cmv40_metadata: new.cmv40_metadata.take(),
+                    ..old.clone()
+                };
+                // The blocks that describe the whole video are left out too.
+                if whole.cmv40_metadata.is_none() && old.cmv40_metadata.is_some() {
+                    whole.cmv40_metadata = Some(DmData::V40(CmV40DmData::default()));
+                }
+                for level in [254, 6, 10] {
+                    if whole.level_blocks_iter(level).next().is_none() {
+                        for block in old.level_blocks_iter(level) {
+                            if whole.add_metadata_block(block.clone()).is_err() {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                *new = whole;
+                rpu.header.reserved_zero_3bits = 0;
+                rpu.modified = true;
+            }
+            self.display = Some(new.clone());
+        }
+        true
     }
-    Ok(())
+
+    /// The next frame's metadata in the form that [`FrameMetadata`] keeps.
+    fn next(&mut self, mut rpu: DoviRpu) -> Result<Option<Box<[u8]>>> {
+        Ok(if self.complete(&mut rpu) { Some(for_output(rpu)?) } else { None })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
-// HEVC Annex-B elementary bitstream parser & interleaver
+// HEVC frames, as Matroska keeps them: each NALU with its length in front
 
-const HEVC_NAL_VPS: u8 = 32;
-const HEVC_NAL_SPS: u8 = 33;
-const HEVC_NAL_PPS: u8 = 34;
-const HEVC_NAL_AUD: u8 = 35;
 const HEVC_NAL_PREFIX_SEI: u8 = 39;
 const HEVC_NAL_UNSPEC62: u8 = 62;
 const HEVC_NAL_UNSPEC63: u8 = 63;
 
-fn split_annexb_nalus(stream: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0usize;
-    while i + 3 <= stream.len() {
-        if stream[i] == 0 && stream[i + 1] == 0 {
-            if stream[i + 2] == 1 {
-                starts.push((i, i + 3));
-                i += 3;
-                continue;
-            }
-            if i + 4 <= stream.len() && stream[i + 2] == 0 && stream[i + 3] == 1 {
-                starts.push((i, i + 4));
-                i += 4;
-                continue;
-            }
-        }
-        i += 1;
+/// How many bytes hold a NALU's length, from the decoder configuration (`hvcC`).
+fn nalu_length(stream: &mkv::Stream) -> usize {
+    stream.codec_private.get(21).map_or(4, |b| usize::from(b & 3) + 1)
+}
+
+fn hevc_nalus(mut frame: &[u8], len: usize) -> Result<Vec<&[u8]>> {
+    let mut nalus = Vec::new();
+    while !frame.is_empty() {
+        let size = frame.get(..len).context("a damaged HEVC frame")?.iter().fold(0usize, |v, &b| v << 8 | usize::from(b));
+        nalus.push(frame[len..].get(..size).context("a damaged HEVC frame")?);
+        frame = &frame[len + size..];
     }
-    let mut nalus = Vec::with_capacity(starts.len());
-    for idx in 0..starts.len() {
-        let payload_start = starts[idx].1;
-        let payload_end = starts.get(idx + 1).map_or(stream.len(), |s| s.0);
-        if payload_start < payload_end {
-            nalus.push(&stream[payload_start..payload_end]);
-        }
-    }
-    nalus
+    Ok(nalus)
 }
 
 #[inline]
@@ -163,19 +305,34 @@ fn is_hevc_vcl(nal_type: u8) -> bool {
     nal_type <= 31
 }
 
-#[inline]
-fn is_hevc_first_slice(nalu: &[u8]) -> bool {
-    nalu.get(2).is_some_and(|b| (b & 0x80) != 0)
+fn from_hevc(frame: &[u8], len: usize, dovi: &mut DoviSoFar) -> Result<FrameMetadata> {
+    let mut found = FrameMetadata::default();
+    for nalu in hevc_nalus(frame, len)? {
+        match hevc_nal_type(nalu) {
+            Some(HEVC_NAL_UNSPEC62) => {
+                if let Ok(rpu) = DoviRpu::parse_unspec62_nalu(nalu) {
+                    found.dovi = dovi.next(rpu)?;
+                }
+            }
+            Some(HEVC_NAL_PREFIX_SEI) => found.hdr10plus = hdr10plus_in_sei(nalu).or(found.hdr10plus),
+            _ => {}
+        }
+    }
+    Ok(found)
 }
 
-#[inline]
-fn is_hevc_prefix_non_vcl(nal_type: u8) -> bool {
-    matches!(nal_type, HEVC_NAL_VPS | HEVC_NAL_SPS | HEVC_NAL_PPS | HEVC_NAL_AUD | HEVC_NAL_PREFIX_SEI)
+/// A frame's Dolby Vision metadata in the form that [`FrameMetadata`] keeps.
+fn for_output(mut rpu: DoviRpu) -> Result<Box<[u8]>> {
+    convert_rpu_to_profile81(&mut rpu)?;
+    Ok(rpu.write_hevc_unspec62_nalu().context("writing the Dolby Vision metadata")?.into())
 }
 
-/// Checks if an HEVC `NAL_PREFIX_SEI` NALU carries an HDR10+ SMPTE 2094-40 T.35 payload, and
-/// returns the parsed metadata if so.
-fn parse_hevc_hdr10plus_sei(nalu: &[u8]) -> Option<Hdr10PlusMetadata> {
+fn hdr10plus_payload(meta: &Hdr10PlusMetadata) -> Option<Box<[u8]>> {
+    meta.encode_with_opts(&Hdr10PlusMetadataEncOpts { validate: false, with_country_code: true }).ok().map(Into::into)
+}
+
+/// The HDR10+ (SMPTE 2094-40) T.35 payload in an HEVC `NAL_PREFIX_SEI` NALU, if it has one.
+fn hdr10plus_in_sei(nalu: &[u8]) -> Option<Box<[u8]>> {
     if nalu.len() < 8 || hevc_nal_type(nalu) != Some(HEVC_NAL_PREFIX_SEI) {
         return None;
     }
@@ -215,18 +372,15 @@ fn parse_hevc_hdr10plus_sei(nalu: &[u8]) -> Option<Hdr10PlusMetadata> {
             && u16::from_be_bytes([payload[1], payload[2]]) == HDR10PLUS_PROVIDER_CODE
             && let Ok(meta) = Hdr10PlusMetadata::parse(payload)
         {
-            return Some(meta);
+            return hdr10plus_payload(&meta);
         }
         pos = end;
     }
     None
 }
 
-/// Encodes one `Hdr10PlusMetadata` frame into an HEVC `NAL_PREFIX_SEI` (excluding start code).
-pub fn build_hevc_hdr10plus_prefix_sei(meta: &Hdr10PlusMetadata) -> Result<Vec<u8>> {
-    let payload = meta
-        .encode_with_opts(&Hdr10PlusMetadataEncOpts { validate: false, with_country_code: true })
-        .context("encoding HDR10+ T.35 payload")?;
+/// An HEVC `NAL_PREFIX_SEI` with this T.35 payload.
+fn hevc_prefix_sei(payload: &[u8]) -> Vec<u8> {
     let mut rbsp = Vec::with_capacity(payload.len() + 8);
     // payloadType = 4 (user_data_registered_itu_t_t35)
     rbsp.push(4);
@@ -236,128 +390,18 @@ pub fn build_hevc_hdr10plus_prefix_sei(meta: &Hdr10PlusMetadata) -> Result<Vec<u
         rem -= 255;
     }
     rbsp.push(rem as u8);
-    rbsp.extend_from_slice(&payload);
+    rbsp.extend_from_slice(payload);
     rbsp.push(0x80); // rbsp_trailing_bits
     add_start_code_emulation_prevention_3_byte(&mut rbsp);
     let mut nalu = Vec::with_capacity(2 + rbsp.len());
     nalu.push((HEVC_NAL_PREFIX_SEI << 1) & 0x7E); // 0x4E
     nalu.push(0x01); // nuh_temporal_id_plus1 = 1
     nalu.extend_from_slice(&rbsp);
-    Ok(nalu)
-}
-
-/// Extracts Dolby Vision (`NAL_UNSPEC62`) and HDR10+ (`NAL_PREFIX_SEI` T.35) dynamic metadata
-/// from a raw HEVC Annex-B elementary bitstream.
-pub fn parse_hevc_dynamic_metadata(bitstream: &[u8]) -> DynamicHdrTrack {
-    let mut track = DynamicHdrTrack::default();
-    for nalu in split_annexb_nalus(bitstream) {
-        match hevc_nal_type(nalu) {
-            Some(HEVC_NAL_UNSPEC62) => {
-                if let Ok(rpu) = DoviRpu::parse_unspec62_nalu(nalu) {
-                    if track.source_dv_profile.is_none() {
-                        track.source_dv_profile = Some(rpu.dovi_profile);
-                    }
-                    track.dovi_rpus.push(rpu);
-                }
-            }
-            Some(HEVC_NAL_PREFIX_SEI) => {
-                if let Some(meta) = parse_hevc_hdr10plus_sei(nalu) {
-                    track.hdr10plus.push(meta);
-                }
-            }
-            _ => {}
-        }
-    }
-    track
-}
-
-/// Interleaves per-frame HDR10+ (`NAL_PREFIX_SEI` T.35 `0xB5`/`0x003C`) and Dolby Vision
-/// (`NAL_UNSPEC62`) metadata into an HEVC Annex-B elementary bitstream:
-/// - Drops any Profile 7 enhancement layer (`NAL_UNSPEC63`).
-/// - Inserts HDR10+ `NAL_PREFIX_SEI` immediately **before** the first VCL slice NALU of frame `t`.
-/// - Appends Dolby Vision `NAL_UNSPEC62` immediately **after** the access unit's VCL slices.
-pub fn interleave_hevc_annexb(bitstream: &[u8], dovi_rpus: &[DoviRpu], hdr10plus: &[Hdr10PlusMetadata]) -> Result<Vec<u8>> {
-    let nalus = split_annexb_nalus(bitstream);
-    if nalus.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Partition NALUs into Access Units.
-    let mut aus: Vec<Vec<&[u8]>> = Vec::new();
-    let mut current: Vec<&[u8]> = Vec::new();
-    let mut seen_vcl = false;
-    for nalu in nalus {
-        let Some(nt) = hevc_nal_type(nalu) else { continue };
-        // Always drop MEL/FEL enhancement-layer NALUs (UNSPEC63).
-        if nt == HEVC_NAL_UNSPEC63 {
-            continue;
-        }
-        // Strip old dynamic metadata being replaced.
-        if nt == HEVC_NAL_UNSPEC62 && !dovi_rpus.is_empty() {
-            continue;
-        }
-        if nt == HEVC_NAL_PREFIX_SEI && !hdr10plus.is_empty() && parse_hevc_hdr10plus_sei(nalu).is_some() {
-            continue;
-        }
-
-        let starts_new_au = !current.is_empty()
-            && (nt == HEVC_NAL_AUD || (seen_vcl && (is_hevc_prefix_non_vcl(nt) || (is_hevc_vcl(nt) && is_hevc_first_slice(nalu)))));
-
-        if starts_new_au {
-            aus.push(std::mem::take(&mut current));
-            seen_vcl = false;
-        }
-        if is_hevc_vcl(nt) {
-            seen_vcl = true;
-        }
-        current.push(nalu);
-    }
-    if !current.is_empty() {
-        aus.push(current);
-    }
-
-    let mut out = Vec::with_capacity(bitstream.len() + dovi_rpus.len() * 256 + hdr10plus.len() * 96);
-    let push_nalu = |buf: &mut Vec<u8>, nalu: &[u8]| {
-        buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-        buf.extend_from_slice(nalu);
-    };
-
-    let mut frame_idx = 0usize;
-    for au in aus {
-        let first_vcl = au.iter().position(|n| hevc_nal_type(n).is_some_and(is_hevc_vcl));
-        let last_vcl = au.iter().rposition(|n| hevc_nal_type(n).is_some_and(is_hevc_vcl));
-        let (Some(first_vcl), Some(last_vcl)) = (first_vcl, last_vcl) else {
-            for nalu in au {
-                push_nalu(&mut out, nalu);
-            }
-            continue;
-        };
-
-        for nalu in &au[..first_vcl] {
-            push_nalu(&mut out, nalu);
-        }
-        if let Some(meta) = hdr10plus.get(frame_idx) {
-            let sei = build_hevc_hdr10plus_prefix_sei(meta)?;
-            push_nalu(&mut out, &sei);
-        }
-        for nalu in &au[first_vcl..=last_vcl] {
-            push_nalu(&mut out, nalu);
-        }
-        if let Some(rpu) = dovi_rpus.get(frame_idx) {
-            let rpu_nalu = rpu.write_hevc_unspec62_nalu().context("serializing HEVC DV UNSPEC62 NALU")?;
-            push_nalu(&mut out, &rpu_nalu);
-        }
-        for nalu in &au[last_vcl + 1..] {
-            push_nalu(&mut out, nalu);
-        }
-        frame_idx += 1;
-    }
-
-    Ok(out)
+    nalu
 }
 
 // ---------------------------------------------------------------------------------------------
-// AV1 OBU elementary bitstream parser & interleaver
+// AV1 frames
 
 const AV1_OBU_SEQUENCE_HEADER: u8 = 1;
 const AV1_OBU_TEMPORAL_DELIMITER: u8 = 2;
@@ -438,24 +482,6 @@ fn wrap_av1_t35_metadata_obu(t35_payload: &[u8]) -> Vec<u8> {
     obu
 }
 
-/// Builds a complete AV1 `OBU_METADATA` (`metadata_type = 4`) carrying a Dolby Vision RPU via
-/// `write_av1_rpu_metadata_obu_t35_complete()` plus the mandatory `0x80` trailing-bits byte.
-pub fn build_av1_dovi_metadata_obu(rpu: &DoviRpu) -> Result<Vec<u8>> {
-    let t35 = rpu
-        .write_av1_rpu_metadata_obu_t35_complete()
-        .context("serializing AV1 Dolby Vision T.35 payload")?;
-    Ok(wrap_av1_t35_metadata_obu(&t35))
-}
-
-/// Builds a complete AV1 `OBU_METADATA` (`metadata_type = 4`, `0xB5`, `0x003C`) carrying HDR10+
-/// metadata plus the mandatory `0x80` trailing-bits byte.
-pub fn build_av1_hdr10plus_metadata_obu(meta: &Hdr10PlusMetadata) -> Result<Vec<u8>> {
-    let t35 = meta
-        .encode_with_opts(&Hdr10PlusMetadataEncOpts { validate: false, with_country_code: true })
-        .context("serializing AV1 HDR10+ T.35 payload")?;
-    Ok(wrap_av1_t35_metadata_obu(&t35))
-}
-
 enum Av1T35Kind {
     Dovi(Box<DoviRpu>),
     Hdr10Plus(Box<Hdr10PlusMetadata>),
@@ -494,248 +520,76 @@ fn classify_av1_metadata_obu(payload: &[u8]) -> Av1T35Kind {
     Av1T35Kind::Other
 }
 
-/// Extracts Dolby Vision and HDR10+ T.35 `OBU_METADATA` payloads from a raw AV1 OBU stream.
-pub fn parse_av1_dynamic_metadata(bitstream: &[u8]) -> Result<DynamicHdrTrack> {
-    let obus = parse_av1_obus(bitstream)?;
-    let mut track = DynamicHdrTrack::default();
-    for obu in obus {
-        if obu.obu_type != AV1_OBU_METADATA {
-            continue;
-        }
+fn from_av1(frame: &[u8], dovi: &mut DoviSoFar) -> Result<FrameMetadata> {
+    let mut found = FrameMetadata::default();
+    for obu in parse_av1_obus(frame)?.iter().filter(|o| o.obu_type == AV1_OBU_METADATA) {
         match classify_av1_metadata_obu(obu.payload) {
-            Av1T35Kind::Dovi(rpu) => {
-                if track.source_dv_profile.is_none() {
-                    track.source_dv_profile = Some(rpu.dovi_profile);
-                }
-                track.dovi_rpus.push(*rpu);
-            }
-            Av1T35Kind::Hdr10Plus(meta) => track.hdr10plus.push(*meta),
+            Av1T35Kind::Dovi(rpu) => found.dovi = dovi.next(*rpu)?,
+            Av1T35Kind::Hdr10Plus(meta) => found.hdr10plus = hdr10plus_payload(&meta),
             Av1T35Kind::Other => {}
         }
     }
-    Ok(track)
-}
-
-/// Interleaves per-frame Dolby Vision and HDR10+ `OBU_METADATA` OBUs into a raw AV1 OBU stream:
-/// - Parses temporal units delimited by `OBU_TEMPORAL_DELIMITER`.
-/// - Places all dynamic `OBU_METADATA` OBUs strictly **after** `OBU_SEQUENCE_HEADER` (and after
-///   `OBU_TEMPORAL_DELIMITER`), before frame/tile OBUs.
-/// - Appends the mandatory AV1 trailing-bits byte `0x80` immediately after every T.35 payload.
-pub fn interleave_av1_obu(bitstream: &[u8], dovi_rpus: &[DoviRpu], hdr10plus: &[Hdr10PlusMetadata]) -> Result<Vec<u8>> {
-    let obus = parse_av1_obus(bitstream)?;
-    if obus.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Group into Temporal Units delimited by OBU_TEMPORAL_DELIMITER.
-    let mut tus: Vec<Vec<Av1Obu<'_>>> = Vec::new();
-    let mut current: Vec<Av1Obu<'_>> = Vec::new();
-    for obu in obus {
-        if obu.obu_type == AV1_OBU_TEMPORAL_DELIMITER && !current.is_empty() {
-            tus.push(std::mem::take(&mut current));
-        }
-        current.push(obu);
-    }
-    if !current.is_empty() {
-        tus.push(current);
-    }
-
-    let mut out = Vec::with_capacity(bitstream.len() + dovi_rpus.len() * 256 + hdr10plus.len() * 96);
-    for (t, tu) in tus.into_iter().enumerate() {
-        // Filter out old dynamic T.35 metadata OBUs we are replacing.
-        let kept: Vec<Av1Obu<'_>> = tu
-            .into_iter()
-            .filter(|obu| {
-                if obu.obu_type != AV1_OBU_METADATA {
-                    return true;
-                }
-                match classify_av1_metadata_obu(obu.payload) {
-                    Av1T35Kind::Dovi(_) => dovi_rpus.is_empty(),
-                    Av1T35Kind::Hdr10Plus(_) => hdr10plus.is_empty(),
-                    Av1T35Kind::Other => true,
-                }
-            })
-            .collect();
-
-        // Emit TD and Sequence Header(s) first so all dynamic metadata OBUs appear strictly AFTER
-        // OBU_SEQUENCE_HEADER.
-        let mut rest = Vec::with_capacity(kept.len());
-        for obu in kept {
-            if matches!(obu.obu_type, AV1_OBU_TEMPORAL_DELIMITER | AV1_OBU_SEQUENCE_HEADER) {
-                out.extend_from_slice(obu.raw);
-            } else {
-                rest.push(obu);
-            }
-        }
-        if let Some(meta) = hdr10plus.get(t) {
-            out.extend_from_slice(&build_av1_hdr10plus_metadata_obu(meta)?);
-        }
-        if let Some(rpu) = dovi_rpus.get(t) {
-            out.extend_from_slice(&build_av1_dovi_metadata_obu(rpu)?);
-        }
-        for obu in rest {
-            out.extend_from_slice(obu.raw);
-        }
-    }
-
-    Ok(out)
+    Ok(found)
 }
 
 // ---------------------------------------------------------------------------------------------
-// FFmpeg extraction & muxing argument builders
+// FFmpeg arguments
 
-/// Extracts dynamic HDR metadata (Dolby Vision RPUs and/or HDR10+ SMPTE 2094-40) from `input`
-/// by demuxing the elementary bitstream with FFmpeg and parsing it in safe Rust.
-pub fn extract_dynamic_metadata(
-    tools: &Tools,
-    input: &Path,
-    media: &Media,
-    trim_start: Option<f64>,
-    trim_end: Option<f64>,
-) -> Result<DynamicHdrTrack> {
-    if !media.has_dynamic_hdr() {
-        return Ok(DynamicHdrTrack::default());
+/// Reads the video stream of `input`, still encoded, for [`mkv::rewrite`]. Frames keep the times
+/// they have in the file. `part`: from and to where, in seconds from its start.
+pub fn read_video_args(input: &Path, part: (f64, Option<f64>)) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-v", "error"].map(String::from).into();
+    // `fps` can take a frame from a little earlier, and metadata can refer back to the keyframe.
+    let from = (part.0 - 10.0).max(0.0);
+    if from > 0.0 {
+        a.extend(["-ss".into(), format!("{from:.3}")]);
     }
-    let codec = media.video.codec.as_str();
-    let (bsf, fmt) = match codec {
-        "hevc" => (Some("hevc_mp4toannexb"), "hevc"),
-        "av1" => (None, "obu"),
-        other => bail!("dynamic HDR bitstream extraction supports HEVC and AV1 (got {other})"),
-    };
-
-    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-v", "error"].map(String::from).into();
-    if let Some(start) = trim_start.filter(|&s| s > 0.0) {
-        args.extend(["-ss".into(), format!("{start:.3}")]);
+    if let Some(to) = part.1 {
+        a.extend(["-t".into(), format!("{:.3}", to + 1.0 - from)]);
     }
-    if let Some(end) = trim_end {
-        args.extend(["-to".into(), format!("{end:.3}")]);
-    }
-    args.extend(["-i".into(), input.display().to_string(), "-map".into(), "0:v:0".into(), "-c:v".into(), "copy".into()]);
-    if let Some(bsf) = bsf {
-        args.extend(["-bsf:v".into(), bsf.into()]);
-    }
-    args.extend(["-f".into(), fmt.into(), "pipe:1".into()]);
-
-    let out = tools
-        .ffmpeg()
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .context("running FFmpeg to extract dynamic HDR bitstream")?;
-    if !out.status.success() {
-        bail!("FFmpeg dynamic HDR extraction failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    match codec {
-        "hevc" => Ok(parse_hevc_dynamic_metadata(&out.stdout)),
-        "av1" => parse_av1_dynamic_metadata(&out.stdout),
-        _ => Ok(DynamicHdrTrack::default()),
-    }
-}
-
-/// Builds FFmpeg arguments to mux an interleaved HEVC or AV1 elementary bitstream (carrying
-/// Dolby Vision and/or HDR10+ dynamic metadata) with the source's audio/subtitles:
-/// - `-c:v copy` with BT.2020 PQ/HLG color tags.
-/// - `-bsf:v dovi_rpu=compression=none` when Dolby Vision metadata is present.
-/// - `-strict unofficial` when muxing into `Container::Mp4` (required for `dvcC`/`dvvC`/`av1C`).
-pub fn mux_dynamic_hdr_args(
-    bitstream: &Path,
-    source: &Path,
-    codec: Codec,
-    container: Container,
-    dynamic: &DynamicHdrSpec,
-    trim: (Option<f64>, Option<f64>),
-    output: &Path,
-) -> Vec<String> {
-    let (trim_start, trim_end) = trim;
-    let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"].map(String::from).into();
-    a.extend(["-i".into(), bitstream.display().to_string()]);
-    if let Some(start) = trim_start.filter(|&s| s > 0.0) {
-        a.extend(["-ss".into(), format!("{start:.3}")]);
-    }
-    if let Some(end) = trim_end {
-        a.extend(["-to".into(), format!("{end:.3}")]);
-    }
-    a.extend(["-i".into(), source.display().to_string()]);
-    a.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a?".into()]);
-    if container == Container::Mkv {
-        a.extend(["-map".into(), "1:s?".into(), "-c:s".into(), "copy".into()]);
-    }
-    a.extend(["-c:v".into(), "copy".into(), "-c:a".into(), "copy".into()]);
-    if dynamic.has_dovi {
-        a.extend(["-bsf:v".into(), "dovi_rpu=compression=none".into()]);
-    }
-    let trc = match dynamic.transfer {
-        HdrTransfer::Pq => "smpte2084",
-        HdrTransfer::Hlg => "arib-std-b67",
-    };
-    a.extend(
-        [
-            "-color_primaries",
-            "bt2020",
-            "-color_trc",
-            trc,
-            "-colorspace",
-            "bt2020nc",
-            "-color_range",
-            "tv",
-        ]
-        .map(String::from),
-    );
-    if container == Container::Mp4 {
-        if codec == Codec::Hevc {
-            a.extend(["-tag:v".into(), "hvc1".into()]);
-        }
-        a.extend(["-strict".into(), "unofficial".into(), "-movflags".into(), "+faststart".into()]);
-    }
-    a.push("-shortest".into());
-    a.push(output.display().to_string());
+    a.extend(["-copyts", "-i"].map(String::from));
+    a.push(input.display().to_string());
+    a.extend(["-map", "0:v:0", "-c", "copy", "-f", "matroska", "pipe:1"].map(String::from));
     a
 }
 
-/// Builds FFmpeg arguments to extract the raw elementary video bitstream (`hevc` Annex-B or `obu`
-/// AV1) from an encoded container file to `pipe:1` (never feeding container bytes to parsers).
-pub fn extract_elementary_args(encoded_container: &Path, codec: Codec) -> Result<Vec<String>> {
-    let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-v", "error"].map(String::from).into();
-    a.extend(["-i".into(), encoded_container.display().to_string(), "-map".into(), "0:v:0".into(), "-c:v".into(), "copy".into()]);
-    match codec {
-        Codec::Hevc => a.extend(["-bsf:v".into(), "hevc_mp4toannexb".into(), "-f".into(), "hevc".into(), "pipe:1".into()]),
-        Codec::Av1 => a.extend(["-f".into(), "obu".into(), "pipe:1".into()]),
-        other => bail!("dynamic HDR elementary bitstream extraction requires HEVC or AV1 (got {other:?})"),
+/// Joins a video stream from [`DynamicHdrTrack::write`], on standard input, with everything else
+/// of `encoded`, the file it was read from. Both keep their times, or picture and sound that
+/// don't start together would move apart. `rate`: the output's frames a second, as FFmpeg
+/// writes it. FFmpeg would leave out frames it can't handle and call it a success; it is told not to.
+pub fn join_args(encoded: &Path, codec: Codec, container: Container, has_dovi: bool, rate: &str, output: &Path) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-y", "-loglevel", "error", "-xerror", "-copyts", "-f", "matroska", "-i", "pipe:0", "-i"].map(String::from).into();
+    a.push(encoded.display().to_string());
+    a.extend(["-map", "0:v:0", "-map", "1:a?"].map(String::from));
+    if container == Container::Mkv {
+        a.extend(["-map", "1:s?", "-map", "1:t?"].map(String::from));
     }
-    Ok(a)
-}
-
-/// Like [`mux_dynamic_hdr_args`], explicitly declaring the raw elementary stream format (`hevc` or
-/// `obu`) and output frame rate (`-r`) before `-i bitstream` so raw elementary streams keep exact
-/// output timing when remuxed.
-#[allow(clippy::too_many_arguments)]
-pub fn mux_dynamic_hdr_args_with_rate(
-    bitstream: &Path,
-    source: &Path,
-    codec: Codec,
-    container: Container,
-    dynamic: &DynamicHdrSpec,
-    trim: (Option<f64>, Option<f64>),
-    frame_rate: &str,
-    output: &Path,
-) -> Vec<String> {
-    let mut a = mux_dynamic_hdr_args(bitstream, source, codec, container, dynamic, trim, output);
-    let raw_fmt = match codec {
-        Codec::Av1 => Some("obu"),
-        Codec::Hevc => Some("hevc"),
-        _ => None,
-    };
-    if let Some(pos) = a.iter().position(|x| x == "-i") {
-        let mut prefix = Vec::with_capacity(4);
-        if !frame_rate.is_empty() {
-            prefix.extend(["-r".into(), frame_rate.to_string()]);
-        }
-        if let Some(fmt) = raw_fmt {
-            prefix.extend(["-f".into(), fmt.to_string()]);
-        }
-        a.splice(pos..pos, prefix);
+    a.extend(["-map_metadata", "1", "-map_chapters", "1", "-c", "copy"].map(String::from));
+    let mut filters = Vec::new();
+    if has_dovi {
+        // Also writes the container's Dolby Vision record.
+        filters.push("dovi_rpu=compression=none".to_string());
     }
+    // Matroska rounds times to milliseconds; MP4 has room for the exact ones.
+    let (num, den) = rate.split_once('/').unwrap_or((rate, "1"));
+    if container == Container::Mp4
+        && let (Ok(num), Ok(den)) = (num.parse::<u32>(), den.parse::<u32>())
+        && num > 0
+        && den > 0
+    {
+        let exact = |t: &str| format!("STARTPTS+round(({t}-STARTPTS)/{den})*{den}");
+        filters.push(format!("setts=pts={}:dts={}:duration={den}:time_base=1/{num}:prescale=1", exact("PTS"), exact("DTS")));
+    }
+    if !filters.is_empty() {
+        a.extend(["-bsf:v:0".into(), filters.join(",")]);
+    }
+    if container == Container::Mp4 {
+        if codec == Codec::Hevc {
+            a.extend(["-tag:v:0", "hvc1"].map(String::from));
+        }
+        a.extend(["-strict", "unofficial", "-movflags", "+faststart"].map(String::from));
+    }
+    a.push(output.display().to_string());
     a
 }
 
@@ -1399,7 +1253,7 @@ pub fn ictcp_reconstruct_rgb16(base_lanczos: &IctcpFrame, sr_rgb24: &[u8], sourc
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use dolby_vision::rpu::generate::{GenerateConfig, GenerateProfile, VideoShot};
     use dolby_vision::rpu::rpu_data_nlq::RpuDataNlq;
@@ -1452,8 +1306,36 @@ mod tests {
         }
     }
 
+    /// Metadata that says which frame it belongs to.
+    fn numbered(n: u32) -> FrameMetadata {
+        let hdr10plus = Hdr10PlusMetadata { targeted_system_display_maximum_luminance: n, ..sample_hdr10plus() };
+        let mut rpu = sample_rpu(GenerateProfile::Profile81);
+        if let Some(d) = rpu.vdr_dm_data.as_mut() {
+            d.source_max_pq = n as u16;
+        }
+        rpu.modified = true;
+        FrameMetadata { at: 0.0, dovi: Some(for_output(rpu).unwrap()), hdr10plus: hdr10plus_payload(&hdr10plus) }
+    }
+
+    fn numbers(f: &FrameMetadata) -> (Option<u32>, Option<u32>) {
+        let dovi = f.dovi.as_ref().map(|n| u32::from(DoviRpu::parse_unspec62_nalu(n).unwrap().vdr_dm_data.unwrap().source_max_pq));
+        (dovi, f.hdr10plus.as_ref().map(|p| Hdr10PlusMetadata::parse(p).unwrap().targeted_system_display_maximum_luminance))
+    }
+
+    /// Puts metadata into each frame of an encoded stream that carries the frame's number.
+    pub(crate) fn number_frames(from: impl std::io::Read, out: impl std::io::Write, codec: Codec, rate: f64) -> Result<()> {
+        mkv::rewrite(from, out, |stream, at, data| {
+            let meta = numbered(100 + (at * rate).round() as u32);
+            Ok(Some(if codec == Codec::Av1 { meta.put_in_av1(data)? } else { meta.put_in_hevc(data, nalu_length(stream))? }))
+        })
+    }
+
+    fn hevc_frame(nalus: &[&[u8]]) -> Vec<u8> {
+        nalus.iter().flat_map(|n| [&(n.len() as u32).to_be_bytes()[..], n].concat()).collect()
+    }
+
     #[test]
-    fn dv_profile7_and_profile5_convert_to_8_1_and_duplicate_for_smooth() {
+    fn dv_profile7_and_profile5_convert_to_8_1() {
         let mut p7 = sample_profile7_rpu();
         assert_eq!(p7.dovi_profile, 7);
         convert_rpu_to_profile81(&mut p7).unwrap();
@@ -1466,141 +1348,108 @@ mod tests {
         convert_rpu_to_profile81(&mut p5).unwrap();
         assert_eq!(p5.dovi_profile, 8);
         assert!(!p5.header.bl_video_full_range_flag);
-
-        let track = DynamicHdrTrack {
-            dovi_rpus: vec![p7, p5],
-            hdr10plus: vec![sample_hdr10plus()],
-            source_dv_profile: Some(7),
-        };
-        let doubled = track.duplicate_for_smooth();
-        assert_eq!(doubled.dovi_rpus.len(), 4);
-        assert_eq!(doubled.hdr10plus.len(), 2);
-        assert_eq!(duplicate_for_smooth(&[10u32, 20, 30]), vec![10, 10, 20, 20, 30, 30]);
     }
 
     #[test]
-    fn hevc_annexb_interleaving_places_hdr10plus_before_vcl_dovi_after_and_drops_unspec63() {
-        let rpu0 = sample_rpu(GenerateProfile::Profile81);
-        let rpu1 = sample_rpu(GenerateProfile::Profile81);
-        let h0 = sample_hdr10plus();
-        let h1 = sample_hdr10plus();
+    fn metadata_that_refers_back_is_filled_in() {
+        let whole = sample_rpu(GenerateProfile::Profile81);
+        let mut short = whole.clone();
+        short.header.use_prev_vdr_rpu_flag = true;
+        short.header.reserved_zero_3bits = 1;
+        short.rpu_data_mapping = None;
+        let mut display = VdrDmData { compressed: true, scene_refresh_flag: 1, cmv29_metadata: whole.vdr_dm_data.as_ref().unwrap().cmv29_metadata.clone(), ..Default::default() };
+        display.remove_metadata_level(6);
+        short.vdr_dm_data = Some(display);
+        short.modified = true;
+        // As it is in a file.
+        let short = DoviRpu::parse_unspec62_nalu(&short.write_hevc_unspec62_nalu().unwrap()).unwrap();
+        assert!(short.rpu_data_mapping.is_none());
 
-        // Synthetic 2-AU HEVC Annex-B bitstream:
-        // AU0: VPS(32), SPS(33), PPS(34), IDR_W_RADL(19, first_slice=1), UNSPEC63(63, EL to drop)
-        // AU1: TRAIL_R(1, first_slice=1)
-        let mut hevc = Vec::new();
-        for nalu in [
-            &[0x40u8, 0x01, 0xAA][..], // VPS (32)
-            &[0x42, 0x01, 0xBB],       // SPS (33)
-            &[0x44, 0x01, 0xCC],       // PPS (34)
-            &[0x26, 0x01, 0x80, 0x11], // IDR (19), first_slice_segment_in_pic_flag=1
-            &[0x7E, 0x01, 0xDE, 0xAD], // UNSPEC63 (63) enhancement layer
-            &[0x02, 0x01, 0x80, 0x22], // TRAIL_R (1), first_slice_segment_in_pic_flag=1
-        ] {
-            hevc.extend_from_slice(&[0, 0, 0, 1]);
-            hevc.extend_from_slice(nalu);
+        assert_eq!(DoviSoFar::default().next(short.clone()).unwrap(), None, "nothing came before it");
+        let mut so_far = DoviSoFar::default();
+        so_far.next(whole.clone()).unwrap().unwrap();
+        let filled = DoviRpu::parse_unspec62_nalu(&so_far.next(short).unwrap().unwrap()).unwrap();
+        assert_eq!(format!("{:?}", filled.rpu_data_mapping), format!("{:?}", whole.rpu_data_mapping));
+        let (now, before) = (filled.vdr_dm_data.unwrap(), whole.vdr_dm_data.unwrap());
+        assert!(!now.compressed);
+        assert_eq!((now.scene_refresh_flag, now.source_max_pq, now.signal_bit_depth), (1, before.source_max_pq, before.signal_bit_depth));
+        for level in [254, 6, 10] {
+            let blocks = |d: &VdrDmData| format!("{:?}", d.level_blocks_iter(level).collect::<Vec<_>>());
+            assert_eq!(blocks(&now), blocks(&before), "level {level}");
         }
-
-        let muxed = interleave_hevc_annexb(&hevc, &[rpu0, rpu1], &[h0, h1]).unwrap();
-        let nalus = split_annexb_nalus(&muxed);
-        let types: Vec<u8> = nalus.iter().filter_map(|n| hevc_nal_type(n)).collect();
-
-        // UNSPEC63 must be dropped; HDR10+ PREFIX_SEI (39) before VCL, DV UNSPEC62 (62) after VCL.
-        assert!(!types.contains(&HEVC_NAL_UNSPEC63), "EL UNSPEC63 must be stripped: {types:?}");
-        assert_eq!(types, vec![32, 33, 34, 39, 19, 62, 39, 1, 62]);
-
-        // Round-trip parse back both DV RPUs and HDR10+ metadata.
-        let parsed = parse_hevc_dynamic_metadata(&muxed);
-        assert_eq!(parsed.dovi_rpus.len(), 2);
-        assert_eq!(parsed.hdr10plus.len(), 2);
-        assert_eq!(parsed.dovi_rpus[0].dovi_profile, 8);
-        assert_eq!(parsed.hdr10plus[0].maxscl, [40_000, 40_000, 40_000]);
     }
 
     #[test]
-    fn av1_obu_interleaving_places_metadata_strictly_after_sequence_header_with_0x80_trailer() {
-        let rpu0 = sample_rpu(GenerateProfile::Profile81);
-        let rpu1 = sample_rpu(GenerateProfile::Profile81);
-        let h0 = sample_hdr10plus();
-        let h1 = sample_hdr10plus();
+    fn hevc_metadata_goes_around_the_picture_and_replaces_older() {
+        let (sps, idr, slice, el) = (&[0x42u8, 0x01, 0xBB][..], &[0x26u8, 0x01, 0x80, 0x11][..], &[0x26u8, 0x01, 0x00, 0x22][..], &[0x7Eu8, 0x01, 0xDE, 0xAD][..]);
+        let frame = hevc_frame(&[sps, idr, slice, el]);
+        let one = numbered(400).put_in_hevc(&frame, 4).unwrap();
+        let types = |f: &[u8]| hevc_nalus(f, 4).unwrap().iter().filter_map(|n| hevc_nal_type(n)).collect::<Vec<_>>();
+        assert_eq!(types(&one), [33, 39, 19, 19, 62], "the enhancement layer goes");
+        assert_eq!(numbers(&from_hevc(&one, 4, &mut DoviSoFar::default()).unwrap()), (Some(400), Some(400)));
 
-        // Synthetic 2-TU AV1 OBU stream:
-        // TU0: OBU_TEMPORAL_DELIMITER(2), OBU_SEQUENCE_HEADER(1), OBU_FRAME(6)
-        // TU1: OBU_TEMPORAL_DELIMITER(2), OBU_FRAME(6)
-        let make_obu = |obu_type: u8, payload: &[u8]| -> Vec<u8> {
-            let mut v = vec![(obu_type << 3) | 0x02];
+        let two = numbered(500).put_in_hevc(&one, 4).unwrap();
+        assert_eq!(types(&two), types(&one));
+        assert_eq!(numbers(&from_hevc(&two, 4, &mut DoviSoFar::default()).unwrap()), (Some(500), Some(500)));
+
+        // Only what there is something new for makes way.
+        let plus = FrameMetadata { dovi: None, ..numbered(600) }.put_in_hevc(&two, 4).unwrap();
+        assert_eq!(numbers(&from_hevc(&plus, 4, &mut DoviSoFar::default()).unwrap()), (Some(500), Some(600)));
+        assert!(hevc_nalus(&one[..one.len() - 1], 4).is_err());
+    }
+
+    #[test]
+    fn av1_metadata_goes_after_the_sequence_header_and_replaces_older() {
+        let obu = |kind: u8, payload: &[u8]| {
+            let mut v = vec![(kind << 3) | 0x02];
             write_leb128(payload.len() as u64, &mut v);
             v.extend_from_slice(payload);
             v
         };
-        let mut av1 = Vec::new();
-        av1.extend_from_slice(&make_obu(AV1_OBU_TEMPORAL_DELIMITER, &[]));
-        av1.extend_from_slice(&make_obu(AV1_OBU_SEQUENCE_HEADER, &[0x01, 0x02, 0x03]));
-        av1.extend_from_slice(&make_obu(6, &[0xAA, 0xBB]));
-        av1.extend_from_slice(&make_obu(AV1_OBU_TEMPORAL_DELIMITER, &[]));
-        av1.extend_from_slice(&make_obu(6, &[0xCC, 0xDD]));
-
-        let muxed = interleave_av1_obu(&av1, &[rpu0, rpu1], &[h0, h1]).unwrap();
-        let obus = parse_av1_obus(&muxed).unwrap();
-        let types: Vec<u8> = obus.iter().map(|o| o.obu_type).collect();
-
-        // TU0: TD(2), SEQ_HDR(1), META(5 HDR10+), META(5 DV), FRAME(6)
-        // TU1: TD(2), META(5 HDR10+), META(5 DV), FRAME(6)
-        assert_eq!(types, vec![2, 1, 5, 5, 6, 2, 5, 5, 6]);
-        let seq_idx = types.iter().position(|&t| t == AV1_OBU_SEQUENCE_HEADER).unwrap();
-        let first_meta = types.iter().position(|&t| t == AV1_OBU_METADATA).unwrap();
-        assert!(first_meta > seq_idx, "OBU_METADATA must come strictly after OBU_SEQUENCE_HEADER");
-
-        // Every dynamic OBU_METADATA must start with metadata_type=4, country=0xB5, and end with 0x80.
-        for obu in obus.iter().filter(|o| o.obu_type == AV1_OBU_METADATA) {
-            assert_eq!(obu.payload[0], AV1_METADATA_TYPE_ITUT_T35);
-            assert_eq!(obu.payload[1], ITU_T35_COUNTRY_CODE_US);
-            assert_eq!(*obu.payload.last().unwrap(), AV1_TRAILING_BITS_BYTE, "missing mandatory 0x80 trailing bits");
+        let frame = [obu(AV1_OBU_SEQUENCE_HEADER, &[1, 2, 3]), obu(6, &[0xAA, 0xBB])].concat();
+        let one = numbered(400).put_in_av1(&frame).unwrap();
+        let types = |f: &[u8]| parse_av1_obus(f).unwrap().iter().map(|o| o.obu_type).collect::<Vec<_>>();
+        assert_eq!(types(&one), [1, 5, 5, 6]);
+        for o in parse_av1_obus(&one).unwrap().iter().filter(|o| o.obu_type == AV1_OBU_METADATA) {
+            assert_eq!((o.payload[0], o.payload[1]), (AV1_METADATA_TYPE_ITUT_T35, ITU_T35_COUNTRY_CODE_US));
+            assert_eq!(o.payload.last(), Some(&AV1_TRAILING_BITS_BYTE));
         }
-
-        // Round-trip parse back both DV RPUs and HDR10+ payloads.
-        let parsed = parse_av1_dynamic_metadata(&muxed).unwrap();
-        assert_eq!(parsed.dovi_rpus.len(), 2);
-        assert_eq!(parsed.hdr10plus.len(), 2);
-        assert_eq!(parsed.dovi_rpus[1].dovi_profile, 8);
-        assert_eq!(parsed.hdr10plus[1].maxscl, [40_000, 40_000, 40_000]);
+        assert_eq!(numbers(&from_av1(&one, &mut DoviSoFar::default()).unwrap()), (Some(400), Some(400)));
+        let two = numbered(500).put_in_av1(&one).unwrap();
+        assert_eq!(types(&two), [1, 5, 5, 6]);
+        assert_eq!(numbers(&from_av1(&two, &mut DoviSoFar::default()).unwrap()), (Some(500), Some(500)));
     }
 
     #[test]
-    fn mux_dynamic_hdr_args_emits_copy_dovi_bsf_color_tags_and_strict_unofficial_for_mp4() {
-        let spec = DynamicHdrSpec {
-            transfer: HdrTransfer::Pq,
-            has_dovi: true,
-            has_hdr10plus: true,
-            dv_profile: Some(10),
-        };
-        let mp4 = mux_dynamic_hdr_args(
-            Path::new("stream.ivf"),
-            Path::new("src.mkv"),
-            Codec::Av1,
-            Container::Mp4,
-            &spec,
-            (None, None),
-            Path::new("out.mp4"),
-        )
-        .join(" ");
-        assert!(mp4.contains("-c:v copy"), "{mp4}");
-        assert!(mp4.contains("-bsf:v dovi_rpu=compression=none"), "{mp4}");
-        assert!(mp4.contains("-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv"), "{mp4}");
-        assert!(mp4.contains("-strict unofficial"), "{mp4}");
+    fn pictures_take_the_metadata_of_the_frame_shown_then() {
+        let track = |times: &[f64]| DynamicHdrTrack { frames: times.iter().map(|&at| FrameMetadata { at, ..Default::default() }).collect() };
+        let at = |t: &DynamicHdrTrack, n, start, rate| t.at_picture(n, &Timeline { codec: Codec::Hevc, start, cut: false, rate, repeats: 1 }).map(|f| f.at);
+        // Times as Matroska rounds them.
+        let film = track(&[0.0, 0.042, 0.083, 0.125, 0.167]);
+        assert_eq!([0, 1, 4, 9].map(|n| at(&film, n, 0.0, 24000.0 / 1001.0)), [Some(0.0), Some(0.042), Some(0.167), Some(0.167)]);
+        // Trimmed: what comes before the start is only there for decoding.
+        assert_eq!(at(&film, 0, 0.083, 24.0), Some(0.083));
+        let late = |cut| film.at_picture(0, &Timeline { codec: Codec::Hevc, start: 0.05, cut, rate: 24.0, repeats: 1 }).map(|f| f.at);
+        assert_eq!((late(false), late(true)), (Some(0.042), Some(0.083)));
+        // A frame that is missing, and a picture track that starts late.
+        assert_eq!(at(&track(&[0.0, 0.08, 0.12]), 1, 0.0, 25.0), Some(0.0));
+        assert_eq!(at(&track(&[0.4, 0.44]), 3, 0.0, 25.0), Some(0.4));
+        assert_eq!(at(&track(&[]), 0, 0.0, 25.0), None);
+    }
 
-        let mkv = mux_dynamic_hdr_args(
-            Path::new("stream.hevc"),
-            Path::new("src.mkv"),
-            Codec::Hevc,
-            Container::Mkv,
-            &spec,
-            (None, None),
-            Path::new("out.mkv"),
-        )
-        .join(" ");
-        assert!(!mkv.contains("-strict unofficial"), "{mkv}");
-        assert!(mkv.contains("-bsf:v dovi_rpu=compression=none"), "{mkv}");
+    #[test]
+    fn ffmpeg_reads_a_little_more_than_the_part_and_joins_everything_else() {
+        let read = |part| read_video_args(Path::new("in.mkv"), part).join(" ");
+        assert!(read((0.0, None)).ends_with("-v error -copyts -i in.mkv -map 0:v:0 -c copy -f matroska pipe:1"));
+        assert!(read((14.0, Some(19.0))).contains("-ss 4.000 -t 16.000 -copyts -i in.mkv"));
+
+        let mp4 = join_args(Path::new("part.mp4"), Codec::Hevc, Container::Mp4, true, "24000/1001", Path::new("out.mp4")).join(" ");
+        assert!(mp4.contains("-i pipe:0 -i part.mp4 -map 0:v:0 -map 1:a? -map_metadata 1"), "{mp4}");
+        assert!(mp4.contains("dovi_rpu=compression=none,setts=pts=STARTPTS+round((PTS-STARTPTS)/1001)*1001:"), "{mp4}");
+        assert!(mp4.contains("-tag:v:0 hvc1 -strict unofficial"), "{mp4}");
+        assert!(!mp4.contains("-shortest"), "sound that ends early would cut the picture: {mp4}");
+        let mkv = join_args(Path::new("part.mkv"), Codec::Av1, Container::Mkv, false, "25/1", Path::new("out.mkv")).join(" ");
+        assert!(mkv.contains("-map 1:s? -map 1:t?") && !mkv.contains("-bsf") && !mkv.contains("-strict"), "{mkv}");
     }
 
     #[test]
@@ -1730,30 +1579,5 @@ mod tests {
             let max_cp_err = up_base.cp.iter().zip(&out_frame.cp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(max_ct_err < 0.015 && max_cp_err < 0.015, "{transfer:?}: chroma drifted ct={max_ct_err} cp={max_cp_err}");
         }
-    }
-
-    #[test]
-    fn extract_elementary_and_mux_with_rate_emit_valid_bitstream_formats() {
-        let hevc = extract_elementary_args(Path::new("part.mkv"), Codec::Hevc).unwrap().join(" ");
-        assert!(hevc.contains("-c:v copy -bsf:v hevc_mp4toannexb -f hevc pipe:1"), "{hevc}");
-
-        let av1 = extract_elementary_args(Path::new("part.mkv"), Codec::Av1).unwrap().join(" ");
-        assert!(av1.contains("-c:v copy -f obu pipe:1"), "{av1}");
-        assert!(extract_elementary_args(Path::new("part.mkv"), Codec::H264).is_err());
-
-        let spec = DynamicHdrSpec { transfer: HdrTransfer::Pq, has_dovi: true, has_hdr10plus: false, dv_profile: Some(8) };
-        let mux = mux_dynamic_hdr_args_with_rate(
-            Path::new("stream.obu"),
-            Path::new("part.mkv"),
-            Codec::Av1,
-            Container::Mkv,
-            &spec,
-            (None, None),
-            "24000/1001",
-            Path::new("out.mkv"),
-        )
-        .join(" ");
-        assert!(mux.contains("-r 24000/1001 -f obu -i stream.obu"), "{mux}");
-        assert!(mux.contains("-bsf:v dovi_rpu=compression=none"), "{mux}");
     }
 }

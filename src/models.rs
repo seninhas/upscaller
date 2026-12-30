@@ -60,6 +60,7 @@ pub struct CompanionFile {
     pub subfolder: &'static str,
     pub filename: &'static str,
     pub url: &'static str,
+    pub sha256: &'static str,
     pub size_mb: u64,
 }
 
@@ -103,11 +104,11 @@ pub const CURATED: &[ModelEntry] = &[
         slot: Slot::ImageCreate,
         subfolder: "diffusion_models",
         filename: crate::create::TURBO,
-        repo_id: "Comfy-Org/Qwen-Image_ComfyUI",
-        revision: "main",
-        url: "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
-        sha256: None,
-        size_mb: 11_800,
+        repo_id: "Comfy-Org/Qwen-Image-2.1",
+        revision: "aacf31a6d48e707f352ecba714cee0680da3479b",
+        url: "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/aacf31a6d48e707f352ecba714cee0680da3479b/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+        sha256: Some("8144a0182964aa8403ad6dbc011db837304167d235161b9aabaa8532e967314c"),
+        size_mb: 7_257,
         license: "Qwen Research (Non-Commercial)",
         min_free_ram_mb: None,
         is_default: true,
@@ -119,11 +120,11 @@ pub const CURATED: &[ModelEntry] = &[
         slot: Slot::ImageCreate,
         subfolder: "diffusion_models",
         filename: crate::edit::DIFFUSION_MODEL,
-        repo_id: "Comfy-Org/Qwen-Image_ComfyUI",
-        revision: "main",
-        url: "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
-        sha256: None,
-        size_mb: 11_800,
+        repo_id: "Comfy-Org/Qwen-Image-2.1",
+        revision: "aacf31a6d48e707f352ecba714cee0680da3479b",
+        url: "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/aacf31a6d48e707f352ecba714cee0680da3479b/diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+        sha256: Some("cb74113cb03faecd79611b01fd7fd642f0aa60d6f0b95086abee214d75eaa57d"),
+        size_mb: 7_257,
         license: "Qwen Research (Non-Commercial)",
         min_free_ram_mb: None,
         is_default: false,
@@ -136,10 +137,10 @@ pub const CURATED: &[ModelEntry] = &[
         subfolder: "diffusion_models",
         filename: crate::edit::FLUX2_KLEIN_4B,
         repo_id: "black-forest-labs/FLUX.2-klein-base-4B",
-        revision: "main",
-        url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B/resolve/main/flux-2-klein-base-4b.safetensors",
-        sha256: None,
-        size_mb: 8_200,
+        revision: "a3b4f4849157f664bdbc776fd7453c2783562f4d",
+        url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B/resolve/a3b4f4849157f664bdbc776fd7453c2783562f4d/flux-2-klein-base-4b.safetensors",
+        sha256: Some("9c5fed22b76baea749d88fc2abe3ad53245e7b21a0d353a762665eea00043b92"),
+        size_mb: 7_751,
         license: "Apache-2.0",
         min_free_ram_mb: None,
         is_default: false,
@@ -152,10 +153,10 @@ pub const CURATED: &[ModelEntry] = &[
         subfolder: "diffusion_models",
         filename: crate::edit::FLUX2_KLEIN_9B,
         repo_id: "black-forest-labs/FLUX.2-klein-base-9B",
-        revision: "main",
-        url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B/resolve/main/flux-2-klein-base-9b.safetensors",
-        sha256: None,
-        size_mb: 18_400,
+        revision: "8e4154e4c94c6eb08644d0761d404e1c28d325c2",
+        url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B/resolve/8e4154e4c94c6eb08644d0761d404e1c28d325c2/flux-2-klein-base-9b.safetensors",
+        sha256: Some("4a54fad7f5f741b99eee217198daac20b8d8e515e2a1f5b064fd51cf074f95bd"),
+        size_mb: 18_157,
         license: "FLUX.2 Non-Commercial",
         min_free_ram_mb: Some(HIGH_RAM_MODEL_MIN_MB),
         is_default: false,
@@ -168,11 +169,11 @@ pub const CURATED: &[ModelEntry] = &[
         slot: Slot::ImageEdit,
         subfolder: "diffusion_models",
         filename: crate::edit::DIFFUSION_MODEL,
-        repo_id: "Comfy-Org/Qwen-Image_ComfyUI",
-        revision: "main",
-        url: "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
-        sha256: None,
-        size_mb: 11_800,
+        repo_id: "Comfy-Org/Qwen-Image-2.1",
+        revision: "aacf31a6d48e707f352ecba714cee0680da3479b",
+        url: "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/aacf31a6d48e707f352ecba714cee0680da3479b/diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+        sha256: Some("cb74113cb03faecd79611b01fd7fd642f0aa60d6f0b95086abee214d75eaa57d"),
+        size_mb: 7_257,
         license: "Qwen Research (Non-Commercial)",
         min_free_ram_mb: None,
         is_default: true,
@@ -185,10 +186,10 @@ pub const CURATED: &[ModelEntry] = &[
         subfolder: "diffusion_models",
         filename: crate::edit::FLUX2_KLEIN_4B,
         repo_id: "black-forest-labs/FLUX.2-klein-base-4B",
-        revision: "main",
-        url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B/resolve/main/flux-2-klein-base-4b.safetensors",
-        sha256: None,
-        size_mb: 8_200,
+        revision: "a3b4f4849157f664bdbc776fd7453c2783562f4d",
+        url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B/resolve/a3b4f4849157f664bdbc776fd7453c2783562f4d/flux-2-klein-base-4b.safetensors",
+        sha256: Some("9c5fed22b76baea749d88fc2abe3ad53245e7b21a0d353a762665eea00043b92"),
+        size_mb: 7_751,
         license: "Apache-2.0",
         min_free_ram_mb: None,
         is_default: false,
@@ -201,10 +202,10 @@ pub const CURATED: &[ModelEntry] = &[
         subfolder: "diffusion_models",
         filename: crate::edit::FLUX2_KLEIN_9B,
         repo_id: "black-forest-labs/FLUX.2-klein-base-9B",
-        revision: "main",
-        url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B/resolve/main/flux-2-klein-base-9b.safetensors",
-        sha256: None,
-        size_mb: 18_400,
+        revision: "8e4154e4c94c6eb08644d0761d404e1c28d325c2",
+        url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B/resolve/8e4154e4c94c6eb08644d0761d404e1c28d325c2/flux-2-klein-base-9b.safetensors",
+        sha256: Some("4a54fad7f5f741b99eee217198daac20b8d8e515e2a1f5b064fd51cf074f95bd"),
+        size_mb: 18_157,
         license: "FLUX.2 Non-Commercial",
         min_free_ram_mb: Some(HIGH_RAM_MODEL_MIN_MB),
         is_default: false,
@@ -213,15 +214,15 @@ pub const CURATED: &[ModelEntry] = &[
     // --- Video Animate (optional curated alongside auto-discovered Wan 2.2 backends) ---
     ModelEntry {
         id: "ltx-2.3",
-        label: "LTX-2.3 (19B)",
+        label: "LTX-2 (19B)",
         slot: Slot::VideoAnimate,
         subfolder: "checkpoints",
         filename: "ltx-2-19b-dev.safetensors",
         repo_id: "Lightricks/LTX-2",
-        revision: "main",
-        url: "https://huggingface.co/Lightricks/LTX-2/resolve/main/ltx-2-19b-dev.safetensors",
-        sha256: None,
-        size_mb: 19_200,
+        revision: "64f65d09e0b76c96202b5bc09997673184cf9b5d",
+        url: "https://huggingface.co/Lightricks/LTX-2/resolve/64f65d09e0b76c96202b5bc09997673184cf9b5d/ltx-2-19b-dev.safetensors",
+        sha256: Some("4a51e70aad660e55648d6f0b8af15c8acaaffc06e2a4ae7c7cb01ede701981a8"),
+        size_mb: 43_285,
         license: "LTX Open License",
         min_free_ram_mb: Some(HIGH_RAM_MODEL_MIN_MB),
         is_default: false,
@@ -230,15 +231,15 @@ pub const CURATED: &[ModelEntry] = &[
     // --- Video Create (optional curated alongside auto-discovered Wan VACE / TI2V-5B backends) ---
     ModelEntry {
         id: "ltx-2.3",
-        label: "LTX-2.3 (19B)",
+        label: "LTX-2 (19B)",
         slot: Slot::VideoCreate,
         subfolder: "checkpoints",
         filename: "ltx-2-19b-dev.safetensors",
         repo_id: "Lightricks/LTX-2",
-        revision: "main",
-        url: "https://huggingface.co/Lightricks/LTX-2/resolve/main/ltx-2-19b-dev.safetensors",
-        sha256: None,
-        size_mb: 19_200,
+        revision: "64f65d09e0b76c96202b5bc09997673184cf9b5d",
+        url: "https://huggingface.co/Lightricks/LTX-2/resolve/64f65d09e0b76c96202b5bc09997673184cf9b5d/ltx-2-19b-dev.safetensors",
+        sha256: Some("4a51e70aad660e55648d6f0b8af15c8acaaffc06e2a4ae7c7cb01ede701981a8"),
+        size_mb: 43_285,
         license: "LTX Open License",
         min_free_ram_mb: Some(HIGH_RAM_MODEL_MIN_MB),
         is_default: false,
@@ -252,10 +253,10 @@ pub const CURATED: &[ModelEntry] = &[
         subfolder: "text_encoders",
         filename: crate::rewrite::FAST_MODEL,
         repo_id: "Comfy-Org/flux2-klein",
-        revision: "main",
-        url: "https://huggingface.co/Comfy-Org/flux2-klein/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors",
-        sha256: None,
-        size_mb: 4_100,
+        revision: "5b3abca5c0dc1ecd4eaf3340868d09063fc1c965",
+        url: "https://huggingface.co/Comfy-Org/flux2-klein/resolve/5b3abca5c0dc1ecd4eaf3340868d09063fc1c965/split_files/text_encoders/qwen_3_4b.safetensors",
+        sha256: Some("6c671498573ac2f7a5501502ccce8d2b08ea6ca2f661c458e708f36b36edfc5a"),
+        size_mb: 8_045,
         license: "Apache-2.0",
         min_free_ram_mb: None,
         is_default: false,
@@ -267,11 +268,11 @@ pub const CURATED: &[ModelEntry] = &[
         slot: Slot::PromptRewriter,
         subfolder: "text_encoders",
         filename: crate::rewrite::MODEL,
-        repo_id: "Comfy-Org/Qwen-Image_ComfyUI",
-        revision: "main",
-        url: "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors",
-        sha256: None,
-        size_mb: 9_600,
+        repo_id: "Comfy-Org/Qwen-Image-2.1",
+        revision: "aacf31a6d48e707f352ecba714cee0680da3479b",
+        url: "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/aacf31a6d48e707f352ecba714cee0680da3479b/text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors",
+        sha256: Some("32707d01b427e488af252b95c551989aad59f9fec611a694f5db6bde7f0f1f6c"),
+        size_mb: 9_471,
         license: "Apache-2.0",
         min_free_ram_mb: None,
         is_default: true,
@@ -284,11 +285,11 @@ pub const CURATED: &[ModelEntry] = &[
         slot: Slot::Tracker,
         subfolder: "checkpoints",
         filename: crate::track::MODEL,
-        repo_id: "Comfy-Org/sam3",
-        revision: "main",
-        url: "https://huggingface.co/Comfy-Org/sam3/resolve/main/sam3.1_multiplex_fp16.safetensors",
-        sha256: None,
-        size_mb: 1_750,
+        repo_id: "Comfy-Org/sam3.1",
+        revision: "7bb8374780a725b4353ed31f3a9395c9742b5621",
+        url: "https://huggingface.co/Comfy-Org/sam3.1/resolve/7bb8374780a725b4353ed31f3a9395c9742b5621/checkpoints/sam3.1_multiplex_fp16.safetensors",
+        sha256: Some("9ba99c92703c2e8b4f47de2d34a539bb8e18923049e238b780d70dbe6368eb03"),
+        size_mb: 1_746,
         license: "SAM License",
         min_free_ram_mb: None,
         is_default: true,
@@ -302,9 +303,9 @@ pub const CURATED: &[ModelEntry] = &[
         subfolder: "frame_interpolation",
         filename: "rife_v4.26.safetensors",
         repo_id: "Comfy-Org/frame_interpolation",
-        revision: "main",
-        url: "https://huggingface.co/Comfy-Org/frame_interpolation/resolve/main/rife_v4.26.safetensors",
-        sha256: None,
+        revision: "aa7009be4d1471ea0bac91d6fe4d7e4b637cbbfc",
+        url: "https://huggingface.co/Comfy-Org/frame_interpolation/resolve/aa7009be4d1471ea0bac91d6fe4d7e4b637cbbfc/frame_interpolation/rife_v4.26.safetensors",
+        sha256: Some("151874592c877740e5db11522f4514df569eeafb0a0fcb2696f16e9e8d317c94"),
         size_mb: 23,
         license: "MIT",
         min_free_ram_mb: None,
@@ -398,20 +399,41 @@ pub const FLUX2_COMPANIONS: &[CompanionFile] = &[
     CompanionFile {
         subfolder: "text_encoders",
         filename: crate::edit::FLUX2_TEXT_ENCODER,
-        url: "https://huggingface.co/Comfy-Org/flux2-klein/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors",
-        size_mb: 4_100,
+        url: "https://huggingface.co/Comfy-Org/flux2-klein/resolve/5b3abca5c0dc1ecd4eaf3340868d09063fc1c965/split_files/text_encoders/qwen_3_4b.safetensors",
+        sha256: "6c671498573ac2f7a5501502ccce8d2b08ea6ca2f661c458e708f36b36edfc5a",
+        size_mb: 8_045,
     },
     CompanionFile {
         subfolder: "vae",
         filename: crate::edit::FLUX2_VAE,
-        url: "https://huggingface.co/Comfy-Org/flux2-klein/resolve/main/split_files/vae/flux2-vae.safetensors",
-        size_mb: 320,
+        url: "https://huggingface.co/Comfy-Org/flux2-klein/resolve/5b3abca5c0dc1ecd4eaf3340868d09063fc1c965/split_files/vae/flux2-vae.safetensors",
+        sha256: "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3",
+        size_mb: 336,
     },
 ];
 
-/// Returns any companion files needed alongside `entry_id` (such as FLUX.2's text encoder + VAE).
+/// Companion files required alongside the Qwen-Image-2.1 diffusion weights.
+pub const QWEN_COMPANIONS: &[CompanionFile] = &[
+    CompanionFile {
+        subfolder: "text_encoders",
+        filename: crate::edit::TEXT_ENCODER,
+        url: "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/aacf31a6d48e707f352ecba714cee0680da3479b/text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+        sha256: "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f",
+        size_mb: 9_351,
+    },
+    CompanionFile {
+        subfolder: "vae",
+        filename: crate::edit::VAE,
+        url: "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/aacf31a6d48e707f352ecba714cee0680da3479b/vae/qwen_image_2.1_vae_bf16.safetensors",
+        sha256: "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9",
+        size_mb: 676,
+    },
+];
+
+/// Returns the companion files needed alongside `entry_id`: its text encoder and VAE.
 pub fn companion_files(entry_id: &str) -> &'static [CompanionFile] {
     match entry_id {
+        "qwen-2.1" | "qwen-2.1-turbo" => QWEN_COMPANIONS,
         "flux2-klein-4b" | "flux2-klein-9b" => FLUX2_COMPANIONS,
         _ => &[],
     }
@@ -869,6 +891,12 @@ fn curl_command(work_dir: &Path) -> std::process::Command {
     }
 }
 
+/// The page of the model at `url`, when `curl` was told that it takes an account to get it.
+fn refused<'a>(url: &'a str, said: &str) -> Option<&'a str> {
+    let page = url.split_once("/resolve/")?.0;
+    (said.contains("error: 401") || said.contains("error: 403")).then_some(page)
+}
+
 /// Safely downloads or updates `url` into `dest` using HTTP Range resume (`curl -C -`),
 /// streaming SHA-256 (or `.safetensors` header) verification, active-inference guarding,
 /// and optional `.bak` backup before atomic rename into place.
@@ -932,7 +960,13 @@ pub fn download_to(
             let bytes_done = std::fs::metadata(&partial).map_or(0, |m| m.len());
             report(DownloadProgress { bytes_done, bytes_total: None, stage: format!("Downloading {display_name}") });
         })
-        .with_context(|| format!("downloading {display_name}"))?;
+        .map_err(|e| match refused(url, &format!("{e:#}")) {
+            Some(page) => e.context(format!(
+                "{display_name} can only be downloaded after signing in. Accept its licence at {page}, download it there and put it in {}",
+                parent.display()
+            )),
+            None => e.context(format!("downloading {display_name}")),
+        })?;
     }
 
     if cancel.is_cancelled() {
@@ -1047,6 +1081,39 @@ mod tests {
         assert_eq!(find_curated(Slot::VideoAnimate, "ltx-2.3").unwrap().min_free_ram_mb, Some(HIGH_RAM_MODEL_MIN_MB));
         assert_eq!(find_curated(Slot::VideoCreate, "ltx-2.3").unwrap().min_free_ram_mb, Some(HIGH_RAM_MODEL_MIN_MB));
         assert_eq!(companion_files("flux2-klein-4b").len(), 2);
+    }
+
+    #[test]
+    fn downloads_are_pinned_and_come_with_what_they_need() {
+        let pinned = |url: &str, sha256: &str, filename: &str, subfolder: &str| {
+            let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+            let (_, at) = url.split_once("/resolve/").unwrap();
+            assert!(url.starts_with("https://huggingface.co/") && hex(at.split('/').next().unwrap(), 40), "{url}");
+            assert!(url.ends_with(&format!("/{filename}")), "{url} isn't {filename}");
+            assert!(hex(sha256, 64), "{url}");
+            assert!(["diffusion_models", "text_encoders", "vae", "checkpoints", "frame_interpolation"].contains(&subfolder), "{url}");
+        };
+        for e in CURATED.iter().filter(|e| !e.url.is_empty()) {
+            assert!(e.size_mb > 0 && e.sha256.is_some(), "{}", e.id);
+            if e.url != crate::face::GFPGAN_MODEL.url {
+                pinned(e.url, e.sha256.unwrap(), e.filename, e.subfolder);
+                assert!(e.url.contains(&format!("/{}/resolve/{}/", e.repo_id, e.revision)), "{}", e.url);
+            }
+            for c in companion_files(e.id) {
+                pinned(c.url, c.sha256, c.filename, c.subfolder);
+            }
+        }
+        for id in ["qwen-2.1", "qwen-2.1-turbo"] {
+            assert_eq!(companion_files(id).iter().map(|c| c.filename).collect::<Vec<_>>(), [crate::edit::TEXT_ENCODER, crate::edit::VAE]);
+        }
+    }
+
+    #[test]
+    fn a_model_that_takes_an_account_says_where_to_get_it() {
+        let entry = find_curated(Slot::ImageCreate, "flux2-klein-9b").unwrap();
+        let page = "https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B";
+        assert_eq!(refused(entry.url, "curl: (22) The requested URL returned error: 401"), Some(page));
+        assert_eq!(refused(entry.url, "curl: (22) The requested URL returned error: 404"), None);
     }
 
     #[test]

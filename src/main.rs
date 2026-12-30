@@ -201,6 +201,10 @@ enum Cmd {
         /// Internal CI hook: sign a manifest.json file with ED25519_UPDATE_KEY to manifest.json.sig.
         #[arg(long, hide = true, value_name = "PATH")]
         sign_manifest: Option<PathBuf>,
+        /// For whoever publishes releases: make a new signing key. The private half goes into this
+        /// file, the public half is printed. See docs/releasing.md.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["manifest", "public_key", "check_only", "sign_manifest"])]
+        new_key: Option<PathBuf>,
     },
     /// Make a small copy of a video or picture for a phone, or under a size limit, e.g.
     /// `officina copy movie.mkv --for 25mb`. Saves "name (under 25 MB).mp4".
@@ -555,7 +559,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Update { manifest, public_key, check_only, sign_manifest } => {
+        Cmd::Update { manifest, public_key, check_only, sign_manifest, new_key } => {
+            if let Some(path) = new_key {
+                println!("{}", upscaler::update::new_key_file(&path)?);
+                return Ok(());
+            }
             if let Some(path) = sign_manifest {
                 let key = std::env::var("ED25519_UPDATE_KEY").context("ED25519_UPDATE_KEY environment variable is not set")?;
                 let sig_path = upscaler::update::sign_manifest_file(&path, &key)?;
@@ -1108,11 +1116,11 @@ mod tests {
         ])
         .unwrap();
         match upd.command {
-            Cmd::Update { manifest, public_key, check_only, sign_manifest } => {
+            Cmd::Update { manifest, public_key, check_only, sign_manifest, new_key } => {
                 assert_eq!(manifest.as_deref(), Some("manifest.json"));
                 assert_eq!(public_key.as_deref(), Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
                 assert!(check_only);
-                assert!(sign_manifest.is_none());
+                assert!(sign_manifest.is_none() && new_key.is_none());
             }
             _ => panic!("expected Update"),
         }

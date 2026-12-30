@@ -172,9 +172,9 @@ pub(crate) fn should_multiplex_dynamic_hdr(plan: &Plan) -> bool {
     plan.media.has_dynamic_hdr() && matches!(plan.choices.codec, Codec::Hevc | Codec::Av1)
 }
 
-/// Extracts dynamic HDR metadata (Dolby Vision RPUs / HDR10+ SEI/OBUs) from `plan.input`,
-/// converts Profile 7/5 → 8.1 (duplicating 2× when smoothed), extracts the encoded elementary
-/// bitstream from `partial`, interleaves in safe Rust, and remuxes back into `partial`.
+/// Copies the source's dynamic HDR metadata (Dolby Vision as Profile 8.1, HDR10+) into `partial`,
+/// each frame's to the frame shown at the same time. Streams go through FFmpeg and this program a
+/// few seconds at a time, however long the video is.
 fn multiplex_dynamic_hdr(
     settings: &Settings,
     plan: &Plan,
@@ -182,23 +182,15 @@ fn multiplex_dynamic_hdr(
     cancel: &Cancel,
     report: &mut dyn FnMut(Progress),
 ) -> Result<()> {
-    cancel.check()?;
-    report(Progress { stage: "Preserving dynamic HDR metadata".into(), fraction: Some(0.98), ..Progress::default() });
-    let mut track = hdr::extract_dynamic_metadata(
-        settings.tools,
-        &plan.input,
-        &plan.media,
-        plan.choices.trim_start,
-        plan.choices.trim_end,
-    )?;
+    let start = plan.choices.trim_start.unwrap_or(0.0).max(0.0);
+    let mut stage = |s: &str| report(Progress { stage: s.into(), fraction: Some(0.98), ..Progress::default() });
+    stage("Reading the dynamic HDR metadata");
+    let mut source = Piped::start(settings.tools.ffmpeg().args(hdr::read_video_args(&plan.input, (start, plan.choices.trim_end))))?;
+    let track = hdr::DynamicHdrTrack::read(source.output()?, plan.media.video.codec.as_str(), || cancel.check());
+    let track = source.finish("read the dynamic HDR metadata", track)?;
     if track.is_empty() {
-        tracing::warn!(input = %plan.input.display(), "dynamic HDR stream yielded no RPU/HDR10+ frames; keeping HDR10 output");
+        tracing::warn!(input = %plan.input.display(), "the video has no dynamic HDR metadata; keeping HDR10 output");
         return Ok(());
-    }
-    cancel.check()?;
-    hdr::convert_rpus_for_output(&mut track.dovi_rpus)?;
-    if plan.choices.smooth {
-        track = track.duplicate_for_smooth();
     }
 
     let seq = DYNAMIC_HDR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -207,46 +199,26 @@ fn multiplex_dynamic_hdr(
     std::fs::create_dir_all(&hdr_work).with_context(|| format!("creating {}", hdr_work.display()))?;
     let _cleanup = RemoveOnDrop::temp(hdr_work.clone());
 
-    // Extract raw elementary video bitstream (HEVC Annex-B or AV1 OBU) from the encoded temp file.
-    let extract_args = hdr::extract_elementary_args(partial, plan.choices.codec)?;
-    let elementary = run_capture(settings.tools.ffmpeg().args(&extract_args), None, cancel, "extract encoded video bitstream")?;
-    if elementary.is_empty() {
-        bail!("encoded elementary bitstream was empty");
-    }
-    cancel.check()?;
-
-    // Interleave dynamic HDR metadata into the elementary bitstream in 100% safe Rust.
-    let (interleaved, raw_ext) = match plan.choices.codec {
-        Codec::Hevc => (hdr::interleave_hevc_annexb(&elementary, &track.dovi_rpus, &track.hdr10plus)?, "hevc"),
-        Codec::Av1 => (hdr::interleave_av1_obu(&elementary, &track.dovi_rpus, &track.hdr10plus)?, "obu"),
-        other => bail!("unsupported codec for dynamic HDR multiplexing: {other:?}"),
+    stage("Adding the dynamic HDR metadata");
+    let (codec, container) = (plan.choices.codec, plan.choices.container());
+    let (start, out_rate, ai) = (plan.media.start_time + start, plan.ai_rate(), plan.choices.method == Method::Ai);
+    let to = hdr::Timeline {
+        codec,
+        // See `Plan::pipe_read_args`: the AI's pictures sit at whole numbers of the frame rate, and
+        // the frames before the trim are read too.
+        start: if ai { (start * out_rate).round() / out_rate } else { start },
+        cut: !ai,
+        rate: out_rate,
+        repeats: if plan.choices.smooth { 2 } else { 1 },
     };
-    let interleaved_path = hdr_work.join(format!("stream.{raw_ext}"));
-    std::fs::write(&interleaved_path, &interleaved).with_context(|| format!("writing {}", interleaved_path.display()))?;
-
-    let spec = hdr::DynamicHdrSpec {
-        transfer: hdr::HdrTransfer::from_dynamic(plan.media.dynamic()).unwrap_or(hdr::HdrTransfer::Pq),
-        has_dovi: !track.dovi_rpus.is_empty(),
-        has_hdr10plus: !track.hdr10plus.is_empty(),
-        dv_profile: plan.media.dv_profile(),
-    };
-    let out_rate = if plan.choices.smooth {
-        smooth::doubled_rate(&plan.out_frame_rate())
-    } else {
-        plan.out_frame_rate()
-    };
-    let remuxed_path = hdr_work.join(format!("remuxed.{}", plan.choices.container().ext()));
-    let mux_args = hdr::mux_dynamic_hdr_args_with_rate(
-        &interleaved_path,
-        partial,
-        plan.choices.codec,
-        plan.choices.container(),
-        &spec,
-        (None, None),
-        &out_rate,
-        &remuxed_path,
-    );
-    run_capture(settings.tools.ffmpeg().args(&mux_args), None, cancel, "mux dynamic HDR metadata")?;
+    let rate = if plan.choices.smooth { smooth::doubled_rate(&plan.out_frame_rate()) } else { plan.out_frame_rate() };
+    let remuxed_path = hdr_work.join(format!("remuxed.{}", container.ext()));
+    let mut encoded = Piped::start(settings.tools.ffmpeg().args(hdr::read_video_args(partial, (0.0, None))))?;
+    let mut join = Piped::start(settings.tools.ffmpeg().args(hdr::join_args(partial, codec, container, track.has_dovi(), &rate, &remuxed_path)))?;
+    let written = track.write(encoded.output()?, std::io::BufWriter::new(join.input()?), &to, || cancel.check());
+    // When joining fails, writing to it does too, and it is the one that knows why.
+    join.finish("add the dynamic HDR metadata", written)?;
+    encoded.finish("read the encoded video", Ok(()))?;
 
     // Atomically swap remuxed dynamic-HDR file into `partial` on the same drive.
     let backup_path = hdr_work.join(format!("backup.{}", plan.choices.container().ext()));
@@ -256,8 +228,8 @@ fn multiplex_dynamic_hdr(
         return Err(e).with_context(|| format!("moving remuxed dynamic HDR file to {}", partial.display()));
     }
     tracing::info!(
-        dovi_rpus = track.dovi_rpus.len(),
-        hdr10plus = track.hdr10plus.len(),
+        dolby_vision = track.has_dovi(),
+        hdr10plus = track.has_hdr10plus(),
         codec = ?plan.choices.codec,
         "multiplexed dynamic HDR metadata"
     );
@@ -629,6 +601,51 @@ fn estimate(stage: &str, done: u64, total: Option<u64>, fps: Option<f32>, speed:
 fn kill(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// A program at work on a stream that this one reads or writes; stopped when dropped.
+struct Piped {
+    child: Child,
+    said: Option<std::thread::JoinHandle<String>>,
+}
+
+impl Piped {
+    fn start(cmd: &mut Command) -> Result<Self> {
+        tracing::debug!("ffmpeg {}", cmd.get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("could not start FFmpeg")?;
+        let said = child.stderr.take().map(|e| std::thread::spawn(move || std::io::read_to_string(e).unwrap_or_default()));
+        Ok(Self { child, said })
+    }
+
+    fn output(&mut self) -> Result<std::process::ChildStdout> {
+        self.child.stdout.take().context("FFmpeg has no output")
+    }
+
+    fn input(&mut self) -> Result<std::process::ChildStdin> {
+        self.child.stdin.take().context("FFmpeg has no input")
+    }
+
+    /// What came of the work with its stream. If that failed, or FFmpeg did, it says what both know.
+    fn finish<T>(mut self, what: &str, done: Result<T>) -> Result<T> {
+        if done.as_ref().is_err_and(|e| e.is::<Cancelled>()) {
+            return done;
+        }
+        // Closed by now, or nothing it needs.
+        drop((self.child.stdin.take(), self.child.stdout.take()));
+        let status = self.child.wait().with_context(|| format!("could not {what}"))?;
+        let said = self.said.take().and_then(|t| t.join().ok()).unwrap_or_default();
+        match done {
+            Ok(done) if status.success() => Ok(done),
+            Ok(_) => bail!("could not {what}: {}", said.trim()),
+            Err(e) => bail!("could not {what}: {e:#}. {}", said.trim()),
+        }
+    }
+}
+
+impl Drop for Piped {
+    fn drop(&mut self) {
+        kill(&mut self.child);
+    }
 }
 
 /// Runs FFmpeg started with `-progress pipe:1`, reporting after each progress block
@@ -2000,6 +2017,149 @@ mod tests {
         assert!(fast_enc.contains("-pix_fmt rgb24 -s 854x480 -framerate 48000/1001 -i pipe:0"), "{fast_enc}");
         assert!(fast_enc.contains("scale_cuda=w="), "{fast_enc}");
         assert!(fast_enc.contains("-split_encode_mode 2"), "{fast_enc}");
+    }
+
+    /// Processor only. Every picture shows its number as white squares, and its metadata says the
+    /// same number. FFmpeg reads both back from the result.
+    #[test]
+    #[ignore = "needs FFmpeg; run with --ignored"]
+    fn dynamic_hdr_metadata_stays_with_its_picture() {
+        use crate::media::Media;
+        use crate::options::Offer;
+        let release = PathBuf::from(std::env::var_os("UPSCALER_RELEASE").expect("UPSCALER_RELEASE isn't set"));
+        let tools = Tools::find(&crate::config::Config { ffmpeg: release.join("ffmpeg.exe"), ffprobe: release.join("ffprobe.exe"), ..Default::default() }).unwrap();
+        let dir = std::env::temp_dir().join(format!("upscaler-hdr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = RemoveOnDrop::temp(dir.clone());
+        let settings = Settings { tools: &tools, work_dir: Path::new("") };
+        let run = |args: &[String]| run_capture(tools.ffmpeg().args(["-v", "error", "-y"]).args(args), None, &Cancel::default(), "make a test video").unwrap();
+        let words = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let hdr = "-pix_fmt yuv420p10le -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv";
+        let x265 = |b: &str| format!("-c:v libx265 -preset ultrafast -x265-params log-level=error:{b}");
+        let av1 = "-c:v libsvtav1 -preset 12 -svtav1-params lookahead=20".to_string();
+        let squares = (0..6).map(|k| format!("drawbox=x={}:y=0:w=80:h=180:c=white:t=fill:enable='mod(floor(n/{}),2)'", k * 100 + 10, 1 << k)).collect::<Vec<_>>().join(",")
+            + ",setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv";
+
+        let source = |codec: Codec, enc: &str, ext: &str| {
+            let (raw, tagged, whole) = (dir.join("raw.mkv"), dir.join("tagged.mkv"), dir.join(format!("source-{ext}.{ext}")));
+            let mut a = words("-f lavfi -i color=black:s=640x360:r=24000/1001:d=2.5 -f lavfi -i sine=d=1.5 -vf");
+            a.push(squares.clone());
+            a.extend(words(&format!("{hdr} {enc} -c:a aac")));
+            a.push(raw.display().to_string());
+            run(&a);
+            let mut read = Piped::start(tools.ffmpeg().args(hdr::read_video_args(&raw, (0.0, None)))).unwrap();
+            let done = hdr::tests::number_frames(read.output().unwrap(), std::fs::File::create(&tagged).unwrap(), codec, 24000.0 / 1001.0);
+            read.finish("number the frames", done).unwrap();
+            let mut a = words("-i TAGGED -i RAW -map 0:v -map 1:a -c copy");
+            (a[1], a[3]) = (tagged.display().to_string(), raw.display().to_string());
+            // Limited: leaves out what is as in the frame before.
+            a.extend(words(&format!("-bsf:v dovi_rpu=compression={}", if ext == "mkv" { "none" } else { "limited" })));
+            a.extend(words("-strict unofficial"));
+            a.push(whole.display().to_string());
+            run(&a);
+            whole
+        };
+        // (number shown, HDR10+ number, Dolby Vision number) of each picture, in the order shown.
+        let look = |file: &Path| -> Vec<(u32, u32, u32)> {
+            let small = run(&[words("-i"), vec![file.display().to_string()], words("-map 0:v:0 -fps_mode passthrough -vf crop=iw*6/6.4:ih/4:0:0,scale=6:1:flags=area,format=gray -f rawvideo -")].concat());
+            let shown = small.chunks(6).map(|p| p.iter().enumerate().map(|(k, &v)| u32::from(v > 80) << k).sum::<u32>());
+            let json = run_capture(tools.ffprobe().args(["-v", "error", "-select_streams", "v:0", "-show_frames", "-of", "json"]).arg(file), None, &Cancel::default(), "read the frames").unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            let find = |f: &serde_json::Value, key: &str| {
+                let mut found = None;
+                let mut todo = vec![f];
+                while let Some(v) = todo.pop() {
+                    match v {
+                        serde_json::Value::Object(m) => {
+                            found = found.or_else(|| m.get(key).map(|v| v.as_str().map_or(v.to_string(), |s| s.split('/').next().unwrap_or(s).to_string())));
+                            todo.extend(m.values());
+                        }
+                        serde_json::Value::Array(l) => todo.extend(l),
+                        _ => {}
+                    }
+                }
+                found.and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)
+            };
+            let frames = json["frames"].as_array().unwrap();
+            assert_eq!(frames.len(), small.len() / 6);
+            shown.zip(frames).map(|(n, f)| (n, find(f, "targeted_system_display_maximum_luminance"), find(f, "source_max_pq"))).collect()
+        };
+
+        let deep = x265("bframes=4:b-adapt=0:b-pyramid=1");
+        let sources = [
+            source(Codec::Hevc, &deep, "mkv"),
+            source(Codec::Hevc, &deep, "mp4"),
+            source(Codec::Hevc, &format!("{deep}:keyint=12"), "ts"),
+            source(Codec::Av1, &av1, "webm.mkv"),
+        ];
+        for file in &sources {
+            let seen = look(file);
+            assert!(seen.len() == 60 && seen.iter().all(|&(n, plus, dovi)| plus == 100 + n && dovi == 100 + n), "{}: {seen:?}", file.display());
+        }
+        let cases = [
+            (0, Codec::Hevc, "mkv", x265("bframes=0"), None, false),
+            (0, Codec::Hevc, "mp4", deep.clone(), None, false),
+            (1, Codec::Hevc, "mkv", deep.clone(), Some((0.7, 1.9)), false),
+            (2, Codec::Hevc, "mp4", x265("bframes=2:b-adapt=0"), Some((0.5, 1.5)), false),
+            (2, Codec::Av1, "mkv", av1.clone(), None, false),
+            (0, Codec::Av1, "mp4", av1.clone(), None, true),
+            (3, Codec::Hevc, "mkv", deep.clone(), None, true),
+            (3, Codec::Av1, "mkv", av1.clone(), Some((0.9, 2.0)), false),
+            // As the AI gets its pictures.
+            (2, Codec::Hevc, "mkv", deep.clone(), Some((0.52, 1.7)), false),
+            (1, Codec::Hevc, "mp4", x265("bframes=0"), Some((1.19, 2.1)), false),
+        ];
+        for (i, (from, codec, ext, enc, part, smooth)) in cases.into_iter().enumerate() {
+            let name = format!("{i}: {} to {codec:?} {ext} {part:?} smooth {smooth}", sources[from].display());
+            let media = Media::probe(&tools, &sources[from]).unwrap();
+            assert!(media.has_dynamic_hdr(), "{name}");
+            let o = Offer::new(&media, &crate::options::tests::rtx(), None).unwrap();
+            let mut plan = o.plan(&o.recommended, dir.join(format!("out-{i}.{ext}"))).unwrap();
+            (plan.input, plan.choices.codec, plan.choices.smooth) = (sources[from].clone(), codec, smooth);
+            plan.choices.container = if ext == "mp4" { Container::Mp4 } else { Container::Mkv };
+            (plan.choices.trim_start, plan.choices.trim_end) = (part.map(|p| p.0), part.map(|p| p.1));
+
+            // As the job encodes it, but for the card.
+            let mut a = part.map_or(Vec::new(), |(from, to)| words(&format!("-ss {from:.3} -to {to:.3}")));
+            a.extend(["-i".to_string(), plan.input.display().to_string()]);
+            if i < 8 {
+                let again = if smooth { ",fps=48000/1001" } else { "" };
+                a.extend(words(&format!("-map 0:v:0 -map 0:a? -c:a copy -vf fps=24000/1001:start_time=0{again} {hdr} {enc}")));
+            } else {
+                plan.choices.method = Method::Ai;
+                let read = plan.pipe_read_args(0, 1000);
+                let at = |k: &str| read.iter().position(|x| x == k).unwrap();
+                let (pick, _) = read[at("-vf") + 1].split_once(",scale=").unwrap();
+                let pictures = dir.join("pictures.mkv");
+                run(&[&read[at("-noaccurate_seek")..at("-map")], &words("-map 0:v:0 -fps_mode passthrough -vf"), &[format!("{pick},setpts=N/(24000/1001)/TB")], &words(&format!("{hdr} -c:v ffv1")), &[pictures.display().to_string()]].concat());
+                a.extend(["-i".to_string(), pictures.display().to_string()]);
+                a.extend(words(&format!("-map 1:v:0 -map 0:a? -c:a copy {hdr} {enc}")));
+            }
+            a.push(plan.output.display().to_string());
+            run(&a);
+            let frames = look(&plan.output).len();
+            let begins = |file: &Path| {
+                ["v:0", "a:0"].map(|t| {
+                    let out = run_capture(tools.ffprobe().args(["-v", "error", "-select_streams", t, "-show_entries", "packet=pts_time", "-of", "csv=p=0"]).arg(file), None, &Cancel::default(), "read the times").unwrap();
+                    String::from_utf8_lossy(&out).lines().filter_map(|l| l.trim_end_matches(',').parse::<f64>().ok()).fold(f64::MAX, f64::min)
+                })
+            };
+            let before = begins(&plan.output);
+            multiplex_dynamic_hdr(&settings, &plan, &plan.output, &Cancel::default(), &mut |_| {}).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+
+            let seen = look(&plan.output);
+            assert_eq!(seen.len(), frames, "{name}: frames were lost");
+            let after = begins(&plan.output);
+            assert!(before.iter().zip(after).all(|(b, a)| (b - a).abs() < 0.002), "{name}: picture and sound started at {before:?}, now at {after:?}");
+            let wrong = seen.iter().filter(|&&(n, plus, dovi)| plus != 100 + n || dovi != 100 + n).count();
+            assert_eq!(wrong, 0, "{name}: {seen:?}");
+            let after = Media::probe(&tools, &plan.output).unwrap();
+            assert_eq!(after.dv_profile(), Some(if codec == Codec::Av1 { 10 } else { 8 }), "{name}");
+            assert_eq!(after.video.color, media.video.color, "{name}");
+            assert_eq!(after.audio.len(), 1, "{name}");
+            assert!((after.video.fps - if smooth { 47.952 } else { 23.976 }).abs() < 0.01, "{name}: {}", after.video.fps);
+            println!("{name}: {frames} pictures");
+        }
     }
 
     #[test]
