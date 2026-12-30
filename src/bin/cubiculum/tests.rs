@@ -1395,6 +1395,29 @@ fn comfyui_settings_fallback_path_is_used_when_config_is_unset() {
     assert_eq!(models2, PathBuf::from("D:\\MissingComfyModels"));
 }
 
+/// Presses the × beside a member of the cast. Other parts of the window have one too, and notes
+/// such as "ComfyUI was not found" move everything down when they appear.
+fn press_cast_x(s: &mut Screen, name: &str) {
+    let find = |s: &Screen| {
+        let row = s.texts.iter().find(|(t, _)| t == name)?.1.center().y;
+        let x = s.texts.iter().filter(|(t, r)| t == "×" && (r.center().y - row).abs() < 12.0).map(|(_, r)| r.center());
+        x.max_by(|a, b| a.x.total_cmp(&b.x))
+    };
+    for _ in 0..200 {
+        let before = find(s);
+        s.frame(vec![]);
+        s.frame(vec![]);
+        if let Some(at) = before.filter(|_| find(s) == before) {
+            s.press(at, at);
+            if matches!(s.app.ask, Some(Ask::DeleteCast { .. })) {
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("no × beside the cast member: {:?}", s.texts);
+}
+
 #[test]
 fn film_shot_and_cast_deletions_require_confirmation() {
     let mut s = Screen::new();
@@ -1409,12 +1432,7 @@ fn film_shot_and_cast_deletions_require_confirmation() {
     s.frame(vec![]);
 
     // Clicking the Cast member's × button opens Ask::DeleteCast instead of deleting immediately.
-    let x_pos = s.texts.iter().find(|(t, _)| t == "×").expect("cast × button").1.center();
-    let down = egui::Event::PointerButton { pos: x_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
-    let up = egui::Event::PointerButton { pos: x_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
-    s.frame(vec![egui::Event::PointerMoved(x_pos)]);
-    s.frame(vec![down]);
-    s.frame(vec![up]);
+    press_cast_x(&mut s, "Elena");
     assert!(matches!(&s.app.ask, Some(Ask::DeleteCast { name, .. }) if name == "Elena"));
     assert_eq!(s.app.room.open.as_ref().unwrap().cast.len(), 1);
 
@@ -1424,12 +1442,7 @@ fn film_shot_and_cast_deletions_require_confirmation() {
     assert!(s.app.ask.is_none());
     assert_eq!(s.app.room.open.as_ref().unwrap().cast.len(), 1);
 
-    let x_pos = s.texts.iter().find(|(t, _)| t == "×").expect("cast × button").1.center();
-    let down = egui::Event::PointerButton { pos: x_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
-    let up = egui::Event::PointerButton { pos: x_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
-    s.frame(vec![egui::Event::PointerMoved(x_pos)]);
-    s.frame(vec![down]);
-    s.frame(vec![up]);
+    press_cast_x(&mut s, "Elena");
     s.wait("REMOVE CAST MEMBER");
     s.click("REMOVE");
     assert!(s.app.ask.is_none());

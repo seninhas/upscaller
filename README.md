@@ -6,7 +6,7 @@ A local Windows 11 media suite tuned for an NVIDIA RTX 5070 Ti:
   upscaling (SDR + dynamic HDR10/HLG/Dolby Vision/HDR10+ via `ICtCp` AI SR & dual-plane UltraHDR),
   native ONNX `RIFE v4.25` single-pass `2×` motion smoothing, `< 20 ms` viewport-cropped preview,
   packet-quantile GOP & `TargetVmaf` estimation, web downloads, presets, color grading, face
-  restoration, signed Ed25519/Zstd atomic self-updates, and the SPKI-pinned TLS 1.3 + Tailscale LAN
+  restoration, Ed25519/Zstd atomic self-updates (for [signed releases](docs/releasing.md)), and the SPKI-pinned TLS 1.3 + Tailscale LAN
   companion server (formerly *Upscaler* / *Video Upscaler*).
 - **Cubiculum** (`cubiculum.exe`, `cubiculum-cli.exe`) — local AI Studio and Film Room for creating
   and editing pictures, animations, and short films on your own ComfyUI with chained native ONNX
@@ -411,7 +411,7 @@ The `android/` folder contains a native Kotlin + Jetpack Compose companion app (
 - **Create & finish from the phone:** Describe a picture, edit a photo (including a **touch mask brush** to paint exactly where changes apply), **animate** a photo into a 2–5 s clip, or create a **clip from text**, optionally chaining post-generation **AI finishing** (HD/4K upscale, 2× motion smoothing for clips, and ONNX face restoration). Cubiculum itself doesn't have to be open; the PC hands VRAM cleanly from ComfyUI to Officina, and the result lands in both the phone's Library and Cubiculum's gallery. Requests wait on the phone while the PC is away. Requests for adult content from a phone are always refused, whatever Cubiculum's setting.
 - **Cubiculum Gallery on the phone:** Browse, search, favourite, stream, and save works from the PC's Cubiculum gallery directly over Wi-Fi. Works in Cubiculum's `Private/` vault stay hidden (and blocked with HTTP 403) unless Cubiculum's Adult setting is enabled on the PC **and** the phone explicitly unlocks the vault behind Android device lock.
 - **Wake the PC:** A switch in the PC sheet, with a **Test** button (off by default). When you send something, tap SYNC or open the Library and the PC is asleep, the phone wakes it and waits up to 45 seconds. Automatic retries never wake it. It works from sleep, not after a shutdown, and the PC needs a wired connection and a network card that Windows allows to wake it. The PC then stays awake until your items are done, plus 5 minutes.
-- **Install:** `nuntius-v….apk` is attached to each [GitHub release](https://github.com/seninhas/upscaller/releases/latest); download and open it on the phone, which asks once whether to allow it. It keeps the `com.upscaler.companion` package ID so upgrading from previous *Upscaler Companion* releases preserves your pairing and queue.
+- **Install:** When a [GitHub release](https://github.com/seninhas/upscaller/releases/latest) has a `nuntius-v….apk`, download and open it on the phone, which asks once whether to allow it. Releases have one once the app's signing key is set up ([docs/releasing.md](docs/releasing.md)); 1.0.0 and 1.0.1 don't. It keeps the `com.upscaler.companion` package ID, so upgrading from an *Upscaler Companion* signed with the same key preserves your pairing and queue. **Apps from before 1.0 can't connect to a PC with 1.0 or later**, which takes only encrypted connections; until you have the new app, set `require_tls = false` under `[companion]` in `officina.toml`.
 - **Build:** `cd android && .\gradlew.bat testDebugUnitTest lintDebug assembleDebug` (also built automatically by `.github/workflows/android.yml`).
 
 Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
@@ -448,6 +448,8 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/vram.rs` | GPU/VRAM handoff between ONNX/NVENC and ComfyUI, and the programs taking turns on the card |
 | `android/` | native Kotlin + Jetpack Compose Android Companion proxy app |
 | `src/media.rs` | reading a file with ffprobe |
+| `src/hdr.rs` | HDR: Dolby Vision and HDR10+ data for each frame, and AI scaling of HDR pictures |
+| `src/mkv.rs` | going through a Matroska stream frame by frame, for `hdr.rs` |
 | `src/gpu.rs` | naming the card (`nvidia-smi`) and testing each NVENC encoder |
 | `src/options.rs` | what to offer and recommend for a video, and the exact FFmpeg arguments |
 | `src/picture.rs` | the same for a picture: sizes, method, format, and the FFmpeg arguments |

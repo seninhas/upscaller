@@ -200,6 +200,17 @@ fn decode_32_byte_key(raw: &str) -> Result<[u8; 32]> {
     Ok(arr)
 }
 
+/// Makes a key pair for signing releases: the private half goes to a new file at `path`, for the
+/// `ED25519_UPDATE_KEY` secret, and the public half is returned. Never replaces a file.
+pub fn new_key_file(path: &Path) -> Result<String> {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("generating a key: {e}"))?;
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut file = std::fs::File::create_new(path).with_context(|| format!("creating {}", path.display()))?;
+    std::io::Write::write_all(&mut file, hex(&seed).as_bytes()).with_context(|| format!("writing {}", path.display()))?;
+    Ok(hex(KeyPair::from_seed(Seed::new(seed)).pk.as_ref()))
+}
+
 /// Signs `manifest_bytes` deterministically with a 32-byte Ed25519 seed, returning the 64-byte signature.
 pub fn sign_manifest(manifest_bytes: &[u8], seed: &[u8; 32]) -> [u8; 64] {
     let kp = KeyPair::from_seed(Seed::new(*seed));
@@ -1049,6 +1060,22 @@ mod tests {
         let kp = KeyPair::from_seed(Seed::new(seed));
         let pk: [u8; 32] = kp.pk.as_ref().try_into().unwrap();
         (seed, pk)
+    }
+
+    #[test]
+    fn a_new_key_signs_what_its_public_half_verifies() {
+        let path = std::env::temp_dir().join(format!("officina-new-key-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let public = decode_32_byte_key(&new_key_file(&path).unwrap()).unwrap();
+        let private = std::fs::read_to_string(&path).unwrap();
+        assert!(new_key_file(&path).is_err(), "must not replace a key");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), private);
+        std::fs::remove_file(&path).unwrap();
+
+        let sig = sign_manifest(b"a release", &decode_32_byte_key(&private).unwrap());
+        let sig = Signature::from_slice(&sig).unwrap();
+        assert!(PublicKey::new(public).verify(b"a release", &sig).is_ok());
+        assert!(PublicKey::new(public).verify(b"another", &sig).is_err());
     }
 
     #[test]

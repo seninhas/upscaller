@@ -187,7 +187,7 @@ fn download_entry_with_companions(
     for comp in models::companion_files(entry.id) {
         let comp_dest = comfy.models.join(comp.subfolder).join(comp.filename);
         if !comp_dest.is_file() {
-            models::download_to(comp.url, &comp_dest, None, keep_backup, cancel, report)?;
+            models::download_to(comp.url, &comp_dest, Some(comp.sha256), keep_backup, cancel, report)?;
         }
     }
     Ok(dest)

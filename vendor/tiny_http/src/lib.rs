@@ -477,8 +477,9 @@ impl Drop for Server {
 #[cfg(feature = "ssl-rustls")]
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Phone apps from before encryption show the text in `error` as it is.
 #[cfg(feature = "ssl-rustls")]
-const TLS_REQUIRED_426: &[u8] = b"HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"error\":\"tls_required\"}";
+const TLS_REQUIRED_426: &[u8] = b"HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 97\r\n\r\n{\"error\":\"This PC only takes encrypted connections. Update the phone app.\",\"code\":\"tls_required\"}";
 
 #[cfg(feature = "ssl-rustls")]
 fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
@@ -641,9 +642,8 @@ mod tls_dispatch_tests {
         assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
         assert!(!is_loopback_ip("192.168.1.10".parse().unwrap()));
         assert!(!is_loopback_ip("100.64.0.1".parse().unwrap()));
-        assert_eq!(
-            TLS_REQUIRED_426,
-            b"HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"error\":\"tls_required\"}"
-        );
+        let answer = std::str::from_utf8(TLS_REQUIRED_426).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.ends_with(&format!("Content-Length: {}", body.len())), "{head}");
     }
 }
