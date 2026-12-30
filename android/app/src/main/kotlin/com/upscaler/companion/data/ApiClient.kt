@@ -32,6 +32,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.text.Normalizer
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLContext
@@ -294,6 +295,7 @@ class ApiClient(
         cfg: ServerConfig,
         selectClient: (ClientBundle) -> OkHttpClient,
         buildReq: (ServerConfig) -> Request,
+        onUpgraded: (ServerConfig) -> Unit = {},
         read: suspend (Response) -> T,
     ): T {
         val firstClient = selectClient(bundleFor(cfg))
@@ -315,16 +317,26 @@ class ApiClient(
             ?: throw PcException(426, "Server requires TLS 1.3 and SPKI pin verification failed")
         onSpkiUpgraded?.invoke(pin)
         val upgraded = cfg.copy(spkiSha256 = pin)
+        onUpgraded(upgraded)
         return selectClient(bundleFor(upgraded)).answer(buildReq(upgraded), read)
     }
 
     private fun libraryPath(key: String, part: String): String = when {
+        part == "source" && key.startsWith(LibraryItem.CUBICULUM_KEY_PREFIX) ->
+            "/api/v1/library/$key/source"
         key.startsWith(LibraryItem.CUBICULUM_KEY_PREFIX) ->
             "/api/v1/cubiculum/works/${key.removePrefix(LibraryItem.CUBICULUM_KEY_PREFIX)}/$part"
         key.startsWith(LibraryItem.FILM_DRAFT_KEY_PREFIX) ->
             "/api/v1/cubiculum/films/${key.removePrefix(LibraryItem.FILM_DRAFT_KEY_PREFIX)}/draft"
         else -> "/api/v1/library/$key/$part"
     }
+
+    /** Active base URL (`http(s)://<active-host>:<port>`) using the configured endpoint resolver. */
+    fun activeBaseUrl(cfg: ServerConfig): String = baseUrl(cfg)
+
+    /** Queue item thumbnail URL routed via the active LAN or Tailscale endpoint. */
+    fun thumbnailUrl(cfg: ServerConfig, itemId: Long): String =
+        "${baseUrl(cfg)}/api/v1/items/$itemId/thumbnail"
 
     fun libraryUrl(cfg: ServerConfig, key: String, part: String): String =
         "${baseUrl(cfg)}${libraryPath(key, part)}"
@@ -476,6 +488,14 @@ class ApiClient(
         try {
             val req = Request.Builder().url("${cfg.baseUrlFor(host)}/api/v1/verify?nonce=$nonce").get().build()
             bundleFor(cfg).verify.answer(req) { resp ->
+                if (resp.code == 426 && cfg.spkiSha256.isNullOrBlank()) {
+                    val pin = bootstrapSpkiPin(cfg, host)
+                    if (pin != null) {
+                        onSpkiUpgraded?.invoke(pin)
+                        return@answer true
+                    }
+                    return@answer false
+                }
                 if (!resp.isSuccessful) return@answer false
                 val o = JSONObject(resp.body?.string().orEmpty())
                 val pin = cfg.spkiSha256
@@ -592,10 +612,11 @@ class ApiClient(
         file: File,
         startOffset: Long,
         beforeEachPiece: () -> Unit = {},
-        buildRequest: (from: Long, length: Long, total: Long) -> Request,
+        onConfigUpgraded: (ServerConfig) -> Unit = {},
+        buildRequest: (cfg: ServerConfig, from: Long, length: Long, total: Long) -> Request,
         onAccepted: (Response) -> T,
     ): T {
-        val uploadClient = bundleFor(cfg).upload
+        var activeCfg = cfg
         val total = file.length()
         var at = startOffset
         var corrected = 0
@@ -605,21 +626,31 @@ class ApiClient(
             beforeEachPiece()
             // More than there is can't be this file.
             if (at > total) at = 0
-            val req = buildRequest(at, minOf(pieceBytes, total - at), total)
-            uploadClient.answer(req) { resp ->
-                if (resp.code == 202) {
-                    result = onAccepted(resp)
-                    done = true
-                    return@answer
-                }
-                val text = resp.body?.string().orEmpty()
-                val next = runCatching { JSONObject(text).getLong("offset") }.getOrNull()
-                // The PC knows best where to go on, but it has to get somewhere.
-                if (next == null || !(resp.code == 200 && next > at) && !(resp.code == 409 && corrected++ < 3)) {
-                    throw refusal(resp.code, text)
-                }
-                at = next
-            }
+            val offset = at
+            val len = minOf(pieceBytes, total - offset)
+            executeWithUpgrade(
+                cfg = activeCfg,
+                selectClient = { it.upload },
+                buildReq = { c -> buildRequest(c, offset, len, total) },
+                onUpgraded = { upgraded ->
+                    activeCfg = upgraded
+                    onConfigUpgraded(upgraded)
+                },
+                read = { resp ->
+                    if (resp.code == 202) {
+                        result = onAccepted(resp)
+                        done = true
+                        return@executeWithUpgrade
+                    }
+                    val text = resp.body?.string().orEmpty()
+                    val next = runCatching { JSONObject(text).getLong("offset") }.getOrNull()
+                    // The PC knows best where to go on, but it has to get somewhere.
+                    if (next == null || !(resp.code == 200 && next > offset) && !(resp.code == 409 && corrected++ < 3)) {
+                        throw refusal(resp.code, text)
+                    }
+                    at = next
+                },
+            )
         }
         @Suppress("UNCHECKED_CAST")
         return result as T
@@ -643,17 +674,24 @@ class ApiClient(
         trimStartMs: Long? = null,
         trimEndMs: Long? = null,
     ): PcQueueItem = withContext(Dispatchers.IO) {
-        val startAt = if (resume && key.isNotEmpty()) arrivedOnPc(cfg, key) ?: 0L else 0L
+        var activeCfg = cfg
+        val startAt = if (resume && key.isNotEmpty()) {
+            arrivedOnPc(activeCfg, key) { activeCfg = it } ?: 0L
+        } else {
+            0L
+        }
+        val cleanFilename = sanitizeFilenameHeader(filename, "upload.bin")
         val cleanPreset = presetId?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let(::sanitizeHeaderValue)?.takeIf { it.isNotEmpty() }
 
         uploadInPieces(
-            cfg = cfg,
+            cfg = activeCfg,
             file = file,
             startOffset = startAt,
             beforeEachPiece = beforeEachPiece,
-            buildRequest = { from, len, tot ->
-                authedRequest(cfg, "/api/v1/ingest/piece")
-                    .header("X-Filename", filename)
+            buildRequest = { c, from, len, tot ->
+                authedRequest(c, "/api/v1/ingest/piece")
+                    .header("X-Filename", cleanFilename)
                     .apply { if (key.isNotEmpty()) header(KEY_HEADER, key) }
                     .header("X-Mode", mode.wire)
                     .apply {
@@ -688,17 +726,28 @@ class ApiClient(
         sourceWorkId: String? = null,
         filmSpotJson: String? = null,
     ): PcQueueItem = withContext(Dispatchers.IO) {
-        if (photo != null) sendPhoto(cfg, key, photo, filename, onProgress, beforeEachPiece)
-        if (mask != null) sendMask(cfg, key, mask)
+        var activeCfg = cfg
+        if (photo != null) {
+            activeCfg = sendPhoto(activeCfg, key, photo, filename, onProgress, beforeEachPiece)
+        }
+        if (mask != null) {
+            activeCfg = sendMaskInternal(activeCfg, key, mask)
+        }
         refs.take(4).forEachIndexed { idx, refFile ->
-            sendRefPhoto(cfg, key, idx, refFile, refFile.name.ifBlank { "ref_$idx.jpg" })
+            activeCfg = sendRefPhotoInternal(activeCfg, key, idx, refFile, refFile.name.ifBlank { "ref_$idx.jpg" })
         }
         val payload = mergeMakeMetadata(request, sourceWorkId, filmSpotJson)
-        val req = authedRequest(cfg, "/api/v1/make", includePrivate = isPrivateUnlocked())
-            .header(KEY_HEADER, key)
-            .post(payload.toRequestBody(jsonType))
-            .build()
-        bundleFor(cfg).base.answer(req) { parseItem(JSONObject(requireOkBody(it))) }
+        executeWithUpgrade(
+            cfg = activeCfg,
+            selectClient = { it.base },
+            buildReq = { c ->
+                authedRequest(c, "/api/v1/make", includePrivate = isPrivateUnlocked())
+                    .header(KEY_HEADER, key)
+                    .post(payload.toRequestBody(jsonType))
+                    .build()
+            },
+            read = { parseItem(JSONObject(requireOkBody(it))) },
+        )
     }
 
     /**
@@ -717,33 +766,41 @@ class ApiClient(
         val nx = x.coerceIn(0f, 1f)
         val ny = y.coerceIn(0f, 1f)
         val cleanWorkId = sourceWorkId?.trim()?.takeIf { it.isNotEmpty() }
-        val req = if (cleanWorkId != null) {
-            val body = JSONObject()
-                .put("x", nx.toDouble())
-                .put("y", ny.toDouble())
+        val jpeg = if (cleanWorkId == null) {
+            requireNotNull(previewJpeg) { "Preview JPEG required when sourceWorkId is null" }
+        } else {
+            null
+        }
+        val jsonPayload = if (cleanWorkId != null) {
+            JSONObject()
+                .put("point", JSONArray().put(nx.toDouble()).put(ny.toDouble()))
                 .put("source_work_id", cleanWorkId)
                 .toString()
-                .toRequestBody(jsonType)
-            authedRequest(cfg, "/api/v1/make/auto-mask", includePrivate = includePrivate)
-                .header("X-Mask-X", nx.toString())
-                .header("X-Mask-Y", ny.toString())
-                .header("X-Source-Work-Id", cleanWorkId)
-                .post(body)
-                .build()
         } else {
-            val jpeg = requireNotNull(previewJpeg) { "Preview JPEG required when sourceWorkId is null" }
-            authedRequest(cfg, "/api/v1/make/auto-mask?x=$nx&y=$ny", includePrivate = includePrivate)
-                .header("X-Mask-X", nx.toString())
-                .header("X-Mask-Y", ny.toString())
-                .post(jpeg.toRequestBody(jpegType))
-                .build()
+            null
         }
-        bundleFor(cfg).slow30s.answer(req) { resp ->
-            if (!resp.isSuccessful) {
-                throw refusal(resp.code, resp.body?.string().orEmpty())
-            }
-            resp.body?.bytes() ?: throw IOException("Empty auto-mask response")
-        }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.slow30s },
+            buildReq = { c ->
+                if (jsonPayload != null) {
+                    authedRequest(c, "/api/v1/make/auto-mask", includePrivate = includePrivate)
+                        .post(jsonPayload.toRequestBody(jsonType))
+                        .build()
+                } else {
+                    authedRequest(c, "/api/v1/make/auto-mask", includePrivate = includePrivate)
+                        .header("X-Point", "$nx,$ny")
+                        .post(jpeg!!.toRequestBody(jpegType))
+                        .build()
+                }
+            },
+            read = { resp ->
+                if (!resp.isSuccessful) {
+                    throw refusal(resp.code, resp.body?.string().orEmpty())
+                }
+                resp.body?.bytes() ?: throw IOException("Empty auto-mask response")
+            },
+        )
     }
 
     /** Uploads an inpainting mask PNG for a pending [make] edit request. */
@@ -752,14 +809,31 @@ class ApiClient(
         phoneKey: String,
         maskFile: File,
     ) = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/make/mask")
-            .header(KEY_HEADER, phoneKey)
-            .header("X-File-Name", "mask.png")
-            .header("X-Filename", "mask.png")
-            .post(maskFile.asRequestBody(pngType))
-            .build()
-        bundleFor(cfg).upload.answer(req) { requireOkBody(it) }
+        sendMaskInternal(cfg, phoneKey, maskFile)
         Unit
+    }
+
+    private suspend fun sendMaskInternal(
+        cfg: ServerConfig,
+        phoneKey: String,
+        maskFile: File,
+    ): ServerConfig {
+        var activeCfg = cfg
+        executeWithUpgrade(
+            cfg = activeCfg,
+            selectClient = { it.upload },
+            buildReq = { c ->
+                authedRequest(c, "/api/v1/make/mask")
+                    .header(KEY_HEADER, phoneKey)
+                    .header("X-File-Name", "mask.png")
+                    .header("X-Filename", "mask.png")
+                    .post(maskFile.asRequestBody(pngType))
+                    .build()
+            },
+            onUpgraded = { activeCfg = it },
+            read = { requireOkBody(it) },
+        )
+        return activeCfg
     }
 
     /** Uploads one staged reference photo (`0..3`) for a pending [make] request. */
@@ -770,16 +844,36 @@ class ApiClient(
         file: File,
         fileName: String = file.name.ifBlank { "ref_$index.jpg" },
     ) = withContext(Dispatchers.IO) {
-        require(index in 0..3) { "Reference index must be in 0..3, got $index" }
-        val req = authedRequest(cfg, "/api/v1/make/ref")
-            .header(KEY_HEADER, itemKey)
-            .header("X-Ref-Index", "$index")
-            .header("X-File-Name", fileName)
-            .header("X-Filename", fileName)
-            .post(file.asRequestBody(binaryType))
-            .build()
-        bundleFor(cfg).upload.answer(req) { requireOkBody(it) }
+        sendRefPhotoInternal(cfg, itemKey, index, file, fileName)
         Unit
+    }
+
+    private suspend fun sendRefPhotoInternal(
+        cfg: ServerConfig,
+        itemKey: String,
+        index: Int,
+        file: File,
+        fileName: String,
+    ): ServerConfig {
+        require(index in 0..3) { "Reference index must be in 0..3, got $index" }
+        val cleanName = sanitizeFilenameHeader(fileName, "ref_$index.jpg")
+        var activeCfg = cfg
+        executeWithUpgrade(
+            cfg = activeCfg,
+            selectClient = { it.upload },
+            buildReq = { c ->
+                authedRequest(c, "/api/v1/make/ref")
+                    .header(KEY_HEADER, itemKey)
+                    .header("X-Ref-Index", "$index")
+                    .header("X-File-Name", cleanName)
+                    .header("X-Filename", cleanName)
+                    .post(file.asRequestBody(binaryType))
+                    .build()
+            },
+            onUpgraded = { activeCfg = it },
+            read = { requireOkBody(it) },
+        )
+        return activeCfg
     }
 
     private suspend fun sendPhoto(
@@ -789,16 +883,19 @@ class ApiClient(
         filename: String,
         onProgress: (Long, Long) -> Unit,
         beforeEachPiece: () -> Unit = {},
-    ) {
-        val startAt = arrivedOnPc(cfg, key) ?: 0L
+    ): ServerConfig {
+        var activeCfg = cfg
+        val startAt = arrivedOnPc(activeCfg, key) { activeCfg = it } ?: 0L
+        val cleanFilename = sanitizeFilenameHeader(filename, "photo.jpg")
         uploadInPieces(
-            cfg = cfg,
+            cfg = activeCfg,
             file = photo,
             startOffset = startAt,
             beforeEachPiece = beforeEachPiece,
-            buildRequest = { from, len, tot ->
-                authedRequest(cfg, "/api/v1/make/photo")
-                    .header("X-Filename", filename)
+            onConfigUpgraded = { activeCfg = it },
+            buildRequest = { c, from, len, tot ->
+                authedRequest(c, "/api/v1/make/photo")
+                    .header("X-Filename", cleanFilename)
                     .header(KEY_HEADER, key)
                     .header("X-Offset", "$from")
                     .header("X-File-Size", "$tot")
@@ -808,13 +905,21 @@ class ApiClient(
             },
             onAccepted = { Unit },
         )
+        return activeCfg
     }
 
     /** How much of an item the PC has from an earlier try; null if it can't go on from there. */
-    private suspend fun arrivedOnPc(cfg: ServerConfig, key: String): Long? {
-        val req = authedRequest(cfg, "/api/v1/ingest/piece").header(KEY_HEADER, key).get().build()
-        return bundleFor(cfg).base.answer(req) { resp -> if (resp.code == 404) null else JSONObject(requireOkBody(resp)).getLong("offset") }
-    }
+    private suspend fun arrivedOnPc(
+        cfg: ServerConfig,
+        key: String,
+        onConfigUpgraded: (ServerConfig) -> Unit = {},
+    ): Long? = executeWithUpgrade(
+        cfg = cfg,
+        selectClient = { it.base },
+        buildReq = { c -> authedRequest(c, "/api/v1/ingest/piece").header(KEY_HEADER, key).get().build() },
+        onUpgraded = onConfigUpgraded,
+        read = { resp -> if (resp.code == 404) null else JSONObject(requireOkBody(resp)).getLong("offset") },
+    )
 
     /** Registers this phone's UnifiedPush WebPush endpoint + RFC 8291 keys with Officina. */
     suspend fun registerPush(
@@ -823,21 +928,28 @@ class ApiClient(
         p256dh: String,
         auth: String,
     ) = withContext(Dispatchers.IO) {
-        val body = JSONObject()
+        val payload = JSONObject()
             .put("endpoint", endpoint)
             .put("p256dh", p256dh)
             .put("auth", auth)
             .toString()
-            .toRequestBody(jsonType)
-        val req = authedRequest(cfg, "/api/v1/push/register").post(body).build()
-        bundleFor(cfg).base.answer(req) { requireOkBody(it) }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/push/register").post(payload.toRequestBody(jsonType)).build() },
+            read = { requireOkBody(it) },
+        )
         Unit
     }
 
     /** Removes this phone's UnifiedPush registration from Officina. */
     suspend fun unregisterPush(cfg: ServerConfig) = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/push/register").delete().build()
-        bundleFor(cfg).base.answer(req) { it.code }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/push/register").delete().build() },
+            read = { it.code },
+        )
         Unit
     }
 
@@ -847,18 +959,25 @@ class ApiClient(
         val isFinal: Boolean get() = code == 400 || code == 413 || code == 415 || code == 422
 
         /** It doesn't know this phone's token (any more). */
-        val isPairingRefused: Boolean get() = code == 401 || code == 403
+        val isPairingRefused: Boolean get() = code == 401
+
+        /** Private Cubiculum dual-vault is locked on phone or PC (HTTP 403). */
+        val isPrivateLocked: Boolean get() = code == 403
     }
 
     /** The PC runs a version from before phone checks. */
     class PcTooOldException : IOException("Officina on the PC is too old")
 
     suspend fun sendReport(cfg: ServerConfig, json: String) = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/diagnostics").post(json.toRequestBody(jsonType)).build()
-        bundleFor(cfg).base.answer(req) { resp ->
-            if (resp.code == 404) throw PcTooOldException()
-            requireOkBody(resp)
-        }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/diagnostics").post(json.toRequestBody(jsonType)).build() },
+            read = { resp ->
+                if (resp.code == 404) throw PcTooOldException()
+                requireOkBody(resp)
+            },
+        )
         Unit
     }
 
@@ -872,28 +991,42 @@ class ApiClient(
     }
 
     /** The upload [key] was cancelled: the PC drops what it has of it, or stops it if it got all of it just before. */
-    suspend fun dropUpload(cfg: ServerConfig, key: String) {
-        val req = authedRequest(cfg, "/api/v1/ingest/piece").header(KEY_HEADER, key).delete().build()
+    suspend fun dropUpload(cfg: ServerConfig, key: String) = withContext(Dispatchers.IO) {
+        var activeCfg = cfg
         // An older PC doesn't know this, and drops it by itself after three days.
-        bundleFor(cfg).base.answer(req) { it.code }
-        cancelByKey(cfg, key)
+        executeWithUpgrade(
+            cfg = activeCfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/ingest/piece").header(KEY_HEADER, key).delete().build() },
+            onUpgraded = { activeCfg = it },
+            read = { it.code },
+        )
+        cancelByKey(activeCfg, key)
     }
 
     suspend fun retryItem(cfg: ServerConfig, id: Long) = postSimple(cfg, "/api/v1/items/$id/retry")
 
     suspend fun removeItem(cfg: ServerConfig, id: Long) = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/items/$id").delete().build()
-        bundleFor(cfg).base.answer(req) { requireOkBody(it) }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/items/$id").delete().build() },
+            read = { requireOkBody(it) },
+        )
         Unit
     }
 
     suspend fun updateYtdlp(cfg: ServerConfig): String = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/ytdlp/update")
-            .post("{}".toRequestBody(jsonType))
-            .build()
-        bundleFor(cfg).slow90s.answer(req) { resp ->
-            JSONObject(requireOkBody(resp)).optString("message", "Updated")
-        }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.slow90s },
+            buildReq = { c ->
+                authedRequest(c, "/api/v1/ytdlp/update")
+                    .post("{}".toRequestBody(jsonType))
+                    .build()
+            },
+            read = { resp -> JSONObject(requireOkBody(resp)).optString("message", "Updated") },
+        )
     }
 
     suspend fun downloadOutput(
@@ -917,22 +1050,32 @@ class ApiClient(
 
     /** Fetches named processing presets (`GET /api/v1/presets`) for offline caching. */
     suspend fun presets(cfg: ServerConfig): List<PresetSummary> = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/presets").get().build()
-        bundleFor(cfg).base.answer(req) { resp -> parsePresets(JSONObject(requireOkBody(resp))) }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/presets").get().build() },
+            read = { resp -> parsePresets(JSONObject(requireOkBody(resp))) },
+        )
+    }
+
+    /** Lists Cubiculum films and locked private film count (`GET /api/v1/cubiculum/films`). */
+    suspend fun cubiculumFilmList(
+        cfg: ServerConfig,
+        includePrivate: Boolean = isPrivateUnlocked(),
+    ): FilmListResponse = withContext(Dispatchers.IO) {
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/cubiculum/films", includePrivate = includePrivate).get().build() },
+            read = { resp -> parseFilmList(JSONObject(requireOkBody(resp))) },
+        )
     }
 
     /** Lists Cubiculum films (`GET /api/v1/cubiculum/films`), forwarding private header when unlocked. */
     suspend fun cubiculumFilms(
         cfg: ServerConfig,
         includePrivate: Boolean = isPrivateUnlocked(),
-    ): List<FilmSummary> = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/cubiculum/films", includePrivate = includePrivate).get().build()
-        bundleFor(cfg).base.answer(req) { resp ->
-            val o = JSONObject(requireOkBody(resp))
-            val arr = o.optJSONArray("films") ?: o.optJSONArray("items") ?: JSONArray()
-            (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::parseFilmSummary) }
-        }
-    }
+    ): List<FilmSummary> = cubiculumFilmList(cfg, includePrivate).films
 
     /** Fetches detailed shot status for one Cubiculum film (`GET /api/v1/cubiculum/films/{id}`). */
     suspend fun cubiculumFilm(
@@ -940,8 +1083,12 @@ class ApiClient(
         filmId: String,
         includePrivate: Boolean = isPrivateUnlocked(),
     ): FilmDetail = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/cubiculum/films/$filmId", includePrivate = includePrivate).get().build()
-        bundleFor(cfg).base.answer(req) { resp -> parseFilmDetail(JSONObject(requireOkBody(resp))) }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/cubiculum/films/$filmId", includePrivate = includePrivate).get().build() },
+            read = { resp -> parseFilmDetail(JSONObject(requireOkBody(resp))) },
+        )
     }
 
     suspend fun approveFilmShot(
@@ -971,13 +1118,21 @@ class ApiClient(
         filmId: String,
         includePrivate: Boolean = isPrivateUnlocked(),
     ): Int = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/cubiculum/films/$filmId/remake-outdated", includePrivate = includePrivate)
-            .post("{}".toRequestBody(jsonType))
-            .build()
-        bundleFor(cfg).base.answer(req) { resp ->
-            val o = runCatching { JSONObject(requireOkBody(resp)) }.getOrNull()
-            o?.optInt("queued", o.optInt("remade", o.optInt("count", 0))) ?: 0
-        }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c ->
+                authedRequest(c, "/api/v1/cubiculum/films/$filmId/remake-outdated", includePrivate = includePrivate)
+                    .post("{}".toRequestBody(jsonType))
+                    .build()
+            },
+            read = { resp ->
+                val o = runCatching { JSONObject(requireOkBody(resp)) }.getOrNull()
+                o?.optJSONArray("items")?.length()
+                    ?: o?.optInt("queued", o.optInt("remade", o.optInt("count", 0)))
+                    ?: 0
+            },
+        )
     }
 
     /** Triggers draft assembly for [filmId] (`POST /api/v1/cubiculum/films/{id}/draft`). */
@@ -989,24 +1144,41 @@ class ApiClient(
 
     private suspend fun postFilmAction(cfg: ServerConfig, path: String, includePrivate: Boolean) =
         withContext(Dispatchers.IO) {
-            val req = authedRequest(cfg, path, includePrivate = includePrivate)
-                .post("{}".toRequestBody(jsonType))
-                .build()
-            bundleFor(cfg).slow30s.answer(req) { requireOkBody(it) }
+            executeWithUpgrade(
+                cfg = cfg,
+                selectClient = { it.slow30s },
+                buildReq = { c ->
+                    authedRequest(c, path, includePrivate = includePrivate)
+                        .post("{}".toRequestBody(jsonType))
+                        .build()
+                },
+                read = { requireOkBody(it) },
+            )
             Unit
         }
 
-    /** Probes whether a library item has a pre-upscale source available for Before|After compare. */
-    suspend fun probeLibrarySource(cfg: ServerConfig, key: String): Boolean = withContext(Dispatchers.IO) {
-        if (key.startsWith(LibraryItem.CUBICULUM_KEY_PREFIX) || key.startsWith(LibraryItem.FILM_DRAFT_KEY_PREFIX)) {
+    /** Probes whether a library or Cubiculum item has a pre-upscale source available for Before|After compare. */
+    suspend fun probeLibrarySource(
+        cfg: ServerConfig,
+        key: String,
+        includePrivate: Boolean = isPrivateUnlocked(),
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (key.startsWith(LibraryItem.FILM_DRAFT_KEY_PREFIX)) {
             return@withContext false
         }
+        val sendPrivate = includePrivate && key.startsWith(LibraryItem.CUBICULUM_KEY_PREFIX)
         try {
-            val req = authedRequest(cfg, libraryPath(key, "source"))
-                .header("Range", "bytes=0-0")
-                .get()
-                .build()
-            bundleFor(cfg).quick.answer(req) { resp -> resp.isSuccessful }
+            executeWithUpgrade(
+                cfg = cfg,
+                selectClient = { it.quick },
+                buildReq = { c ->
+                    authedRequest(c, libraryPath(key, "source"), includePrivate = sendPrivate)
+                        .header("Range", "bytes=0-0")
+                        .get()
+                        .build()
+                },
+                read = { resp -> resp.isSuccessful },
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -1014,24 +1186,29 @@ class ApiClient(
         }
     }
 
-    /** Downloads a library item's pre-upscale original via `GET /api/v1/library/{key}/source`. */
+    /** Downloads a library or Cubiculum item's pre-upscale original via `GET /api/v1/library/{key}/source`. */
     suspend fun downloadLibrarySource(
         cfg: ServerConfig,
         key: String,
         to: Arriving,
         onProgress: (done: Long, total: Long) -> Unit = { _, _ -> },
+        includePrivate: Boolean = false,
     ) = download(
         cfg = cfg,
         path = libraryPath(key, "source"),
         to = to,
         onProgress = onProgress,
-        includePrivate = false,
+        includePrivate = includePrivate && key.startsWith(LibraryItem.CUBICULUM_KEY_PREFIX),
     )
 
     /** Fetches installed and RAM-eligible Cubiculum models grouped by creation slot. */
     suspend fun cubiculumModels(cfg: ServerConfig): CubiculumModelsResponse = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/cubiculum/models").get().build()
-        bundleFor(cfg).base.answer(req) { resp -> parseCubiculumModels(JSONObject(requireOkBody(resp))) }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/cubiculum/models").get().build() },
+            read = { resp -> parseCubiculumModels(JSONObject(requireOkBody(resp))) },
+        )
     }
 
     /** Lists Cubiculum works on the PC; includes private works only when [includePrivate] is true. */
@@ -1039,15 +1216,19 @@ class ApiClient(
         cfg: ServerConfig,
         includePrivate: Boolean = isPrivateUnlocked(),
     ): CubiculumGalleryResponse = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/cubiculum/works", includePrivate = includePrivate).get().build()
-        bundleFor(cfg).base.answer(req) { resp ->
-            val o = JSONObject(requireOkBody(resp))
-            val arr = o.optJSONArray("items") ?: JSONArray()
-            CubiculumGalleryResponse(
-                items = (0 until arr.length()).map { parseLibraryItem(arr.getJSONObject(it)) },
-                privateLockedCount = o.optInt("private_locked_count", 0),
-            )
-        }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/cubiculum/works", includePrivate = includePrivate).get().build() },
+            read = { resp ->
+                val o = JSONObject(requireOkBody(resp))
+                val arr = o.optJSONArray("items") ?: JSONArray()
+                CubiculumGalleryResponse(
+                    items = (0 until arr.length()).map { parseLibraryItem(arr.getJSONObject(it)) },
+                    privateLockedCount = o.optInt("private_locked_count", 0),
+                )
+            },
+        )
     }
 
     /** Toggles favourite status on a Cubiculum work and returns the new favourite state. */
@@ -1057,65 +1238,101 @@ class ApiClient(
         includePrivate: Boolean = isPrivateUnlocked(),
     ): Boolean = withContext(Dispatchers.IO) {
         val cleanId = workId.removePrefix(LibraryItem.CUBICULUM_KEY_PREFIX)
-        val req = authedRequest(cfg, "/api/v1/cubiculum/works/$cleanId/favourite", includePrivate = includePrivate)
-            .post("{}".toRequestBody(jsonType))
-            .build()
-        bundleFor(cfg).base.answer(req) { resp ->
-            JSONObject(requireOkBody(resp)).optBoolean("favourite", false)
-        }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c ->
+                authedRequest(c, "/api/v1/cubiculum/works/$cleanId/favourite", includePrivate = includePrivate)
+                    .post("{}".toRequestBody(jsonType))
+                    .build()
+            },
+            read = { resp -> JSONObject(requireOkBody(resp)).optBoolean("favourite", false) },
+        )
     }
 
     /** Whether it is a page with pictures to choose from. The PC looks only at the address. */
     suspend fun isGallery(cfg: ServerConfig, url: String): Boolean = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("url", url).toString().toRequestBody(jsonType)
-        val req = authedRequest(cfg, "/api/v1/gallery").post(body).build()
-        bundleFor(cfg).slow1m.answer(req) { JSONObject(requireOkBody(it)).optBoolean("gallery") }
+        val payload = JSONObject().put("url", url).toString()
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.slow1m },
+            buildReq = { c -> authedRequest(c, "/api/v1/gallery").post(payload.toRequestBody(jsonType)).build() },
+            read = { JSONObject(requireOkBody(it)).optBoolean("gallery") },
+        )
     }
 
     suspend fun playlist(cfg: ServerConfig, url: String): Playlist = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("url", url).toString().toRequestBody(jsonType)
-        val req = authedRequest(cfg, "/api/v1/playlist").post(body).build()
-        bundleFor(cfg).slow2m.answer(req) { resp -> parsePlaylist(JSONObject(requireOkBody(resp))) }
+        val payload = JSONObject().put("url", url).toString()
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.slow2m },
+            buildReq = { c -> authedRequest(c, "/api/v1/playlist").post(payload.toRequestBody(jsonType)).build() },
+            read = { resp -> parsePlaylist(JSONObject(requireOkBody(resp))) },
+        )
     }
 
     suspend fun follows(cfg: ServerConfig): List<Follow> = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/follows").get().build()
-        bundleFor(cfg).base.answer(req) { resp ->
-            val arr = JSONObject(requireOkBody(resp)).optJSONArray("follows") ?: JSONArray()
-            (0 until arr.length()).map { parseFollow(arr.getJSONObject(it)) }
-        }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/follows").get().build() },
+            read = { resp ->
+                val arr = JSONObject(requireOkBody(resp)).optJSONArray("follows") ?: JSONArray()
+                (0 until arr.length()).map { parseFollow(arr.getJSONObject(it)) }
+            },
+        )
     }
 
     /** Follows it, or changes what is done with its new videos. */
     suspend fun follow(cfg: ServerConfig, url: String, mode: IngestMode, wish: Wish = Wish()): Follow = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("url", url).put("mode", mode.wire).put(wish).toString().toRequestBody(jsonType)
-        val req = authedRequest(cfg, "/api/v1/follows").post(body).build()
-        bundleFor(cfg).slow2m.answer(req) { resp -> parseFollow(JSONObject(requireOkBody(resp))) }
+        val payload = JSONObject().put("url", url).put("mode", mode.wire).put(wish).toString()
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.slow2m },
+            buildReq = { c -> authedRequest(c, "/api/v1/follows").post(payload.toRequestBody(jsonType)).build() },
+            read = { resp -> parseFollow(JSONObject(requireOkBody(resp))) },
+        )
     }
 
     suspend fun unfollow(cfg: ServerConfig, id: String) = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/follows/$id").delete().build()
-        bundleFor(cfg).base.answer(req) { requireOkBody(it) }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/follows/$id").delete().build() },
+            read = { requireOkBody(it) },
+        )
         Unit
     }
 
     /** Looks for new videos now. Returns how many were added. */
     suspend fun checkFollows(cfg: ServerConfig): Int = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/follows/check").post("{}".toRequestBody(jsonType)).build()
-        bundleFor(cfg).slow10m.answer(req) { JSONObject(requireOkBody(it)).optInt("added") }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.slow10m },
+            buildReq = { c -> authedRequest(c, "/api/v1/follows/check").post("{}".toRequestBody(jsonType)).build() },
+            read = { JSONObject(requireOkBody(it)).optInt("added") },
+        )
     }
 
     /** Asks for a small copy; it is there already if the answer says so. */
     suspend fun makeCopy(cfg: ServerConfig, key: String, preset: CopyPreset): LibraryItem = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("preset", preset.wire).toString().toRequestBody(jsonType)
-        val req = authedRequest(cfg, "/api/v1/library/$key/copy").post(body).build()
-        bundleFor(cfg).base.answer(req) { resp -> parseLibraryItem(JSONObject(requireOkBody(resp))) }
+        val payload = JSONObject().put("preset", preset.wire).toString()
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/library/$key/copy").post(payload.toRequestBody(jsonType)).build() },
+            read = { resp -> parseLibraryItem(JSONObject(requireOkBody(resp))) },
+        )
     }
 
     /** Takes it off the list. The file stays on the PC. */
     suspend fun removeFromLibrary(cfg: ServerConfig, key: String) = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, "/api/v1/library/$key").delete().build()
-        bundleFor(cfg).base.answer(req) { requireOkBody(it) }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/library/$key").delete().build() },
+            read = { requireOkBody(it) },
+        )
         Unit
     }
 
@@ -1130,7 +1347,8 @@ class ApiClient(
         path = libraryPath(key, "file"),
         to = to,
         onProgress = onProgress,
-        includePrivate = includePrivate && key.startsWith(LibraryItem.CUBICULUM_KEY_PREFIX),
+        includePrivate = includePrivate &&
+            (key.startsWith(LibraryItem.CUBICULUM_KEY_PREFIX) || key.startsWith(LibraryItem.FILM_DRAFT_KEY_PREFIX)),
     )
 
     /** Gets a file, or only what is missing of it if it is still the same one on the PC. */
@@ -1141,34 +1359,46 @@ class ApiClient(
         onProgress: (done: Long, total: Long) -> Unit,
         includePrivate: Boolean = false,
     ): Unit = withContext(Dispatchers.IO) {
-        val dlClient = bundleFor(cfg).slow1m
+        var activeCfg = cfg
         val here = to.arrived()?.takeIf { it.bytes > 0 }
         if (here != null) {
-            val req = authedRequest(cfg, path, includePrivate = includePrivate)
-                .header("Range", "bytes=${here.bytes}-")
-                .header("If-Range", here.version)
-                .get()
-                .build()
-            val done = dlClient.answer(req) { resp ->
-                val same = resp.header("ETag") == here.version
-                val range = resp.header("Content-Range").orEmpty()
-                when {
-                    resp.code == 206 && same && range.startsWith("bytes ${here.bytes}-") -> receive(resp, to, here.bytes, onProgress)
-                    // Nothing is missing: only the end of the last try was.
-                    resp.code == 416 && same && range == "bytes */${here.bytes}" -> onProgress(here.bytes, here.bytes)
-                    resp.code == 200 -> receive(resp, to, 0, onProgress)
-                    // A PC that can't say whether it is the same file.
-                    resp.code == 206 || resp.code == 416 -> return@answer false
-                    else -> requireOkBody(resp)
-                }
-                true
-            }
+            val done = executeWithUpgrade(
+                cfg = activeCfg,
+                selectClient = { it.slow1m },
+                buildReq = { c ->
+                    authedRequest(c, path, includePrivate = includePrivate)
+                        .header("Range", "bytes=${here.bytes}-")
+                        .header("If-Range", here.version)
+                        .get()
+                        .build()
+                },
+                onUpgraded = { activeCfg = it },
+                read = { resp ->
+                    val same = resp.header("ETag") == here.version
+                    val range = resp.header("Content-Range").orEmpty()
+                    when {
+                        resp.code == 206 && same && range.startsWith("bytes ${here.bytes}-") -> receive(resp, to, here.bytes, onProgress)
+                        // Nothing is missing: only the end of the last try was.
+                        resp.code == 416 && same && range == "bytes */${here.bytes}" -> onProgress(here.bytes, here.bytes)
+                        resp.code == 200 -> receive(resp, to, 0, onProgress)
+                        // A PC that can't say whether it is the same file.
+                        resp.code == 206 || resp.code == 416 -> return@executeWithUpgrade false
+                        else -> requireOkBody(resp)
+                    }
+                    true
+                },
+            )
             if (done) return@withContext
         }
-        dlClient.answer(authedRequest(cfg, path, includePrivate = includePrivate).get().build()) { resp ->
-            if (!resp.isSuccessful) requireOkBody(resp)
-            receive(resp, to, 0, onProgress)
-        }
+        executeWithUpgrade(
+            cfg = activeCfg,
+            selectClient = { it.slow1m },
+            buildReq = { c -> authedRequest(c, path, includePrivate = includePrivate).get().build() },
+            read = { resp ->
+                if (!resp.isSuccessful) requireOkBody(resp)
+                receive(resp, to, 0, onProgress)
+            },
+        )
     }
 
     private suspend fun receive(resp: Response, to: Arriving, from: Long, onProgress: (done: Long, total: Long) -> Unit) {
@@ -1244,10 +1474,16 @@ class ApiClient(
     }
 
     private suspend fun postSimple(cfg: ServerConfig, path: String) = withContext(Dispatchers.IO) {
-        val req = authedRequest(cfg, path)
-            .post("{}".toRequestBody(jsonType))
-            .build()
-        bundleFor(cfg).base.answer(req) { requireOkBody(it) }
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c ->
+                authedRequest(c, path)
+                    .post("{}".toRequestBody(jsonType))
+                    .build()
+            },
+            read = { requireOkBody(it) },
+        )
         Unit
     }
 
@@ -1295,6 +1531,51 @@ class ApiClient(
         /** Whether trying again may help: the connection was lost, or the PC had trouble of its own. */
         fun isLost(e: Throwable): Boolean =
             if (e is PcException) e.code >= 500 || e.code == 408 || e.code == 429 else e is IOException
+
+        private val MULTI_SPACE = Regex(" {2,}")
+        private val SPACE_BEFORE_EXT = Regex("\\s+\\.([A-Za-z0-9]{1,10})$")
+
+        /**
+         * Folds common Unicode punctuation/diacritics and strips non-printable / non-ASCII
+         * characters (`< 0x20 || > 0x7E`) so OkHttp `Request.Builder.header(...)` never throws
+         * `IllegalArgumentException` on Unicode filenames or em-dash preset names.
+         */
+        fun sanitizeHeaderValue(raw: String): String {
+            if (raw.isEmpty()) return ""
+            val folded = buildString(raw.length) {
+                for (ch in raw) {
+                    when (ch) {
+                        '\u2012', '\u2013', '\u2014', '\u2015', '\u2212' -> append('-')
+                        '\u2018', '\u2019' -> append('\'')
+                        '\u201C', '\u201D' -> append('"')
+                        '\u2026' -> append("...")
+                        '\u00D7' -> append('x')
+                        '\u00A0', '\r', '\n', '\t' -> append(' ')
+                        else -> append(ch)
+                    }
+                }
+            }
+            val normalized = Normalizer.normalize(folded, Normalizer.Form.NFKD)
+            val ascii = buildString(normalized.length) {
+                for (ch in normalized) {
+                    val code = ch.code
+                    if (code in 0x20..0x7E) append(ch)
+                }
+            }
+            return ascii
+                .replace(MULTI_SPACE, " ")
+                .trim()
+                .replace(SPACE_BEFORE_EXT, ".$1")
+        }
+
+        private fun sanitizeFilenameHeader(raw: String, fallback: String): String {
+            val clean = sanitizeHeaderValue(raw)
+            return when {
+                clean.isBlank() -> fallback
+                clean.startsWith('.') -> "upload$clean"
+                else -> clean
+            }
+        }
 
         private fun JSONObject.put(wish: Wish) = apply {
             wish.style?.let { put("style", it.wire) }
@@ -1416,28 +1697,39 @@ class ApiClient(
             }
         }
 
+        internal fun parseFilmList(o: JSONObject): FilmListResponse {
+            val arr = o.optJSONArray("films") ?: o.optJSONArray("items") ?: JSONArray()
+            val films = (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::parseFilmSummary) }
+            return FilmListResponse(
+                films = films,
+                privateLockedCount = o.optInt("private_locked_count", 0).coerceAtLeast(0),
+            )
+        }
+
         internal fun parseFilmSummary(o: JSONObject): FilmSummary = FilmSummary(
             id = o.optString("id", ""),
             name = o.optString("name", "").ifBlank { o.optString("id", "Film") },
             shotCount = o.optInt("shot_count", o.optInt("shots", 0)),
             outdatedCount = o.optInt("outdated_count", o.optInt("out_of_date", 0)),
             hasDraft = o.optBoolean("has_draft", false),
-            isPrivate = o.optBoolean("private", false),
+            isPrivate = o.optBoolean("is_private", o.optBoolean("private", false)),
             madeUnix = o.optLong("made_unix", 0L),
-            shape = o.optString("shape", ""),
+            shape = o.text("shape").orEmpty(),
+            style = o.text("style").orEmpty(),
         )
 
         internal fun parseFilmShot(o: JSONObject, fallbackIndex: Int): FilmShot = FilmShot(
-            id = o.optString("id", ""),
+            id = o.optString("shot_id", "").ifBlank { o.optString("id", "") },
             index = o.optInt("index", fallbackIndex),
             start = o.optString("start", "picture"),
             picturePrompt = o.optString("picture", o.optString("picture_prompt", "")),
             motionPrompt = o.optString("motion", o.optString("motion_prompt", "")),
             stillWorkId = o.text("still_work_id") ?: o.text("still"),
             clipWorkId = o.text("clip_work_id") ?: o.text("clip"),
-            approved = o.optBoolean("approved", false),
+            approved = o.optBoolean("still_approved", o.optBoolean("approved", false)),
             stillFit = normalizeFit(o.optString("still_fit", "Missing")),
             clipFit = normalizeFit(o.optString("clip_fit", "Missing")),
+            isPrivate = o.optBoolean("is_private", o.optBoolean("private", false)),
         )
 
         internal fun parseFilmDetail(o: JSONObject): FilmDetail {
@@ -1454,9 +1746,9 @@ class ApiClient(
             return FilmDetail(
                 id = o.optString("id", ""),
                 name = o.optString("name", "").ifBlank { o.optString("id", "Film") },
-                style = o.optString("style", ""),
-                shape = o.optString("shape", ""),
-                isPrivate = o.optBoolean("private", false),
+                style = o.text("style").orEmpty(),
+                shape = o.text("shape").orEmpty(),
+                isPrivate = o.optBoolean("is_private", o.optBoolean("private", false)),
                 hasDraft = o.optBoolean("has_draft", false),
                 outdatedCount = if (o.has("outdated_count")) o.optInt("outdated_count", computedOutdated) else computedOutdated,
                 shots = shots,
@@ -1493,8 +1785,8 @@ class ApiClient(
             features = o.optJSONArray("features")?.let { a -> (0 until a.length()).map { a.getString(it) }.toSet() }.orEmpty(),
             wake = o.optJSONObject("wake")?.let { w ->
                 WakeTarget(
-                    mac = w.optString("mac"),
-                    broadcast = w.optString("broadcast"),
+                    mac = w.text("mac"),
+                    broadcast = w.text("broadcast"),
                     status = w.text("status"),
                     hint = w.text("hint"),
                 )

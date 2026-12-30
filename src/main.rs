@@ -80,6 +80,12 @@ struct Picks {
     /// Restore faces using ONNX face restoration (optional strength 0.1..=1.0, default 0.65; pass as `--faces=0.8`).
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "0.65", value_name = "STRENGTH", value_parser = parse_face_strength)]
     faces: Option<f32>,
+    /// AI method (video): run a 1× SD de-blocking/pre-cleaning pass before upscaling.
+    #[arg(long)]
+    preclean: bool,
+    /// Video: perceptual quality target (VMAF 80..=99); runs a 3-step secant CQ search before encoding.
+    #[arg(long, value_name = "80..99", value_parser = clap::value_parser!(u8).range(80..=99))]
+    target_vmaf: Option<u8>,
     #[command(flatten)]
     colours: Colours,
 }
@@ -186,6 +192,9 @@ enum Cmd {
         /// Optional manifest URL or local file path (default: official GitHub release manifest).
         #[arg(long, value_name = "URL_OR_PATH")]
         manifest: Option<String>,
+        /// Trusted Ed25519 release verification public key (64-char hex or base64).
+        #[arg(long, value_name = "HEX")]
+        public_key: Option<String>,
         /// Verify signature and report availability without modifying installed binaries.
         #[arg(long)]
         check_only: bool,
@@ -248,6 +257,11 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        upscaler::update::sweep_previous(dir);
+    }
     let filter = tracing_subscriber::EnvFilter::try_from_env("OFFICINA_LOG")
         .or_else(|_| tracing_subscriber::EnvFilter::try_from_env("UPSCALER_LOG"))
         .unwrap_or_else(|_| "warn".into());
@@ -262,6 +276,11 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn effective_comfy(config: &Config) -> (PathBuf, PathBuf) {
+    let settings = upscaler::studio::settings::Settings::load().unwrap_or_default();
+    upscaler::studio::effective_comfy_paths(config, &settings)
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -295,33 +314,75 @@ fn run(cli: Cli) -> Result<()> {
             let bind = bind.unwrap_or_else(|| config.companion.bind.clone());
             let port = port.unwrap_or(config.companion.port);
             let mode = mode.unwrap_or(config.companion.default_mode);
-            let lan_ip = server::local_lan_ip();
-            let host = upscaler::queue::host_name();
-            let uri = server::pairing_uri(&host, &lan_ip, port, &token);
-            println!("Officina Companion Server (Nuntius)");
-            println!("  LAN URL:   http://{lan_ip}:{port}");
-            println!("  Mode:      {}", mode.as_str());
-            println!("  Pair URI:  {uri}\n");
-            if let Ok(qr) = server::qr_terminal(&uri) {
-                println!("{qr}");
-            }
+            let require_tls = config.companion.require_tls;
+            let scheme = if require_tls { "https" } else { "http" };
             if pair_only {
+                let lan_ip = server::local_lan_ip();
+                let ts_ip = server::tailscale_ip();
+                let host = upscaler::queue::host_name();
+                let tls_id = server::tls::load_or_create()?;
+                let uri = server::pairing_uri_v2(&host, &lan_ip, ts_ip.as_deref(), port, &token, &tls_id.spki_b64url);
+                println!("Officina Companion Server (Nuntius)");
+                println!("  LAN URL:   {scheme}://{lan_ip}:{port}");
+                if let Some(ts) = &ts_ip {
+                    println!("  Tailscale: {scheme}://{ts}:{port}");
+                }
+                println!("  Mode:      {}", mode.as_str());
+                println!("  Pair URI:  {uri}\n");
+                if let Ok(qr) = server::qr_terminal(&uri) {
+                    println!("{qr}");
+                }
                 return Ok(());
             }
             let tools = Tools::find(&config)?;
             fetch::SignIn::parse(&config.sign_in_browser)?;
             let queue = Queue::new(config.clone(), tools, None, Prefs::load);
-            let _srv = server::start(std::sync::Arc::new(queue.clone()), &bind, port, token, mode, config.companion.max_upload_bytes, config.companion.advertise_mdns)?;
+            let mut srv = server::start_with_tls(
+                std::sync::Arc::new(queue.clone()),
+                &bind,
+                port,
+                token,
+                mode,
+                config.companion.max_upload_bytes,
+                config.companion.advertise_mdns,
+                require_tls,
+            )?;
+            let uri = srv.pairing_uri();
+            println!("Officina Companion Server (Nuntius)");
+            println!("  LAN URL:   {scheme}://{}:{}", srv.host_ip, srv.port);
+            if let Some(ts) = &srv.tailscale_ip {
+                println!("  Tailscale: {scheme}://{ts}:{}", srv.port);
+            }
+            println!("  Mode:      {}", mode.as_str());
+            println!("  Pair URI:  {uri}\n");
+            if let Ok(qr) = server::qr_terminal(&uri) {
+                println!("{qr}");
+            }
             if let Some(path) = Queue::store_path()
                     && let Err(e) = queue.keep_in(&path)
             {
                     eprintln!("the queue won't be remembered: {e:#}");
             }
             let _chores = upscaler::chores::start(std::sync::Arc::new(queue.clone()), Prefs::load);
-            println!("Listening on http://{bind}:{port} (Ctrl+C to stop)...");
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(60));
+            let shutdown_signal = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let sig_cb = std::sync::Arc::clone(&shutdown_signal);
+            srv.on_update_shutdown(move || {
+                let (lock, cvar) = &*sig_cb;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
+            });
+            println!("Listening on {scheme}://{bind}:{} (Ctrl+C to stop)...", srv.port);
+            let flag = srv.update_shutdown_flag();
+            let (lock, cvar) = &*shutdown_signal;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*guard && !flag.load(std::sync::atomic::Ordering::Acquire) {
+                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
+            drop(guard);
+            eprintln!("Prepare-update drain requested; stopping companion server cleanly...");
+            srv.stop();
+            queue.shutdown();
+            Ok(())
         }
         Cmd::Check => {
             let tools = Tools::find(&config)?;
@@ -340,9 +401,10 @@ fn run(cli: Cli) -> Result<()> {
                 fetch::ytdlp_version(&tools).map_or_else(|| "not installed (only direct links to video files can be downloaded)".to_string(), |v| format!("{v}, Deno {}", if tools.deno.is_some() { "found" } else { "not found (needed for YouTube)" }))
             );
             println!("gallery-dl:  {}", tools.gallery_dl.as_ref().map_or("not installed (needed for pages with many pictures)".into(), |p| p.display().to_string()));
+            let (comfy_root, comfy_models) = effective_comfy(&config);
             println!(
                 "Smoother:    {}",
-                smooth::find_preferred(&tools, &config.comfyui, &config.comfyui_models)
+                smooth::find_preferred(&tools, &comfy_root, &comfy_models)
                     .map_or_else(|e| format!("unavailable ({e})"), |s| s.availability_label().into())
             );
             let model_tag = |p: &Option<PathBuf>| if p.is_some() { "ready" } else { "not installed" };
@@ -383,7 +445,8 @@ fn run(cli: Cli) -> Result<()> {
                 describe_picture(&tools.picture_offer(&media)?);
                 return Ok(());
             }
-            describe(&tools.video_offer(&media, &gpu::detect(&tools), smooth::find_preferred(&tools, &config.comfyui, &config.comfyui_models))?);
+            let (comfy_root, comfy_models) = effective_comfy(&config);
+            describe(&tools.video_offer(&media, &gpu::detect(&tools), smooth::find_preferred(&tools, &comfy_root, &comfy_models))?);
             Ok(())
         }
         Cmd::Presets => {
@@ -492,7 +555,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Update { manifest, check_only, sign_manifest } => {
+        Cmd::Update { manifest, public_key, check_only, sign_manifest } => {
             if let Some(path) = sign_manifest {
                 let key = std::env::var("ED25519_UPDATE_KEY").context("ED25519_UPDATE_KEY environment variable is not set")?;
                 let sig_path = upscaler::update::sign_manifest_file(&path, &key)?;
@@ -500,7 +563,7 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let mut last = (String::new(), -1i32);
-            let msg = upscaler::update::run_cli_update(manifest.as_deref(), check_only, &Cancel::default(), &mut |p| {
+            let msg = upscaler::update::run_cli_update(manifest.as_deref(), public_key.as_deref(), check_only, &Cancel::default(), &mut |p| {
                 let pct = p.fraction.map_or(-1, |f| (f * 100.0) as i32);
                 if p.stage != last.0 || pct / 10 != last.1 / 10 {
                     if pct >= 0 {
@@ -647,7 +710,8 @@ fn run_one_file(
         eprintln!("warning: preset {:?} has no video settings; using recommended settings", p.name);
     }
     let saved = preset.and_then(|p| p.video);
-    let smoother = if picks.smooth || saved.is_some_and(|s| s.smooth) { smooth::find_preferred(tools, &config.comfyui, &config.comfyui_models) } else { Err(String::new()) };
+    let (comfy_root, comfy_models) = effective_comfy(config);
+    let smoother = if picks.smooth || saved.is_some_and(|s| s.smooth) { smooth::find_preferred(tools, &comfy_root, &comfy_models) } else { Err(String::new()) };
     let offer = tools.video_offer(&media, g, smoother)?;
     let mut c = offer.recommended;
     let mut missed = Vec::new();
@@ -694,12 +758,38 @@ fn run_one_file(
     if picks.sharp || picks.natural {
         c.sharp = picks.sharp;
     }
+    if picks.preclean && picks.method.is_none() && c.method == Method::Fast && offer.ai.is_ok() {
+        c.method = Method::Ai;
+    }
     c.trim_start = trim_start;
     c.trim_end = trim_end;
     let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `officina info`")?;
     let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container()));
-    let plan = offer.plan(&c, output)?;
+    let target_vmaf = picks.target_vmaf.map(options::TargetVmaf::new).transpose()?;
+    let overrides = options::PlanOverrides {
+        preclean: picks.preclean,
+        target_vmaf,
+        ..Default::default()
+    };
+    let mut plan = offer.plan_with(&c, overrides, output)?;
     tell_missed(&missed);
+    if let Some(tv) = plan.target_vmaf {
+        let mut last_stage = String::new();
+        let search = upscaler::estimate::search_target_vmaf_cq(tools, g, &plan, tv.score, &Cancel::default(), &mut |p| {
+            if p.stage != last_stage {
+                eprintln!("{}", p.stage);
+                last_stage = p.stage;
+            }
+        })?;
+        eprintln!(
+            "target VMAF {} ({}): selected CQ {} (measured {:.2})",
+            search.target_vmaf,
+            search.backend.label(),
+            search.cq,
+            search.achieved_score
+        );
+        plan.cq_override = Some(search.cq);
+    }
     upscale(config, tools, &plan)
 }
 
@@ -742,8 +832,16 @@ fn describe_picture(o: &picture::Offer) {
 }
 
 fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<PathBuf>, picks: &Picks, preset: Option<&Preset>) -> Result<()> {
-    if picks.resolution.is_some() || picks.codec.is_some() || picks.quality.is_some() || picks.container.is_some() || picks.smaller || picks.smooth {
-        bail!("--resolution, --codec, --quality, --container, --smaller and --smooth are for videos; pictures take --scale or --long, and --format");
+    if picks.resolution.is_some()
+        || picks.codec.is_some()
+        || picks.quality.is_some()
+        || picks.container.is_some()
+        || picks.smaller
+        || picks.smooth
+        || picks.preclean
+        || picks.target_vmaf.is_some()
+    {
+        bail!("--resolution, --codec, --quality, --container, --smaller, --smooth, --preclean and --target-vmaf are for videos; pictures take --scale or --long, and --format");
     }
     if let Some(p) = preset
         && p.picture.is_none()
@@ -932,7 +1030,8 @@ fn watch_loop(config: &Config, input: &Path, output: &Path, preset: Option<&Pres
                 // The configured size and codec when this file allows them, else the recommendation.
                 let preferred = Preferred { resolution: Some(w.resolution), codec: Some(w.codec), quality: Some(w.quality), container: Some(w.container), smaller: None };
                 let saved = preset.and_then(|p| p.video).unwrap_or(Saved { method: Some(w.method), ..preferred.into() });
-                let smoother = if saved.smooth { smooth::find_preferred(&tools, &config.comfyui, &config.comfyui_models) } else { Err(String::new()) };
+                let (comfy_root, comfy_models) = effective_comfy(config);
+                let smoother = if saved.smooth { smooth::find_preferred(&tools, &comfy_root, &comfy_models) } else { Err(String::new()) };
                 let offer = tools.video_offer(&media, &g, smoother)?;
                 let c = offer.choices_saved(&saved);
                 let res = offer.resolution(c.resolution).context("no size on offer")?.clone();
@@ -998,14 +1097,36 @@ mod tests {
         let setup_full = Cli::try_parse_from(["officina", "setup-ai"]).unwrap();
         assert!(matches!(setup_full.command, Cmd::SetupAi { models_only: false }));
 
-        let upd = Cli::try_parse_from(["officina", "update", "--manifest", "manifest.json", "--check-only"]).unwrap();
+        let upd = Cli::try_parse_from([
+            "officina",
+            "update",
+            "--manifest",
+            "manifest.json",
+            "--public-key",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--check-only",
+        ])
+        .unwrap();
         match upd.command {
-            Cmd::Update { manifest, check_only, sign_manifest } => {
+            Cmd::Update { manifest, public_key, check_only, sign_manifest } => {
                 assert_eq!(manifest.as_deref(), Some("manifest.json"));
+                assert_eq!(public_key.as_deref(), Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
                 assert!(check_only);
                 assert!(sign_manifest.is_none());
             }
             _ => panic!("expected Update"),
         }
+
+        let run_v1 = Cli::try_parse_from(["officina", "run", "clip.mp4", "--preclean", "--target-vmaf", "95"]).unwrap();
+        match run_v1.command {
+            Cmd::Run { input, picks, .. } => {
+                assert_eq!(input, PathBuf::from("clip.mp4"));
+                assert!(picks.preclean);
+                assert_eq!(picks.target_vmaf, Some(95));
+            }
+            _ => panic!("expected Run"),
+        }
+        assert!(Cli::try_parse_from(["officina", "run", "clip.mp4", "--target-vmaf", "79"]).is_err());
+        assert!(Cli::try_parse_from(["officina", "run", "clip.mp4", "--target-vmaf", "100"]).is_err());
     }
 }

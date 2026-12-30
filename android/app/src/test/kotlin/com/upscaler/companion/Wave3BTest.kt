@@ -10,6 +10,7 @@ import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.MakeKind
 import com.upscaler.companion.data.MakeRequest
 import com.upscaler.companion.data.MediaStager
+import com.upscaler.companion.data.PartFile
 import com.upscaler.companion.data.PresetSummary
 import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.VideoPreTrimmer
@@ -17,6 +18,7 @@ import com.upscaler.companion.ui.GrayscalePngEncoder
 import com.upscaler.companion.ui.computeMaxTilePixels
 import com.upscaler.companion.ui.insertRefChipAtCursor
 import kotlinx.coroutines.runBlocking
+import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -261,16 +263,20 @@ class Wave3BTest {
             assertEquals("film-1", spotObj.getString("film_id"))
             assertEquals("shot-3", spotObj.getString("shot_id"))
 
-            // 5. Cubiculum Film supervision endpoints + private header
+            // 5. Cubiculum Film supervision endpoints + private header + wire parity (shot_id, still_approved, is_private, private_locked_count, items)
             server.enqueue(
                 MockResponse().setBody(
-                    """{"films":[{"id":"film-1","name":"Neon Rain","shot_count":2,"outdated_count":1,"has_draft":true,"private":true}]}"""
+                    """{"films":[{"id":"film-1","name":"Neon Rain","shot_count":2,"outdated_count":1,"has_draft":true,"is_private":true,"shape":"wide","style":"35mm"}],"private_locked_count":3}"""
                 )
             )
-            val films = api.cubiculumFilms(cfg)
-            assertEquals(1, films.size)
-            assertEquals("Neon Rain", films[0].name)
-            assertTrue(films[0].isPrivate)
+            val filmList = api.cubiculumFilmList(cfg)
+            assertEquals(3, filmList.privateLockedCount)
+            assertEquals(1, filmList.films.size)
+            assertEquals("Neon Rain", filmList.films[0].name)
+            assertTrue(filmList.films[0].isPrivate)
+            assertTrue(filmList.films[0].hasDraft)
+            assertEquals("wide", filmList.films[0].shape)
+            assertEquals("35mm", filmList.films[0].style)
             val filmsReq = server.takeRequest()
             assertEquals("/api/v1/cubiculum/films", filmsReq.path)
             assertEquals("1", filmsReq.getHeader("X-Cubiculum-Private"))
@@ -282,18 +288,28 @@ class Wave3BTest {
                         "name":"Neon Rain",
                         "style":"anamorphic 35mm",
                         "shape":"wide",
-                        "private":true,
-                        "has_draft":false,
+                        "is_private":true,
+                        "has_draft":true,
                         "shots":[
-                            {"id":"s1","index":0,"start":"picture","picture":"rainy street","motion":"slow pan","still_work_id":"w1","approved":true,"still_fit":"Good","clip_fit":"OutOfDate"},
-                            {"id":"s2","index":1,"start":"carry_on","picture":"","motion":"car drives past","still_work_id":null,"approved":false,"still_fit":"Missing","clip_fit":"Changed"}
+                            {"shot_id":"s1","index":0,"start":"picture","picture":"rainy street","motion":"slow pan","still_work_id":"w1","still_approved":true,"still_fit":"Good","clip_fit":"OutOfDate","is_private":true},
+                            {"shot_id":"s2","index":1,"start":"carry_on","picture":"","motion":"car drives past","still_work_id":null,"still_approved":false,"still_fit":"Missing","clip_fit":"Changed","is_private":false}
                         ]
                     }"""
                 )
             )
             val detail = api.cubiculumFilm(cfg, "film-1")
             assertEquals("Neon Rain", detail.name)
+            assertTrue(detail.isPrivate)
+            assertTrue(detail.hasDraft)
+            assertEquals("anamorphic 35mm", detail.style)
+            assertEquals("wide", detail.shape)
             assertEquals(2, detail.shots.size)
+            assertEquals("s1", detail.shots[0].id)
+            assertTrue(detail.shots[0].approved)
+            assertTrue(detail.shots[0].isPrivate)
+            assertEquals("s2", detail.shots[1].id)
+            assertFalse(detail.shots[1].approved)
+            assertFalse(detail.shots[1].isPrivate)
             assertEquals(2, detail.outdatedCount)
             assertEquals("Good", detail.shots[0].stillFit)
             assertEquals("OutOfDate", detail.shots[0].clipFit)
@@ -313,7 +329,7 @@ class Wave3BTest {
             api.renderFilmShotClip(cfg, "film-1", "s1")
             assertEquals("POST /api/v1/cubiculum/films/film-1/shots/s1/render-clip", server.takeRequest().let { "${it.method} ${it.path}" })
 
-            server.enqueue(MockResponse().setBody("""{"queued":2}"""))
+            server.enqueue(MockResponse().setResponseCode(202).setBody("""{"items":[{"id":1},{"id":2}]}"""))
             assertEquals(2, api.remakeFilmOutdated(cfg, "film-1"))
             assertEquals("POST /api/v1/cubiculum/films/film-1/remake-outdated", server.takeRequest().let { "${it.method} ${it.path}" })
 
@@ -323,20 +339,88 @@ class Wave3BTest {
             assertEquals("http://127.0.0.1:${server.port}/api/v1/cubiculum/films/film-1/draft", api.filmDraftUrl(cfg, "film-1"))
             assertEquals("http://127.0.0.1:${server.port}/api/v1/cubiculum/films/film-1/draft", api.libraryFileUrl(cfg, "film-draft:film-1"))
 
-            // 6. SAM 3.1 auto-mask (200 image/png + 409 gpu_busy)
+            // 5b. Private film-draft download sends X-Cubiculum-Private: 1
+            val draftOut = folder.newFile("draft.mp4")
+            server.enqueue(MockResponse().setResponseCode(200).setBody("mp4-draft-bytes"))
+            api.downloadFromLibrary(cfg, "film-draft:film-1", PartFile(draftOut), includePrivate = true)
+            assertEquals("mp4-draft-bytes", draftOut.readText())
+            val draftDlReq = server.takeRequest()
+            assertEquals("GET /api/v1/cubiculum/films/film-1/draft", "${draftDlReq.method} ${draftDlReq.path}")
+            assertEquals("1", draftDlReq.getHeader("X-Cubiculum-Private"))
+
+            // 5c. Cubiculum cub: pre-upscale source probe & download propagate X-Cubiculum-Private
+            server.enqueue(MockResponse().setResponseCode(206).setBody("x"))
+            assertTrue(api.probeLibrarySource(cfg, "cub:w1", includePrivate = true))
+            val srcProbeReq = server.takeRequest()
+            assertEquals("GET /api/v1/library/cub:w1/source", "${srcProbeReq.method} ${srcProbeReq.path}")
+            assertEquals("1", srcProbeReq.getHeader("X-Cubiculum-Private"))
+
+            val srcOut = folder.newFile("src.png")
+            server.enqueue(MockResponse().setResponseCode(200).setBody("orig-png"))
+            api.downloadLibrarySource(cfg, "cub:w1", PartFile(srcOut), includePrivate = true)
+            assertEquals("orig-png", srcOut.readText())
+            val srcDlReq = server.takeRequest()
+            assertEquals("GET /api/v1/library/cub:w1/source", "${srcDlReq.method} ${srcDlReq.path}")
+            assertEquals("1", srcDlReq.getHeader("X-Cubiculum-Private"))
+
+            // 6. SAM 3.1 auto-mask: JSON mode sends "point":[x,y], JPEG mode sends X-Point header
             val samPng = GrayscalePngEncoder.encode(2, 2, byteArrayOf(-1, 0, 0, -1))
             server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Type", "image/png").setBody(Buffer().write(samPng)))
             val gotPng = api.autoMask(cfg, 0.25f, 0.75f, sourceWorkId = "w1")
             assertArrayEquals(samPng, gotPng)
             val samReq = server.takeRequest()
             assertEquals("POST /api/v1/make/auto-mask", "${samReq.method} ${samReq.path}")
-            assertEquals("w1", JSONObject(samReq.body.readUtf8()).getString("source_work_id"))
+            val samBody = JSONObject(samReq.body.readUtf8())
+            assertEquals("w1", samBody.getString("source_work_id"))
+            val pt = samBody.getJSONArray("point")
+            assertEquals(2, pt.length())
+            assertEquals(0.25, pt.getDouble(0), 1e-4)
+            assertEquals(0.75, pt.getDouble(1), 1e-4)
+            assertFalse(samBody.has("x"))
+            assertFalse(samBody.has("y"))
+            assertNull(samReq.getHeader("X-Mask-X"))
+            assertNull(samReq.getHeader("X-Mask-Y"))
 
             server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"gpu_busy"}"""))
-            val busyErr = runCatching { api.autoMask(cfg, 0.5f, 0.5f, previewJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte())) }.exceptionOrNull()
+            val busyErr = runCatching { api.autoMask(cfg, 0.5f, 0.25f, previewJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte())) }.exceptionOrNull()
             assertTrue(busyErr is ApiClient.PcException && busyErr.code == 409)
             val samJpegReq = server.takeRequest()
-            assertTrue(samJpegReq.path!!.startsWith("/api/v1/make/auto-mask"))
+            assertEquals("/api/v1/make/auto-mask", samJpegReq.path)
+            assertEquals("0.5,0.25", samJpegReq.getHeader("X-Point"))
+            assertNull(samJpegReq.getHeader("X-Mask-X"))
+            assertNull(samJpegReq.getHeader("X-Mask-Y"))
+
+            // 7. Non-ASCII filename and em-dash preset name are sanitized cleanly for OkHttp headers
+            val sanitized = ApiClient.sanitizeHeaderValue("4K — Sharp 🎬.mp4")
+            assertTrue("Expected printable ASCII only, got: $sanitized", sanitized.all { it.code in 0x20..0x7E })
+            assertEquals("4K - Sharp.mp4", sanitized)
+            assertEquals(sanitized, MediaStager.sanitizeHeaderValue("4K — Sharp 🎬.mp4"))
+            // Must not throw IllegalArgumentException in OkHttp Request.Builder
+            val okReq = Request.Builder()
+                .url("http://127.0.0.1:${server.port}/")
+                .header("X-Filename", sanitized)
+                .header("X-Preset", ApiClient.sanitizeHeaderValue("4K — Sharp 🎬"))
+                .build()
+            assertEquals("4K - Sharp.mp4", okReq.header("X-Filename"))
+            assertEquals("4K - Sharp", okReq.header("X-Preset"))
+
+            server.enqueue(
+                MockResponse()
+                    .setSocketPolicy(SocketPolicy.EXPECT_CONTINUE)
+                    .setResponseCode(202)
+                    .setBody("""{"id":101,"name":"4K - Sharp.mp4","kind":"video","mode":"upscale","state":"queued"}""")
+            )
+            api.ingestFile(
+                cfg = cfg,
+                file = tempVid,
+                filename = "4K — Sharp 🎬.mp4",
+                mode = IngestMode.UPSCALE,
+                key = "k-unicode-1",
+                presetId = "4K — Sharp 🎬",
+            )
+            val uniReq = server.takeRequest()
+            assertEquals("4K - Sharp.mp4", uniReq.getHeader("X-Filename"))
+            assertEquals("4K - Sharp", uniReq.getHeader("X-Preset"))
         } finally {
             server.shutdown()
         }

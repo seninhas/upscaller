@@ -15,11 +15,11 @@ use upscaler::rewrite::Tier;
 use upscaler::studio::finish::FinishScale;
 use upscaler::studio::queue::State;
 use upscaler::studio::storyboard::{self, Shot};
-use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, ACCENT_SOFT, BAD, BORDER, DIVIDER, GOOD, RADIUS, RAISED, SIDEBAR, SURFACE, TEXT, WARN, WEAK, Segment};
+use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, ACCENT_SOFT, BAD, BORDER, DIVIDER, GOOD, RADIUS, RAISED, SIDEBAR, SURFACE, TEXT, TOP_BAR_HEIGHT, WARN, WARN_SOFT, WEAK, Segment};
 use upscaler::video_edit::{self, MAX_CLIP_SECONDS, MIN_CLIP_SECONDS, STRENGTH_RANGE};
-use upscaler::{edit, face, units};
+use upscaler::{edit, face, studio, units};
 
-use crate::{App, Ask, BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN, CAMERA_MOTIONS, Field, IngestDest, Mode, STUDIO_IMAGE_EXTENSIONS, Stage, StudioIntent, TargetKind, name_of, recent_prompts};
+use crate::{App, Ask, CAMERA_MOTIONS, Field, IngestDest, Mode, STUDIO_IMAGE_EXTENSIONS, Stage, StudioIntent, TargetKind, name_of, recent_prompts};
 
 const SHORTCUTS_CHEATSHEET: &[(&str, &str)] = &[
     ("Ctrl+1 / 2 / 3", "Switch to Studio, Film Room, or Gallery"),
@@ -44,20 +44,17 @@ fn shortcuts_tooltip_text() -> String {
     out
 }
 
-/// Top-level 3-room header (`STUDIO | FILM ROOM | GALLERY`) + Models & Settings shortcuts.
+/// Top-level 3-room header (`STUDIO | FILM ROOM | GALLERY`) + Queue, Models & Settings shortcuts.
 pub fn header(ui: &mut egui::Ui, app: &mut App) {
-    let frame = egui::Frame::new()
-        .fill(SIDEBAR)
-        .inner_margin(Margin::symmetric(12, 6))
-        .stroke(Stroke::new(1.0, DIVIDER));
-    egui::Panel::top("header").frame(frame).exact_size(44.0).show(ui, |ui| {
+    let mut open_models = false;
+    egui::Panel::top("header").frame(theme::top_bar_frame()).exact_size(TOP_BAR_HEIGHT).show(ui, |ui| {
         ui.horizontal_centered(|ui| {
             // Brand mark
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
             ui.painter().rect_filled(rect, RADIUS, ACCENT);
             ui.painter().rect_stroke(rect.shrink(5.5), 1, Stroke::new(1.6, Color32::WHITE), egui::StrokeKind::Inside);
             ui.label(theme::strong("CUBICULUM", 14.0));
-            ui.add_space(14.0);
+            ui.add_space(12.0);
 
             // 3-Room top-level navigation
             let works = app.works.iter().filter(|w| app.s.adult || !w.adult).count();
@@ -71,25 +68,25 @@ pub fn header(ui: &mut egui::Ui, app: &mut App) {
                     .fill(if on { ACCENT } else { RAISED })
                     .stroke(Stroke::new(1.0, if on { ACCENT_HI } else { BORDER }))
                     .corner_radius(RADIUS)
-                    .min_size(Vec2::new(96.0, 28.0));
+                    .min_size(Vec2::new(92.0, 28.0));
                 let hover = format!("{} (Ctrl+{})", m.blurb(), idx + 1);
                 if ui.add(b).on_hover_text(hover).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
                     app.switch_mode(m);
                 }
             }
 
-            // Right-aligned utilities: Shortcuts + Settings + Models & Updates
+            // Right-aligned utilities: Shortcuts + Settings + Models & Updates + Queue toggle
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::micro_btn(ui, "?")
                     .on_hover_text(shortcuts_tooltip_text())
                     .clicked()
                 {
                     app.settings_note = None;
-                    app.ask = Some(Ask::Settings);
+                    app.ask = Some(Ask::Settings { force_shortcuts: Some(true) });
                 }
-                if theme::micro_btn(ui, "SETTINGS").on_hover_text("Output folder, GPU memory, diagnostics, shortcuts, and preferences").clicked() {
+                if theme::micro_btn(ui, "SETTINGS").on_hover_text("Output folder, ComfyUI paths, GPU memory, diagnostics, shortcuts, and preferences").clicked() {
                     app.settings_note = None;
-                    app.ask = Some(Ask::Settings);
+                    app.ask = Some(Ask::Settings { force_shortcuts: Some(false) });
                 }
                 let downloading = app.models_drawer.downloading.is_some();
                 let models_lbl = if downloading { "MODELS (DOWNLOADING…)" } else { "MODELS & UPDATES…" };
@@ -97,17 +94,38 @@ pub fn header(ui: &mut egui::Ui, app: &mut App) {
                     .on_hover_text("Inspect installed models, RAM eligibility, LoRA fit, and resumable updates")
                     .clicked()
                 {
-                    let comfy = app.models.as_ref().and_then(|m| m.comfy.as_ref().ok());
-                    let tools = app.tools.as_ref().and_then(|r| r.as_ref().ok());
-                    let slot = (app.mode == Mode::Studio).then(|| app.active_slot());
-                    app.models_drawer.open_for(slot, comfy, tools);
+                    open_models = true;
                 }
-                if let Some(warn) = upscaler::comfy::version_warning() {
-                    theme::pill(ui, "COMFYUI < 0.40", WARN).on_hover_text(warn);
+                let q_count = app.visible_queue_count();
+                let q_col = if app.running.is_some() {
+                    ACCENT
+                } else if q_count > 0 {
+                    WARN
+                } else {
+                    WEAK
+                };
+                if theme::pill_button(ui, format!("QUEUE [{q_count}]"), q_col, app.queue_rail_open || q_count > 0)
+                    .on_hover_text(if app.queue_rail_open { "Collapse the Queue panel to reclaim canvas space" } else { "Show the background job Queue panel" })
+                    .clicked()
+                {
+                    app.queue_rail_open = !app.queue_rail_open;
+                }
+                if let Some(warn) = upscaler::comfy::version_warning()
+                    && theme::pill_button(ui, "COMFYUI < 0.40", WARN, true)
+                        .on_hover_text(format!("{warn}\nClick to open Models & Updates"))
+                        .clicked()
+                {
+                    open_models = true;
                 }
             });
         });
     });
+    if open_models {
+        let comfy = app.models.as_ref().and_then(|m| m.comfy.as_ref().ok());
+        let tools = app.tools.as_ref().and_then(|r| r.as_ref().ok());
+        let slot = (app.mode == Mode::Studio).then(|| app.active_slot());
+        app.models_drawer.open_for(slot, comfy, tools);
+    }
 }
 
 /// Compact dismissible 1-row industrial banner at the top of Studio when ComfyUI or the active
@@ -120,13 +138,13 @@ pub fn readiness_strip(ui: &mut egui::Ui, app: &mut App) {
     let mut open_models = false;
     let mut dismiss = false;
     let frame = egui::Frame::new()
-        .fill(Color32::from_rgb(36, 28, 16))
+        .fill(WARN_SOFT)
         .inner_margin(Margin::symmetric(12, 5))
         .stroke(Stroke::new(1.0, WARN));
     egui::Panel::top("readiness-strip").frame(frame).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(theme::mono("●", 10.5, WARN));
+            theme::led(ui, WARN);
             ui.label(theme::mono(headline.to_uppercase(), 10.5, WARN));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -156,25 +174,51 @@ pub fn readiness_strip(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-/// Non-blocking bottom toast bar for universal ingest progress, normalization notes, and URL input.
+/// Non-blocking global bottom toast bar rendered across all rooms (Studio, Film Room, Gallery)
+/// for errors (`app.problem`), universal ingest progress, normalization notes, and URL input.
 pub fn ingest_bar(ui: &mut egui::Ui, app: &mut App) {
+    let show_problem = app.problem.is_some();
     let show_ingesting = app.ingesting.is_some();
     let show_note = app.ingest_note.is_some();
     let show_url = app.url_input_open;
-    if !show_ingesting && !show_note && !show_url {
+    if !show_problem && !show_ingesting && !show_note && !show_url {
         return;
     }
-    let stroke_col = if show_ingesting { ACCENT } else { BORDER };
-    let fill_col = if show_ingesting { ACCENT_SOFT } else { SURFACE };
+    let (stroke_col, fill_col) = if show_problem {
+        (BAD, ACCENT_SOFT)
+    } else if show_ingesting {
+        (ACCENT, ACCENT_SOFT)
+    } else {
+        (BORDER, SURFACE)
+    };
     let frame = egui::Frame::new()
         .fill(fill_col)
         .inner_margin(Margin::symmetric(12, 6))
         .stroke(Stroke::new(1.0, stroke_col));
     egui::Panel::bottom("ingest-toast").frame(frame).show(ui, |ui| {
+        if let Some(why) = app.problem.clone() {
+            let mut dismiss = false;
+            ui.horizontal(|ui| {
+                theme::led(ui, BAD);
+                ui.label(theme::mono("ERROR", 10.5, BAD));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::micro_btn(ui, "×").on_hover_text("Dismiss error").clicked() {
+                        dismiss = true;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&why).color(TEXT).size(11.5)).wrap());
+                    });
+                });
+            });
+            if dismiss {
+                app.problem = None;
+            }
+        }
         if let Some(ing) = &app.ingesting {
             let mut cancel = false;
             ui.horizontal(|ui| {
-                ui.label(theme::mono("● INGEST", 10.5, ACCENT_HI));
+                theme::led(ui, ACCENT_HI);
+                ui.label(theme::mono("INGEST", 10.5, ACCENT_HI));
                 ui.label(theme::mono(format!("{} · {}", ing.stage, units::duration(ing.since.elapsed().as_secs_f64())), 11.0, TEXT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::micro_btn(ui, "CANCEL").clicked() {
@@ -191,7 +235,7 @@ pub fn ingest_bar(ui: &mut egui::Ui, app: &mut App) {
         if let Some(note) = &app.ingest_note {
             let mut dismiss = false;
             ui.horizontal(|ui| {
-                ui.label(theme::mono("●", 10.5, GOOD));
+                theme::led(ui, GOOD);
                 ui.label(theme::mono(&note.text, 11.0, TEXT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::micro_btn(ui, "×").clicked() {
@@ -258,9 +302,12 @@ pub fn ingest_bar(ui: &mut egui::Ui, app: &mut App) {
     });
 }
 
-/// Left Queue Rail.
+/// Collapsible Left Queue Rail.
 pub fn left(ui: &mut egui::Ui, app: &mut App) {
-    let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, DIVIDER));
+    if !app.queue_rail_open {
+        return;
+    }
+    let frame = theme::panel_frame(SIDEBAR).inner_margin(Margin::same(12));
     egui::Panel::left("left").frame(frame).resizable(false).exact_size(236.0).show(ui, |ui| {
         queue(ui, app);
     });
@@ -270,16 +317,15 @@ fn queue(ui: &mut egui::Ui, app: &mut App) {
     let is_private_job = |app: &App, req: &upscaler::studio::Request| {
         !app.s.adult && (upscaler::studio::is_adult_request(req, &app.works) || app.request_uses_private_path(req))
     };
-    let visible_count = app
-        .queue
-        .jobs
-        .iter()
-        .filter(|j| !(matches!(j.state, State::Failed(_)) && is_private_job(app, &j.request)))
-        .count();
+    let visible_count = app.visible_queue_count();
     let waiting = app.queue.waiting();
     ui.horizontal(|ui| {
         ui.label(theme::mono(format!("QUEUE [{visible_count}]"), 11.5, TEXT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if theme::micro_btn(ui, "◀").on_hover_text("Collapse Queue panel").clicked() {
+                app.queue_rail_open = false;
+            }
             if app.paused {
                 if theme::micro_btn(ui, "GO ON").on_hover_text("Resume queued jobs").clicked() {
                     app.paused = false;
@@ -460,7 +506,7 @@ pub fn ready(app: &App) -> Result<(), String> {
 
 /// Right-hand Studio Inspector & Prompt Deck.
 pub fn right(ui: &mut egui::Ui, app: &mut App) {
-    let frame = egui::Frame::new().fill(SIDEBAR).stroke(Stroke::new(1.0, DIVIDER));
+    let frame = theme::panel_frame(SIDEBAR);
     egui::Panel::right("right").frame(frame).resizable(false).exact_size(348.0).show(ui, |ui| {
         let ready = ready(app);
         egui::Panel::bottom("run")
@@ -480,23 +526,15 @@ pub fn right(ui: &mut egui::Ui, app: &mut App) {
                         if theme::micro_btn(ui, "↻").on_hover_text("Rescan FFmpeg, ComfyUI, and installed models").clicked() {
                             app.find_programs();
                         }
-                        ui.label(if ready.is_ok() { theme::mono("● READY", 10.5, GOOD) } else { theme::mono("● NOT READY", 10.5, WARN) });
+                        if ready.is_ok() {
+                            ui.label(theme::mono("READY", 10.5, GOOD));
+                            theme::led(ui, GOOD);
+                        } else {
+                            ui.label(theme::mono("NOT READY", 10.5, WARN));
+                            theme::led(ui, WARN);
+                        }
                     });
                 });
-
-                // ComfyUI < 0.40.0 warning banner
-                if let Some(warn) = upscaler::comfy::version_warning() {
-                    ui.add_space(4.0);
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(46, 34, 14))
-                        .stroke(Stroke::new(1.0, WARN))
-                        .corner_radius(RADIUS)
-                        .inner_margin(Margin::symmetric(8, 5))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new(warn).color(WARN).size(11.0));
-                        });
-                }
 
                 if matches!(app.tools, Some(Err(_))) {
                     if app.get_ffmpeg.show(ui) {
@@ -567,19 +605,23 @@ fn intent_selector(ui: &mut egui::Ui, app: &mut App) {
 
 fn run_row(ui: &mut egui::Ui, app: &mut App, ready: &Result<(), String>) {
     ui.set_width(ui.available_width());
-    theme::spec_header(ui, "Takes", if app.takes == 1 { "" } else { "SIDE BY SIDE" });
-    let takes: Vec<Segment<u8>> = (1..=4)
-        .map(|n| Segment {
-            value: n,
-            label: n.to_string(),
-            enabled: Ok(()),
-            hover: if n == 1 { "One result".into() } else { format!("{n} takes to compare side by side") },
-            recommended: false,
-        })
-        .collect();
-    theme::segmented(ui, &mut app.takes, &takes);
     ui.horizontal(|ui| {
-        ui.label(theme::mono("SEED", 10.5, WEAK));
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(theme::mono("TAKES", 10.0, WEAK));
+        for n in 1..=4u8 {
+            let on = app.takes == n;
+            let btn = egui::Button::new(theme::mono(n.to_string(), 10.5, if on { Color32::WHITE } else { TEXT }))
+                .fill(if on { ACCENT } else { RAISED })
+                .stroke(Stroke::new(1.0, if on { ACCENT_HI } else { BORDER }))
+                .corner_radius(RADIUS)
+                .min_size(Vec2::new(22.0, 22.0));
+            let tip = if n == 1 { "One result".to_string() } else { format!("{n} takes to compare side by side") };
+            if ui.add(btn).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                app.takes = n;
+            }
+        }
+        ui.add_space(4.0);
+        ui.label(theme::mono("SEED", 10.0, WEAK));
         let seed = match app.intent {
             StudioIntent::Image => &mut app.s.picture.seed,
             StudioIntent::Video => &mut app.s.clip.seed,
@@ -589,14 +631,17 @@ fn run_row(ui: &mut egui::Ui, app: &mut App, ready: &Result<(), String>) {
             StudioIntent::EditVideo => &mut app.s.edit_video.seed,
         };
         ui.add(egui::DragValue::new(seed).speed(1.0)).on_hover_text("Same seed + settings reproduces the same output");
-        ui.checkbox(&mut app.keep_seed, RichText::new("keep").size(12.0)).on_hover_text("Otherwise each run advances the seed");
+        if theme::chip(ui, if app.keep_seed { "LOCKED" } else { "LOCK" }, app.keep_seed, ACCENT)
+            .on_hover_text("Keep the same seed across runs (otherwise each run advances the seed)")
+            .clicked()
+        {
+            app.keep_seed = !app.keep_seed;
+        }
     });
-    if let Some(why) = &app.problem {
-        ui.label(RichText::new(why).color(BAD).size(11.5));
-    }
     if ready.is_ok() && app.running.is_none() {
         upscaler::ui::crowded(ui, upscaler::vram::CREATE_NEEDS_MB);
     }
+    ui.add_space(4.0);
     let label = match (app.running.is_some() || app.queue.waiting() > 0, app.intent) {
         (true, _) => "ADD TO QUEUE",
         (false, StudioIntent::Image | StudioIntent::Video | StudioIntent::Storyboard) => "CREATE",
@@ -604,17 +649,13 @@ fn run_row(ui: &mut egui::Ui, app: &mut App, ready: &Result<(), String>) {
         (false, StudioIntent::Extend) => "EXTEND",
         (false, StudioIntent::EditImage | StudioIntent::EditVideo) => "EDIT",
     };
-    let on = ready.is_ok();
-    let b = egui::Button::new(theme::mono(label, 12.0, if on { Color32::WHITE } else { WEAK }))
-        .fill(if on { ACCENT } else { RAISED })
-        .stroke(Stroke::new(1.0, if on { ACCENT_HI } else { BORDER }))
-        .corner_radius(RADIUS)
-        .min_size(Vec2::new(ui.available_width(), 34.0));
-    ui.vertical_centered(|ui| {
-        if ui.add_enabled(on, b).on_hover_text("Ctrl+Enter").clicked() {
-            app.run_panel();
-        }
-    });
+    let mut r = theme::primary_wide(ui, label, ready.is_ok()).on_hover_text("Ctrl+Enter");
+    if let Err(why) = ready {
+        r = r.on_disabled_hover_text(why);
+    }
+    if r.clicked() {
+        app.run_panel();
+    }
 }
 
 pub fn gap(ui: &mut egui::Ui) {
@@ -707,7 +748,7 @@ fn picture_side(ui: &mut egui::Ui, value: &mut u32, now: &str) {
         "Size",
         now,
         value,
-        edit::SIZES.map(|s| (s, format!("{:.1}MP", f64::from(s) * f64::from(s) / 1e6), format!("About {s} × {s} pixels. Upscale higher with FINISH or Upscaler."))),
+        edit::SIZES.map(|s| (s, format!("{:.1}MP", f64::from(s) * f64::from(s) / 1e6), format!("About {s} × {s} pixels. Upscale higher with FINISH or Officina."))),
         1024,
     );
 }
@@ -718,12 +759,28 @@ pub fn clip_quality(ui: &mut egui::Ui, title: &str, value: &mut animate::Quality
 }
 
 pub fn clip_side(ui: &mut egui::Ui, value: &mut Resolution, now: &str) {
-    choice(ui, "Size", now, value, Resolution::ALL.map(|r| (r, r.label().to_string(), "Use FINISH or Upscaler to reach 1080p/4K.".to_string())), Resolution::P480);
+    choice(ui, "Size", now, value, Resolution::ALL.map(|r| (r, r.label().to_string(), "Use FINISH or Officina to reach 1080p/4K.".to_string())), Resolution::P480);
 }
 
 pub fn clip_length(ui: &mut egui::Ui, value: &mut Length, fps: f32) {
     let now = format!("{} FRAMES", animate::frame_count(value.seconds(), fps));
     choice(ui, "Length", &now, value, Length::ALL.map(|l| (l, l.label().to_string(), format!("{} seconds", l.seconds()))), Length::S3);
+}
+
+/// Resolves the active model display label for `slot` (falling back to `fallback` when the registry hasn't loaded yet).
+pub fn active_model_label(app: &App, slot: Slot, current_override: Option<&str>, fallback: &str) -> String {
+    app.models_drawer
+        .registry
+        .as_ref()
+        .and_then(|reg| {
+            let candidates = reg.for_slot(slot);
+            current_override
+                .and_then(|id| candidates.iter().copied().find(|m| m.id == id))
+                .or_else(|| reg.active_for(slot))
+                .or_else(|| candidates.first().copied())
+                .map(|m| m.label.clone())
+        })
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// Contextual Model Pill: switches installed RAM-eligible models for `slot` and opens the Model Drawer.
@@ -756,7 +813,7 @@ fn contextual_model_pill(ui: &mut egui::Ui, app: &mut App, slot: Slot, current_o
         };
 
         ui.horizontal(|ui| {
-            ui.label(theme::mono("●", 10.0, led_col));
+            theme::led(ui, led_col);
             egui::ComboBox::from_id_salt(("ctx-model", slot))
                 .selected_text(theme::mono(&selected_label, 11.0, TEXT))
                 .width((ui.available_width() - 18.0).max(120.0))
@@ -766,18 +823,17 @@ fn contextual_model_pill(ui: &mut egui::Ui, app: &mut App, slot: Slot, current_o
                         let is_selected = active.is_some_and(|a| a.id == m.id);
                         match m.status {
                             ModelStatus::Installed => {
-                                let label = format!("● {}", m.label);
-                                if ui.selectable_label(is_selected, RichText::new(label).color(TEXT)).on_hover_text(&m.blurb).clicked() {
+                                if ui.selectable_label(is_selected, RichText::new(&m.label).color(TEXT)).on_hover_text(&m.blurb).clicked() {
                                     picked_id = Some(m.id.clone());
                                 }
                             }
                             ModelStatus::Available => {
-                                let label = format!("○ {} (not installed)", m.label);
+                                let label = format!("{} (not installed)", m.label);
                                 ui.add_enabled(false, egui::Button::selectable(false, RichText::new(label).color(WEAK)))
                                     .on_disabled_hover_text("Download in Models & Updates…");
                             }
                             ModelStatus::RamInsufficient { need_mb, have_mb } => {
-                                let label = format!("⚠ {} (needs {:.0} GB free RAM)", m.label, need_mb as f64 / 1024.0);
+                                let label = format!("{} (needs {:.0} GB free RAM)", m.label, need_mb as f64 / 1024.0);
                                 ui.add_enabled(false, egui::Button::selectable(false, RichText::new(label).color(WARN)))
                                     .on_disabled_hover_text(format!("Requires {:.1} GB free RAM; {:.1} GB currently available", need_mb as f64 / 1024.0, have_mb as f64 / 1024.0));
                             }
@@ -925,9 +981,10 @@ fn image_create_panel(ui: &mut egui::Ui, app: &mut App) {
     let ov = app.s.picture.model_override.clone();
     contextual_model_pill(ui, app, Slot::ImageCreate, ov.as_deref());
 
+    let model_label = active_model_label(app, Slot::ImageCreate, ov.as_deref(), "Qwen-Image-2.1");
     let none = Vec::new();
     let loras = app.models.as_ref().map_or(&none, |m| &m.picture_loras).clone();
-    lora(ui, &mut app.s.picture.lora, &loras, "Qwen-Image-2.1");
+    lora(ui, &mut app.s.picture.lora, &loras, &model_label);
 }
 
 fn video_create_panel(ui: &mut egui::Ui, app: &mut App) {
@@ -959,9 +1016,10 @@ fn video_create_panel(ui: &mut egui::Ui, app: &mut App) {
     let ov = app.s.clip.model_override.clone().or_else(|| app.s.clip.model.clone());
     contextual_model_pill(ui, app, Slot::VideoCreate, ov.as_deref());
 
+    let model_label = active_model_label(app, Slot::VideoCreate, ov.as_deref(), "Wan 2.2");
     let none = Vec::new();
     let loras = app.models.as_ref().map_or(&none, |m| &m.clip_loras).clone();
-    lora(ui, &mut app.s.clip.lora, &loras, "Wan 2.2");
+    lora(ui, &mut app.s.clip.lora, &loras, &model_label);
 }
 
 fn storyboard_panel(ui: &mut egui::Ui, app: &mut App, extending: bool) {
@@ -1103,9 +1161,10 @@ fn storyboard_panel(ui: &mut egui::Ui, app: &mut App, extending: bool) {
     let ov = app.s.storyboard.backend_id.clone();
     contextual_model_pill(ui, app, Slot::VideoAnimate, ov.as_deref());
 
+    let model_label = active_model_label(app, Slot::VideoAnimate, ov.as_deref(), "Wan 2.2");
     let none = Vec::new();
     let loras = app.models.as_ref().map_or(&none, |m| &m.wan_loras).clone();
-    lora(ui, &mut app.s.storyboard.lora, &loras, "Wan 2.2");
+    lora(ui, &mut app.s.storyboard.lora, &loras, &model_label);
     negative(ui, &mut app.s.storyboard.negative_prompt);
 }
 
@@ -1141,9 +1200,10 @@ fn edit_image_panel(ui: &mut egui::Ui, app: &mut App) {
     let ov = app.s.edit.model_override.clone();
     contextual_model_pill(ui, app, Slot::ImageEdit, ov.as_deref());
 
+    let model_label = active_model_label(app, Slot::ImageEdit, ov.as_deref(), "Qwen-Image-2.1");
     let none = Vec::new();
     let loras = app.models.as_ref().map_or(&none, |m| &m.picture_loras).clone();
-    lora(ui, &mut app.s.edit.lora, &loras, "Qwen-Image-2.1");
+    lora(ui, &mut app.s.edit.lora, &loras, &model_label);
 }
 
 fn animate_panel(ui: &mut egui::Ui, app: &mut App) {
@@ -1182,9 +1242,10 @@ fn animate_panel(ui: &mut egui::Ui, app: &mut App) {
     let ov = app.s.animate.model_override.clone().or_else(|| app.s.animate.backend_id.clone());
     contextual_model_pill(ui, app, Slot::VideoAnimate, ov.as_deref());
 
+    let model_label = active_model_label(app, Slot::VideoAnimate, ov.as_deref(), "Wan 2.2");
     let none = Vec::new();
     let loras = app.models.as_ref().map_or(&none, |m| &m.wan_loras).clone();
-    lora(ui, &mut app.s.animate.lora, &loras, "Wan 2.2");
+    lora(ui, &mut app.s.animate.lora, &loras, &model_label);
 }
 
 fn edit_video_panel(ui: &mut egui::Ui, app: &mut App) {
@@ -1244,9 +1305,10 @@ fn edit_video_panel(ui: &mut egui::Ui, app: &mut App) {
     let ov = app.s.edit_video.model_override.clone().or_else(|| app.s.edit_video.backend_id.clone());
     contextual_model_pill(ui, app, Slot::VideoEdit, ov.as_deref());
 
+    let model_label = active_model_label(app, Slot::VideoEdit, ov.as_deref(), "Wan 2.2");
     let none = Vec::new();
     let loras = app.models.as_ref().map_or(&none, |m| &m.v2v_loras).clone();
-    lora(ui, &mut app.s.edit_video.lora, &loras, "Wan 2.2");
+    lora(ui, &mut app.s.edit_video.lora, &loras, &model_label);
 }
 
 /// Inline FINISH strip (Upscale + Smooth 2x fps + Restore faces / 1-click Face Models installer).
@@ -1414,19 +1476,19 @@ fn where_row(ui: &mut egui::Ui, app: &mut App) {
     let open = app.source().is_some_and(|s| s.media.is_some());
     let mut picked_file = None;
     let mut clear = false;
-    ui.horizontal(|ui| {
-        let r = ui.add_enabled(open, theme::micro_button(if app.brush.on { "DONE PAINTING" } else { "PAINT" }));
-        if r.on_hover_text("Paint over what may change; everything else stays locked").clicked() {
+    ui.horizontal_wrapped(|ui| {
+        let r = ui.add_enabled(open, theme::micro_button(if app.brush.on { "DONE BRUSH" } else { "MASK BRUSH" }));
+        if r.on_hover_text("Paint over what may change; everything else stays locked (B)").clicked() {
             app.brush.on = !app.brush.on;
             app.view.marking = false;
             app.stage_source();
             app.s.edit.area = None;
         }
         if picture {
-            let r = ui.add_enabled(open, theme::micro_button(if app.view.marking { "DRAW IT…" } else { "FILL A BOX" }));
+            let r = ui.add_enabled(open, theme::micro_button(if app.view.marking { "DRAWING BOX…" } else { "BOX FILL" }));
             if r.on_hover_text("Fill a boxed region from its surroundings (prompt can stay empty)").clicked() {
                 app.stage_source();
-                app.view.marking = true;
+                app.view.marking = !app.view.marking;
                 app.brush.on = false;
                 if let Some(s) = app.source_mut() {
                     s.mask = None;
@@ -1450,30 +1512,7 @@ fn where_row(ui: &mut egui::Ui, app: &mut App) {
         *(if picture { &mut app.s.edit.mask } else { &mut app.s.edit_video.mask }) = picked_file;
     }
     if app.brush.on {
-        egui::Frame::new().fill(theme::BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(RADIUS).inner_margin(Margin::same(8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add(egui::Slider::new(&mut app.brush.radius, BRUSH_RADIUS_MIN..=BRUSH_RADIUS_MAX).logarithmic(true).show_value(false).text("size"));
-            ui.add(egui::Slider::new(&mut app.brush.soft, 0.0..=1.0).show_value(false).text("soft edge"));
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut app.brush.erase, RichText::new("erase").size(12.0));
-                let can_undo = app.source().and_then(|s| s.mask.as_ref()).is_some_and(|p| p.mask.can_undo());
-                let can_redo = app.source().and_then(|s| s.mask.as_ref()).is_some_and(|p| p.mask.can_redo());
-                let undo = ui.add_enabled(can_undo, theme::micro_button("UNDO")).on_hover_text("Undo stroke (Ctrl+Z)").clicked();
-                let redo = ui.add_enabled(can_redo, theme::micro_button("REDO")).on_hover_text("Redo stroke (Ctrl+Y / Ctrl+Shift+Z)").clicked();
-                let clear = ui.add_enabled(can_undo, theme::micro_button("CLEAR")).clicked();
-                if undo {
-                    app.brush_undo();
-                } else if redo {
-                    app.brush_redo();
-                } else if clear
-                    && let Some(p) = app.source_mut().and_then(|s| s.mask.as_mut())
-                {
-                    p.mask.clear();
-                    p.shown = None;
-                }
-            });
-        });
-        ui.label(theme::weak("Drag to paint · [ / ] brush size · Scroll to zoom, right-drag to pan.").size(11.0));
+        ui.label(theme::weak("Brush controls are docked above the Stage · [ / ] size · Ctrl+Z/Y undo/redo.").size(11.0));
     }
     if !picture && now != "ANYWHERE" {
         follow_row(ui, app);
@@ -1535,12 +1574,15 @@ impl App {
 }
 
 pub fn modals(ui: &mut egui::Ui, app: &mut App) {
-    let Some(ask) = app.ask.take() else { return };
+    let Some(mut ask) = app.ask.take() else { return };
     let mut next = None;
     let modal = egui::Modal::new(egui::Id::unique("ask")).show(ui.ctx(), |ui| {
-        ui.set_width(440.0);
-        match &ask {
-            Ask::Settings => settings(ui, app, &mut next),
+        ui.set_width(460.0);
+        match &mut ask {
+            Ask::Settings { force_shortcuts } => {
+                let open_shortcuts = force_shortcuts.take();
+                settings(ui, app, open_shortcuts, &mut next);
+            }
             Ask::Adult => {
                 ui.label(theme::mono("ADULT CONTENT", 13.0, ACCENT_HI));
                 gap(ui);
@@ -1554,10 +1596,10 @@ pub fn modals(ui: &mut egui::Ui, app: &mut App) {
                         app.s.adult = true;
                         app.room.look_again();
                         app.save_settings();
-                        next = Some(Some(Ask::Settings));
+                        next = Some(Some(Ask::Settings { force_shortcuts: None }));
                     }
                     if theme::secondary(ui, "Cancel").clicked() {
-                        next = Some(Some(Ask::Settings));
+                        next = Some(Some(Ask::Settings { force_shortcuts: None }));
                     }
                 });
             }
@@ -1595,6 +1637,44 @@ pub fn modals(ui: &mut egui::Ui, app: &mut App) {
                     }
                 });
             }
+            Ask::DeleteShot { index, label } => {
+                ui.label(theme::mono("REMOVE SHOT", 13.0, ACCENT_HI));
+                gap(ui);
+                ui.label(format!("Remove {label} from this film? Pictures and clips already generated for it stay in your Gallery."));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::danger(ui, "Remove").clicked() {
+                        if let Some(f) = &mut app.room.open
+                            && f.shots.len() > 1
+                            && *index < f.shots.len()
+                        {
+                            f.shots.remove(*index);
+                            app.room.shot = app.room.shot.min(f.shots.len().saturating_sub(1));
+                        }
+                        next = Some(None);
+                    }
+                    if theme::secondary(ui, "Cancel").clicked() {
+                        next = Some(None);
+                    }
+                });
+            }
+            Ask::DeleteCast { id, name } => {
+                ui.label(theme::mono("REMOVE CAST MEMBER", 13.0, ACCENT_HI));
+                gap(ui);
+                ui.label(format!("Remove \"{name}\" from Cast & Locations and unbind it from this film's shots? Your reference files on disk are not deleted."));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::danger(ui, "Remove").clicked() {
+                        if let Some(f) = &mut app.room.open {
+                            f.remove_cast(id);
+                        }
+                        next = Some(None);
+                    }
+                    if theme::secondary(ui, "Cancel").clicked() {
+                        next = Some(None);
+                    }
+                });
+            }
             Ask::CloseWhileWorking => {
                 ui.label(theme::mono("STILL WORKING", 13.0, ACCENT_HI));
                 gap(ui);
@@ -1622,7 +1702,7 @@ pub fn modals(ui: &mut egui::Ui, app: &mut App) {
     };
 }
 
-fn settings(ui: &mut egui::Ui, app: &mut App, next: &mut Option<Option<Ask>>) {
+fn settings(ui: &mut egui::Ui, app: &mut App, force_shortcuts: Option<bool>, next: &mut Option<Option<Ask>>) {
     ui.label(theme::mono("SETTINGS", 13.0, TEXT));
     gap(ui);
     theme::spec_header(ui, "Save to", "");
@@ -1643,10 +1723,78 @@ fn settings(ui: &mut egui::Ui, app: &mut App, next: &mut Option<Option<Ask>>) {
     ui.add_space(10.0);
     theme::spec_header(ui, "ComfyUI & GPU", "");
     match app.models.as_ref().map(|m| &m.comfy) {
-        None => ui.label(theme::weak("Scanning…")),
-        Some(Ok(c)) => ui.label(theme::weak(format!("Found in {}. Models in {}.", shorten(&c.root), shorten(&c.models)))),
-        Some(Err(why)) => ui.label(RichText::new(why).color(WARN).size(11.5)),
-    };
+        None => {
+            ui.label(theme::weak("Scanning…"));
+        }
+        Some(Ok(c)) => {
+            ui.label(theme::weak(format!("Found in {}. Models in {}.", shorten(&c.root), shorten(&c.models))).size(11.5));
+        }
+        Some(Err(why)) => {
+            ui.label(RichText::new(why).color(WARN).size(11.5));
+        }
+    }
+    let (eff_root, eff_models) = studio::effective_comfy_paths(&app.config, &app.s);
+    if !app.config.comfyui.as_os_str().is_empty() || !app.config.comfyui_models.as_os_str().is_empty() {
+        ui.label(theme::weak("Paths explicitly set in officina.toml take priority over Cubiculum overrides.").size(10.5));
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        if theme::micro_btn(ui, "CHANGE COMFYUI…")
+            .on_hover_text("Select your ComfyUI root folder (saved in Cubiculum settings.json)")
+            .clicked()
+        {
+            let mut dlg = rfd::FileDialog::new().set_title("Select ComfyUI folder");
+            if eff_root.is_dir() {
+                dlg = dlg.set_directory(&eff_root);
+            }
+            if let Some(p) = dlg.pick_folder() {
+                app.s.comfyui_dir = Some(p);
+                app.save_settings();
+                app.models = None;
+                app.find_programs();
+                app.settings_note = Some("Updated ComfyUI folder; rescanning…".into());
+            }
+        }
+        if theme::micro_btn(ui, "CHANGE MODELS…")
+            .on_hover_text("Select your ComfyUI models folder (saved in Cubiculum settings.json)")
+            .clicked()
+        {
+            let mut dlg = rfd::FileDialog::new().set_title("Select ComfyUI models folder");
+            if eff_models.is_dir() {
+                dlg = dlg.set_directory(&eff_models);
+            }
+            if let Some(p) = dlg.pick_folder() {
+                app.s.comfyui_models_dir = Some(p);
+                app.save_settings();
+                app.models = None;
+                app.find_programs();
+                app.settings_note = Some("Updated ComfyUI models folder; rescanning…".into());
+            }
+        }
+        let has_override = app.s.comfyui_dir.is_some() || app.s.comfyui_models_dir.is_some();
+        if ui
+            .add_enabled(has_override, theme::micro_button("RESET"))
+            .on_hover_text("Clear saved ComfyUI folder overrides and auto-detect")
+            .on_disabled_hover_text("No custom ComfyUI folder override set")
+            .clicked()
+        {
+            app.s.comfyui_dir = None;
+            app.s.comfyui_models_dir = None;
+            app.save_settings();
+            app.models = None;
+            app.find_programs();
+            app.settings_note = Some("Reset ComfyUI paths to auto-detect; rescanning…".into());
+        }
+        if theme::micro_btn(ui, "RESCAN")
+            .on_hover_text("Rescan FFmpeg, ComfyUI, and installed models")
+            .clicked()
+        {
+            app.models = None;
+            app.find_programs();
+            app.settings_note = Some("Rescanning ComfyUI and models…".into());
+        }
+    });
+    ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         let busy = app.is_busy_working();
         if ui
@@ -1688,6 +1836,7 @@ fn settings(ui: &mut egui::Ui, app: &mut App, next: &mut Option<Option<Ask>>) {
     egui::CollapsingHeader::new(theme::mono("KEYBOARD SHORTCUTS", 10.5, WEAK))
         .id_salt("settings-shortcuts")
         .default_open(false)
+        .open(force_shortcuts)
         .show(ui, |ui| {
             egui::Grid::new("shortcuts-grid").num_columns(2).spacing(Vec2::new(12.0, 3.0)).show(ui, |ui| {
                 for (keys, desc) in SHORTCUTS_CHEATSHEET {

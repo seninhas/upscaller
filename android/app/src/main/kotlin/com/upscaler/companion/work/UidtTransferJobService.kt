@@ -240,8 +240,12 @@ class UidtTransferJobService : JobService() {
                     dao.recordFailure(item.id, "The PC doesn't accept this phone any more. Pair again.")
                     return false
                 }
-                if (e.isFinal) {
+                if (e.isPrivateLocked) {
+                    dao.recordRefusal(item.id, "Unlock Private Cubiculum and tap SYNC.")
+                } else if (e.isFinal) {
                     dao.recordRefusal(item.id, e.message ?: "Refused by the PC")
+                } else if (item.isMake && e.code == 404) {
+                    dao.recordRefusal(item.id, "This needs a newer Officina on your PC.")
                 } else {
                     dao.recordFailure(item.id, e.message ?: "The PC could not take it")
                     hadTransient = true

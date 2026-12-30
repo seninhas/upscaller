@@ -275,6 +275,12 @@ fn known(v: &Option<String>) -> Option<String> {
 
 impl Media {
     pub fn probe(tools: &Tools, path: &Path) -> Result<Self> {
+        if crate::picture::is_heic_path(path) {
+            match crate::picture::probe_heic(path) {
+                Ok(media) => return Ok(media),
+                Err(e) => tracing::warn!(path = %path.display(), error = %e, "native HEIC probe failed; falling back to ffprobe"),
+            }
+        }
         let out = tools
             .ffprobe()
             .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
@@ -634,5 +640,14 @@ mod tests {
         let m10 = Media::parse(dv10).unwrap();
         assert_eq!(m10.dv_profile(), Some(10));
         assert!(m10.has_dynamic_hdr());
+    }
+
+    #[test]
+    fn heic_and_heif_paths_are_recognized_for_native_probe_routing() {
+        assert!(is_media_file(Path::new("IMG_0001.HEIC")));
+        assert!(is_media_file(Path::new("photo.heif")));
+        assert!(crate::picture::is_heic_path(Path::new("IMG_0001.HEIC")));
+        assert!(crate::picture::is_heic_path(Path::new("photo.heif")));
+        assert!(!crate::picture::is_heic_path(Path::new("photo.jpg")));
     }
 }

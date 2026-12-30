@@ -22,6 +22,8 @@ pub(crate) struct TlsStream {
     tcp_read: Connection,
     tcp_write: Arc<Mutex<Connection>>,
     cipher_buf: Vec<u8>,
+    cipher_pos: usize,
+    cipher_len: usize,
 }
 
 #[cfg(feature = "ssl-rustls")]
@@ -33,6 +35,8 @@ impl TlsStream {
             tcp_read: tcp,
             tcp_write: Arc::new(Mutex::new(tcp_write)),
             cipher_buf: Vec::new(),
+            cipher_pos: 0,
+            cipher_len: 0,
         })
     }
 
@@ -42,6 +46,8 @@ impl TlsStream {
             tcp_read: self.tcp_read.try_clone()?,
             tcp_write: Arc::clone(&self.tcp_write),
             cipher_buf: Vec::new(),
+            cipher_pos: 0,
+            cipher_len: 0,
         })
     }
 
@@ -102,39 +108,54 @@ impl Read for TlsStream {
                 }
             }
 
-            // Step 2: Block on the underlying TCP read handle with NO mutexes held.
-            let n = loop {
-                match self.tcp_read.read(&mut self.cipher_buf) {
-                    Ok(n) => break n,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
+            // Step 2: Only read more ciphertext from TCP once all previously buffered bytes
+            // have been consumed by rustls, never dropping unconsumed tail bytes across calls.
+            if self.cipher_pos >= self.cipher_len {
+                self.cipher_pos = 0;
+                self.cipher_len = 0;
+                let n = loop {
+                    match self.tcp_read.read(&mut self.cipher_buf) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                };
+                if n == 0 {
+                    return Ok(0);
                 }
-            };
-            if n == 0 {
-                return Ok(0);
+                self.cipher_len = n;
             }
 
-            // Step 3: Feed ciphertext into rustls (pure in-memory work under `conn` mutex).
-            let (needs_write, tls_err) = {
+            // Step 3: Feed buffered ciphertext into rustls (pure in-memory work under `conn` mutex).
+            let (needs_write, tls_err, made_progress) = {
                 let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                let mut cursor = io::Cursor::new(&self.cipher_buf[..n]);
+                let pending = self.cipher_len - self.cipher_pos;
+                let mut cursor = io::Cursor::new(&self.cipher_buf[self.cipher_pos..self.cipher_len]);
                 let mut err = None;
-                while (cursor.position() as usize) < n {
+                let mut consumed = 0usize;
+                while (cursor.position() as usize) < pending {
                     match conn.read_tls(&mut cursor) {
                         Ok(0) => break,
-                        Ok(_) => {
+                        Ok(k) => {
+                            consumed += k;
                             if let Err(e) = conn.process_new_packets() {
                                 err = Some(io::Error::new(ErrorKind::InvalidData, e));
                                 break;
                             }
                         }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                         Err(e) => {
                             err = Some(e);
                             break;
                         }
                     }
                 }
-                (conn.wants_write(), err)
+                self.cipher_pos += cursor.position() as usize;
+                if self.cipher_pos >= self.cipher_len {
+                    self.cipher_pos = 0;
+                    self.cipher_len = 0;
+                }
+                (conn.wants_write(), err, consumed > 0)
             };
 
             // Step 4: Flush any post-handshake TLS control records/alerts outside `conn` lock.
@@ -147,6 +168,21 @@ impl Read for TlsStream {
             }
             if let Some(e) = tls_err {
                 return Err(e);
+            }
+            if !made_progress && !needs_write && self.cipher_pos < self.cipher_len {
+                // Step 1 already returned WouldBlock and rustls accepted 0 bytes from our buffered
+                // ciphertext; check plaintext once more before failing so we never spin forever.
+                let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                match conn.reader().read(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "TLS stream could not consume buffered ciphertext",
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
     }

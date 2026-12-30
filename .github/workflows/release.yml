@@ -44,6 +44,8 @@ jobs:
       - name: Tests
         run: cargo test --locked
       - name: Build release binaries
+        env:
+          OFFICINA_UPDATE_PUBKEY: ${{ secrets.OFFICINA_UPDATE_PUBKEY }}
         run: cargo build --release --locked
       - name: Package zip & update manifest
         shell: pwsh

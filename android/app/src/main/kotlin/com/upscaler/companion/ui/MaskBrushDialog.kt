@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -56,6 +55,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,10 +77,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -294,6 +297,8 @@ private class BakedMaskEngine(val width: Int, val height: Int) {
 
     val hasBaseMask: Boolean get() = baseAlphaBytes != null
 
+    fun copyBaseAlphaBytes(): ByteArray? = baseAlphaBytes?.copyOf()
+
     fun clearAll() {
         baseAlphaBytes = null
         ringStrokeCounts.fill(-1)
@@ -307,6 +312,21 @@ private class BakedMaskEngine(val width: Int, val height: Int) {
         val buf = ByteBuffer.wrap(alphaBytes)
         buf.rewind()
         bitmap.copyPixelsFromBuffer(buf)
+    }
+
+    fun restoreFromSnapshot(baseAlpha: ByteArray?, strokes: List<MaskStroke>) {
+        if (baseAlpha != null && baseAlpha.size == width * height) {
+            loadBaseMask(baseAlpha)
+        } else {
+            clearAll()
+        }
+        strokes.forEachIndexed { idx, s ->
+            rasterizeStroke(s)
+            val count = idx + 1
+            if (count % UNDO_CHECKPOINT_INTERVAL == 0) {
+                saveCheckpoint(count)
+            }
+        }
     }
 
     fun bakeInitial(strokes: List<MaskStroke>) {
@@ -516,6 +536,16 @@ private suspend fun decodePhotoBounds(context: Context, uri: Uri): IntSize = wit
     if (orientation >= ExifInterface.ORIENTATION_TRANSPOSE) IntSize(h, w) else IntSize(w, h)
 }
 
+private class ClearedMaskSnapshot(
+    val strokes: List<MaskStroke>,
+    val baseAlpha: ByteArray?,
+)
+
+private val MaskStrokeListSaver = Saver<List<MaskStroke>, ArrayList<FloatArray>>(
+    save = { packStrokes(it) },
+    restore = { unpackStrokes(it) },
+)
+
 /**
  * Paints the part of a photo to change using an O(1) 120 Hz `ALPHA_8` offscreen mask bitmap,
  * 4-slot `ByteBuffer` undo ring, `2.5x` quadrant-hopping magnifier loupe, pure-Kotlin 8-bit
@@ -534,22 +564,24 @@ fun MaskBrushScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val features by (app?.prefs?.features?.collectAsState() ?: remember { mutableStateOf(emptySet()) })
     val supportsSamMask = app != null && online && AppPrefs.SAM_MASK in features
 
     var photoSize by remember(photoUri) { mutableStateOf<IntSize?>(null) }
     var previewImage by remember(photoUri) { mutableStateOf<ImageBitmap?>(null) }
-    var strokes by remember(photoUri) { mutableStateOf(initialStrokes) }
+    var strokes by rememberSaveable(photoUri, stateSaver = MaskStrokeListSaver) { mutableStateOf(initialStrokes) }
     var activeStroke by remember(photoUri) { mutableStateOf<MaskStroke?>(null) }
-    var eraseMode by remember { mutableStateOf(false) }
-    var autoSelectMode by remember { mutableStateOf(false) }
+    var eraseMode by rememberSaveable(photoUri) { mutableStateOf(false) }
+    var autoSelectMode by rememberSaveable(photoUri) { mutableStateOf(false) }
     var autoSelectBusy by remember { mutableStateOf(false) }
-    var brushRadius by remember { mutableFloatStateOf(0.045f) }
+    var brushRadius by rememberSaveable(photoUri) { mutableFloatStateOf(0.045f) }
     var zoom by remember(photoUri) { mutableFloatStateOf(1f) }
     var pan by remember(photoUri) { mutableStateOf(Offset.Zero) }
     var saving by remember { mutableStateOf(false) }
     var bakeGeneration by remember(photoUri) { mutableIntStateOf(0) }
     var hasSamBase by remember(photoUri) { mutableStateOf(false) }
+    var clearedUndoSnapshot by remember(photoUri) { mutableStateOf<ClearedMaskSnapshot?>(null) }
 
     // Active 1-finger touch tracking for the 2.5x quadrant-hopping magnifier loupe.
     var activeTouchNorm by remember(photoUri) { mutableStateOf<Offset?>(null) }
@@ -577,8 +609,8 @@ fun MaskBrushScreen(
     val engine = remember(photoUri, maskDims) {
         maskDims?.let { dims ->
             BakedMaskEngine(dims.width, dims.height).apply {
-                if (initialStrokes.isNotEmpty()) {
-                    bakeInitial(initialStrokes)
+                if (strokes.isNotEmpty()) {
+                    bakeInitial(strokes)
                     bakeGeneration++
                 }
             }
@@ -590,6 +622,7 @@ fun MaskBrushScreen(
     }
 
     fun commitFinishedStroke(stroke: MaskStroke) {
+        clearedUndoSnapshot = null
         val next = strokes + stroke
         strokes = next
         engine?.commitStroke(stroke, next.size)
@@ -607,10 +640,23 @@ fun MaskBrushScreen(
             currentEngine.clearAll()
             hasSamBase = false
             bakeGeneration++
+        } else {
+            val snap = clearedUndoSnapshot ?: return
+            clearedUndoSnapshot = null
+            currentEngine.restoreFromSnapshot(snap.baseAlpha, snap.strokes)
+            strokes = snap.strokes
+            hasSamBase = snap.baseAlpha != null
+            bakeGeneration++
         }
     }
 
     fun performClear() {
+        if (strokes.isNotEmpty() || hasSamBase) {
+            clearedUndoSnapshot = ClearedMaskSnapshot(
+                strokes = strokes.toList(),
+                baseAlpha = engine?.copyBaseAlphaBytes(),
+            )
+        }
         strokes = emptyList()
         activeStroke = null
         hasSamBase = false
@@ -645,10 +691,12 @@ fun MaskBrushScreen(
                     decodeSamMaskToAlphaBytes(pngBytes, currentEngine.width, currentEngine.height)
                 } ?: error("Could not decode auto-select mask")
                 currentEngine.loadBaseMask(alpha)
+                clearedUndoSnapshot = null
                 strokes = emptyList()
                 hasSamBase = true
                 bakeGeneration++
                 autoSelectMode = false
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ApiClient.PcException) {
@@ -667,6 +715,7 @@ fun MaskBrushScreen(
     }
 
     val hasMaskContent = strokes.isNotEmpty() || hasSamBase
+    val canUndo = hasMaskContent || clearedUndoSnapshot != null
 
     BackHandler { if (!saving && !autoSelectBusy) onDismiss() }
 
@@ -721,7 +770,7 @@ fun MaskBrushScreen(
                         CompactActionButton(
                             label = "UNDO",
                             accent = false,
-                            enabled = !saving && !autoSelectBusy && hasMaskContent,
+                            enabled = !saving && !autoSelectBusy && canUndo,
                             onClick = ::performUndo,
                         )
                         CompactActionButton(
@@ -955,37 +1004,59 @@ fun MaskBrushScreen(
                                     .background(UpscalerColors.Panel)
                                     .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp),
                             ) {
+                                val totalScale = zoom * LOUPE_MAGNIFICATION
+                                val drawW = fittedW * totalScale
+                                val drawH = fittedH * totalScale
+                                val dst = IntSize(
+                                    drawW.roundToInt().coerceAtLeast(1),
+                                    drawH.roundToInt().coerceAtLeast(1),
+                                )
+                                // Layer 1: zoomed base photo
                                 Canvas(Modifier.fillMaxSize()) {
-                                    val gen = bakeGeneration
-                                    val totalScale = zoom * LOUPE_MAGNIFICATION
-                                    val drawW = fittedW * totalScale
-                                    val drawH = fittedH * totalScale
-                                    val cx = size.width / 2f
-                                    val cy = size.height / 2f
-                                    val originX = cx - loupeNorm.x * drawW
-                                    val originY = cy - loupeNorm.y * drawH
-
+                                    val originX = size.width / 2f - loupeNorm.x * drawW
+                                    val originY = size.height / 2f - loupeNorm.y * drawH
                                     clipRect {
                                         withTransform({
                                             translate(left = originX, top = originY)
                                         }) {
-                                            val dst = IntSize(
-                                                drawW.roundToInt().coerceAtLeast(1),
-                                                drawH.roundToInt().coerceAtLeast(1),
-                                            )
                                             drawImage(image = loupePhoto, dstOffset = IntOffset.Zero, dstSize = dst)
+                                        }
+                                    }
+                                }
+                                // Layer 2: offscreen mask + live activeStroke (supports live PAINT & ERASE preview!)
+                                Canvas(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer(
+                                            alpha = 0x88 / 255f,
+                                            compositingStrategy = CompositingStrategy.Offscreen,
+                                        ),
+                                ) {
+                                    val gen = bakeGeneration
+                                    val originX = size.width / 2f - loupeNorm.x * drawW
+                                    val originY = size.height / 2f - loupeNorm.y * drawH
+                                    clipRect {
+                                        withTransform({
+                                            translate(left = originX, top = originY)
+                                        }) {
                                             if (gen >= 0) {
                                                 drawImage(
                                                     image = currentEngine.imageBitmap,
                                                     dstOffset = IntOffset.Zero,
                                                     dstSize = dst,
-                                                    alpha = 0x88 / 255f,
                                                     colorFilter = ColorFilter.tint(UpscalerColors.Accent),
                                                 )
                                             }
+                                            activeStroke?.let { drawMaskStroke(it, drawW, drawH) }
                                         }
-                                        // Brush radius reticle at center of loupe
-                                        val reticleRadius = (brushRadius * max(drawW, drawH)).coerceAtLeast(3f)
+                                    }
+                                }
+                                // Layer 3: crisp brush radius reticle + center crosshair dot
+                                Canvas(Modifier.fillMaxSize()) {
+                                    val cx = size.width / 2f
+                                    val cy = size.height / 2f
+                                    val reticleRadius = (brushRadius * max(drawW, drawH)).coerceAtLeast(3f)
+                                    clipRect {
                                         drawCircle(
                                             color = if (eraseMode) UpscalerColors.Warn else UpscalerColors.Text,
                                             radius = reticleRadius,
@@ -1047,7 +1118,7 @@ fun MaskBrushScreen(
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        // Mode toggle + optional SAM 3.1 AUTO-SELECT + brush size slider
+                        // Row 1: PAINT | ERASE segmented toggle + contextual SAM 3.1 AUTO-SELECT
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1056,7 +1127,7 @@ fun MaskBrushScreen(
                             Segments(
                                 all = listOf(false to "PAINT", true to "ERASE"),
                                 selected = eraseMode,
-                                modifier = Modifier.width(136.dp),
+                                modifier = Modifier.weight(1f),
                                 onSelect = {
                                     eraseMode = it
                                     autoSelectMode = false
@@ -1064,21 +1135,32 @@ fun MaskBrushScreen(
                             )
                             if (supportsSamMask) {
                                 CompactActionButton(
-                                    label = "AUTO-SELECT",
+                                    label = if (autoSelectMode) "AUTO-SELECT · ON" else "AUTO-SELECT",
                                     accent = autoSelectMode,
                                     enabled = !saving && !autoSelectBusy,
-                                    onClick = { autoSelectMode = !autoSelectMode },
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        autoSelectMode = !autoSelectMode
+                                    },
                                 )
                             }
+                        }
+
+                        // Row 2: Brush size preview dot + full-width brush-size slider
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Box(
                                 modifier = Modifier
-                                    .size(28.dp)
+                                    .size(36.dp)
                                     .clip(UpscalerRadii.Sharp)
                                     .background(UpscalerColors.Bg)
                                     .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                val dotDp = (6f + ((brushRadius - 0.01f) / 0.11f) * 14f).dp
+                                val dotDp = (6f + ((brushRadius - 0.01f) / 0.11f) * 18f).dp
                                 Box(
                                     modifier = Modifier
                                         .size(dotDp)
@@ -1129,6 +1211,7 @@ fun MaskBrushScreen(
                                 onClick = {
                                     val currentEngine = engine ?: return@Button
                                     if (!hasMaskContent || saving || autoSelectBusy) return@Button
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     saving = true
                                     val snapshot = strokes.toList()
                                     val alphaSnapshot = currentEngine.extractAlphaBytes()
@@ -1179,9 +1262,13 @@ fun MaskBrushScreen(
     }
 }
 
-private fun DrawScope.drawMaskStroke(stroke: MaskStroke) {
+private fun DrawScope.drawMaskStroke(
+    stroke: MaskStroke,
+    canvasW: Float = size.width,
+    canvasH: Float = size.height,
+) {
     if (stroke.points.isEmpty()) return
-    val longSide = max(size.width, size.height)
+    val longSide = max(canvasW, canvasH)
     val strokeWidth = (stroke.radius * longSide * 2f).coerceAtLeast(2f)
     val color = if (stroke.erase) Color.Transparent else UpscalerColors.Accent
     val blendMode = if (stroke.erase) BlendMode.Clear else BlendMode.SrcOver
@@ -1191,7 +1278,7 @@ private fun DrawScope.drawMaskStroke(stroke: MaskStroke) {
         drawCircle(
             color = color,
             radius = strokeWidth / 2f,
-            center = Offset(p.x * size.width, p.y * size.height),
+            center = Offset(p.x * canvasW, p.y * canvasH),
             blendMode = blendMode,
         )
         return
@@ -1199,18 +1286,18 @@ private fun DrawScope.drawMaskStroke(stroke: MaskStroke) {
 
     val path = Path().apply {
         val first = stroke.points[0]
-        moveTo(first.x * size.width, first.y * size.height)
+        moveTo(first.x * canvasW, first.y * canvasH)
         for (i in 1 until stroke.points.size) {
             val prev = stroke.points[i - 1]
             val cur = stroke.points[i]
-            val px = prev.x * size.width
-            val py = prev.y * size.height
-            val cx = cur.x * size.width
-            val cy = cur.y * size.height
+            val px = prev.x * canvasW
+            val py = prev.y * canvasH
+            val cx = cur.x * canvasW
+            val cy = cur.y * canvasH
             quadraticTo(px, py, (px + cx) / 2f, (py + cy) / 2f)
         }
         val last = stroke.points.last()
-        lineTo(last.x * size.width, last.y * size.height)
+        lineTo(last.x * canvasW, last.y * canvasH)
     }
 
     drawPath(

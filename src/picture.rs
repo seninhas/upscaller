@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -627,6 +628,16 @@ impl Plan {
         a.push(partial.display().to_string());
         a
     }
+
+    /// FFmpeg writing the output picture to `partial` directly from an `rgb24` frame piped on
+    /// stdin (used for native-decoded `.heic`/`.heif` pictures so FFmpeg never opens the source).
+    pub fn encode_raw_pipe_args(&self, in_w: u32, in_h: u32, partial: &Path) -> Vec<String> {
+        let mut a = s(&["-hide_banner", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{in_w}x{in_h}"), "-i", "-"]);
+        a.extend(s(&["-filter_complex", &self.filter(false), "-map", "[out]", "-frames:v", "1"]));
+        a.extend(self.choices.format.encoder_args());
+        a.push(partial.display().to_string());
+        a
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -969,6 +980,17 @@ pub fn encode_ultrahdr_jpeg(
     .map_err(|e| anyhow::anyhow!("encoding UltraHDR JPEG: {e}"))
 }
 
+/// Maps a probed [`Media`]'s declared color primaries to the corresponding UltraHDR color gamut.
+pub fn ultrahdr_gamut(media: &Media) -> ultrahdr_rs::ColorGamut {
+    match media.video.color.primaries.as_deref() {
+        Some("bt2020") => ultrahdr_rs::ColorGamut::Bt2020,
+        Some("smpte432") => ultrahdr_rs::ColorGamut::DisplayP3,
+        _ => ultrahdr_rs::ColorGamut::Bt709,
+    }
+}
+
+static UHDR_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Decodes a source UltraHDR gain-map JPEG via FFmpeg, upsamples it to `1/2` of the upscaled SDR
 /// resolution using [`upsample_gainmap_half_res_guided_clamped`], re-encodes the grayscale gain
 /// map JPEG, and reassembles a dual-plane UltraHDR JPEG preserving ISO 21496-1 + `hdrgm` XMP + MPF.
@@ -982,7 +1004,8 @@ pub fn reassemble_ultrahdr_jpeg(
     gamut: ultrahdr_rs::ColorGamut,
 ) -> Result<Vec<u8>> {
     use std::io::Write;
-    let tmp = std::env::temp_dir().join(format!("officina-uhdr-gm-{}.jpg", std::process::id()));
+    let seq = UHDR_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!("officina-uhdr-gm-{}-{seq}.jpg", std::process::id()));
     std::fs::write(&tmp, &src_ultrahdr.gainmap_jpeg).context("writing temporary gain-map JPEG")?;
     let probe = Media::probe(tools, &tmp);
     let dec = tools
@@ -1455,5 +1478,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn heic_raw_pipe_args_and_ultrahdr_gamut_mapping() {
+        let mut m = picture("heic", 1200, 900, "rgb24");
+        m.path = PathBuf::from(r"D:\Photos\IMG_1024.HEIC");
+        assert!(is_heic_path(&m.path));
+        assert!(is_heic_path(Path::new("shot.heif")));
+        assert!(!is_heic_path(Path::new("shot.jpg")));
+
+        let o = Offer::new(&m, SPAN).unwrap();
+        let plan = o.plan(&Choices { format: Format::Jpeg, size: Size::Times(2), ..o.recommended }, PathBuf::from("out.jpg")).unwrap();
+        let raw_args = plan.encode_raw_pipe_args(1200, 900, Path::new("out.partial.jpg")).join(" ");
+        assert!(!raw_args.contains("IMG_1024.HEIC"), "FFmpeg must not open .heic directly: {raw_args}");
+        assert!(raw_args.contains("-f rawvideo -pix_fmt rgb24 -s 1200x900 -i -"), "{raw_args}");
+        assert!(raw_args.contains("scale=2400:1800:flags=lanczos+accurate_rnd+full_chroma_int"), "{raw_args}");
+
+        assert_eq!(ultrahdr_gamut(&m), ultrahdr_rs::ColorGamut::Bt709);
+        m.video.color.primaries = Some("smpte432".into());
+        assert_eq!(ultrahdr_gamut(&m), ultrahdr_rs::ColorGamut::DisplayP3);
+        m.video.color.primaries = Some("bt2020".into());
+        assert_eq!(ultrahdr_gamut(&m), ultrahdr_rs::ColorGamut::Bt2020);
     }
 }

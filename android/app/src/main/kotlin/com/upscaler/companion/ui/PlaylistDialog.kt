@@ -59,6 +59,7 @@ fun canChoose(urls: List<String>, features: Set<String>): Boolean =
 fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose: () -> Unit, onDone: () -> Unit, pictures: Boolean = false) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val cfg by app.vault.config.collectAsState()
     val features by app.prefs.features.collectAsState()
     var mode by rememberSaveable(url) { mutableStateOf(startMode) }
     var list by remember { mutableStateOf<Playlist?>(null) }
@@ -67,8 +68,9 @@ fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
-    LaunchedEffect(url) {
+    LaunchedEffect(url, cfg.lanHost, cfg.tailscaleHost, cfg.port, cfg.token, cfg.spkiSha256) {
         try {
+            app.router.resolve(cfg)
             list = app.api.playlist(app.vault.current(), url)
         } catch (e: CancellationException) {
             throw e
@@ -225,7 +227,10 @@ fun FollowedChannels(app: UpscalerApp) {
         }
     }
 
-    LaunchedEffect(cfg.host, cfg.port) { run { null } }
+    LaunchedEffect(cfg.lanHost, cfg.tailscaleHost, cfg.port, cfg.token, cfg.spkiSha256) {
+        app.router.resolve(cfg)
+        run { null }
+    }
 
     Surface(modifier = Modifier.fillMaxWidth(), shape = UpscalerRadii.Sharp, color = UpscalerColors.Bg, border = BorderStroke(1.dp, UpscalerColors.Border)) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

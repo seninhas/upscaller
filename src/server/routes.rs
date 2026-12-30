@@ -82,6 +82,15 @@ pub(crate) fn is_authorized(req: &Request, expected_token: &str) -> bool {
     header_val(req, "Authorization").is_some_and(|v| token_matches(v, expected_token))
 }
 
+/// Returns true for IPv4 loopback (`127.0.0.0/8`), IPv6 loopback (`::1`), and IPv4-mapped IPv6
+/// loopback (`::ffff:127.0.0.0/104`).
+pub(crate) fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+    }
+}
+
 /// Which phone asks, and for an item it sends, the item's name.
 fn origin(req: &Request) -> Option<Origin> {
     Origin::parse(header_val(req, "X-Phone-Id")?, header_val(req, "X-Item-Key")?)
@@ -253,6 +262,7 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
         }
         (Method::Get, "/api/v1/presets") => handle_presets(req, ctx),
         (Method::Post, "/api/v1/push/register") => handle_push_register(req, ctx),
+        (Method::Delete, "/api/v1/push/register") => handle_push_unregister(req, ctx),
         (Method::Post, "/api/v1/admin/prepare-update") => handle_prepare_update(req, ctx),
         (Method::Get, "/api/v1/items") => {
             let _ = req.respond(json_response(200, &serde_json::json!({ "items": ctx.items(), "receiving": receiving() })));
@@ -873,7 +883,7 @@ fn handle_make_route(req: Request, method: Method, id: u64, action: Option<&str>
         (Method::Post, Some("cancel")) => req.respond(done(ctx.makes.cancel(id))),
         (Method::Delete, None) => req.respond(done(ctx.makes.remove(id))),
         (Method::Get, Some("path")) => {
-            let here = req.remote_addr().is_some_and(|a| a.ip().is_loopback());
+            let here = req.remote_addr().is_some_and(|a| is_loopback_ip(a.ip()));
             match ctx.makes.file(id).filter(|_| here) {
                 Some(p) => req.respond(json_response(200, &serde_json::json!({ "path": p }))),
                 None => req.respond(error_response(404, "No finished file")),
@@ -924,7 +934,7 @@ fn handle_item_route(req: Request, method: Method, rest: &str, ctx: &ServerCtx) 
         },
         // The window on this PC asks, to play it or show its folder; a phone has no use for it.
         (Method::Get, Some("path")) => {
-            let here = req.remote_addr().is_some_and(|a| a.ip().is_loopback());
+            let here = req.remote_addr().is_some_and(|a| is_loopback_ip(a.ip()));
             let _ = match ctx.backend.output_file(id).filter(|_| here) {
                 Some(p) => req.respond(json_response(200, &serde_json::json!({ "path": p }))),
                 None => req.respond(error_response(404, "No finished file")),
@@ -1017,10 +1027,22 @@ fn handle_library(mut req: Request, method: Method, rest: &str, ctx: &ServerCtx)
         let _ = req.respond(error_response(500, "APPDATA is not set"));
         return;
     };
+    let allow_private = cubiculum_private_unlocked(&req, ctx);
     let (key, action) = rest.split_once('/').map_or((rest, None), |(k, a)| (k, Some(a)));
     if key.is_empty() {
         let _ = match lib.of(&phone) {
-            Ok(items) if method == Method::Get => req.respond(json_response(200, &serde_json::json!({ "items": library_json(&items, &ctx.copies.of(&phone)) }))),
+            Ok(items) if method == Method::Get => {
+                let phone_tag = library::phone_tag(&phone);
+                let live_items = ctx.items();
+                let cub_works = cubiculum_dir(ctx)
+                    .and_then(|d| crate::studio::gallery::Gallery::at(d.join("gallery.json")).all().ok())
+                    .unwrap_or_default();
+                let sources: Vec<bool> = items
+                    .iter()
+                    .map(|r| has_library_source(r, &phone_tag, &live_items, &cub_works, allow_private, &items))
+                    .collect();
+                req.respond(json_response(200, &serde_json::json!({ "items": library_json_with_sources(&items, &sources, &ctx.copies.of(&phone)) })))
+            }
             Ok(_) => req.respond(error_response(404, "Not found")),
             Err(e) => req.respond(error_response(500, format!("{e:#}"))),
         };
@@ -1101,21 +1123,60 @@ fn handle_library(mut req: Request, method: Method, rest: &str, ctx: &ServerCtx)
 
 /// The list as phones get it: copies being made first. Where files are on this PC stays here.
 fn library_json(items: &[Record], making: &[share::Making]) -> Vec<serde_json::Value> {
+    let sources: Vec<bool> = items.iter().map(|r| sibling_pre_upscale_source(&r.file).is_some()).collect();
+    library_json_with_sources(items, &sources, making)
+}
+
+fn library_json_with_sources(items: &[Record], has_sources: &[bool], making: &[share::Making]) -> Vec<serde_json::Value> {
     let copies = making.iter().map(|m| {
         serde_json::json!({
             "key": m.key, "name": m.name, "state": if m.error.is_some() { "failed" } else { "making" },
             "fraction": m.fraction, "error": m.error, "width": m.width, "height": m.height,
-            "copy_of": m.copy_of, "preset": m.preset,
+            "copy_of": m.copy_of, "preset": m.preset, "has_source": false,
         })
     });
-    let done = items.iter().map(|r| {
+    let done = items.iter().enumerate().map(|(idx, r)| {
+        let has_source = has_sources.get(idx).copied().unwrap_or(false);
         serde_json::json!({
             "key": r.key, "name": r.name, "state": "ready", "kind": r.kind, "width": r.width, "height": r.height,
             "seconds": r.seconds, "bytes": r.bytes, "finished_unix_ms": r.finished_unix_ms,
-            "copy_of": r.copy_of, "preset": r.preset,
+            "copy_of": r.copy_of, "preset": r.preset, "has_source": has_source,
         })
     });
     copies.chain(done).collect()
+}
+
+fn has_library_source(
+    record: &Record,
+    phone_tag: &str,
+    live_items: &[ItemSnapshot],
+    cub_works: &[crate::studio::gallery::Work],
+    allow_private: bool,
+    all_records: &[Record],
+) -> bool {
+    if let Some(work) = cub_works.iter().find(|w| w.file == record.file) {
+        if work.adult && !allow_private {
+            return false;
+        }
+        if work.source.as_deref().is_some_and(Path::is_file) {
+            return true;
+        }
+    }
+    if live_items
+        .iter()
+        .find(|i| i.key.as_deref() == Some(&record.key) && i.phone.as_deref() == Some(phone_tag))
+        .and_then(|i| i.path.as_deref())
+        .is_some_and(|p| p.is_file() && p != record.file)
+    {
+        return true;
+    }
+    if let Some(orig_key) = &record.copy_of
+        && let Some(parent) = all_records.iter().find(|r| r.key == *orig_key)
+        && (sibling_pre_upscale_source(&parent.file).is_some() || (parent.file.is_file() && parent.file != record.file))
+    {
+        return true;
+    }
+    sibling_pre_upscale_source(&record.file).is_some()
 }
 
 /// Made the first time it is asked for, then kept.
@@ -1138,14 +1199,17 @@ fn cubiculum_dir(ctx: &ServerCtx) -> Option<PathBuf> {
     ctx.cubiculum_dir.clone().or_else(crate::studio::data_dir)
 }
 
-fn cubiculum_adult_enabled(ctx: &ServerCtx) -> bool {
+fn cubiculum_settings(ctx: &ServerCtx) -> crate::studio::settings::Settings {
     match &ctx.cubiculum_dir {
         Some(dir) => crate::studio::store::Store::at(dir.join("settings.json"))
             .read::<crate::studio::settings::Settings>()
-            .map(|s| s.adult)
-            .unwrap_or(false),
-        None => crate::studio::settings::Settings::load().map(|s| s.adult).unwrap_or(false),
+            .unwrap_or_default(),
+        None => crate::studio::settings::Settings::load().unwrap_or_default(),
     }
+}
+
+fn cubiculum_adult_enabled(ctx: &ServerCtx) -> bool {
+    cubiculum_settings(ctx).adult
 }
 
 fn cubiculum_private_unlocked(req: &Request, ctx: &ServerCtx) -> bool {
@@ -1157,7 +1221,9 @@ fn resolve_comfy(ctx: &ServerCtx) -> Option<crate::comfy::Comfy> {
         return Some(c);
     }
     let cfg = crate::config::Config::load(None).ok()?;
-    crate::comfy::Comfy::find(&cfg.comfyui, &cfg.comfyui_models).ok()
+    let settings = cubiculum_settings(ctx);
+    let (comfy_root, comfy_models) = crate::studio::settings::effective_comfy_paths(&cfg, &settings);
+    crate::comfy::Comfy::find(&comfy_root, &comfy_models).ok()
 }
 
 fn json_response_no_store(status: u16, value: &impl Serialize, no_store: bool) -> Response<io::Cursor<Vec<u8>>> {
@@ -1227,9 +1293,21 @@ fn handle_push_register(mut req: Request, ctx: &ServerCtx) {
     };
 }
 
+/// Removes a phone's RFC 8291 + VAPID UnifiedPush subscription (`DELETE /api/v1/push/register`).
+fn handle_push_unregister(req: Request, ctx: &ServerCtx) {
+    let Some(phone_id) = header_val(&req, "X-Phone-Id").filter(|p| library::is_id(p)).map(str::to_string) else {
+        let _ = req.respond(error_response(400, "Expected a valid phone id in X-Phone-Id"));
+        return;
+    };
+    let _ = match ctx.push.unregister(&phone_id) {
+        Ok(_) => req.respond(json_response(200, &serde_json::json!({ "ok": true }))),
+        Err(e) => req.respond(error_response(500, format!("{e:#}"))),
+    };
+}
+
 /// Loopback-only administrative drain hook invoked by `officina update` before atomic swap.
 fn handle_prepare_update(req: Request, ctx: &ServerCtx) {
-    if !req.remote_addr().is_some_and(|a| a.ip().is_loopback()) {
+    if !req.remote_addr().is_some_and(|a| is_loopback_ip(a.ip())) {
         let _ = req.respond(error_response(403, "Loopback access only"));
         return;
     }
@@ -1352,25 +1430,57 @@ struct AutoMaskReq {
     source_work_id: Option<String>,
     image_b64: Option<String>,
     point: Option<[f32; 2]>,
+    x: Option<f32>,
+    y: Option<f32>,
     #[serde(rename = "box")]
     bbox: Option<[f32; 4]>,
 }
 
 fn parse_point_header(val: Option<&str>) -> Option<[f32; 2]> {
     let mut parts = val?.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
-    Some([parts.next()?, parts.next()?])
+    let (x, y) = (parts.next()?, parts.next()?);
+    (x.is_finite() && y.is_finite()).then_some([x, y])
+}
+
+fn parse_xy_headers(x: Option<&str>, y: Option<&str>) -> Option<[f32; 2]> {
+    let x = x?.trim().parse::<f32>().ok()?;
+    let y = y?.trim().parse::<f32>().ok()?;
+    (x.is_finite() && y.is_finite()).then_some([x, y])
+}
+
+fn parse_query_xy(raw_url: &str) -> Option<[f32; 2]> {
+    let (_, query) = raw_url.split_once('?')?;
+    let (mut x, mut y) = (None, None);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "x" => x = v.trim().parse::<f32>().ok(),
+                "y" => y = v.trim().parse::<f32>().ok(),
+                _ => {}
+            }
+        }
+    }
+    let (x, y) = (x?, y?);
+    (x.is_finite() && y.is_finite()).then_some([x, y])
 }
 
 fn parse_box_header(val: Option<&str>) -> Option<[f32; 4]> {
     let mut parts = val?.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
-    Some([parts.next()?, parts.next()?, parts.next()?, parts.next()?])
+    let b = [parts.next()?, parts.next()?, parts.next()?, parts.next()?];
+    b.iter().all(|v| v.is_finite()).then_some(b)
 }
 
 /// Non-blocking single-frame SAM 3.1 auto-mask segmentation (`POST /api/v1/make/auto-mask`).
 /// Returns `409 {"error": "gpu_busy"}` immediately if any GPU workload is active.
 fn handle_make_auto_mask(mut req: Request, ctx: &ServerCtx) {
+    let raw_url = req.url().to_string();
     let content_type = header_val(&req, "Content-Type").unwrap_or("").to_ascii_lowercase();
     let allow_private = cubiculum_private_unlocked(&req, ctx);
+    let hdr_point = parse_point_header(header_val(&req, "X-Point"))
+        .or_else(|| parse_xy_headers(header_val(&req, "X-Mask-X"), header_val(&req, "X-Mask-Y")))
+        .or_else(|| parse_query_xy(&raw_url));
+    let hdr_box = parse_box_header(header_val(&req, "X-Box"));
+    let hdr_work_id = header_val(&req, "X-Source-Work-Id").map(str::to_string);
 
     let (source_work_id, raw_image_bytes, point, bbox) = if content_type.starts_with("image/") {
         let mut bytes = Vec::new();
@@ -1382,12 +1492,7 @@ fn handle_make_auto_mask(mut req: Request, ctx: &ServerCtx) {
             let _ = req.respond(error_response(413, "Image exceeds 10 MiB limit"));
             return;
         }
-        (
-            None,
-            Some(bytes),
-            parse_point_header(header_val(&req, "X-Point")),
-            parse_box_header(header_val(&req, "X-Box")),
-        )
+        (hdr_work_id, Some(bytes), hdr_point, hdr_box)
     } else {
         let mut body = String::new();
         if req.as_reader().take(MAX_AUTO_MASK_BYTES + 64 * 1024).read_to_string(&mut body).is_err() {
@@ -1408,7 +1513,12 @@ fn handle_make_auto_mask(mut req: Request, ctx: &ServerCtx) {
             },
             None => None,
         };
-        (parsed.source_work_id, decoded, parsed.point, parsed.bbox)
+        let json_point = parsed
+            .point
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .or_else(|| parsed.x.zip(parsed.y).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| [x, y]));
+        let json_box = parsed.bbox.filter(|b| b.iter().all(|v| v.is_finite()));
+        (parsed.source_work_id.or(hdr_work_id), decoded, json_point.or(hdr_point), json_box.or(hdr_box))
     };
 
     if point.is_none() && bbox.is_none() {
@@ -1517,6 +1627,16 @@ fn handle_make_auto_mask(mut req: Request, ctx: &ServerCtx) {
     }
 }
 
+fn shape_wire(shape: crate::create::Shape) -> &'static str {
+    match shape {
+        crate::create::Shape::Square => "square",
+        crate::create::Shape::Portrait => "portrait",
+        crate::create::Shape::Tall => "tall",
+        crate::create::Shape::Landscape => "landscape",
+        crate::create::Shape::Wide => "wide",
+    }
+}
+
 /// Origin for headless Film Supervision Deck actions (reusing `X-Phone-Id`/`X-Item-Key` when sent).
 fn film_action_origin(req: &Request) -> Origin {
     if let Some(o) = origin(req) {
@@ -1584,6 +1704,8 @@ fn handle_cubiculum_films(req: Request, method: Method, rest: &str, ctx: &Server
                 "id": f.id,
                 "name": f.name,
                 "made_unix": f.made_unix,
+                "shape": shape_wire(f.shape),
+                "style": f.style,
                 "shot_count": f.shots.len(),
                 "seconds": seconds,
                 "approved_count": approved_count,
@@ -1591,6 +1713,7 @@ fn handle_cubiculum_films(req: Request, method: Method, rest: &str, ctx: &Server
                 "outdated_count": outdated_count,
                 "has_draft": has_draft,
                 "is_private": is_private,
+                "private": is_private,
             }));
         }
         let _ = req.respond(json_response_no_store(
@@ -1632,10 +1755,12 @@ fn handle_cubiculum_films(req: Request, method: Method, rest: &str, ctx: &Server
                         (true, false) => s.motion.trim().to_string(),
                         (true, true) => String::new(),
                     };
+                    let still_approved = film.is_approved(idx, &works);
                     let shot_private = is_private
                         || still.is_some_and(|w| w.adult)
                         || clip.is_some_and(|w| w.adult);
                     serde_json::json!({
+                        "id": s.id,
                         "shot_id": s.id,
                         "index": idx,
                         "start": film.start(idx).as_str(),
@@ -1644,13 +1769,18 @@ fn handle_cubiculum_films(req: Request, method: Method, rest: &str, ctx: &Server
                         "motion": s.motion,
                         "still_fit": film.still_fit(idx, &works).as_str(),
                         "clip_fit": film.clip_fit(idx, &works).as_str(),
-                        "still_approved": film.is_approved(idx, &works),
+                        "still_approved": still_approved,
+                        "approved": still_approved,
                         "still_work_id": still.map(|w| w.id.as_str()),
                         "clip_work_id": clip.map(|w| w.id.as_str()),
                         "is_private": shot_private,
+                        "private": shot_private,
                     })
                 })
                 .collect();
+            let outdated_count = (0..film.shots.len())
+                .filter(|&n| film.clip_fit(n, &works) == crate::studio::film::Fit::OutOfDate)
+                .count();
             let has_draft = drafts_dir.join(format!("{}.mp4", film.id)).is_file();
             let _ = req.respond(json_response_no_store(
                 200,
@@ -1658,7 +1788,11 @@ fn handle_cubiculum_films(req: Request, method: Method, rest: &str, ctx: &Server
                     "id": film.id,
                     "name": film.name,
                     "made_unix": film.made_unix,
+                    "shape": shape_wire(film.shape),
+                    "style": film.style,
+                    "outdated_count": outdated_count,
                     "is_private": is_private,
+                    "private": is_private,
                     "has_draft": has_draft,
                     "shots": shots,
                 }),
@@ -1739,7 +1873,7 @@ fn handle_cubiculum_films(req: Request, method: Method, rest: &str, ctx: &Server
         (Method::Post, [_, "remake-outdated"]) => {
             let indices = film.clips_to_make(&works, true);
             if indices.is_empty() {
-                let _ = req.respond(json_response_no_store(202, &serde_json::json!({ "items": [] }), is_private));
+                let _ = req.respond(json_response_no_store(202, &serde_json::json!({ "queued": 0, "items": [] }), is_private));
                 return;
             }
             let mut requests = Vec::with_capacity(indices.len());
@@ -1771,7 +1905,11 @@ fn handle_cubiculum_films(req: Request, method: Method, rest: &str, ctx: &Server
                     }
                 }
             }
-            let _ = req.respond(json_response_no_store(202, &serde_json::json!({ "items": items }), is_private));
+            let _ = req.respond(json_response_no_store(
+                202,
+                &serde_json::json!({ "queued": items.len(), "items": items }),
+                is_private,
+            ));
         }
         (Method::Post, [_, "draft"]) => {
             let cut = match film.cut(&works, true) {
@@ -1837,6 +1975,7 @@ fn handle_cubiculum_works(req: Request, method: Method, rest: &str, ctx: &Server
 
         let mut items = Vec::new();
         let mut private_locked_count: usize = 0;
+        let mut any_private = false;
         for w in works {
             if !w.file.is_file() {
                 continue;
@@ -1847,8 +1986,10 @@ fn handle_cubiculum_works(req: Request, method: Method, rest: &str, ctx: &Server
                 }
                 continue;
             }
+            any_private |= w.adult;
             let name = w.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| w.id.clone());
             let bytes = if w.bytes > 0 { w.bytes } else { std::fs::metadata(&w.file).map_or(0, |m| m.len()) };
+            let has_source = w.source.as_deref().is_some_and(Path::is_file);
             items.push(serde_json::json!({
                 "key": format!("cub:{}", w.id),
                 "name": name,
@@ -1864,9 +2005,14 @@ fn handle_cubiculum_works(req: Request, method: Method, rest: &str, ctx: &Server
                 "favourite": w.favourite,
                 "adult": w.adult,
                 "model": w.model,
+                "has_source": has_source,
             }));
         }
-        let _ = req.respond(json_response(200, &serde_json::json!({ "items": items, "private_locked_count": private_locked_count })));
+        let _ = req.respond(json_response_no_store(
+            200,
+            &serde_json::json!({ "items": items, "private_locked_count": private_locked_count }),
+            any_private || allow_private,
+        ));
         return;
     }
 
@@ -1878,7 +2024,7 @@ fn handle_cubiculum_works(req: Request, method: Method, rest: &str, ctx: &Server
         let _ = req.respond(error_response(404, "Not found"));
         return;
     }
-    let valid_route = matches!((&method, action), (Method::Get, "thumbnail" | "file") | (Method::Post, "favourite"));
+    let valid_route = matches!((&method, action), (Method::Get, "thumbnail" | "file" | "source") | (Method::Post, "favourite"));
     if !valid_route {
         let _ = req.respond(error_response(404, "Not found"));
         return;
@@ -1923,6 +2069,13 @@ fn handle_cubiculum_works(req: Request, method: Method, rest: &str, ctx: &Server
             };
         }
         (Method::Get, "file") => send_file(req, &work.file, work.adult),
+        (Method::Get, "source") => {
+            let Some(src) = work.source.filter(|p| p.is_file()) else {
+                let _ = req.respond(error_response(404, "Pre-upscale source file is not available"));
+                return;
+            };
+            send_file(req, &src, work.adult);
+        }
         (Method::Post, "favourite") => {
             let mut next_fav = None;
             let res = gallery.update(&work.id, |w| {
@@ -1930,7 +2083,7 @@ fn handle_cubiculum_works(req: Request, method: Method, rest: &str, ctx: &Server
                 next_fav = Some(w.favourite);
             });
             let _ = match (res, next_fav) {
-                (Ok(()), Some(favourite)) => req.respond(json_response(200, &serde_json::json!({ "favourite": favourite }))),
+                (Ok(()), Some(favourite)) => req.respond(json_response_no_store(200, &serde_json::json!({ "favourite": favourite }), work.adult)),
                 (Ok(()), None) => req.respond(error_response(404, "Work not found")),
                 (Err(e), _) => req.respond(error_response(500, format!("{e:#}"))),
             };

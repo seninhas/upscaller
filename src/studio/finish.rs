@@ -161,6 +161,16 @@ fn detected_gpu(tools: &Tools) -> &'static Gpu {
     GPU.get_or_init(|| crate::gpu::detect(tools))
 }
 
+/// CPU/fallback H.264 encoder arguments respecting LGPL FFmpeg builds (`h264_mf` when `libx264` is absent).
+fn h264_software_args(gpu: &Gpu) -> Vec<&'static str> {
+    let enc = Codec::H264.software_for(gpu);
+    if enc == "h264_mf" {
+        vec!["-c:v", enc, "-rate_control", "quality", "-quality", "90", "-pix_fmt", "yuv420p"]
+    } else {
+        vec!["-c:v", enc, "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p"]
+    }
+}
+
 fn append_model_note(model: &mut String, note: &str) {
     if note.is_empty() {
         return;
@@ -671,7 +681,7 @@ fn native_smooth_video(
         if w.max(h) <= 4096 && crate::video_edit::has_h264_nvenc(tools) {
             enc_cmd.args(["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "19", "-rc", "vbr", "-b:v", "0", "-pix_fmt", "yuv420p"]);
         } else {
-            enc_cmd.args(["-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p"]);
+            enc_cmd.args(h264_software_args(detected_gpu(tools)));
         }
         if media.audio.iter().all(|a| matches!(a.codec.as_str(), "aac" | "ac3" | "eac3" | "mp3" | "opus" | "flac" | "alac")) {
             enc_cmd.args(["-c:a", "copy"]);
@@ -890,7 +900,7 @@ fn native_face_video(
         if w.max(h) <= 4096 && crate::video_edit::has_h264_nvenc(tools) {
             enc_cmd.args(["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "19", "-rc", "vbr", "-b:v", "0", "-pix_fmt", "yuv420p"]);
         } else {
-            enc_cmd.args(["-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p"]);
+            enc_cmd.args(h264_software_args(detected_gpu(tools)));
         }
         if media.audio.iter().all(|a| matches!(a.codec.as_str(), "aac" | "ac3" | "eac3" | "mp3" | "opus" | "flac" | "alac")) {
             enc_cmd.args(["-c:a", "copy"]);
@@ -1283,6 +1293,17 @@ mod tests {
         let avail_comfy = available(&tools, Ok(&comfy));
         assert!(!avail_comfy.smooth_native() && avail_comfy.smooth == Ok("RIFE ready (ComfyUI)"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finish_h264_software_fallback_uses_h264_mf_on_lgpl_builds() {
+        let lgpl = Gpu { h264_mf: true, has_libx264: false, ..Default::default() };
+        let mf_args = h264_software_args(&lgpl).join(" ");
+        assert!(mf_args.contains("-c:v h264_mf") && !mf_args.contains("libx264"), "{mf_args}");
+
+        let gpl = Gpu { h264_mf: true, has_libx264: true, ..Default::default() };
+        let x264_args = h264_software_args(&gpl).join(" ");
+        assert!(x264_args.contains("-c:v libx264"), "{x264_args}");
     }
 
     /// Finishes a picture and a clip for real, both with a face or without:

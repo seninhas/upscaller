@@ -9,7 +9,7 @@ use upscaler::shell;
 use upscaler::studio::film::MAX_CAST_REFS;
 use upscaler::studio::gallery::Work;
 use upscaler::studio::{Request, Task};
-use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, BORDER, DIVIDER, RADIUS, SIDEBAR, TEXT, WEAK};
+use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, BORDER, CANVAS, RADIUS, SIDEBAR, WEAK};
 use upscaler::units;
 
 use crate::{App, Ask, Mode, Stage, StudioIntent, TargetKind, Want, canvas, name_of};
@@ -22,11 +22,20 @@ pub enum Filter {
     Private,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaFilter {
+    #[default]
+    All,
+    Images,
+    Videos,
+}
+
 /// Cached filtered gallery list so searching doesn't allocate lowercased strings on every frame.
 #[derive(Default)]
 pub struct ShownCache {
     works_version: u64,
     filter: Filter,
+    media_filter: MediaFilter,
     search: String,
     initialized: bool,
     results: Vec<Arc<Work>>,
@@ -74,6 +83,7 @@ pub fn shown(app: &mut App) -> Vec<Arc<Work>> {
     if app.shown_cache.initialized
         && app.shown_cache.works_version == app.works_version
         && app.shown_cache.filter == app.filter
+        && app.shown_cache.media_filter == app.media_filter
         && app.shown_cache.search == app.search
     {
         return app.shown_cache.results.clone();
@@ -87,18 +97,24 @@ pub fn shown(app: &mut App) -> Vec<Arc<Work>> {
             Filter::Favourites => w.favourite && !w.adult,
             Filter::Private => app.s.adult && w.adult,
         })
+        .filter(|w| match app.media_filter {
+            MediaFilter::All => true,
+            MediaFilter::Images => !w.is_clip(),
+            MediaFilter::Videos => w.is_clip(),
+        })
         .filter(|w| app.search.trim().is_empty() || w.matches(&app.search))
         .cloned()
         .collect();
     app.shown_cache.works_version = app.works_version;
     app.shown_cache.filter = app.filter;
+    app.shown_cache.media_filter = app.media_filter;
     app.shown_cache.search.clone_from(&app.search);
     app.shown_cache.initialized = true;
     app.shown_cache.results = results.clone();
     results
 }
 
-fn filters(ui: &mut egui::Ui, app: &mut App) {
+fn filters(ui: &mut egui::Ui, app: &mut App, show_media_chips: bool) {
     let private = app.works.iter().filter(|w| w.adult).count();
     let mut options = vec![(Filter::All, "ALL".to_string()), (Filter::Favourites, "★ FAVORITES".into())];
     if app.s.adult {
@@ -111,7 +127,23 @@ fn filters(ui: &mut egui::Ui, app: &mut App) {
             app.filter = f;
         }
     }
-    ui.add(egui::TextEdit::singleline(&mut app.search).hint_text("Search").desired_width(170.0));
+    if show_media_chips {
+        ui.add_space(4.0);
+        for (mf, label) in [(MediaFilter::All, "ALL"), (MediaFilter::Images, "IMAGES"), (MediaFilter::Videos, "VIDEOS")] {
+            if theme::chip(ui, label, app.media_filter == mf, ACCENT).clicked() {
+                app.media_filter = mf;
+            }
+        }
+    }
+    let search_w = if show_media_chips {
+        (ui.available_width() - 120.0).clamp(110.0, 180.0)
+    } else {
+        (ui.available_width() - 32.0).clamp(72.0, 160.0)
+    };
+    ui.add(egui::TextEdit::singleline(&mut app.search).hint_text("Search").desired_width(search_w));
+    if !app.search.is_empty() && theme::micro_btn(ui, "×").on_hover_text("Clear search").clicked() {
+        app.search.clear();
+    }
 }
 
 fn thumb(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>, size: Vec2, on: bool) -> egui::Response {
@@ -120,7 +152,7 @@ fn thumb(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>, size: Vec2, on: bool) 
         return r;
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, RADIUS, Color32::from_rgb(10, 11, 13));
+    painter.rect_filled(rect, RADIUS, CANVAS);
     let hidden = app.hidden(w);
     let want = if hidden { Want::Blur(w.file.clone()) } else { Want::Thumb(w.file.clone()) };
     if let Some(t) = app.look(&want) {
@@ -155,11 +187,34 @@ fn thumb(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>, size: Vec2, on: bool) 
 }
 
 pub fn strip(ui: &mut egui::Ui, app: &mut App) {
-    let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(12, 8)).stroke(Stroke::new(1.0, DIVIDER));
+    let total_visible = app.works.iter().filter(|w| app.s.adult || !w.adult).count();
+    if !app.recent_strip_open {
+        let frame = theme::panel_frame(SIDEBAR).inner_margin(Margin::symmetric(12, 2));
+        egui::Panel::bottom("strip").frame(frame).exact_size(28.0).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                if theme::micro_btn(ui, &format!("RECENT [{total_visible}] ▾"))
+                    .on_hover_text("Expand recent works strip")
+                    .clicked()
+                {
+                    app.recent_strip_open = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(theme::weak("Recent works from Gallery").size(11.0));
+                });
+            });
+        });
+        return;
+    }
+    let frame = theme::panel_frame(SIDEBAR).inner_margin(Margin::symmetric(12, 8));
     egui::Panel::bottom("strip").frame(frame).exact_size(142.0).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(theme::mono("MADE HERE", 11.5, TEXT));
-            filters(ui, app);
+            if theme::micro_btn(ui, &format!("RECENT [{total_visible}] ▴"))
+                .on_hover_text("Collapse recent works strip to reclaim canvas space")
+                .clicked()
+            {
+                app.recent_strip_open = false;
+            }
+            filters(ui, app, false);
         });
         let works = shown(app);
         if works.is_empty() {
@@ -329,7 +384,7 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
                 }
                 app.add_ref(w.file.clone());
             }
-            if theme::micro_btn(ui, "COPY").on_hover_text("Copy image to clipboard (Ctrl+C)").clicked() {
+            if theme::micro_btn(ui, "COPY").on_hover_text("Copy image (Ctrl+C)").clicked() {
                 app.copy_image_file(&w.file);
             }
         }
@@ -364,7 +419,7 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
         if theme::micro_btn(ui, "UPSCALE").on_hover_text("Send to Officina").clicked() {
             app.send_to_officina(&w.file);
         }
-        if theme::micro_btn(ui, "FOLDER").on_hover_text(w.file.display().to_string()).clicked() {
+        if theme::micro_btn(ui, "FOLDER").on_hover_text(format!("Show in folder — {}", w.file.display())).clicked() {
             shell::reveal(&w.file);
         }
         if theme::micro_btn(ui, "DELETE").on_hover_text("Move to Recycle Bin (Delete)").clicked() {
@@ -375,9 +430,15 @@ pub fn actions(ui: &mut egui::Ui, app: &mut App, w: &Arc<Work>) {
 
 pub fn grid(ui: &mut egui::Ui, app: &mut App) {
     egui::CentralPanel::default_margins().frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::same(12))).show(ui, |ui| {
-        ui.horizontal(|ui| filters(ui, app));
+        let mut works = Vec::new();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            filters(ui, app, true);
+            works = shown(app);
+            let n = works.len();
+            ui.label(theme::mono(format!("{n} WORK{}", if n == 1 { "" } else { "S" }), 10.5, WEAK));
+        });
         ui.add_space(6.0);
-        let works = shown(app);
         if works.is_empty() {
             ui.label(theme::weak(if app.works.is_empty() { "What you create shows up here with full provenance." } else { "No matching works." }));
             return;
@@ -392,7 +453,11 @@ pub fn grid(ui: &mut egui::Ui, app: &mut App) {
                     for w in works.iter().skip(row * columns).take(columns) {
                         let on = app.picked.as_ref() == Some(&w.id);
                         let r = thumb(ui, app, w, Vec2::splat(side), on);
-                        if r.clicked() {
+                        if r.double_clicked() {
+                            app.picked = Some(w.id.clone());
+                            app.lightbox = Some(w.id.clone());
+                            app.view = Default::default();
+                        } else if r.clicked() {
                             app.picked = Some(w.id.clone());
                             app.view = Default::default();
                         }
@@ -466,10 +531,30 @@ fn settings_of(w: &Work) -> Vec<(&'static str, String)> {
 
 pub fn details(ui: &mut egui::Ui, app: &mut App) {
     let Some(w) = app.picked.as_ref().and_then(|id| app.work(id)).cloned() else { return };
-    let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, DIVIDER));
-    egui::Panel::right("details").frame(frame).resizable(false).exact_size(420.0).show(ui, |ui| {
+    let width = (ui.available_width() * 0.36).clamp(310.0, 420.0);
+    let frame = theme::panel_frame(SIDEBAR).inner_margin(Margin::same(12));
+    let mut close_details = false;
+    let mut open_lightbox = false;
+    egui::Panel::right("details").frame(frame).resizable(false).exact_size(width).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if theme::micro_btn(ui, "×").on_hover_text("Close details panel").clicked() {
+                    close_details = true;
+                }
+                if theme::micro_btn(ui, "LIGHTBOX").on_hover_text("Open fullscreen Lightbox (double-click any thumbnail)").clicked() {
+                    open_lightbox = true;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let heading = if app.hidden(&w) { "Private".to_string() } else { short_title(&w) };
+                    ui.add(egui::Label::new(theme::strong(heading, 13.0)).truncate());
+                });
+            });
+        });
+        ui.add_space(6.0);
+        let preview_h = (ui.available_height() * 0.42).clamp(200.0, 300.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            canvas::look_at(ui, app, &w, 300.0);
+            canvas::look_at(ui, app, &w, preview_h);
             ui.add_space(6.0);
             if app.hidden(&w) {
                 return;
@@ -507,6 +592,121 @@ pub fn details(ui: &mut egui::Ui, app: &mut App) {
             }
         });
     });
+    if close_details {
+        app.picked = None;
+    } else if open_lightbox {
+        app.lightbox = Some(w.id.clone());
+        app.view = Default::default();
+    }
+}
+
+/// Fullscreen matte `CANVAS` Lightbox modal for inspecting Gallery works (`←`/`→`, `F`, Hold-Spacebar compare, `Esc`).
+pub fn lightbox(ui: &mut egui::Ui, app: &mut App) {
+    let Some(id) = app.lightbox.clone() else { return };
+    let Some(w) = app.work(&id).cloned() else {
+        app.lightbox = None;
+        return;
+    };
+    let list = shown(app);
+    let pos = list.iter().position(|item| item.id == w.id);
+    let total = list.len();
+    let can_prev = pos.is_some_and(|i| i > 0);
+    let can_next = pos.is_some_and(|i| i + 1 < total);
+
+    let mut close = false;
+    let mut step: Option<bool> = None;
+    let mut edit_now = false;
+    let rect = ui.ctx().content_rect();
+
+    egui::Area::new(egui::Id::unique("gallery-lightbox"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(CANVAS)
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_min_size(rect.size() - Vec2::splat(32.0));
+                    ui.set_max_size(rect.size() - Vec2::splat(32.0));
+                    // Top bar
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if theme::micro_btn(ui, "×").on_hover_text("Close Lightbox (Esc)").clicked() {
+                                close = true;
+                            }
+                            if ui.add_enabled(can_next, theme::micro_button("▶")).on_hover_text("Next work (→)").clicked() {
+                                step = Some(true);
+                            }
+                            if ui.add_enabled(can_prev, theme::micro_button("◀")).on_hover_text("Previous work (←)").clicked() {
+                                step = Some(false);
+                            }
+                            if let Some(i) = pos {
+                                ui.label(theme::mono(format!("{} / {total}", i + 1), 11.0, WEAK));
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let title = if app.hidden(&w) { "Private".to_string() } else { short_title(&w) };
+                                ui.add(egui::Label::new(theme::strong(title, 14.0)).truncate());
+                                ui.label(theme::mono(about(&w), 11.0, WEAK));
+                                if !w.is_clip() && !app.hidden(&w) && (w.source.is_some() || !w.parents.is_empty()) {
+                                    ui.label(theme::mono("· HOLD SPACE FOR ORIGINAL", 10.5, WEAK));
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    // Main stage media
+                    let media_h = (ui.available_height() - 40.0).max(160.0);
+                    canvas::look_at(ui, app, &w, media_h);
+                    ui.add_space(8.0);
+
+                    // Bottom action bar
+                    if !app.hidden(&w) {
+                        ui.horizontal_wrapped(|ui| {
+                            if theme::micro_primary(ui, "EDIT", true)
+                                .on_hover_text("Load as Stage target in Studio")
+                                .clicked()
+                            {
+                                edit_now = true;
+                            }
+                            if !w.is_clip()
+                                && theme::micro_btn(ui, "COPY").on_hover_text("Copy image (Ctrl+C)").clicked()
+                            {
+                                app.copy_image_file(&w.file);
+                            }
+                            if theme::micro_btn(ui, if w.favourite { "★ FAVORITE" } else { "☆ FAVORITE" })
+                                .on_hover_text("Toggle favorite (F)")
+                                .clicked()
+                            {
+                                app.update_work(&w.id, |w| w.favourite = !w.favourite);
+                            }
+                            if theme::micro_btn(ui, "UPSCALE").on_hover_text("Send to Officina").clicked() {
+                                app.send_to_officina(&w.file);
+                            }
+                            if theme::micro_btn(ui, "FOLDER").on_hover_text(format!("Show in folder — {}", w.file.display())).clicked() {
+                                shell::reveal(&w.file);
+                            }
+                            if theme::micro_btn(ui, "DELETE").on_hover_text("Move to Recycle Bin (Delete)").clicked() {
+                                app.ask = Some(Ask::Delete(vec![w.id.clone()]));
+                            }
+                        });
+                    }
+                });
+        });
+
+    if edit_now {
+        app.lightbox = None;
+        if w.is_clip() {
+            go_studio(app, TargetKind::Video, StudioIntent::EditVideo, &w);
+        } else {
+            go_studio(app, TargetKind::Image, StudioIntent::EditImage, &w);
+        }
+    } else if close {
+        app.lightbox = None;
+    } else if let Some(forward) = step {
+        app.step_visible_work(forward);
+    }
 }
 
 fn family(ui: &mut egui::Ui, app: &mut App, all: &[Arc<Work>]) {

@@ -197,6 +197,11 @@ pub fn copy_image_to_clipboard(path: &Path, tools: Option<&Tools>) -> anyhow::Re
 
 fn main() -> eframe::Result {
     upscaler::logging::init(studio::APP_NAME);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        upscaler::update::sweep_previous(dir);
+    }
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(|a| std::path::absolute(&a).unwrap_or_else(|_| a.into())).filter(|p| p.is_file()).collect();
     let window = match studio::data_dir().map(|d| Window::claim(&d).map(|w| (d, w))) {
         // There is a window already: it gets the files, and comes to the front.
@@ -460,8 +465,9 @@ pub struct Models {
 }
 
 impl Models {
-    fn find(config: &Config) -> Self {
-        let comfy = Comfy::find(&config.comfyui, &config.comfyui_models).map_err(|e| format!("{e:#}"));
+    pub fn find(config: &Config, s: &Settings) -> Self {
+        let (comfy_root, comfy_models) = studio::effective_comfy_paths(config, s);
+        let comfy = Comfy::find(&comfy_root, &comfy_models).map_err(|e| format!("{e:#}"));
         let Ok(c) = &comfy else {
             let why = comfy.as_ref().err().cloned().unwrap_or_default();
             return Self {
@@ -600,11 +606,15 @@ pub struct Found {
 }
 
 pub enum Ask {
-    Settings,
+    Settings { force_shortcuts: Option<bool> },
     Adult,
     Delete(Vec<String>),
     /// A film, by id and name.
     DeleteFilm(String, String),
+    /// A shot inside the currently open film.
+    DeleteShot { index: usize, label: String },
+    /// A Cast & Locations member inside the currently open film.
+    DeleteCast { id: String, name: String },
     /// Confirmation guard when window close is requested while a job/download is running.
     CloseWhileWorking,
 }
@@ -678,9 +688,16 @@ pub struct App {
     /// Private works the user has clicked to reveal.
     pub revealed: HashSet<String>,
     pub filter: works::Filter,
+    pub media_filter: works::MediaFilter,
     pub search: String,
     /// Work selected in the Gallery inspector.
     pub picked: Option<String>,
+    /// Work open in the fullscreen Gallery Lightbox.
+    pub lightbox: Option<String>,
+    /// Collapsible left Queue rail visibility.
+    pub queue_rail_open: bool,
+    /// Collapsible Recent Works strip visibility in Studio.
+    pub recent_strip_open: bool,
     /// Takes marked to keep when viewing side by side.
     pub chosen: HashSet<String>,
     /// Film Room state.
@@ -782,6 +799,8 @@ impl App {
             works_changed: None,
             shown_cache: works::ShownCache::default(),
             paused: queue.waiting() > 0,
+            queue_rail_open: !queue.jobs.is_empty(),
+            recent_strip_open: false,
             queue,
             running: None,
             writing: None,
@@ -811,8 +830,10 @@ impl App {
             ask: None,
             revealed: HashSet::new(),
             filter: works::Filter::All,
+            media_filter: works::MediaFilter::All,
             search: String::new(),
             picked: None,
+            lightbox: None,
             chosen: HashSet::new(),
             room: film::Room::new(if disk { upscaler::studio::film::Films::open() } else { None }),
             looks: Looks { all: HashMap::new(), waiting: Vec::new(), loading: 0, turn: 0 },
@@ -872,6 +893,18 @@ impl App {
         }
     }
 
+    /// Number of queue jobs visible under the current adult-mode filter.
+    pub fn visible_queue_count(&self) -> usize {
+        self.queue
+            .jobs
+            .iter()
+            .filter(|j| {
+                let is_priv = !self.s.adult && (studio::is_adult_request(&j.request, &self.works) || self.request_uses_private_path(&j.request));
+                !(matches!(j.state, State::Failed(_)) && is_priv)
+            })
+            .count()
+    }
+
     /// Switches top-level workspace room, flushing any open Film plan first.
     pub fn switch_mode(&mut self, next: Mode) {
         if self.mode == next {
@@ -881,6 +914,7 @@ impl App {
         self.mode = next;
         self.s.last_mode = Some(next.as_key().to_string());
         self.brush.on = false;
+        self.lightbox = None;
         self.problem = save_err;
         self.view = Default::default();
     }
@@ -970,7 +1004,10 @@ impl App {
                 };
                 let next_id = list[next_idx].id.clone();
                 if self.picked.as_deref() != Some(next_id.as_str()) {
-                    self.picked = Some(next_id);
+                    self.picked = Some(next_id.clone());
+                    if self.lightbox.is_some() {
+                        self.lightbox = Some(next_id);
+                    }
                     self.view = Default::default();
                 }
             }
@@ -986,7 +1023,19 @@ impl App {
                     self.set_stage(Stage::Work(list[next_idx].id.clone()));
                 }
             }
-            Mode::Film => {}
+            Mode::Film => {
+                if let Some(f) = &self.room.open
+                    && !f.shots.is_empty()
+                {
+                    let next = if forward { (self.room.shot + 1).min(f.shots.len() - 1) } else { self.room.shot.saturating_sub(1) };
+                    if next != self.room.shot {
+                        self.room.shot = next;
+                        self.room.show_clip = true;
+                        self.room.tab = film::Tab::Shot;
+                        self.set_stage(Stage::Source);
+                    }
+                }
+            }
         }
     }
 
@@ -1322,11 +1371,12 @@ impl App {
     /// Probes FFmpeg and ComfyUI models on a background thread.
     pub fn find_programs(&self) {
         let config = self.config.clone();
+        let settings = self.s.clone();
         self.spawn(move |tx| {
             let _ = cached_gpu_card();
             let _ = upscaler::vram::glance();
             let _ = tx.send(Msg::Tools(Tools::find(&config).map(Box::new).map_err(|e| format!("{e:#}"))));
-            let _ = tx.send(Msg::Models(Box::new(Models::find(&config))));
+            let _ = tx.send(Msg::Models(Box::new(Models::find(&config, &settings))));
         });
     }
 
@@ -1414,6 +1464,9 @@ impl App {
         }
         if self.picked.as_ref().is_some_and(|id| private_ids.contains(id)) {
             self.picked = None;
+        }
+        if self.lightbox.as_ref().is_some_and(|id| private_ids.contains(id)) {
+            self.lightbox = None;
         }
         self.chosen.retain(|id| !private_ids.contains(id));
 
@@ -1738,6 +1791,54 @@ impl App {
         }
     }
 
+    /// Opens a file picker to add video clips to the currently open film (`Ctrl+O` in Film Room).
+    pub fn pick_film_clips(&mut self) {
+        if self.room.open.is_none() {
+            return;
+        }
+        if let Some(files) = rfd::FileDialog::new()
+            .set_title("Add video clips to film")
+            .add_filter("Videos", upscaler::media::VIDEO_EXTENSIONS)
+            .add_filter("All files", &["*"])
+            .pick_files()
+        {
+            self.drop_on_film(files);
+        }
+    }
+
+    /// Pastes a video clip path or cast reference bitmap/image into the open film (`Ctrl+V` in Film Room).
+    pub fn paste_in_film(&mut self, only_bitmap: bool) {
+        let Some(film) = &self.room.open else { return };
+        let has_cast = !film.cast.is_empty();
+        match ingest::read_clipboard() {
+            Ok(Some(src @ IngestSource::ClipboardImage { .. })) => {
+                if has_cast {
+                    self.ingest(src, IngestDest::FilmCast(0));
+                } else {
+                    self.problem = Some("Add a Cast & Locations entry first to paste a reference image.".into());
+                }
+            }
+            Ok(Some(IngestSource::File(p))) if !only_bitmap => {
+                if is_picture(&p) {
+                    if has_cast {
+                        self.ingest(IngestSource::File(p), IngestDest::FilmCast(0));
+                    } else {
+                        self.problem = Some("Add a Cast & Locations entry first to paste a reference image.".into());
+                    }
+                } else if upscaler::media::is_media_file(&p) {
+                    self.drop_on_film(vec![p]);
+                }
+            }
+            Ok(Some(src @ IngestSource::Url(_))) if !only_bitmap => {
+                if has_cast {
+                    self.ingest(src, IngestDest::FilmCast(0));
+                }
+            }
+            Ok(_) => {}
+            Err(e) if !only_bitmap => self.problem = Some(format!("Could not read clipboard: {e:#}")),
+            Err(_) => {}
+        }
+    }
     /// Opens dropped or command-line files: first file becomes the Primary Target Stage;
     /// additional images join the `@1..@9` Reference Tray.
     pub fn open(&mut self, files: Vec<PathBuf>) {
@@ -2065,6 +2166,7 @@ impl App {
         }
         let (Some(Ok(tools)), Some(gallery)) = (self.tools.clone(), self.gallery.clone()) else { return };
         let Some(job) = self.queue.start_next() else { return };
+        self.queue_rail_open = true;
         self.save_queue();
         let cancel = Cancel::default();
         self.running = Some((job.id, cancel.clone(), Progress { stage: "Starting".into(), ..Progress::default() }));
@@ -2254,11 +2356,15 @@ impl App {
                 }
                 Msg::Checked(requests, Ok(())) => {
                     self.room.asking = false;
+                    let added = !requests.is_empty();
                     for r in requests {
                         // Asked for again, so that it failed before is no longer news.
                         let same = |o: &Request| o.film.is_some() && o.film == r.film && o.task.makes_clip() == r.task.makes_clip();
                         self.queue.jobs.retain(|j| !(matches!(j.state, State::Failed(_)) && same(&j.request)));
                         self.queue.add(r);
+                    }
+                    if added {
+                        self.queue_rail_open = true;
                     }
                     self.save_queue();
                 }
@@ -2367,6 +2473,12 @@ impl App {
                         self.problem = Some(why);
                     }
                     self.read_gallery();
+                    if self.picked.as_ref().is_some_and(|id| ids.contains(id)) {
+                        self.picked = None;
+                    }
+                    if self.lightbox.as_ref().is_some_and(|id| ids.contains(id)) {
+                        self.lightbox = None;
+                    }
                     for stage in self.stages.values_mut() {
                         match stage {
                             Stage::Work(id) if ids.contains(id) => *stage = Stage::Source,
@@ -2867,11 +2979,19 @@ impl eframe::App for App {
                 self.switch_mode(Mode::Gallery);
             }
 
-            if open && self.mode != Mode::Film {
-                panels::pick_source(self);
+            if open {
+                if self.mode == Mode::Film {
+                    self.pick_film_clips();
+                } else {
+                    panels::pick_source(self);
+                }
             }
-            if paste && self.mode != Mode::Film {
-                self.paste_clipboard(IngestDest::Stage, text_focused);
+            if paste {
+                if self.mode == Mode::Film {
+                    self.paste_in_film(text_focused);
+                } else {
+                    self.paste_clipboard(IngestDest::Stage, text_focused);
+                }
             }
             if copy && !text_focused && !wants_kbd {
                 self.copy_stage_image();
@@ -2882,7 +3002,9 @@ impl eframe::App for App {
 
             if !text_focused {
                 if back && !self.view.marking {
-                    if self.url_input_open {
+                    if self.lightbox.is_some() {
+                        self.lightbox = None;
+                    } else if self.url_input_open {
                         self.url_input_open = false;
                     } else if self.brush.on {
                         self.brush.on = false;
@@ -2915,8 +3037,8 @@ impl eframe::App for App {
             }
         }
 
-        self.news.show(ui);
         panels::header(ui, self);
+        self.news.show(ui);
         panels::ingest_bar(ui, self);
         panels::left(ui, self);
         if self.mode != Mode::Film {
@@ -2928,6 +3050,7 @@ impl eframe::App for App {
         if self.mode == Mode::Gallery {
             works::details(ui, self);
             works::grid(ui, self);
+            works::lightbox(ui, self);
         } else if self.mode == Mode::Film {
             film::show(ui, self);
         } else {

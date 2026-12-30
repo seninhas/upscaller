@@ -477,10 +477,19 @@ fn probe_slice_encode(tools: &Tools, plan: &Plan, start_sec: f64, frames: u32, c
     }
     cmd.arg("-i").arg(&plan.input);
     cmd.args(["-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", &frames.to_string(), "-vf", &plan.filter()]);
-    let mut enc = plan.encoder_args();
-    if let Some(cq) = cq_override {
-        override_cq_arg(&mut enc, cq);
-    }
+    let enc = if plan.engine == Engine::Nvidia {
+        if let Some(cq) = cq_override {
+            plan.clone().with_cq_override(cq).encoder_args()
+        } else {
+            plan.encoder_args()
+        }
+    } else {
+        let mut a = plan.encoder_args();
+        if let Some(cq) = cq_override {
+            override_cq_arg(&mut a, cq);
+        }
+        a
+    };
     cmd.args(&enc);
     match out_path {
         Some(path) => {
@@ -970,6 +979,11 @@ pub fn search_target_vmaf_cq(
     })
 }
 
+/// Applies a [`VmafSearchResult`]'s exact NVENC CQ to `plan` via `plan.cq_override`.
+pub fn apply_vmaf_cq(plan: &mut Plan, result: &VmafSearchResult) {
+    plan.cq_override = Some(result.cq.clamp(VMAF_MIN_CQ, VMAF_MAX_CQ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1240,5 +1254,24 @@ N/A,1234,___
         assert!((parse_metric_score(MetricBackend::Libvmaf, "[Parsed_libvmaf_2] VMAF score: 95.621400\n").unwrap() - 95.6214).abs() < 1e-4);
         let x_score = parse_metric_score(MetricBackend::Xpsnr, "XPSNR  y: 42.0000  u: 42.0000  v: 42.0000  (minimum: 42.0000)\n").unwrap();
         assert!((x_score - 95.0).abs() < 1e-3, "x_score={x_score}");
+    }
+
+    #[test]
+    fn apply_vmaf_cq_wires_exact_cq_into_plan_encoder_args() {
+        use crate::options::tests::{media, rtx};
+        use crate::options::Offer;
+        let o = Offer::new(&media(1920, 1080), &rtx(), None).unwrap();
+        let mut plan = o.plan(&o.recommended, "o.mkv".into()).unwrap();
+        let res = VmafSearchResult {
+            cq: 29,
+            achieved_score: 95.1,
+            target_vmaf: 95,
+            backend: MetricBackend::LibvmafCuda,
+            probes: vec![(28, 95.8), (34, 91.2), (29, 95.1)],
+        };
+        apply_vmaf_cq(&mut plan, &res);
+        assert_eq!(plan.cq_override, Some(29));
+        let args = plan.encoder_args().join(" ");
+        assert!(args.contains("-cq 29"), "{args}");
     }
 }

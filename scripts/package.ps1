@@ -63,8 +63,14 @@ function Emit-UpdateManifest {
         "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$Tag"
     }
     else {
-        "https://github.com/tasp2/upscaller/releases/download/$Tag"
+        "https://github.com/seninhas/upscaller/releases/download/$Tag"
     }
+
+    $officinaZip = Join-Path $Out "officina-$Tag-win64.zip"
+    $cubiculumZip = Join-Path $Out "cubiculum-$Tag-win64.zip"
+    $officinaZipHash = if (Test-Path $officinaZip) { (Get-FileHash -Algorithm SHA256 -Path $officinaZip).Hash.ToLowerInvariant() } else { $null }
+    $cubiculumZipHash = if (Test-Path $cubiculumZip) { (Get-FileHash -Algorithm SHA256 -Path $cubiculumZip).Hash.ToLowerInvariant() } else { $null }
+    $cubiculumBins = @("cubiculum.exe", "cubiculum-cli.exe")
 
     $binEntries = @()
     foreach ($bin in $suiteBinaries) {
@@ -72,20 +78,30 @@ function Emit-UpdateManifest {
         if (-not (Test-Path $path)) { continue }
         $hash = (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLowerInvariant()
         $size = (Get-Item $path).Length
-        $binEntries += [ordered]@{
+        $entry = [ordered]@{
             name     = $bin
             sha256   = $hash
             full_url = "$baseUrl/$bin"
             size     = $size
         }
+        if ($cubiculumBins -contains $bin) {
+            if ($cubiculumZipHash) {
+                $entry["archive_url"] = "$baseUrl/cubiculum-$Tag-win64.zip"
+                $entry["archive_sha256"] = $cubiculumZipHash
+            }
+        }
+        elseif ($officinaZipHash) {
+            $entry["archive_url"] = "$baseUrl/officina-$Tag-win64.zip"
+            $entry["archive_sha256"] = $officinaZipHash
+        }
+        $binEntries += $entry
     }
 
-    $officinaZip = Join-Path $Out "officina-$Tag-win64.zip"
     $fallbackArchive = $null
-    if (Test-Path $officinaZip) {
+    if ($officinaZipHash) {
         $fallbackArchive = [ordered]@{
             url    = "$baseUrl/officina-$Tag-win64.zip"
-            sha256 = (Get-FileHash -Algorithm SHA256 -Path $officinaZip).Hash.ToLowerInvariant()
+            sha256 = $officinaZipHash
             size   = (Get-Item $officinaZip).Length
         }
     }

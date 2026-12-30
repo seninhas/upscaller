@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke, TextStyle, Vec2};
 
+pub const CANVAS: Color32 = Color32::from_rgb(10, 11, 13); // #0A0B0D matte media stage
 pub const BG: Color32 = Color32::from_rgb(15, 16, 18); // #0F1012 canvas
 pub const SIDEBAR: Color32 = Color32::from_rgb(22, 24, 27); // #16181B panels
 pub const SURFACE: Color32 = Color32::from_rgb(22, 24, 27); // #16181B cards/panels
@@ -16,14 +17,18 @@ pub const BORDER: Color32 = Color32::from_rgb(65, 71, 80); // #414750 crisp stee
 pub const BORDER_HI: Color32 = Color32::from_rgb(92, 100, 112); // #5C6470 focus/hover steel
 pub const TEXT: Color32 = Color32::from_rgb(240, 242, 245); // #F0F2F5 primary ink
 pub const WEAK: Color32 = Color32::from_rgb(142, 149, 159); // #8E959F muted telemetry
+pub const MUTED: Color32 = Color32::from_rgb(98, 104, 114); // #626872 subtle hints
 pub const ACCENT: Color32 = Color32::from_rgb(239, 68, 68); // #EF4444 signal red
 pub const ACCENT_HI: Color32 = Color32::from_rgb(248, 113, 113); // #F87171 bright signal
 pub const ACCENT_SOFT: Color32 = Color32::from_rgb(48, 25, 27); // subtle signal tint
 pub const GOOD: Color32 = Color32::from_rgb(52, 211, 153); // #34D399 status LED
+pub const GOOD_SOFT: Color32 = Color32::from_rgb(18, 44, 34); // subtle ready tint
 pub const WARN: Color32 = Color32::from_rgb(245, 158, 11); // #F59E0B caution amber
+pub const WARN_SOFT: Color32 = Color32::from_rgb(46, 34, 14); // subtle caution tint
 pub const BAD: Color32 = Color32::from_rgb(251, 113, 133); // #FB7185 error coral
 
 pub const RADIUS: u8 = 4;
+pub const TOP_BAR_HEIGHT: f32 = 44.0;
 pub const SEMIBOLD: &str = "semibold";
 
 /// Segoe UI from the Windows fonts folder, with egui's own fonts behind it for symbols.
@@ -308,4 +313,59 @@ pub fn progress(ui: &mut egui::Ui, fraction: Option<f32>, height: f32) {
 
 pub fn micro_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(mono(text, 11.0, TEXT)).fill(RAISED).stroke(Stroke::new(1.0, BORDER)).corner_radius(RADIUS).min_size(Vec2::new(0.0, 24.0))
+}
+
+/// Structural side/bottom panel frame using hairline `DIVIDER` borders (`BORDER` is reserved for controls/cards).
+pub fn panel_frame(fill: Color32) -> egui::Frame {
+    egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, DIVIDER))
+}
+
+/// Standardized 44 px top header chrome shared by Officina and Cubiculum.
+pub fn top_bar_frame() -> egui::Frame {
+    egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, DIVIDER)).inner_margin(Margin::symmetric(14, 6))
+}
+
+/// Painted 6 px diameter hardware status LED (DPI-crisp replacement for Unicode `"●"`).
+pub fn led(ui: &mut egui::Ui, color: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(6.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.0, color);
+    response
+}
+
+/// Full-width Signal Red primary call to action (34 px tall).
+pub fn primary_wide(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let w = ui.available_width().max(120.0);
+    let b = egui::Button::new(mono(text.to_uppercase(), 12.0, if enabled { Color32::WHITE } else { WEAK }))
+        .fill(if enabled { ACCENT } else { RAISED })
+        .stroke(if enabled { Stroke::new(1.0, ACCENT_HI) } else { Stroke::new(1.0, BORDER) })
+        .corner_radius(RADIUS)
+        .min_size(Vec2::new(w, 34.0));
+    let r = ui.add_enabled(enabled, b);
+    if enabled { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
+}
+
+/// Compact Signal Red primary inline action button (24 px tall).
+pub fn micro_primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let b = egui::Button::new(mono(text.to_uppercase(), 11.0, if enabled { Color32::WHITE } else { WEAK }))
+        .fill(if enabled { ACCENT } else { RAISED })
+        .stroke(if enabled { Stroke::new(1.0, ACCENT_HI) } else { Stroke::new(1.0, BORDER) })
+        .corner_radius(RADIUS)
+        .min_size(Vec2::new(0.0, 24.0));
+    let r = ui.add_enabled(enabled, b);
+    if enabled { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
+}
+
+/// Compact toggleable monospace chip (22 px tall) with `PointingHand` hover cursor.
+pub fn chip(ui: &mut egui::Ui, text: impl Into<String>, active: bool, color: Color32) -> egui::Response {
+    let fill = if active { color.gamma_multiply(0.22) } else { RAISED };
+    let stroke = if active { color } else { BORDER };
+    let ink = if active { TEXT } else { WEAK };
+    ui.add(
+        egui::Button::new(mono(text, 10.5, ink))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(RADIUS)
+            .min_size(Vec2::new(0.0, 22.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }

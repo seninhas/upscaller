@@ -20,8 +20,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,6 +38,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,9 +50,12 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -392,6 +398,7 @@ fun ZoomablePicture(
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
     BoxWithConstraints(modifier) {
@@ -484,37 +491,62 @@ fun ZoomablePicture(
         val handleW = with(density) { 18.dp.toPx() }
         val handleH = with(density) { 44.dp.toPx() }
 
+        val latestZoom by rememberUpdatedState(zoom)
+        val latestFit by rememberUpdatedState(fit)
+        val latestBefore by rememberUpdatedState(beforePicture)
+        val latestSplit by rememberUpdatedState(splitFraction)
+
         Box(Modifier.fillMaxSize()) {
             Canvas(
                 Modifier
                     .fillMaxSize()
                     .semantics { contentDescription = name }
-                    .then(
-                        if (beforePicture != null) {
-                            Modifier.pointerInput(beforePicture, view.width) {
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    val splitX = view.width * splitFraction
-                                    if (abs(down.position.x - splitX) <= hitSlopPx) {
-                                        down.consume()
-                                        while (true) {
-                                            val ev = awaitPointerEvent()
-                                            val active = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                            if (!active.pressed) break
-                                            splitFraction = (active.position.x / view.width.toFloat()).coerceIn(0.05f, 0.95f)
-                                            active.consume()
+                    .pointerInput(picture, view.width) {
+                        awaitEachGesture {
+                            val firstDown = awaitFirstDown(requireUnconsumed = false)
+                            val splitX = view.width * latestSplit
+                            var draggingSplit = latestBefore != null && abs(firstDown.position.x - splitX) <= hitSlopPx
+                            var lockedToTransform = false
+                            var inCenterZone = latestSplit in 0.48f..0.52f
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount == 0) break
+
+                                if (pressedCount >= 2) {
+                                    // Immediately abort split drag when a 2nd finger touches down so pinch/pan zoom is never hijacked.
+                                    draggingSplit = false
+                                    lockedToTransform = true
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    val centroid = event.calculateCentroid(useCurrent = true)
+                                    if (zoomChange != 1f || panChange != Offset.Zero) {
+                                        moving?.cancel()
+                                        zoom = latestFit.change(latestZoom, zoomChange, centroid - middle, panChange)
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                } else if (draggingSplit && !lockedToTransform) {
+                                    val active = event.changes.firstOrNull { it.pressed } ?: break
+                                    if (active.positionChanged()) {
+                                        val raw = (active.position.x / view.width.toFloat()).coerceIn(0.05f, 0.95f)
+                                        val (snapped, nowCenter, shouldTick) = computeSplitCenterSnap(raw, inCenterZone)
+                                        if (shouldTick) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         }
+                                        inCenterZone = nowCenter
+                                        splitFraction = snapped
+                                        active.consume()
+                                    }
+                                } else {
+                                    val panChange = event.calculatePan()
+                                    if (latestZoom.scale > 1.01f && panChange != Offset.Zero) {
+                                        moving?.cancel()
+                                        zoom = latestFit.change(latestZoom, 1f, Offset.Zero, panChange)
+                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
                                     }
                                 }
                             }
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .pointerInput(picture, fit) {
-                        detectTransformGestures { at, pan, factor, _ ->
-                            moving?.cancel()
-                            zoom = fit.change(zoom, factor, at - middle, pan)
                         }
                     }
                     .pointerInput(picture, fit) {
@@ -624,6 +656,21 @@ private fun mapRectProportionally(part: IntRect, fromSize: IntSize, toSize: IntS
     val right = ceil(part.right * sx).toInt().coerceIn(left + 1, toSize.width.coerceAtLeast(1))
     val bottom = ceil(part.bottom * sy).toInt().coerceIn(top + 1, toSize.height.coerceAtLeast(1))
     return IntRect(left, top, right, bottom)
+}
+
+/**
+ * Computes Before|After divider position with subtle 50% center-zone snap (`0.48..0.52`) and
+ * one-shot haptic tick hysteresis when entering the center band.
+ */
+internal fun computeSplitCenterSnap(
+    rawFraction: Float,
+    wasInCenter: Boolean,
+): Triple<Float, Boolean, Boolean> {
+    val clamped = rawFraction.coerceIn(0.05f, 0.95f)
+    val nowInCenter = clamped in 0.48f..0.52f
+    val applied = if (nowInCenter) 0.5f else clamped
+    val tick = nowInCenter && !wasInCenter
+    return Triple(applied, nowInCenter, tick)
 }
 
 private fun DrawScope.draw(image: ImageBitmap, fit: Fit, zoom: Zoom, part: IntRect) {

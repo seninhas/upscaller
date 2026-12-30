@@ -94,6 +94,23 @@ internal fun PcTelemetrySheet(
         mutableStateOf(!config.isPaired || initialManualExpanded)
     }
     var updatingYtdlp by remember { mutableStateOf(false) }
+    var confirmUnpair by remember { mutableStateOf(false) }
+
+    if (confirmUnpair) {
+        ConfirmActionDialog(
+            title = "UNPAIR PC?",
+            message = "Remove saved credentials for ${config.pcName}? Pending items stay staged offline.",
+            confirmLabel = "UNPAIR",
+            onConfirm = {
+                confirmUnpair = false
+                app.vault.clearPairing()
+                app.prefs.forgetPc()
+                app.router.invalidate()
+                onNoteChange("UNPAIRED")
+            },
+            onDismiss = { confirmUnpair = false },
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -499,14 +516,16 @@ internal fun PcTelemetrySheet(
                                         contentColor = UpscalerColors.OnAccent,
                                     ),
                                     onClick = {
-                                        val p = port.toIntOrNull() ?: 7865
-                                        if (!LanGuard.isPrivateLanHost(host)) {
-                                            onNoteChange("PRIVATE LAN IPS ONLY (RFC-1918)")
-                                            return@Button
+                                        when (val validated = validateAndBuildManualConfig(config, host, port, token)) {
+                                            is ManualConfigValidation.Invalid -> {
+                                                onNoteChange(validated.message)
+                                            }
+                                            is ManualConfigValidation.Valid -> {
+                                                app.pairWith(validated.config)
+                                                onNoteChange("SAVED · ${validated.config.lanHost}:${validated.config.port}")
+                                                showManual = false
+                                            }
                                         }
-                                        app.pairWith(config.copy(lanHost = host.trim(), port = p, token = token.trim()))
-                                        onNoteChange("SAVED · ${host.trim()}:$p")
-                                        showManual = false
                                     },
                                 ) {
                                     Text(
@@ -525,10 +544,7 @@ internal fun PcTelemetrySheet(
                                             containerColor = UpscalerColors.SurfaceAlt,
                                             contentColor = UpscalerColors.Bad,
                                         ),
-                                        onClick = {
-                                            app.vault.clearPairing()
-                                            onNoteChange("UNPAIRED")
-                                        },
+                                        onClick = { confirmUnpair = true },
                                     ) {
                                         Text(
                                             text = "UNPAIR",
@@ -547,4 +563,43 @@ internal fun PcTelemetrySheet(
             Spacer(Modifier.height(6.dp))
         }
     }
+}
+
+internal sealed class ManualConfigValidation {
+    data class Valid(val config: ServerConfig) : ManualConfigValidation()
+    data class Invalid(val message: String) : ManualConfigValidation()
+}
+
+/**
+ * Validates manual LAN pairing parameters (`RFC-1918` / private LAN host, port `1..65535`,
+ * token `>= 16` chars) and clears stale `spkiSha256` / `tailscaleHost` whenever switching hosts
+ * or credentials so old TOFU pins never block a newly targeted PC.
+ */
+internal fun validateAndBuildManualConfig(
+    current: ServerConfig,
+    hostInput: String,
+    portInput: String,
+    tokenInput: String,
+): ManualConfigValidation {
+    val cleanHost = hostInput.trim()
+    if (!LanGuard.isPrivateLanHost(cleanHost)) {
+        return ManualConfigValidation.Invalid("PRIVATE LAN IPS ONLY (RFC-1918)")
+    }
+    val parsedPort = portInput.trim().toIntOrNull()
+    if (parsedPort == null || parsedPort !in 1..65535) {
+        return ManualConfigValidation.Invalid("PORT MUST BE 1–65535")
+    }
+    val cleanToken = tokenInput.trim()
+    if (cleanToken.length < 16) {
+        return ManualConfigValidation.Invalid("TOKEN MUST BE AT LEAST 16 CHARACTERS")
+    }
+    val switchedTarget = cleanHost != current.lanHost.trim() || cleanToken != current.token.trim()
+    val updated = current.copy(
+        lanHost = cleanHost,
+        port = parsedPort,
+        token = cleanToken,
+        spkiSha256 = if (switchedTarget) null else current.spkiSha256,
+        tailscaleHost = if (switchedTarget) null else current.tailscaleHost,
+    )
+    return ManualConfigValidation.Valid(updated)
 }

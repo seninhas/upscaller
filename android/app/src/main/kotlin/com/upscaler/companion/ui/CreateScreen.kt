@@ -26,12 +26,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -47,8 +49,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -66,6 +70,7 @@ import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.CubiculumModelChoice
 import com.upscaler.companion.data.CubiculumModelsResponse
+import com.upscaler.companion.data.FilmSpot
 import com.upscaler.companion.data.FinishScale
 import com.upscaler.companion.data.IngestMode
 import com.upscaler.companion.data.MakeKind
@@ -116,9 +121,16 @@ private val StringMapSaver = Saver<Map<String, String>, ArrayList<String>>(
 
 /** Asks the PC to create a picture, photo edit (with optional mask), animated photo, or video clip. */
 @Composable
-fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
+fun CreateScreen(
+    app: UpscalerApp,
+    onBack: () -> Unit,
+    hasBottomBar: Boolean = false,
+    bottomBar: @Composable () -> Unit = {},
+) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
+    val cfg by app.vault.config.collectAsState()
     val features by app.prefs.features.collectAsState()
 
     val supportsClip = AppPrefs.MAKE_CLIP in features
@@ -153,7 +165,18 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
     var refPaths by rememberSaveable(stateSaver = StringListSaver) { mutableStateOf(emptyList()) }
     var models by remember { mutableStateOf<CubiculumModelsResponse?>(null) }
     var modelOverrides by rememberSaveable(stateSaver = StringMapSaver) { mutableStateOf(emptyMap()) }
-    var painting by remember { mutableStateOf(false) }
+    var painting by rememberSaveable { mutableStateOf(false) }
+
+    // Hoisted FilmDeck touch-up mask state (survives rotation & renders above Scaffold -> single top bar).
+    var filmTouchUpPhotoPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var filmTouchUpWorkId by rememberSaveable { mutableStateOf<String?>(null) }
+    var filmTouchUpFilmId by rememberSaveable { mutableStateOf<String?>(null) }
+    var filmTouchUpShotId by rememberSaveable { mutableStateOf<String?>(null) }
+    var filmTouchUpShotIndex by rememberSaveable { mutableIntStateOf(0) }
+    var filmTouchUpPrompt by rememberSaveable { mutableStateOf("") }
+    var pendingFilmMaskPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var filmRefreshTick by remember { mutableIntStateOf(0) }
+
     val scroll = rememberScrollState()
     val screen = LocalLifecycleOwner.current.lifecycle
     var finishScale by rememberSaveable { mutableStateOf(FinishScale.OFF) }
@@ -173,9 +196,8 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
         }
     }
 
-    LaunchedEffect(Unit) {
-        val cfg = app.vault.current()
-        pcOnline = cfg.isPaired && app.api.ping(cfg)
+    LaunchedEffect(cfg.lanHost, cfg.tailscaleHost, cfg.port, cfg.token, cfg.spkiSha256) {
+        pcOnline = cfg.isPaired && (app.router.resolve(cfg) != null || app.api.ping(cfg))
     }
 
     LaunchedEffect(supportsUrl) {
@@ -184,14 +206,14 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
         }
     }
 
-    LaunchedEffect(supportsModels) {
+    LaunchedEffect(supportsModels, cfg.lanHost, cfg.tailscaleHost, cfg.port, cfg.token, cfg.spkiSha256) {
         if (!supportsModels) {
             models = null
             return@LaunchedEffect
         }
-        val cfg = app.vault.current()
         if (cfg.isPaired) {
-            models = runCatching { app.api.cubiculumModels(cfg) }.getOrNull()
+            app.router.resolve(cfg)
+            models = runCatching { app.api.cubiculumModels(app.vault.current()) }.getOrNull()
         }
     }
 
@@ -319,6 +341,23 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
         }
     }
 
+    val activeFilmPhoto = filmTouchUpPhotoPath?.let(::File)?.takeIf { it.isFile }
+    val activeFilmWorkId = filmTouchUpWorkId
+    if (activeFilmPhoto != null && activeFilmWorkId != null) {
+        MaskBrushScreen(
+            photoUri = Uri.fromFile(activeFilmPhoto),
+            app = app,
+            sourceWorkId = activeFilmWorkId,
+            online = pcOnline,
+            onDismiss = { filmTouchUpPhotoPath = null },
+            onApply = { maskFile, _ ->
+                filmTouchUpPhotoPath = null
+                pendingFilmMaskPath = maskFile.absolutePath
+            },
+        )
+        return
+    }
+
     val chosenPhoto = photo
     if (painting && chosenPhoto != null) {
         MaskBrushScreen(
@@ -337,9 +376,101 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
         return
     }
 
+    val queuedMaskFile = pendingFilmMaskPath?.let(::File)?.takeIf { it.isFile }
+    val queuedFilmId = filmTouchUpFilmId
+    val queuedShotId = filmTouchUpShotId
+    val queuedWorkId = filmTouchUpWorkId
+    if (queuedMaskFile != null && queuedFilmId != null && queuedShotId != null && queuedWorkId != null) {
+        AlertDialog(
+            onDismissRequest = {
+                runCatching { queuedMaskFile.delete() }
+                pendingFilmMaskPath = null
+            },
+            containerColor = UpscalerColors.Panel,
+            titleContentColor = UpscalerColors.Text,
+            textContentColor = UpscalerColors.Weak,
+            title = {
+                Text(
+                    text = "TOUCH UP SHOT ${filmTouchUpShotIndex + 1}",
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Mask will be sent directly against work $queuedWorkId on PC (zero photo re-upload).",
+                        color = UpscalerColors.Weak,
+                        fontSize = 12.sp,
+                    )
+                    OutlinedTextField(
+                        value = filmTouchUpPrompt,
+                        onValueChange = { filmTouchUpPrompt = it.take(MAX_PROMPT) },
+                        minLines = 2,
+                        maxLines = 5,
+                        placeholder = { Text("Describe the masked edit…", color = UpscalerColors.Weak) },
+                        textStyle = TextStyle(color = UpscalerColors.Text, fontSize = 14.sp),
+                        shape = UpscalerRadii.Sharp,
+                        colors = upscalerTextFieldColors(containerColor = UpscalerColors.Bg),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = filmTouchUpPrompt.isNotBlank(),
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val promptText = filmTouchUpPrompt.trim()
+                        val stagedMask = queuedMaskFile
+                        pendingFilmMaskPath = null
+                        scope.launch {
+                            try {
+                                val req = MakeRequest(
+                                    prompt = promptText,
+                                    kind = MakeKind.EDIT,
+                                    photo = false,
+                                    mask = true,
+                                    sourceWorkId = queuedWorkId,
+                                    filmSpot = FilmSpot(filmId = queuedFilmId, shotId = queuedShotId),
+                                )
+                                app.queueMake(
+                                    request = req,
+                                    staged = null,
+                                    maskFile = stagedMask,
+                                )
+                                Toast.makeText(context, "Mask touch-up queued on PC", Toast.LENGTH_SHORT).show()
+                                filmRefreshTick++
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                runCatching { stagedMask.delete() }
+                                Toast.makeText(context, e.message ?: "Could not queue touch-up", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
+                ) {
+                    Text("QUEUE EDIT", color = UpscalerColors.Accent, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        runCatching { queuedMaskFile.delete() }
+                        pendingFilmMaskPath = null
+                    },
+                ) {
+                    Text("CANCEL", color = UpscalerColors.Text, fontFamily = FontFamily.Monospace)
+                }
+            },
+        )
+    }
+
     Scaffold(
         containerColor = UpscalerColors.Bg,
         topBar = { UpscalerTopBar(title = "Create", onBack = onBack) },
+        bottomBar = bottomBar,
     ) { pad ->
         val modeChoices = buildList {
             add(CreateModeTab.PICTURE to "PICTURE")
@@ -360,11 +491,21 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                     .padding(pad),
             ) {
                 Box(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 14.dp)) {
-                    Segments(modeChoices, activeTab) { activeTab = it }
+                    ScrollableSegments(modeChoices, activeTab) { activeTab = it }
                 }
                 FilmDeck(
                     app = app,
                     modifier = Modifier.fillMaxWidth().weight(1f),
+                    hasBottomBar = hasBottomBar,
+                    externalRefreshTick = filmRefreshTick,
+                    onOpenMaskBrush = { req ->
+                        filmTouchUpFilmId = req.filmId
+                        filmTouchUpShotId = req.shotId
+                        filmTouchUpShotIndex = req.shotIndex
+                        filmTouchUpPrompt = req.picturePrompt
+                        filmTouchUpWorkId = req.workId
+                        filmTouchUpPhotoPath = req.stillPath
+                    },
                 )
             }
             return@Scaffold
@@ -377,10 +518,10 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                 .imePadding()
                 .verticalScroll(scroll)
                 .padding(14.dp)
-                .navigationBarsPadding(),
+                .then(if (hasBottomBar) Modifier else Modifier.navigationBarsPadding()),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Segments(modeChoices, activeTab) { activeTab = it }
+            ScrollableSegments(modeChoices, activeTab) { activeTab = it }
 
             if (supportsModels && selectableModels.isNotEmpty()) {
                 val defaultModel = selectableModels.firstOrNull { it.isDefault }
@@ -491,7 +632,7 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                                     StatusTag(text = "MASK ACTIVE", color = UpscalerColors.Accent, dot = true)
                                     Box(
                                         modifier = Modifier
-                                            .size(28.dp)
+                                            .size(40.dp)
                                             .clip(UpscalerRadii.Sharp)
                                             .background(UpscalerColors.SurfaceAlt)
                                             .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
@@ -502,7 +643,7 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                                             imageVector = Icons.Default.Close,
                                             contentDescription = "Clear mask",
                                             tint = UpscalerColors.Text,
-                                            modifier = Modifier.size(15.dp),
+                                            modifier = Modifier.size(16.dp),
                                         )
                                     }
                                 }
@@ -525,7 +666,7 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                         refPaths.forEachIndexed { idx, path ->
                             Box(
                                 modifier = Modifier
-                                    .size(76.dp)
+                                    .size(84.dp)
                                     .clip(UpscalerRadii.Sharp)
                                     .background(UpscalerColors.Panel)
                                     .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp),
@@ -552,30 +693,37 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                                         fontSize = 10.sp,
                                     )
                                 }
+                                // 40dp comfortable touch hitbox wrapping the crisp compact remove badge
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
-                                        .padding(3.dp)
-                                        .size(20.dp)
-                                        .clip(UpscalerRadii.InnerSegment)
-                                        .background(UpscalerColors.Bg.copy(alpha = 0.85f))
-                                        .border(1.dp, UpscalerColors.Border, UpscalerRadii.InnerSegment)
+                                        .size(40.dp)
                                         .clickable(enabled = !busy, role = Role.Button, onClickLabel = "Remove reference @${idx + 1}") { removeRef(idx) },
-                                    contentAlignment = Alignment.Center,
+                                    contentAlignment = Alignment.TopEnd,
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = "Remove reference @${idx + 1}",
-                                        tint = UpscalerColors.Text,
-                                        modifier = Modifier.size(12.dp),
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(4.dp)
+                                            .size(22.dp)
+                                            .clip(UpscalerRadii.InnerSegment)
+                                            .background(UpscalerColors.Bg.copy(alpha = 0.88f))
+                                            .border(1.dp, UpscalerColors.Border, UpscalerRadii.InnerSegment),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Remove reference @${idx + 1}",
+                                            tint = UpscalerColors.Text,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                         if (refPaths.size < MAX_REFS) {
                             Box(
                                 modifier = Modifier
-                                    .size(76.dp)
+                                    .size(84.dp)
                                     .clip(UpscalerRadii.Sharp)
                                     .background(UpscalerColors.SurfaceAlt)
                                     .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
@@ -621,14 +769,15 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
                             val refNum = idx + 1
                             Box(
                                 modifier = Modifier
-                                    .height(26.dp)
+                                    .heightIn(min = 40.dp)
                                     .clip(UpscalerRadii.Sharp)
                                     .background(UpscalerColors.SurfaceAlt)
                                     .border(1.dp, UpscalerColors.Border, UpscalerRadii.Sharp)
                                     .clickable(enabled = !busy, role = Role.Button, onClickLabel = "Insert @$refNum") {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         promptField = insertRefChipAtCursor(promptField, refNum)
                                     }
-                                    .padding(horizontal = 9.dp),
+                                    .padding(horizontal = 12.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
@@ -759,7 +908,10 @@ fun CreateScreen(app: UpscalerApp, onBack: () -> Unit) {
             error?.let { Text(it, color = UpscalerColors.Bad, fontSize = 13.sp) }
             val hasSource = !kind.needsPhoto || if (remoteUrlMode) hasValidSourceUrl else photo != null
             Button(
-                onClick = ::send,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    send()
+                },
                 enabled = !busy && promptField.text.isNotBlank() && hasSource,
                 shape = UpscalerRadii.Sharp,
                 colors = ButtonDefaults.buttonColors(

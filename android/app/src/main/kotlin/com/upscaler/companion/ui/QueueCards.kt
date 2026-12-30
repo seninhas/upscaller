@@ -23,7 +23,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -40,7 +42,6 @@ import com.upscaler.companion.data.Formatters
 import com.upscaler.companion.data.MakeRequest
 import com.upscaler.companion.data.PcQueueItem
 import com.upscaler.companion.data.PendingIngestEntity
-import com.upscaler.companion.data.ServerConfig
 
 @Composable
 internal fun OfflineStagedRow(
@@ -108,7 +109,7 @@ internal fun OfflineStagedRow(
             }
             Box(
                 modifier = Modifier
-                    .size(28.dp)
+                    .size(40.dp)
                     .clip(UpscalerRadii.Sharp)
                     .clickable(onClick = onRemove),
                 contentAlignment = Alignment.Center,
@@ -117,7 +118,7 @@ internal fun OfflineStagedRow(
                     imageVector = Icons.Default.Close,
                     contentDescription = "Remove staged item",
                     tint = UpscalerColors.Weak,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }
@@ -127,7 +128,7 @@ internal fun OfflineStagedRow(
 @Composable
 internal fun PcQueueItemCard(
     item: PcQueueItem,
-    config: ServerConfig,
+    thumbnailUrl: String?,
     saveState: WorkInfo.State?,
     onStart: () -> Unit,
     onCancel: () -> Unit,
@@ -136,6 +137,7 @@ internal fun PcQueueItemCard(
     onPlay: (() -> Unit)?,
     onSave: () -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
     val (stateText, stateColor) = prettyState(item.state)
     val isActive = item.state == "working" || item.state == "downloading"
     val saving = saveState == WorkInfo.State.RUNNING || saveState == WorkInfo.State.ENQUEUED
@@ -187,9 +189,9 @@ internal fun PcQueueItemCard(
                         .border(1.dp, UpscalerColors.Divider, UpscalerRadii.Sharp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (item.hasThumbnail) {
+                    if (item.hasThumbnail && !thumbnailUrl.isNullOrBlank()) {
                         AsyncImage(
-                            model = "${config.baseUrl}/api/v1/items/${item.id}/thumbnail",
+                            model = thumbnailUrl,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
@@ -279,16 +281,19 @@ internal fun PcQueueItemCard(
                     }
                     Box(
                         modifier = Modifier
-                            .size(28.dp)
+                            .size(40.dp)
                             .clip(UpscalerRadii.Sharp)
-                            .clickable(onClick = onRemove),
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onRemove()
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             imageVector = Icons.Default.Delete,
                             contentDescription = "Delete item",
                             tint = UpscalerColors.Weak,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }

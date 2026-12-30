@@ -92,9 +92,15 @@ pub fn phone_models_from_registry(reg: &crate::models::Registry) -> PhoneModelsR
     }
 }
 
+fn comfy_paths(config: &Config) -> (PathBuf, PathBuf) {
+    let settings = Settings::load().unwrap_or_default();
+    crate::studio::settings::effective_comfy_paths(config, &settings)
+}
+
 /// Builds the phone companion model inventory for `GET /api/v1/cubiculum/models`.
 pub fn phone_models(config: &Config, tools: Option<&Tools>) -> PhoneModelsResponse {
-    let comfy = Comfy::find(&config.comfyui, &config.comfyui_models).ok();
+    let (comfy_root, comfy_models) = comfy_paths(config);
+    let comfy = Comfy::find(&comfy_root, &comfy_models).ok();
     let reg = crate::models::inventory(comfy.as_ref(), tools);
     phone_models_from_registry(&reg)
 }
@@ -362,7 +368,8 @@ impl Wanted {
 
 /// Why no pictures can be made here, if so.
 pub fn why_not(config: &Config) -> Option<String> {
-    match Comfy::find(&config.comfyui, &config.comfyui_models) {
+    let (comfy_root, comfy_models) = comfy_paths(config);
+    match Comfy::find(&comfy_root, &comfy_models) {
         Err(e) => Some(format!("{e:#}")),
         Ok(c) => Some(c.missing()).filter(|m| !m.is_empty()).map(|m| format!("ComfyUI is missing the model for pictures: {}.", m.join(", "))),
     }
@@ -370,7 +377,8 @@ pub fn why_not(config: &Config) -> Option<String> {
 
 /// Why a specific Cubiculum task cannot run on this PC, if ComfyUI or its required models are missing.
 pub fn why_not_task(config: &Config, task: &Task) -> Option<String> {
-    match Comfy::find(&config.comfyui, &config.comfyui_models) {
+    let (comfy_root, comfy_models) = comfy_paths(config);
+    match Comfy::find(&comfy_root, &comfy_models) {
         Err(e) => Some(format!("{e:#}")),
         Ok(c) => why_not_for(&c, task),
     }
@@ -379,7 +387,8 @@ pub fn why_not_task(config: &Config, task: &Task) -> Option<String> {
 /// Whether ComfyUI is installed with at least one usable model family (pictures/edits, Wan 2.2
 /// animation, Wan 2.2 text-to-video clips, FLUX.2, or LTX-2.3).
 pub fn any_ready(config: &Config) -> bool {
-    Comfy::find(&config.comfyui, &config.comfyui_models).is_ok_and(|c| {
+    let (comfy_root, comfy_models) = comfy_paths(config);
+    Comfy::find(&comfy_root, &comfy_models).is_ok_and(|c| {
         c.missing().is_empty()
             || c.wan_inventory().is_ready()
             || !c.clip_models().is_empty()
@@ -418,12 +427,14 @@ fn why_not_for(comfy: &Comfy, task: &Task) -> Option<String> {
 
 /// Makes it as Cubiculum would, for the one server of this PC or the other.
 pub fn produce(config: &Config, tools: &Tools, request: &Request, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<PathBuf> {
-    let comfy = Comfy::find(&config.comfyui, &config.comfyui_models)?;
+    let settings = Settings::load()?;
+    let (comfy_root, comfy_models) = crate::studio::settings::effective_comfy_paths(config, &settings);
+    let comfy = Comfy::find(&comfy_root, &comfy_models)?;
     if let Some(why) = why_not_for(&comfy, &request.task) {
         bail!("{why}");
     }
     let gallery = Gallery::open().context("APPDATA isn't set")?;
-    let folder = Settings::load()?.folder();
+    let folder = settings.folder();
     let scratch = job::scratch_dir(&config.work_dir);
     let _card = crate::vram::alone(cancel, report)?;
     let s = Studio { tools, comfy: Ok(&comfy), scratch: &scratch, gallery: &gallery, folder: &folder, adult: false };
@@ -1220,7 +1231,8 @@ impl Makes {
         };
         if let (Some(id), Some(slot)) = (wanted.trimmed_model_override(), task_slot(&request.task)) {
             let config = Config::load(None).unwrap_or_default();
-            let comfy = Comfy::find(&config.comfyui, &config.comfyui_models).ok();
+            let (comfy_root, comfy_models) = comfy_paths(&config);
+            let comfy = Comfy::find(&comfy_root, &comfy_models).ok();
             let tools = backend.tools();
             let reg = crate::models::inventory(comfy.as_ref(), tools.as_ref());
             if let Err(e) = validate_model_override(&reg, slot, &id) {
@@ -1426,6 +1438,13 @@ impl Makes {
                     let config = Config::load(None).unwrap_or_default();
                     let scratch = job::scratch_dir(&config.work_dir);
                     let use_nvenc = backend.health().has_nvenc;
+                    let _turn = if use_nvenc {
+                        Some(crate::vram::turn(&cancel, &mut |p| {
+                            self.change(id, |j| j.progress = p);
+                        })?)
+                    } else {
+                        None
+                    };
                     let made = crate::studio::cut::build_draft_cut(&tools, &scratch, cut, use_nvenc, dest, &cancel, &mut |p| {
                         self.change(id, |j| j.progress = p);
                     })?;

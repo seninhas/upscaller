@@ -13,21 +13,16 @@ use upscaler::studio::Task;
 use upscaler::studio::brush::Mask;
 use upscaler::studio::gallery::Work;
 use upscaler::ui::compare::{self, Pair};
-use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, ACCENT_SOFT, BAD, BORDER, DIVIDER, RADIUS, RAISED, SURFACE, TEXT, WARN, WEAK};
+use upscaler::ui::theme::{self, ACCENT, ACCENT_HI, ACCENT_SOFT, BAD, BORDER, CANVAS, RADIUS, RAISED, SURFACE, TEXT, WARN, WEAK};
 use upscaler::{units, video_edit};
 
-use crate::{App, Ask, IngestDest, PLAYS_HERE, Painting, STUDIO_IMAGE_EXTENSIONS, Stage, StudioIntent, TargetKind, Want, name_of, panels, works};
-
-const CANVAS: Color32 = Color32::from_rgb(10, 11, 13);
+use crate::{App, Ask, BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN, IngestDest, PLAYS_HERE, Painting, STUDIO_IMAGE_EXTENSIONS, Stage, StudioIntent, TargetKind, Want, name_of, panels, works};
 
 /// Always-reachable `@1..@9` Reference Tray in `STUDIO`.
 pub fn ref_tray(ui: &mut egui::Ui, app: &mut App) {
     let has_refs = !app.refs.is_empty();
     let height = if has_refs { 84.0 } else { 36.0 };
-    let frame = egui::Frame::new()
-        .fill(SURFACE)
-        .inner_margin(Margin::symmetric(12, 6))
-        .stroke(Stroke::new(1.0, DIVIDER));
+    let frame = theme::panel_frame(SURFACE).inner_margin(Margin::symmetric(12, 6));
     egui::Panel::bottom("ref-tray").frame(frame).exact_size(height).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(theme::mono(format!("REFS [{}/{}]", app.refs.len(), edit::MAX_REFS), 10.5, TEXT));
@@ -196,19 +191,16 @@ fn source(ui: &mut egui::Ui, app: &mut App) {
         .map(|m| format!("{}×{}{}", m.video.width, m.video.height, m.duration.filter(|_| !m.is_image()).map(|d| format!(" · {}", units::duration(d))).unwrap_or_default()))
         .unwrap_or_default();
 
-    // Stage target header with direct canvas tools (Mask Brush, Box Fill, Clear Target)
-    ui.horizontal(|ui| {
-        ui.add(egui::Label::new(theme::strong(&name, 14.0)).truncate()).on_hover_text(path.display().to_string());
-        if !about.is_empty() {
-            ui.label(theme::mono(&about, 11.0, WEAK));
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+    // Stage target header with direct canvas tools (Mask Brush, Box Fill, Clear Target).
+    let ready_media = media.is_some();
+    let narrow_head = ui.available_width() < 560.0;
+    let draw_stage_tools = |ui: &mut egui::Ui, app: &mut App, rtl: bool| {
+        let show_clear = |ui: &mut egui::Ui, app: &mut App| {
             if theme::micro_btn(ui, "× CLEAR TARGET").on_hover_text("Clear Stage back to From Scratch").clicked() {
                 app.clear_target();
-                return;
             }
-            let ready_media = media.is_some();
+        };
+        let show_box = |ui: &mut egui::Ui, app: &mut App| {
             if !video {
                 let box_lbl = if app.view.marking { "DRAWING BOX…" } else { "BOX FILL" };
                 if ui.add_enabled(ready_media, theme::micro_button(box_lbl)).on_hover_text("Draw a box to fill from surroundings").clicked() {
@@ -220,6 +212,10 @@ fn source(ui: &mut egui::Ui, app: &mut App) {
                     }
                     app.s.edit.mask = None;
                 }
+            }
+        };
+        let show_brush = |ui: &mut egui::Ui, app: &mut App| {
+            if !video {
                 let brush_lbl = if app.brush.on { "DONE BRUSH" } else { "MASK BRUSH" };
                 if ui.add_enabled(ready_media, theme::micro_button(brush_lbl)).on_hover_text("Paint an edit mask directly on the Stage (B)").clicked() {
                     app.set_intent(StudioIntent::EditImage);
@@ -228,14 +224,53 @@ fn source(ui: &mut egui::Ui, app: &mut App) {
                     app.s.edit.area = None;
                 }
             } else if app.intent == StudioIntent::EditVideo {
-                let brush_lbl = if app.brush.on { "DONE BRUSH" } else { "FRAME-0 BRUSH" };
+                let brush_lbl = if app.brush.on { "DONE BRUSH" } else { "MASK BRUSH" };
                 if ui.add_enabled(ready_media, theme::micro_button(brush_lbl)).on_hover_text("Paint on Frame 0 to edit or track with SAM 3.1 (B)").clicked() {
                     app.brush.on = !app.brush.on;
                     app.view.marking = false;
                 }
             }
+        };
+        if rtl {
+            show_clear(ui, app);
+            show_box(ui, app);
+            show_brush(ui, app);
+        } else {
+            show_brush(ui, app);
+            show_box(ui, app);
+            show_clear(ui, app);
+        }
+    };
+
+    if narrow_head {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !about.is_empty() {
+                    ui.label(theme::mono(&about, 10.5, WEAK));
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(theme::strong(&name, 13.5)).truncate()).on_hover_text(path.display().to_string());
+                });
+            });
         });
-    });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            draw_stage_tools(ui, app, false);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                draw_stage_tools(ui, app, true);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(theme::strong(&name, 14.0)).truncate()).on_hover_text(path.display().to_string());
+                    if !about.is_empty() {
+                        ui.label(theme::mono(&about, 11.0, WEAK));
+                    }
+                });
+            });
+        });
+    }
     ui.add_space(4.0);
 
     // Target might have been cleared above.
@@ -243,7 +278,20 @@ fn source(ui: &mut egui::Ui, app: &mut App) {
         return;
     }
 
-    let height = (ui.available_height() - if video { 44.0 } else { 4.0 }).max(120.0);
+    // Docked Brush Mini-Bar right below the Stage header whenever Brush mode is active.
+    if app.brush.on {
+        brush_mini_bar(ui, app);
+        ui.add_space(4.0);
+    }
+
+    let scrubber_reserve = if !video {
+        4.0
+    } else if ui.available_width() < 460.0 {
+        66.0
+    } else {
+        40.0
+    };
+    let height = (ui.available_height() - scrubber_reserve).max(120.0);
     if let Some(why) = error {
         frame_with(ui, height, &why, BAD);
         return;
@@ -289,14 +337,82 @@ fn source(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+fn brush_mini_bar(ui: &mut egui::Ui, app: &mut App) {
+    let can_undo = app.source().and_then(|s| s.mask.as_ref()).is_some_and(|p| p.mask.can_undo());
+    let can_redo = app.source().and_then(|s| s.mask.as_ref()).is_some_and(|p| p.mask.can_redo());
+    let mut do_undo = false;
+    let mut do_redo = false;
+    let mut do_clear = false;
+    let mut do_done = false;
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, ACCENT))
+        .corner_radius(RADIUS)
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.label(theme::mono("SIZE", 10.0, WEAK));
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = 72.0;
+                    ui.add(egui::Slider::new(&mut app.brush.radius, BRUSH_RADIUS_MIN..=BRUSH_RADIUS_MAX).logarithmic(true).show_value(false))
+                        .on_hover_text("Brush radius ([ / ])");
+                });
+                ui.label(theme::mono("SOFT", 10.0, WEAK));
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = 52.0;
+                    ui.add(egui::Slider::new(&mut app.brush.soft, 0.0..=1.0).show_value(false))
+                        .on_hover_text("Feather softness");
+                });
+                if theme::chip(ui, "ERASE", app.brush.erase, ACCENT)
+                    .on_hover_text("Erase painted mask strokes")
+                    .clicked()
+                {
+                    app.brush.erase = !app.brush.erase;
+                }
+                if ui.add_enabled(can_undo, theme::micro_button("UNDO")).on_hover_text("Undo stroke (Ctrl+Z)").clicked() {
+                    do_undo = true;
+                }
+                if ui.add_enabled(can_redo, theme::micro_button("REDO")).on_hover_text("Redo stroke (Ctrl+Y / Ctrl+Shift+Z)").clicked() {
+                    do_redo = true;
+                }
+                if ui.add_enabled(can_undo, theme::micro_button("CLEAR")).on_hover_text("Clear painted mask").clicked() {
+                    do_clear = true;
+                }
+                if theme::micro_primary(ui, "DONE", true).on_hover_text("Exit Mask Brush (B / Esc)").clicked() {
+                    do_done = true;
+                }
+            });
+        });
+    if do_undo {
+        app.brush_undo();
+    } else if do_redo {
+        app.brush_redo();
+    } else if do_clear
+        && let Some(p) = app.source_mut().and_then(|s| s.mask.as_mut())
+    {
+        p.mask.clear();
+        p.shown = None;
+    } else if do_done {
+        app.brush.on = false;
+    }
+}
+
 fn scrubber(ui: &mut egui::Ui, app: &mut App, total: f64) {
     let mut extract = false;
     let mut set_start = None;
-    ui.horizontal(|ui| {
-        let Some(s) = app.source_mut() else { return };
+    let mut play_path: Option<std::path::PathBuf> = None;
+    let narrow = ui.available_width() < 460.0;
+    let is_edit_video = app.intent == StudioIntent::EditVideo;
+    let (win_start, win_len) = video_edit::clip_window(app.s.edit_video.start, app.s.edit_video.duration, (total > 0.0).then_some(total));
+    let mut current_at = 0.0;
+    let mut source_path = None;
+
+    let draw_slider = |ui: &mut egui::Ui, app: &mut App, slider_w: f32| -> Option<(f64, std::path::PathBuf)> {
+        let s = app.source_mut()?;
         let path = s.path.clone();
         ui.label(theme::mono(units::duration(s.at), 11.0, TEXT));
-        let slider_w = (ui.available_width() - 295.0).max(80.0);
         ui.spacing_mut().slider_width = slider_w;
         let r = ui.add(egui::Slider::new(&mut s.at, 0.0..=total.max(0.1)).show_value(false));
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
@@ -306,29 +422,67 @@ fn scrubber(ui: &mut egui::Ui, app: &mut App, total: f64) {
             s.scrub_until = Some(Instant::now() + Duration::from_millis(150));
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
-        let at = s.at;
-        let (win_start, win_len) = video_edit::clip_window(app.s.edit_video.start, app.s.edit_video.duration, (total > 0.0).then_some(total));
-        if total > 0.0 && app.intent == StudioIntent::EditVideo {
+        if total > 0.0 && is_edit_video {
             let sr = r.rect;
             let x0 = sr.left() + ((win_start / total).clamp(0.0, 1.0) as f32) * sr.width();
             let x1 = sr.left() + (((win_start + win_len) / total).clamp(0.0, 1.0) as f32) * sr.width();
             ui.painter().rect_filled(Rect::from_min_max(Pos2::new(x0, sr.bottom() - 4.0), Pos2::new(x1.max(x0 + 3.0), sr.bottom())), 1.0, ACCENT);
         }
-        if app.intent == StudioIntent::EditVideo
-            && theme::micro_btn(ui, "SET IN").on_hover_text("Start <= 5.0 s edit window at the current frame").clicked()
-        {
-            set_start = Some(at);
+        Some((s.at, path))
+    };
+
+    if narrow {
+        ui.horizontal(|ui| {
+            let slider_w = (ui.available_width() - 56.0).max(80.0);
+            if let Some((at, path)) = draw_slider(ui, app, slider_w) {
+                current_at = at;
+                source_path = Some(path);
+            }
+        });
+        if let Some(path) = source_path {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                if is_edit_video
+                    && theme::micro_btn(ui, "SET IN").on_hover_text("Start <= 5.0 s edit window at the current frame").clicked()
+                {
+                    set_start = Some(current_at);
+                }
+                if theme::micro_btn(ui, "EXTRACT FRAME")
+                    .on_hover_text("Extract current scrubbed frame and promote it straight onto Stage as an Image")
+                    .clicked()
+                {
+                    extract = true;
+                }
+                if theme::micro_btn(ui, "PLAY").on_hover_text("Open in your video player").clicked() {
+                    play_path = Some(path);
+                }
+            });
         }
-        if theme::micro_btn(ui, "EXTRACT FRAME")
-            .on_hover_text("Extract current scrubbed frame and promote it straight onto Stage as an Image")
-            .clicked()
-        {
-            extract = true;
-        }
-        if theme::micro_btn(ui, "PLAY").on_hover_text("Open in your video player").clicked() {
-            upscaler::shell::play(&path);
-        }
-    });
+    } else {
+        ui.horizontal(|ui| {
+            let reserve = if is_edit_video { 285.0 } else { 225.0 };
+            let slider_w = (ui.available_width() - reserve).max(80.0);
+            if let Some((at, path)) = draw_slider(ui, app, slider_w) {
+                if is_edit_video
+                    && theme::micro_btn(ui, "SET IN").on_hover_text("Start <= 5.0 s edit window at the current frame").clicked()
+                {
+                    set_start = Some(at);
+                }
+                if theme::micro_btn(ui, "EXTRACT FRAME")
+                    .on_hover_text("Extract current scrubbed frame and promote it straight onto Stage as an Image")
+                    .clicked()
+                {
+                    extract = true;
+                }
+                if theme::micro_btn(ui, "PLAY").on_hover_text("Open in your video player").clicked() {
+                    play_path = Some(path);
+                }
+            }
+        });
+    }
+    if let Some(path) = play_path {
+        upscaler::shell::play(&path);
+    }
     if let Some(at) = set_start {
         let last = if total > 0.0 { (total - video_edit::MIN_CLIP_SECONDS).max(0.0) } else { 3600.0 };
         app.s.edit_video.start = at.min(last);

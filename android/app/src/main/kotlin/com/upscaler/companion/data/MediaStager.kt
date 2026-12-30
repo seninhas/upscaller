@@ -36,6 +36,9 @@ object MediaStager {
 
     fun shouldPassThroughHeic(features: Set<String>): Boolean = AppPrefs.HEIC_NATIVE in features
 
+    /** Folds/strips non-ASCII and control characters so filenames are safe for HTTP headers. */
+    fun sanitizeHeaderValue(raw: String): String = ApiClient.sanitizeHeaderValue(raw)
+
     suspend fun stageUri(
         context: Context,
         uri: Uri,
@@ -74,7 +77,9 @@ object MediaStager {
             runCatching { jpgFile.delete() }
         }
 
-        val safeExt = originalName.substringAfterLast('.', "").take(10)
+        val safeExt = originalName.substringAfterLast('.', "")
+            .filter { it.code in 0x20..0x7E && it.isLetterOrDigit() }
+            .take(10)
         val stagedFile = File(stagedDir, "${UUID.randomUUID()}${if (safeExt.isNotEmpty()) ".$safeExt" else ""}")
 
         try {
@@ -131,7 +136,9 @@ object MediaStager {
                 runCatching { jpgFile.delete() }
             }
 
-            val safeExt = originalName.substringAfterLast('.', "").take(10)
+            val safeExt = originalName.substringAfterLast('.', "")
+                .filter { it.code in 0x20..0x7E && it.isLetterOrDigit() }
+                .take(10)
             val stagedFile = File(stagedDir, "ref-${UUID.randomUUID()}${if (safeExt.isNotEmpty()) ".$safeExt" else ""}")
             try {
                 var totalBytes = 0L

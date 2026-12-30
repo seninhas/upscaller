@@ -12,12 +12,12 @@ class PcWaker(private val api: ApiClient, private val diag: DiagLog) {
 
     /** Sends the signal until the PC answers, for up to [timeoutMs]. */
     suspend fun wake(cfg: ServerConfig, target: WakeTarget, timeoutMs: Long = 45_000): Boolean {
-        val packet = magicPacket(target.mac) ?: return false
+        val packet = target.mac?.let(::magicPacket) ?: return false
         diag.add("Waking the PC (UDP :9 & :7)")
         val start = System.nanoTime()
         fun elapsedMs() = (System.nanoTime() - start) / 1_000_000
         val destinations = buildList {
-            if (target.broadcast.isNotBlank()) add(target.broadcast.trim())
+            if (!target.broadcast.isNullOrBlank()) add(target.broadcast.trim())
             add("255.255.255.255")
             if (cfg.lanHost.isNotBlank()) add(cfg.lanHost.trim())
         }

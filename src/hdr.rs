@@ -599,7 +599,7 @@ pub fn extract_dynamic_metadata(
     let codec = media.video.codec.as_str();
     let (bsf, fmt) = match codec {
         "hevc" => (Some("hevc_mp4toannexb"), "hevc"),
-        "av1" => (None, "av1"),
+        "av1" => (None, "obu"),
         other => bail!("dynamic HDR bitstream extraction supports HEVC and AV1 (got {other})"),
     };
 
@@ -690,6 +690,52 @@ pub fn mux_dynamic_hdr_args(
     }
     a.push("-shortest".into());
     a.push(output.display().to_string());
+    a
+}
+
+/// Builds FFmpeg arguments to extract the raw elementary video bitstream (`hevc` Annex-B or `obu`
+/// AV1) from an encoded container file to `pipe:1` (never feeding container bytes to parsers).
+pub fn extract_elementary_args(encoded_container: &Path, codec: Codec) -> Result<Vec<String>> {
+    let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-v", "error"].map(String::from).into();
+    a.extend(["-i".into(), encoded_container.display().to_string(), "-map".into(), "0:v:0".into(), "-c:v".into(), "copy".into()]);
+    match codec {
+        Codec::Hevc => a.extend(["-bsf:v".into(), "hevc_mp4toannexb".into(), "-f".into(), "hevc".into(), "pipe:1".into()]),
+        Codec::Av1 => a.extend(["-f".into(), "obu".into(), "pipe:1".into()]),
+        other => bail!("dynamic HDR elementary bitstream extraction requires HEVC or AV1 (got {other:?})"),
+    }
+    Ok(a)
+}
+
+/// Like [`mux_dynamic_hdr_args`], explicitly declaring the raw elementary stream format (`hevc` or
+/// `obu`) and output frame rate (`-r`) before `-i bitstream` so raw elementary streams keep exact
+/// output timing when remuxed.
+#[allow(clippy::too_many_arguments)]
+pub fn mux_dynamic_hdr_args_with_rate(
+    bitstream: &Path,
+    source: &Path,
+    codec: Codec,
+    container: Container,
+    dynamic: &DynamicHdrSpec,
+    trim: (Option<f64>, Option<f64>),
+    frame_rate: &str,
+    output: &Path,
+) -> Vec<String> {
+    let mut a = mux_dynamic_hdr_args(bitstream, source, codec, container, dynamic, trim, output);
+    let raw_fmt = match codec {
+        Codec::Av1 => Some("obu"),
+        Codec::Hevc => Some("hevc"),
+        _ => None,
+    };
+    if let Some(pos) = a.iter().position(|x| x == "-i") {
+        let mut prefix = Vec::with_capacity(4);
+        if !frame_rate.is_empty() {
+            prefix.extend(["-r".into(), frame_rate.to_string()]);
+        }
+        if let Some(fmt) = raw_fmt {
+            prefix.extend(["-f".into(), fmt.to_string()]);
+        }
+        a.splice(pos..pos, prefix);
+    }
     a
 }
 
@@ -1224,13 +1270,79 @@ pub fn rgb24_to_intensity(rgb24: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Injects high-pass `I` detail from `sr_rgb24` onto `base_lanczos` (keeping `Ct_lanczos` and
-/// `Cp_lanczos` intact) and inverts back to 10-bit BT.2020 `p010le`.
-pub fn ictcp_reconstruct_p010(base_lanczos: &IctcpFrame, sr_rgb24: &[u8], source_max_i: f32) -> Result<Vec<u8>> {
+/// Extracts normalized `[0, 1]` intensity `I_sr` from plane 0 (`Y`, limited-range BT.709
+/// `16 + 219 * I_sr`) of an ONNX `yuv444p` or `nv12` output produced from neutral `[I, I, I]` input.
+pub fn y_plane_to_intensity(y_plane: &[u8]) -> Vec<f32> {
+    y_plane.iter().map(|&y| ((f32::from(y) - 16.0) / 219.0).clamp(0.0, 1.0)).collect()
+}
+
+/// Separable bilinear resize of a single `f32` plane from `(src_w, src_h)` to `(dst_w, dst_h)`.
+/// Strictly monotone (zero ringing / zero overshoot).
+pub fn resize_plane_bilinear_f32(src: &[f32], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<f32> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() < src_w * src_h {
+        return Vec::new();
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return src[..src_w * src_h].to_vec();
+    }
+    // Precompute horizontal interpolation taps.
+    let mut x_taps: Vec<(usize, usize, f32)> = Vec::with_capacity(dst_w);
+    let sx_scale = src_w as f32 / dst_w as f32;
+    let max_x = (src_w - 1) as f32;
+    for dx in 0..dst_w {
+        let sx = ((dx as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, max_x);
+        let x0 = sx.floor() as usize;
+        let x1 = (x0 + 1).min(src_w - 1);
+        x_taps.push((x0, x1, sx - x0 as f32));
+    }
+    // Horizontal pass: (src_w, src_h) -> (dst_w, src_h).
+    let mut tmp = vec![0.0f32; dst_w * src_h];
+    for sy in 0..src_h {
+        let srow = &src[sy * src_w..(sy + 1) * src_w];
+        let drow = &mut tmp[sy * dst_w..(sy + 1) * dst_w];
+        for (dx, &(x0, x1, fx)) in x_taps.iter().enumerate() {
+            drow[dx] = srow[x0] + (srow[x1] - srow[x0]) * fx;
+        }
+    }
+    // Vertical pass: (dst_w, src_h) -> (dst_w, dst_h).
+    let mut out = vec![0.0f32; dst_w * dst_h];
+    let sy_scale = src_h as f32 / dst_h as f32;
+    let max_y = (src_h - 1) as f32;
+    for dy in 0..dst_h {
+        let sy = ((dy as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, max_y);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let fy = sy - y0 as f32;
+        let r0 = &tmp[y0 * dst_w..(y0 + 1) * dst_w];
+        let r1 = &tmp[y1 * dst_w..(y1 + 1) * dst_w];
+        let dst_row = &mut out[dy * dst_w..(dy + 1) * dst_w];
+        for dx in 0..dst_w {
+            dst_row[dx] = r0[dx] + (r1[dx] - r0[dx]) * fy;
+        }
+    }
+    out
+}
+
+/// Upscales all three planes (`I`, `Ct`, `Cp`) of an [`IctcpFrame`] to `(dst_w, dst_h)` using
+/// separable monotone bilinear interpolation.
+pub fn ictcp_upscale(frame: &IctcpFrame, dst_w: u32, dst_h: u32) -> IctcpFrame {
+    let (sw, sh, dw, dh) = (frame.width as usize, frame.height as usize, dst_w as usize, dst_h as usize);
+    IctcpFrame {
+        width: dst_w,
+        height: dst_h,
+        transfer: frame.transfer,
+        i: resize_plane_bilinear_f32(&frame.i, sw, sh, dw, dh),
+        ct: resize_plane_bilinear_f32(&frame.ct, sw, sh, dw, dh),
+        cp: resize_plane_bilinear_f32(&frame.cp, sw, sh, dw, dh),
+    }
+}
+
+/// Injects high-pass `I` detail from normalized `sr_i` (`[0, 1]`) onto `base_lanczos` (keeping
+/// `Ct_lanczos` and `Cp_lanczos` intact) and inverts back to 10-bit BT.2020 `p010le`.
+pub fn ictcp_reconstruct_p010_from_intensity(base_lanczos: &IctcpFrame, sr_i: &[f32], source_max_i: f32) -> Result<Vec<u8>> {
     let n = base_lanczos.width as usize * base_lanczos.height as usize;
-    ensure!(sr_rgb24.len() >= n * 3, "SR RGB24 buffer too short");
-    let sr_i = rgb24_to_intensity(&sr_rgb24[..n * 3]);
-    let i_out = ictcp_inject_high_pass(&base_lanczos.i, &sr_i, base_lanczos.width as usize, base_lanczos.height as usize, source_max_i);
+    ensure!(sr_i.len() >= n, "SR intensity buffer too short: need {n}, got {}", sr_i.len());
+    let i_out = ictcp_inject_high_pass(&base_lanczos.i, &sr_i[..n], base_lanczos.width as usize, base_lanczos.height as usize, source_max_i);
     let merged = IctcpFrame {
         width: base_lanczos.width,
         height: base_lanczos.height,
@@ -1240,6 +1352,32 @@ pub fn ictcp_reconstruct_p010(base_lanczos: &IctcpFrame, sr_rgb24: &[u8], source
         cp: base_lanczos.cp.clone(),
     };
     Ok(ictcp_to_p010(&merged))
+}
+
+/// End-to-end HDR `ICtCp` AI frame reconstruction from an ONNX `Y` plane (`sr_y_plane`, limited
+/// BT.709 `16 + 219 * I_sr` at `dst_w × dst_h`) and the source [`IctcpFrame`]:
+/// upscales base `(I, Ct, Cp)` to `(dst_w, dst_h)`, extracts `I_sr`, injects high-pass detail
+/// clamped to `src_base.max_intensity()`, and encodes back to 10-bit BT.2020 `p010le`.
+pub fn ictcp_reconstruct_p010_from_y_plane(src_base: &IctcpFrame, sr_y_plane: &[u8], dst_w: u32, dst_h: u32) -> Result<Vec<u8>> {
+    let n = dst_w as usize * dst_h as usize;
+    ensure!(sr_y_plane.len() >= n, "SR Y plane buffer too short: need {n}, got {}", sr_y_plane.len());
+    let source_max_i = src_base.max_intensity();
+    let up_base = if (src_base.width, src_base.height) == (dst_w, dst_h) {
+        src_base.clone()
+    } else {
+        ictcp_upscale(src_base, dst_w, dst_h)
+    };
+    let sr_i = y_plane_to_intensity(&sr_y_plane[..n]);
+    ictcp_reconstruct_p010_from_intensity(&up_base, &sr_i, source_max_i)
+}
+
+/// Injects high-pass `I` detail from `sr_rgb24` onto `base_lanczos` (keeping `Ct_lanczos` and
+/// `Cp_lanczos` intact) and inverts back to 10-bit BT.2020 `p010le`.
+pub fn ictcp_reconstruct_p010(base_lanczos: &IctcpFrame, sr_rgb24: &[u8], source_max_i: f32) -> Result<Vec<u8>> {
+    let n = base_lanczos.width as usize * base_lanczos.height as usize;
+    ensure!(sr_rgb24.len() >= n * 3, "SR RGB24 buffer too short");
+    let sr_i = rgb24_to_intensity(&sr_rgb24[..n * 3]);
+    ictcp_reconstruct_p010_from_intensity(base_lanczos, &sr_i, source_max_i)
 }
 
 /// Injects high-pass `I` detail from `sr_rgb24` onto `base_lanczos` (keeping `Ct_lanczos` and
@@ -1544,5 +1682,78 @@ mod tests {
         assert_eq!(p010_out.len(), p010_frame_bytes(rw as u32, rh as u32));
         let p010_back = ictcp_from_p010(&p010_out, rw as u32, rh as u32, HdrTransfer::Pq).unwrap();
         assert!(p010_back.max_intensity() <= p010_frame.max_intensity() + 0.002);
+    }
+
+    #[test]
+    fn hdr_ictcp_y_plane_roundtrip_upscales_preserves_chroma_and_clamps_peak() {
+        for transfer in [HdrTransfer::Pq, HdrTransfer::Hlg] {
+            let (sw, sh) = (16u32, 16u32);
+            let (dw, dh) = (32u32, 32u32);
+            let mut src_i = vec![0.0f32; (sw * sh) as usize];
+            let mut src_ct = vec![0.0f32; (sw * sh) as usize];
+            let mut src_cp = vec![0.0f32; (sw * sh) as usize];
+            for y in 0..sh as usize {
+                for x in 0..sw as usize {
+                    let idx = y * sw as usize + x;
+                    // Smooth gradient capped at ~1000 nits (PQ I ≈ 0.75) with saturated BT.2020 chroma.
+                    src_i[idx] = 0.20 + 0.55 * (x as f32 / (sw - 1) as f32);
+                    src_ct[idx] = 0.06;
+                    src_cp[idx] = -0.05;
+                }
+            }
+            let src_frame = IctcpFrame { width: sw, height: sh, transfer, i: src_i, ct: src_ct, cp: src_cp };
+            let src_p010 = ictcp_to_p010(&src_frame);
+
+            // Simulate the live HDR AI pipeline:
+            // 1. Extract [I, I, I] rgb24 + base ICtCp frame from 10-bit p010le.
+            let (i_rgb24, base) = ictcp_extract_intensity_rgb24(&src_p010, sw, sh, transfer).unwrap();
+            assert_eq!(i_rgb24.len(), (sw * sh * 3) as usize);
+
+            // 2. Simulate ONNX 2x SR emitting BT.709 limited-range Y plane (`16 + 219 * I_sr`),
+            //    with an artificial +100% spike on one pixel to test peak clamping.
+            let up_base = ictcp_upscale(&base, dw, dh);
+            let mut sr_y: Vec<u8> = up_base.i.iter().map(|&iv| (16.0 + 219.0 * iv.clamp(0.0, 1.0)).round() as u8).collect();
+            sr_y[16 * dw as usize + 31] = 235; // 10,000-nit artificial SR overshoot spike
+
+            // 3. Reconstruct 10-bit p010le at (dw, dh).
+            let out_p010 = ictcp_reconstruct_p010_from_y_plane(&base, &sr_y, dw, dh).unwrap();
+            assert_eq!(out_p010.len(), p010_frame_bytes(dw, dh));
+
+            let out_frame = ictcp_from_p010(&out_p010, dw, dh, transfer).unwrap();
+            assert!(
+                out_frame.max_intensity() <= base.max_intensity() + 0.003,
+                "{transfer:?}: peak overshot: out={} > src={}",
+                out_frame.max_intensity(),
+                base.max_intensity()
+            );
+            let max_ct_err = up_base.ct.iter().zip(&out_frame.ct).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_cp_err = up_base.cp.iter().zip(&out_frame.cp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_ct_err < 0.015 && max_cp_err < 0.015, "{transfer:?}: chroma drifted ct={max_ct_err} cp={max_cp_err}");
+        }
+    }
+
+    #[test]
+    fn extract_elementary_and_mux_with_rate_emit_valid_bitstream_formats() {
+        let hevc = extract_elementary_args(Path::new("part.mkv"), Codec::Hevc).unwrap().join(" ");
+        assert!(hevc.contains("-c:v copy -bsf:v hevc_mp4toannexb -f hevc pipe:1"), "{hevc}");
+
+        let av1 = extract_elementary_args(Path::new("part.mkv"), Codec::Av1).unwrap().join(" ");
+        assert!(av1.contains("-c:v copy -f obu pipe:1"), "{av1}");
+        assert!(extract_elementary_args(Path::new("part.mkv"), Codec::H264).is_err());
+
+        let spec = DynamicHdrSpec { transfer: HdrTransfer::Pq, has_dovi: true, has_hdr10plus: false, dv_profile: Some(8) };
+        let mux = mux_dynamic_hdr_args_with_rate(
+            Path::new("stream.obu"),
+            Path::new("part.mkv"),
+            Codec::Av1,
+            Container::Mkv,
+            &spec,
+            (None, None),
+            "24000/1001",
+            Path::new("out.mkv"),
+        )
+        .join(" ");
+        assert!(mux.contains("-r 24000/1001 -f obu -i stream.obu"), "{mux}");
+        assert!(mux.contains("-bsf:v dovi_rpu=compression=none"), "{mux}");
     }
 }

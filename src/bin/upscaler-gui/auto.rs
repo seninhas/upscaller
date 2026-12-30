@@ -105,7 +105,7 @@ pub struct AutoState {
     countdown: Option<Instant>,
     looked: Option<Instant>,
     pub closing: bool,
-    close_anyway: bool,
+    pub close_anyway: bool,
 }
 
 /// Follows the background server over `/api/v1/events` SSE when an external daemon is active,
@@ -276,7 +276,12 @@ impl App {
     pub fn auto_news(&mut self, news: News) {
         match news {
             News::Server(seen) => {
+                let was_ext = self.companion.external_daemon;
                 self.companion.external_daemon = seen.is_some();
+                if seen.is_some() && !was_ext {
+                    self.companion.sync_local_telemetry();
+                    self.companion.rebuild_qr(&self.ctx);
+                }
                 let gone = self.auto.server.is_some() && seen.is_none();
                 if let Some(s) = &seen {
                     self.auto.thumbs.retain(|id, _| s.items.iter().any(|i| i.id == *id));
@@ -729,10 +734,10 @@ fn closing(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.label(theme::weak("Closing stops what is running. It stays in the queue for next time, but an upscale starts again from the beginning."));
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if theme::primary(ui, "Keep working", true).clicked() {
+            if theme::secondary(ui, "Keep working").clicked() {
                 actions.push(Action::Auto(Auto::Close(false)));
             }
-            if theme::secondary(ui, "Stop and close").clicked() {
+            if theme::danger(ui, "Stop and close").clicked() {
                 actions.push(Action::Auto(Auto::Close(true)));
             }
         });

@@ -75,6 +75,21 @@ enum Output {
     Editing(Codec),
 }
 
+fn h264_cpu_args(gpu: &crate::gpu::Gpu, preset: &str, crf: &str, mf_quality: &str) -> Vec<String> {
+    let enc = Codec::H264.software_for(gpu);
+    if enc == "h264_mf" {
+        ["-c:v", enc, "-rate_control", "quality", "-quality", mf_quality, "-pix_fmt", "yuv420p"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    } else {
+        ["-c:v", enc, "-pix_fmt", "yuv420p", "-preset", preset, "-crf", crf]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+}
+
 impl Output {
     fn ext(self) -> &'static str {
         if matches!(self, Output::Editing(_)) { "mov" } else { "mp4" }
@@ -84,7 +99,7 @@ impl Output {
         if matches!(self, Output::Editing(_)) { "yuv422p10le" } else { "yuv420p" }
     }
 
-    fn video(self) -> Vec<String> {
+    fn video(self, gpu: &crate::gpu::Gpu) -> Vec<String> {
         match self {
             Output::Editing(codec) => codec.editing_args(),
             Output::PhoneDraft { nvenc: true } => {
@@ -93,14 +108,9 @@ impl Output {
                     .map(String::from)
                     .collect()
             }
-            Output::PhoneDraft { nvenc: false } => {
-                ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect()
-            }
-            Output::Draft => ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-crf", "26"].into_iter().map(String::from).collect(),
-            Output::Watch => ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-crf", "16"].into_iter().map(String::from).collect(),
+            Output::PhoneDraft { nvenc: false } => h264_cpu_args(gpu, "veryfast", "24", "75"),
+            Output::Draft => h264_cpu_args(gpu, "ultrafast", "26", "65"),
+            Output::Watch => h264_cpu_args(gpu, "medium", "16", "92"),
         }
     }
 
@@ -191,7 +201,7 @@ fn jump(span: Span, rate: Rate) -> u64 {
 /// Makes one piece ready to be joined: `lut` is a file in the folder FFmpeg runs in, as a path
 /// inside a filter would need every `:` and `\` of it escaped.
 #[allow(clippy::too_many_arguments)]
-fn piece_args(piece: &Piece, media: &Media, span: Span, rate: Rate, (w, h): (u32, u32), space: &str, lut: Option<&str>, output: Output, out: &Path) -> Vec<String> {
+fn piece_args(piece: &Piece, media: &Media, span: Span, rate: Rate, (w, h): (u32, u32), space: &str, lut: Option<&str>, output: Output, gpu: &crate::gpu::Gpu, out: &Path) -> Vec<String> {
     let v = &media.video;
     let jump = if media.is_image() { 0 } else { jump(span, rate) };
     let skipped = frames(jump as f64, rate);
@@ -239,7 +249,7 @@ fn piece_args(piece: &Piece, media: &Media, span: Span, rate: Rate, (w, h): (u32
     f.push(format!("setsar=1,setparams=color_primaries={tag}:color_trc={tag}:colorspace={tag}:range=tv"));
 
     a.extend(["-map".into(), "0:v:0".into(), "-vf".into(), f.join(","), "-frames:v".into(), span.len().to_string()]);
-    a.extend(output.video());
+    a.extend(output.video(gpu));
     a.extend(["-an".into(), "-map_metadata".into(), "-1".into(), out.display().to_string()]);
     a
 }
@@ -303,8 +313,8 @@ pub fn draft_720p_size((w, h): (u32, u32)) -> (u32, u32) {
     (even(w), even(h))
 }
 
-/// Builds FFmpeg arguments for a 720p `h264_nvenc` (or `libx264` fallback) `+faststart` Oklab/LUT
-/// draft cut segment.
+/// Builds FFmpeg arguments for a 720p `h264_nvenc` (or `Codec::H264.software_for(&gpu)` fallback)
+/// `+faststart` Oklab/LUT draft cut segment.
 #[allow(clippy::too_many_arguments)]
 pub fn draft_cut_args(
     piece: &Piece,
@@ -316,8 +326,24 @@ pub fn draft_cut_args(
     use_nvenc: bool,
     out: &Path,
 ) -> Result<Vec<String>> {
+    draft_cut_args_for_gpu(piece, media, rate, size, space, lut, use_nvenc, &crate::gpu::Gpu::default(), out)
+}
+
+/// Like [`draft_cut_args`], honoring `gpu` for LGPL `h264_mf` vs GPL `libx264` CPU fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn draft_cut_args_for_gpu(
+    piece: &Piece,
+    media: &Media,
+    rate: (u64, u64),
+    size: (u32, u32),
+    space: &str,
+    lut: Option<&str>,
+    use_nvenc: bool,
+    gpu: &crate::gpu::Gpu,
+    out: &Path,
+) -> Result<Vec<String>> {
     let sp = span(piece, media, rate).context("Nothing is left of the shot after trimming it.")?;
-    let mut args = piece_args(piece, media, sp, rate, draft_720p_size(size), space, lut, Output::PhoneDraft { nvenc: use_nvenc }, out);
+    let mut args = piece_args(piece, media, sp, rate, draft_720p_size(size), space, lut, Output::PhoneDraft { nvenc: use_nvenc }, gpu, out);
     // Insert -movflags +faststart right before the output path so single-segment drafts stream immediately.
     let insert_at = args.len().saturating_sub(1);
     args.splice(insert_at..insert_at, ["-movflags".to_string(), "+faststart".to_string()]);
@@ -406,6 +432,7 @@ fn join(tools: &Tools, work: &Path, cut: &Cut, output: Output, out: &Path, cance
     // Going from one to the other rounds every value, so it is left out where all clips agree, as
     // those of one model do. Editing programs expect BT.709.
     let space = if !editing && pieces.iter().all(|(_, m)| m.is_image() || matrix(m) == "bt601") && media.iter().any(|m| !m.is_image()) { "bt601" } else { "bt709" };
+    let gpu = crate::gpu::detect(tools);
     let tables = tables(tools, cut, &pieces, &spans, rate, cancel, report)?;
     let mut done = 0u64;
     let mut list = String::new();
@@ -417,7 +444,7 @@ fn join(tools: &Tools, work: &Path, cut: &Cut, output: Output, out: &Path, cance
         });
         let lut = lut.transpose()?;
         let segment = format!("piece-{n:03}.{}", output.ext());
-        let args = piece_args(piece, media, *span, rate, size, space, lut.as_deref(), output, Path::new(&segment));
+        let args = piece_args(piece, media, *span, rate, size, space, lut.as_deref(), output, &gpu, Path::new(&segment));
         let stage = format!("Shot {} of {}", n + 1, pieces.len());
         let len = span.len();
         crate::job::ffmpeg(tools.ffmpeg().current_dir(work).args(args), &stage, Some(len), cancel, &mut |p| {
@@ -535,32 +562,38 @@ mod tests {
 
     #[test]
     fn a_piece_is_fitted_coloured_and_cut_in_that_order() {
+        let gpu = crate::gpu::Gpu::default();
         let own = clip(1080, 1920, "30/1", 3000);
         let p = Piece { file: "phone.mp4".into(), own: true, off_start: 60.0, ..Default::default() };
         let s = span(&p, &own, (16, 1)).unwrap();
-        let a = piece_args(&p, &own, s, (16, 1), (848, 480), "bt709", Some("look-000.cube"), Output::Watch, Path::new("out.mp4")).join(" ");
+        let a = piece_args(&p, &own, s, (16, 1), (848, 480), "bt709", Some("look-000.cube"), Output::Watch, &gpu, Path::new("out.mp4")).join(" ");
         let abs_phone = std::path::absolute("phone.mp4").unwrap_or_else(|_| PathBuf::from("phone.mp4"));
         assert!(a.contains(&format!("-ss 59 -i {}", abs_phone.display())) && a.contains("trim=start_frame=16:end_frame=656"), "{a}");
         // Bars stay black: they are added after the look.
         assert!(a.find("lut3d=file=look-000.cube").unwrap() < a.find("pad=848:480").unwrap(), "{a}");
         assert!(a.contains("force_original_aspect_ratio=decrease") && a.contains("in_color_matrix=bt709"), "{a}");
-        let filled = piece_args(&Piece { fill: true, ..p }, &own, s, (16, 1), (848, 480), "bt709", None, Output::Draft, Path::new("out.mp4")).join(" ");
+        let filled = piece_args(&Piece { fill: true, ..p }, &own, s, (16, 1), (848, 480), "bt709", None, Output::Draft, &gpu, Path::new("out.mp4")).join(" ");
         assert!(filled.contains("crop=848:480") && !filled.contains("lut3d") && filled.contains("ultrafast"), "{filled}");
         // As large as the film: not scaled at all. Nearly its shape: no slivers of black.
         let same = clip(848, 480, "16/1", 49);
         let p = Piece::default();
         let s = span(&p, &same, (16, 1)).unwrap();
-        let a = piece_args(&p, &same, s, (16, 1), (848, 480), "bt709", None, Output::Watch, Path::new("o")).join(" ");
+        let a = piece_args(&p, &same, s, (16, 1), (848, 480), "bt709", None, Output::Watch, &gpu, Path::new("o")).join(" ");
         assert!(a.contains("scale=in_color_matrix=bt601:out_color_matrix=bt709") && !a.contains(",pad=") && !a.contains("crop="), "{a}");
-        let a = piece_args(&p, &same, s, (16, 1), (848, 480), "bt601", None, Output::Watch, Path::new("o")).join(" ");
+        let a = piece_args(&p, &same, s, (16, 1), (848, 480), "bt601", None, Output::Watch, &gpu, Path::new("o")).join(" ");
         assert!(!a.contains("scale=") && a.contains("colorspace=smpte170m"), "{a}");
-        let a = piece_args(&p, &clip(1920, 1080, "16/1", 49), s, (16, 1), (848, 480), "bt709", None, Output::Watch, Path::new("o")).join(" ");
+        let a = piece_args(&p, &clip(1920, 1080, "16/1", 49), s, (16, 1), (848, 480), "bt709", None, Output::Watch, &gpu, Path::new("o")).join(" ");
         assert!(a.contains("crop=848:480") && !a.contains(",pad="), "{a}");
         // Full-range ("pc") clips must NOT take the no-scale fast-path and get mis-tagged as tv.
         let mut full_range = same.clone();
         full_range.video.color.range = Some("pc".into());
-        let a = piece_args(&p, &full_range, s, (16, 1), (848, 480), "bt601", None, Output::Watch, Path::new("o")).join(" ");
+        let a = piece_args(&p, &full_range, s, (16, 1), (848, 480), "bt601", None, Output::Watch, &gpu, Path::new("o")).join(" ");
         assert!(a.contains("scale=in_color_matrix=bt601:out_color_matrix=bt601:out_range=limited"), "{a}");
+
+        // Pure-LGPL FFmpeg build without libx264 falls back to h264_mf instead of libx264.
+        let lgpl_gpu = crate::gpu::Gpu { h264_mf: true, has_libx264: false, ..Default::default() };
+        let mf = piece_args(&p, &same, s, (16, 1), (848, 480), "bt709", None, Output::Watch, &lgpl_gpu, Path::new("o")).join(" ");
+        assert!(mf.contains("-c:v h264_mf") && !mf.contains("libx264"), "{mf}");
     }
 
     #[test]
@@ -585,6 +618,10 @@ mod tests {
 
         let cpu = draft_cut_args(&p, &m, (24, 1), (1920, 1080), "bt709", None, false, Path::new("draft.mp4")).unwrap().join(" ");
         assert!(cpu.contains("-c:v libx264") && cpu.contains("-movflags +faststart"), "{cpu}");
+
+        let lgpl_gpu = crate::gpu::Gpu { h264_mf: true, has_libx264: false, ..Default::default() };
+        let mf = draft_cut_args_for_gpu(&p, &m, (24, 1), (1920, 1080), "bt709", None, false, &lgpl_gpu, Path::new("draft.mp4")).unwrap().join(" ");
+        assert!(mf.contains("-c:v h264_mf") && mf.contains("-movflags +faststart") && !mf.contains("libx264"), "{mf}");
     }
 
     /// Real files, made here: `UPSCALER_RELEASE=<folder with ffmpeg.exe> cargo test --lib films_are -- --ignored`
