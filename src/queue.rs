@@ -173,6 +173,8 @@ pub enum QueueEvent {
     Snapshot { items: Vec<ItemSnapshot> },
     Updated { item: Box<ItemSnapshot> },
     Removed { id: u64 },
+    /// Something waits for the phone with this tag (see `outbox`).
+    Outbox { phone: String },
 }
 
 /// Optional millisecond video trim bounds attached to a queued upload or link
@@ -281,6 +283,10 @@ pub trait CompanionBackend: Send + Sync {
     /// Where the phones' finished items are listed.
     fn library(&self) -> Option<library::Library> {
         library::Library::open()
+    }
+    /// What is on its way to the phones.
+    fn outbox(&self) -> Option<crate::outbox::Outbox> {
+        crate::outbox::Outbox::open()
     }
     /// The followed channels.
     fn follows(&self) -> Option<crate::follow::Follows> {
@@ -555,7 +561,7 @@ impl Entry {
             return Some(c.size.of(o.media.video.width, o.media.video.height));
         }
         if let (Some(o), Some(c)) = (&self.offer, &self.video_choices) {
-            return o.resolution(c.resolution).map(|r| (r.width, r.height));
+            return o.output_size(c);
         }
         None
     }
@@ -1643,6 +1649,8 @@ pub(crate) mod tests {
             smooth: false,
             faces: Some(0.6),
             colours: grade,
+            noise: Default::default(),
+            sound: Default::default(),
         };
         let cfg = Config::default();
 

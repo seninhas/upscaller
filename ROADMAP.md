@@ -1,4 +1,4 @@
-# Roadmap — Cubiculum · Officina · Nuntius (`v1.0.0`)
+# Roadmap — Cubiculum · Officina · Nuntius (`v1.1.0`)
 
 What to do next, in order. Each item says why it matters, what to build, where it goes in the
 code, and how to know it's done. Each one has a GitHub issue for tracking.
@@ -466,3 +466,20 @@ apps and older PC versions keep working with the new ones.
 **What was built.** Unified classical Latin branding across the ecosystem (**Officina** for GPU upscaling & LAN daemon, **Cubiculum** for local AI Studio & Film Room, **Nuntius** for the Android companion) with zero-data-loss automatic migration from `%APPDATA%\Upscaler` (leaving legacy files intact as backups), direct reuse of existing `%LOCALAPPDATA%\Upscaler\tensorrt-cache`, full `officina.toml` → `upscaler.toml` and `OFFICINA_CONFIG` → `UPSCALER_CONFIG` fallback precedence, automatic cleanup of legacy `"Upscaler Companion"` Windows Startup entries, preserved wire compatibility (`_upscaler._tcp.local.` mDNS and `upscaler://pair?`), persistent rolling logs + crash capture, and WDDM VRAM soak verification.
 
 **Still open (post-`v1.0.0`).** Sequential post-`/free` AI Film audio/Foley/TTS mixer, `SFace` ONNX identity-drift scoring, and Android PC preset sync + Film draft streaming.
+
+## 21. Repair, better sound, sending to the phone, and a widget
+
+**Status: built** (`v1.1.0`). `src/repair.rs`, `src/sound.rs`, `src/outbox.rs`, `src/bin/upscaler-gui/{restore,post}.rs`, `android/.../work/{PostWorker,Widget}.kt`.
+
+**What was built.** Repair of old videos in the normal job: noise (`fftdnoiz`), black bars found by themselves, steadying (`vidstab`), and undoing the conversion of film for TV. Better sound: an even loudness measured first and then set, less hiss and hum, clearer speech. Both with samples to look at or listen to. Files, links and texts from the PC to a phone, with resuming, from the window, Explorer or `officina send`. A home screen widget made with Android's own parts.
+
+**Still open.** Repair for HDR video.
+
+## 22. What comes next
+
+In this order, one release each:
+
+1. **Archivum** (1.2.0): a library that finds your pictures and videos by what is in them and what is said in them, with duplicates. In Nuntius: photo backup, and scanning old photos.
+2. **Theatrum** (1.3.0): your files on a Samsung or LG TV over the home network (DLNA), with the phone as remote.
+3. Cubiculum (1.4.0): LoRAs for made-up characters, and a film plan from a story.
+4. **Sound in films** and **Sonus** (1.5.0): music, effects and a narrator with made-up voices, also as an app of its own.

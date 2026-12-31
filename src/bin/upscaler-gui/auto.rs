@@ -212,6 +212,7 @@ fn stream_server_events(c: &Client, own_server: &AtomicBool, tx: &Sender<Msg>, c
                         }
                     }
                     QueueEvent::Removed { id } => items.retain(|i| i.id != id),
+                    QueueEvent::Outbox { .. } => continue,
                 }
                 *was_connected = true;
                 if tx.send(Msg::Auto(News::Server(Some(Seen { items: items.clone(), receiving })))).is_err() {
@@ -996,7 +997,11 @@ mod tests {
     use upscaler::ui::test_harness::Screen as SharedScreen;
 
     fn screen() -> SharedScreen<App> {
-        SharedScreen::new(Vec2::new(1280.0, 860.0), |ctx| {
+        screen_of(860.0)
+    }
+
+    fn screen_of(height: f32) -> SharedScreen<App> {
+        SharedScreen::new(Vec2::new(1280.0, height), |ctx| {
             App::new(ctx, upscaler::handover::Window::claim(&upscaler::prefs::data_dir().unwrap()).unwrap())
         })
     }
@@ -1017,10 +1022,8 @@ mod tests {
 
     /// Drags over the middle of the preview, from 40% to 60% of it each way.
     fn drag_over_preview(s: &mut SharedScreen<App>) {
-        let find = |s: &SharedScreen<App>, t: &str| s.texts.iter().find(|(x, _)| x == t).unwrap_or_else(|| panic!("no {t:?} on the preview")).1;
-        let (left, right) = (find(s, "SRC").left() - 14.0, find(s, "2×").right() + 24.0);
-        let (top, bottom) = (find(s, "SRC").top() - 11.0, find(s, "2×").bottom() + 14.0);
-        let at = |f: f32| egui::pos2(left + (right - left) * f, top + (bottom - top) * f);
+        let on = s.app.items[0].preview.view.drawn;
+        let at = |f: f32| on.min + on.size() * f;
         s.press(at(0.4), at(0.6));
     }
 
@@ -1080,18 +1083,21 @@ mod tests {
             assert!(off(a.x, 256) && off(a.y, 192) && off(a.w, 128) && off(a.h, 96), "{a:?}");
         };
         let estimate_of = |i: &crate::Item| upscaler::estimate::estimate(&i.plan().unwrap()).unwrap().time;
-        let mut s = screen();
+        let mut s = screen_of(1500.0);
         s.frame(Vec::new(), false);
         while s.app.setup.is_none() {
             std::thread::sleep(Duration::from_millis(30));
             s.frame(Vec::new(), false);
+        }
+        // Without AI the previews stay off the graphics card.
+        if let Some(Ok((tools, _))) = &mut s.app.setup {
+            tools.ai = None;
         }
         s.app.items.clear();
         s.app.selected = None;
 
         s.app.add(vec![var("UPSCALER_TEST_CLIP").into()]);
         s.wait("1 READY");
-        s.click("FAST");
         s.wait("2×");
         s.click("DRAW A BOX");
         s.wait("DRAW A BOX · ESC TO STOP");
@@ -1106,13 +1112,17 @@ mod tests {
         }
         assert!(!s.app.items[0].plan().unwrap().gpu_decode);
 
-        // Twice the frame rate, done first, together with the box.
+        // Twice the frame rate, done first, together with the box. Only a PC with a card has it.
         let before = estimate_of(&s.app.items[0]);
-        s.click("SMOOTHER");
-        assert!(s.app.items[0].choices.smooth && s.app.items[0].plan().unwrap().smoother.is_some());
-        assert!(estimate_of(&s.app.items[0]) > before);
-        s.click("AS IT IS");
-        assert!(!s.app.items[0].choices.smooth);
+        if s.app.items[0].offer.as_ref().is_some_and(|o| o.smoother.is_ok()) {
+            s.click("SMOOTHER");
+            assert!(s.app.items[0].choices.smooth && s.app.items[0].plan().unwrap().smoother.is_some());
+            assert!(estimate_of(&s.app.items[0]) > before);
+            s.click("AS IT IS");
+            assert!(!s.app.items[0].choices.smooth);
+        } else {
+            println!("no card here: smoother motion was left out");
+        }
 
         // Not for what came from a link or a phone.
         s.app.items[0].link = Some("https://example.com/v".into());
@@ -1254,7 +1264,7 @@ mod tests {
         for p in file.list().unwrap() {
             file.remove(&p.name).unwrap();
         }
-        let mut s = screen();
+        let mut s = screen_of(1500.0);
         while s.app.setup.is_none() {
             std::thread::sleep(Duration::from_millis(30));
             s.frame(Vec::new(), false);
@@ -1378,6 +1388,171 @@ mod tests {
         s.app.preset_do(crate::presets::Do::Delete("tv".into()));
         s.wait("Deleted: your usual settings are used.");
         s.app.auto_do(Auto::SetWatchPreset(None));
+    }
+
+    /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, and a picture of up to a megapixel
+    /// in UPSCALER_TEST_PICTURE.
+    #[test]
+    #[ignore]
+    fn whole_window_sends_to_a_phone() {
+        use upscaler::outbox::{Outbox, What};
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
+        assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
+        let outbox = Outbox::open().unwrap();
+        outbox.clear().unwrap();
+        // As small as the window can be.
+        let mut s = SharedScreen::new(Vec2::new(1040.0, 660.0), |ctx| {
+            App::new(ctx, upscaler::handover::Window::claim(&upscaler::prefs::data_dir().unwrap()).unwrap())
+        });
+        while s.app.setup.is_none() {
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+        }
+        if let Some(Ok((tools, _))) = &mut s.app.setup {
+            tools.ai = None;
+        }
+        s.app.items.clear();
+        // Everything in the phone window can be reached, and nothing lies on anything else.
+        let fits = |s: &mut SharedScreen<App>| {
+            for _ in 0..4 {
+                s.frame(Vec::new(), false);
+            }
+            let close = s.texts.iter().rfind(|(t, _)| t == "CLOSE").expect("a way out").1;
+            assert!(close.bottom() < 660.0, "{close:?}");
+        };
+        // Before there is a phone it is about pairing.
+        s.app.handle(Action::ToggleCompanionModal);
+        s.wait("NUNTIUS COMPANION · PAIRING");
+        assert!(s.shows("COPY URL") && !s.shows("SEND TO"));
+        fits(&mut s);
+        outbox.seen("0123456789abcdef-one", Some("Pixel 8")).unwrap();
+        s.wait("SEND TO");
+        assert!(s.shows("Pixel 8") && s.shows("PAIR ANOTHER PHONE") && !s.shows("COPY URL"));
+        s.click("Link or text");
+        s.frame(vec![egui::Event::Text("https://example.com/v".into())], false);
+        s.click("SEND");
+        s.wait("WAITING");
+        assert_eq!(outbox.waiting().unwrap()[0].what, What::Link("https://example.com/v".into()));
+
+        // In Explorer's menu, and out again. The test's own APPDATA has the menu.
+        let entries = || std::fs::read_dir(std::path::PathBuf::from(var("APPDATA")).join(r"Microsoft\Windows\SendTo")).unwrap().count();
+        s.click("In Explorer's \"Send to\" menu");
+        s.until("the entry is there", 25, |s| entries() == 1 && !s.app.changing_menu(), |s| format!("{:?}", s.app.post_problem()));
+        s.frame(Vec::new(), false);
+        s.click("In Explorer's \"Send to\" menu");
+        s.until("the entry is gone", 25, |_| entries() == 0, |s| format!("{:?}", s.app.post_problem()));
+
+        // Dropped on this window, files are for the phone; a folder isn't, and the rest still goes.
+        let picture = std::path::PathBuf::from(var("UPSCALER_TEST_PICTURE"));
+        s.app.handle(Action::Post(crate::post::Do::Dropped(vec![std::env::temp_dir(), picture.clone()])));
+        s.wait("Only files can be sent");
+        assert_eq!(outbox.waiting().unwrap().len(), 2);
+        assert!(s.app.items.is_empty());
+        for n in 0..8 {
+            outbox.send(&outbox.find(None).unwrap(), What::Text(format!("note {n} {}", "long ".repeat(30)))).unwrap();
+        }
+        s.wait("AND 4 MORE");
+        fits(&mut s);
+        s.click("PAIR ANOTHER PHONE");
+        s.wait("WAKE-ON-LAN");
+        fits(&mut s);
+        s.app.handle(Action::ToggleCompanionModal);
+
+        // A finished file has a button for it, and says when it is there.
+        s.app.add(vec![picture]);
+        s.wait("1 READY");
+        s.click("START");
+        s.wait("DONE · ");
+        s.click("TO PHONE");
+        s.wait("ON ITS WAY TO PIXEL 8");
+        let sent = outbox.all().unwrap().remove(0);
+        assert_eq!(sent.what, What::File(s.app.items[0].output.clone()));
+        outbox.arrived(&sent.phone, &sent.key).unwrap();
+        s.wait("ARRIVED ON PIXEL 8");
+        // With two phones it asks which.
+        outbox.seen("0123456789abcdef-two", Some("Tablet")).unwrap();
+        s.until("both phones", 25, |s| s.app.post.phones.len() == 2, |_| String::new());
+        s.click("TO PHONE");
+        s.click("Tablet");
+        s.wait("ON ITS WAY TO TABLET");
+        std::fs::remove_file(&s.app.items[0].output).unwrap();
+        s.app.items.clear();
+        outbox.clear().unwrap();
+    }
+
+    /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, and in UPSCALER_TEST_TV a noisy clip
+    /// with sound, black bars above and below, and film converted for TV.
+    #[test]
+    #[ignore]
+    fn whole_window_repairs_and_improves_the_sound() {
+        use upscaler::repair::{Noise, Repair};
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
+        assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
+        let mut s = screen_of(1500.0);
+        while s.app.setup.is_none() {
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+        }
+        // Without AI the previews stay off the graphics card.
+        if let Some(Ok((tools, _))) = &mut s.app.setup {
+            tools.ai = None;
+        }
+        s.app.items.clear();
+        s.app.add(vec![var("UPSCALER_TEST_TV").into()]);
+        s.wait("1 READY");
+        // Found by itself, and nothing is done about it unasked.
+        s.wait("REPAIR · BLACK BARS FOUND");
+        let found = s.app.items[0].restore.found.unwrap();
+        assert!(found.film && s.app.items[0].choices.repair.is_none());
+        settings_fit(&mut s);
+        s.click("REPAIR · BLACK BARS FOUND");
+        s.wait("Steady a shaky picture");
+        settings_fit(&mut s);
+        s.click("MEDIUM");
+        let bars = found.bars.unwrap();
+        s.click(&format!("Cut off black bars (leaves {} × {})", bars.w, bars.h));
+        assert_eq!(s.app.items[0].choices.repair, Repair { noise: Noise::Medium, bars: Some(bars), ..Default::default() });
+        let shown = |s: &SharedScreen<App>| s.app.items[0].preview.shown.as_ref().map(|(k, b, a)| (k.repair, b.size(), a.size()));
+        let preview = |s: &mut SharedScreen<App>| {
+            let want = s.app.items[0].choices.repair;
+            s.until("the preview follows", 25, |s| shown(s).is_some_and(|(r, ..)| r == want), |s| format!("{:?}", s.app.items[0].preview.error));
+            shown(s).unwrap()
+        };
+        let (_, before, after) = preview(&mut s);
+        let plan = s.app.items[0].plan().unwrap();
+        assert_eq!((before, after), ([bars.w as usize, bars.h as usize], [plan.width as usize, plan.height as usize]));
+        assert!(s.app.items[0].output.to_string_lossy().contains(&format!("{}x{}", plan.width, plan.height)));
+
+        // What takes the whole video has a sample.
+        assert!(!s.shows("PLAY 5 SECONDS"));
+        s.click("Undo the conversion for TV");
+        s.click("Steady a shaky picture");
+        s.wait("PLAY 5 SECONDS");
+        settings_fit(&mut s);
+        s.click("PLAY 5 SECONDS");
+        s.wait("MAKING… ×");
+        s.until("the sample was made", 25, |s| s.app.items[0].restore.making.is_none(), |_| String::new());
+        assert_eq!(s.app.items[0].restore.problem, None);
+        s.click("REPAIR · ON");
+
+        s.click("SOUND · AS IT IS");
+        s.wait("Clearer speech");
+        assert!(!s.shows("HEAR AFTER"));
+        s.click("Even loudness");
+        s.click("Less hiss and hum");
+        s.wait("HEAR AFTER");
+        settings_fit(&mut s);
+        s.click("HEAR AFTER");
+        s.until("the sound was made", 25, |s| s.app.items[0].restore.heard.is_some(), |s| format!("{:?}", s.app.items[0].restore.problem));
+        assert!(s.app.items[0].choices.sound.loudness && s.app.items[0].choices.sound.hiss && !s.app.items[0].choices.sound.speech);
+        assert!(s.shows("SOUND · CHANGED"));
+        // It is there again after a restart, as everything set for a file is.
+        s.app.save_queue();
+        let was = s.app.items[0].choices;
+        s.app.items.clear();
+        let mut s = screen_of(1500.0);
+        s.until("the queue is back", 25, |s| s.app.items.first().is_some_and(|i| i.offer.is_some()), |_| String::new());
+        assert_eq!(s.app.items[0].choices, was);
     }
 
     /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, and a picture of up to a

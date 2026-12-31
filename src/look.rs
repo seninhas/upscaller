@@ -307,8 +307,13 @@ impl Drop for TableFile {
 
 /// The path is escaped twice: for the filter's options, then for the chain of filters.
 fn lut_filter(path: &Path) -> String {
+    format!("lut3d=file={}:interp=tetrahedral", filter_path(path))
+}
+
+/// A path as the value of a filter's option.
+pub(crate) fn filter_path(path: &Path) -> String {
     let path = path.display().to_string().replace('\\', "/").replace(':', "\\:").replace('\'', "\\'");
-    format!("lut3d=file='{}':interp=tetrahedral", path.replace('\'', "'\\''"))
+    format!("'{}'", path.replace('\'', "'\\''"))
 }
 
 /// The table for one clip: first matched `from` its colours `to` another's, then the look. None

@@ -192,7 +192,16 @@ impl PushStore {
     /// Does nothing if `phone_id` has no registered push subscription or if delivery is already
     /// saturated.
     pub fn notify_done(&self, phone_id: &str, key: &str) {
-        let payload = serde_json::json!({ "event": "done", "key": key }).to_string();
+        self.notify(phone_id, "done", key);
+    }
+
+    /// Tells the phone, the same way, that something waits for it.
+    pub fn notify_outbox(&self, phone_id: &str, key: &str) {
+        self.notify(phone_id, "outbox", key);
+    }
+
+    fn notify(&self, phone_id: &str, event: &str, key: &str) {
+        let payload = serde_json::json!({ "event": event, "key": key }).to_string();
         let prepared = match self.prepare_request(phone_id, payload.as_bytes()) {
             Ok(Some(p)) => p,
             Ok(None) => return,

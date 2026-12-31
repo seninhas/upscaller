@@ -25,9 +25,11 @@ use crate::estimate;
 use crate::hdr;
 use crate::image;
 use crate::onnx::{self, Upscaler};
-use crate::options::{AiEngine, AiStyle, Codec, Container, Engine, Method, Plan, Provider};
+use crate::options::{AiEngine, AiStyle, Codec, Engine, Method, Plan, Provider};
 use crate::picture::{self, AiPicture};
+use crate::repair;
 use crate::smooth;
+use crate::sound;
 use crate::tools::Tools;
 use crate::units;
 
@@ -106,10 +108,32 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
     if let Some(dir) = plan.output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let plan = &plan.with_table()?;
+    let mut plan = plan.with_table()?;
+    if !plan.choices.sound.is_none() {
+        // The settings of the filters come from the source, before anything else is made of it.
+        plan.sounds = sound::measure(settings.tools, &plan, cancel, &mut |p| report(Progress { fraction: None, ..p }))?;
+    }
+    let plan = &plan;
     let partial = partial_path(&plan.output);
     let started = Instant::now();
     tracing::info!(input = %plan.input.display(), output = %plan.output.display(), encoder = plan.encoder_name(), "starting");
+    // Steadying and undoing the conversion for TV take the whole video first (see `repair`).
+    let repaired = match plan.repairs_first() {
+        true => {
+            let upscale = plan.repaired(plan.repaired_media());
+            let (first, then) = (repair::time(plan), estimate::estimate(&upscale).map_or(Duration::ZERO, |e| e.time));
+            let share = first.as_secs_f32() / (first + then).as_secs_f32();
+            let made = repair::run(settings, plan, cancel, &mut |p| {
+                report(Progress { fraction: p.fraction.map(|f| f * share), eta: p.eta.map(|e| e + then), ..p });
+            });
+            Some((made?, share))
+        }
+        false => None,
+    };
+    let upscale = repaired.as_ref().map(|(made, _)| plan.repaired(made.media.clone()));
+    let done = repaired.as_ref().map_or(0.0, |(_, share)| *share);
+    let plan = upscale.as_ref().unwrap_or(plan);
+    let report: &mut dyn FnMut(Progress) = &mut |p: Progress| report(Progress { fraction: p.fraction.map(|f| done + f * (1.0 - done)), ..p });
     // Legacy ComfyUI RIFE writes an intermediate `smoothed.mkv` first; native ONNX RIFE runs
     // in-memory in a single fused pass (`0 GB` of `smoothed.mkv` on disk).
     let smoothed = match &plan.smoother {
@@ -159,6 +183,9 @@ pub fn run(settings: &Settings, plan: &Plan, cancel: &Cancel, report: &mut dyn F
     }
     std::fs::rename(&partial, &plan.output).with_context(|| format!("renaming {} into place", partial.display()))?;
     if let Some((made, _)) = smoothed {
+        made.finish();
+    }
+    if let Some((made, _)) = repaired {
         made.finish();
     }
     tracing::info!(output = %plan.output.display(), seconds = started.elapsed().as_secs(), "done");
@@ -896,32 +923,7 @@ fn fast_native_smooth_encode_args(plan: &Plan, output: &Path) -> Vec<String> {
     }
     a.push("-i".into());
     a.push(plan.input.display().to_string());
-    a.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a?".into()]);
-    match plan.choices.container() {
-        Container::Mov => {
-            a.extend(["-c:a", "pcm_s24le", "-af", "aresample=async=1:first_pts=0"].iter().map(|s| (*s).into()));
-        }
-        Container::Mkv => {
-            a.extend(["-map", "1:s?", "-map", "1:t?", "-c:a", "copy", "-c:s", "copy", "-c:t", "copy"].iter().map(|s| (*s).into()));
-            if plan.choices.trim_start.is_some_and(|s| s > 0.0) {
-                a.extend(["-copypriorss:a", "0", "-copypriorss:s", "0"].iter().map(|s| (*s).into()));
-            }
-            for (i, sub) in plan.media.subtitles.iter().enumerate() {
-                if sub.codec == "mov_text" {
-                    a.extend([format!("-c:s:{i}"), "srt".into()]);
-                }
-            }
-        }
-        Container::Mp4 => {
-            a.extend(["-c:a".into(), "copy".into()]);
-            for i in 0..plan.media.audio.len() {
-                if let Some(rate) = plan.audio_reencoded(i) {
-                    a.extend([format!("-c:a:{i}"), "aac".into(), format!("-b:a:{i}"), format!("{}k", rate / 1000)]);
-                }
-            }
-            a.extend(["-movflags".into(), "+faststart".into()]);
-        }
-    }
+    a.extend(plan.stream_args_with(0, 1));
     let vf = match plan.engine {
         Engine::Nvidia => format!(
             "scale=out_color_matrix=bt709:out_range=limited,format=nv12,hwupload,scale_cuda=w={}:h={}:interp_algo=lanczos:format={out_fmt}",
@@ -1865,6 +1867,7 @@ impl Drop for RemoveOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options::Container;
 
     #[test]
     fn partial_files_keep_their_container_and_handle_dots_or_no_ext() {

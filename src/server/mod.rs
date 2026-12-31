@@ -354,6 +354,7 @@ fn start_within(
         sse_active: Arc::new(AtomicUsize::new(0)),
     });
     spawn_push_completion_watcher(&ctx);
+    spawn_outbox_watcher(&ctx);
     if advertise_mdns {
         ctx.look_up_wake(&host_ip);
     }
@@ -524,6 +525,10 @@ impl ServerCtx {
         self.sse_wakers.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| *k != id);
     }
 
+    pub(crate) fn tell_sse(&self, ev: &QueueEvent) {
+        self.sse_wakers.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, tx)| tx.send(ev.clone()).is_ok());
+    }
+
     /// Wakes all sleeping SSE streams immediately when the server stops.
     pub(crate) fn wake_sse(&self) {
         let wakers = std::mem::take(&mut *self.sse_wakers.lock().unwrap_or_else(|e| e.into_inner()));
@@ -583,8 +588,42 @@ fn detect_newly_done(
         QueueEvent::Removed { id } => {
             seen_done.remove(&id);
         }
+        QueueEvent::Outbox { .. } => {}
     }
     newly_done
+}
+
+/// Tells phones what waits for them. The window, the command line and Explorer all write to the
+/// same small file, so looking at when it changed finds everything, also what was put there while
+/// no server ran.
+fn spawn_outbox_watcher(ctx: &Arc<ServerCtx>) {
+    let Some(outbox) = ctx.backend.outbox() else { return };
+    let c = Arc::clone(ctx);
+    let _ = std::thread::Builder::new().name("officina-outbox".into()).spawn(move || {
+        let mut told: HashSet<String> = HashSet::new();
+        let mut looked = None;
+        while !c.stop.load(Ordering::Acquire) {
+            let changed = outbox.changed();
+            if changed != looked {
+                match outbox.waiting() {
+                    Ok(waiting) => {
+                        looked = changed;
+                        let mut phones = HashSet::new();
+                        for p in waiting.iter().filter(|p| !told.contains(&p.key)) {
+                            // One message for each phone, however much there is.
+                            if phones.insert(p.phone.clone()) {
+                                c.tell_sse(&QueueEvent::Outbox { phone: crate::library::phone_tag(&p.phone) });
+                                c.push.notify_outbox(&p.phone, &p.key);
+                            }
+                        }
+                        told = waiting.into_iter().map(|p| p.key).collect();
+                    }
+                    Err(e) => tracing::warn!("{e:#}"),
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
 }
 
 /// Watches queue item completion events (event-driven, zero polling) and fires RFC 8291 + VAPID
@@ -848,6 +887,9 @@ mod tests {
         }
         fn library(&self) -> Option<Library> {
             Some(Library::at(self.dir.join("library.toml")))
+        }
+        fn outbox(&self) -> Option<crate::outbox::Outbox> {
+            Some(crate::outbox::Outbox::at(self.dir.join("outbox.json")))
         }
         fn tools(&self) -> Option<crate::tools::Tools> {
             self.tools.lock().unwrap().clone()
@@ -1536,6 +1578,60 @@ mod tests {
         let (code, other, _, body) = rest(&tag);
         assert_eq!((code.as_str(), body), ("200", "x".repeat(50_000)));
         assert_ne!(other.unwrap(), tag);
+        drop(srv);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_phone_is_told_and_gets_what_waits_for_it() {
+        use crate::outbox::{Outbox, What};
+        use std::io::BufRead as _;
+        let dir = std::env::temp_dir().join(format!("upscaler-outbox-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = start(DummyBackend::new(&dir), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Queue, 1000, false).unwrap();
+        let ask = |what: &str, phone: &str, extra: &str| {
+            raw_http(srv.port, &format!("{what} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token-value\r\nX-Phone-Id: {phone}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"))
+        };
+        let (mine, other) = ("0123456789abcdef-mine", "0123456789abcdef-other");
+        assert_eq!(ask("GET /api/v1/outbox", "short", "").0, 400);
+        let (code, body) = ask("GET /api/v1/outbox", mine, "X-Phone-Name: Pixel 8\r\n");
+        assert_eq!((code, body.as_str()), (200, "{\"parcels\":[]}"));
+        assert_eq!(ask("GET /api/v1/outbox", other, "").0, 200);
+
+        // Connected, it hears of it at once.
+        let mut events = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        events.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        events.write_all(b"GET /api/v1/events HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token-value\r\n\r\n").unwrap();
+        let mut events = std::io::BufReader::new(events);
+        let mut next = |what: &str| loop {
+            let mut line = String::new();
+            assert!(events.read_line(&mut line).unwrap() > 0);
+            if line.contains(what) {
+                break line;
+            }
+        };
+        next("snapshot");
+        let outbox = Outbox::at(dir.join("outbox.json"));
+        let file = dir.join("Ferien.mp4");
+        std::fs::write(&file, film(3000)).unwrap();
+        let sent = outbox.send(&outbox.find(Some("pixel 8")).unwrap(), What::File(file.clone())).unwrap();
+        assert!(next("outbox").contains(&crate::library::phone_tag(mine)));
+
+        let (_, body) = ask("GET /api/v1/outbox", mine, "X-Phone-Name: Pixel 8\r\n");
+        assert!(body.contains(&sent.key) && body.contains("Ferien.mp4") && body.contains("3000") && !body.contains("upscaler-outbox"), "{body}");
+        let path = format!("/api/v1/outbox/{}", sent.key);
+        assert_eq!(ask(&format!("GET {path}/file"), mine, ""), (200, film(3000)));
+        assert_eq!(ask(&format!("GET {path}/file"), mine, "Range: bytes=2990-\r\n"), (206, film(3000)[2990..].to_string()));
+
+        // No other phone sees it, gets it, or says that it has arrived.
+        assert_eq!(ask("GET /api/v1/outbox", other, "").1, "{\"parcels\":[]}");
+        assert_eq!(ask(&format!("GET {path}/file"), other, "").0, 404);
+        assert!(ask(&format!("POST {path}/arrived"), other, "").1.contains("false"));
+        assert_eq!(outbox.waiting().unwrap().len(), 1);
+        assert!(ask(&format!("POST {path}/arrived"), mine, "").1.contains("true"));
+        assert!(outbox.waiting().unwrap().is_empty());
+        assert_eq!(ask(&format!("GET {path}/file"), mine, "").0, 404);
+        assert_eq!(raw_http(srv.port, "GET /api/v1/outbox HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").0, 401);
         drop(srv);
         std::fs::remove_dir_all(&dir).unwrap();
     }

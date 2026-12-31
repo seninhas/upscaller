@@ -77,6 +77,9 @@ const CPU_DECODE_1080P_FPS: f64 = 90.0;
 /// 180 fps, measured without the encoder.
 const COLOURS_1080P_FPS: f64 = 180.0;
 
+/// Taking out noise, on the CPU: measured at 1080p, with the decoding.
+const NOISE_1080P_FPS: f64 = 75.0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Estimate {
     pub bytes: u64,
@@ -85,6 +88,19 @@ pub struct Estimate {
 
 /// Size and time for `plan`, or `None` when the length of the video is unknown.
 pub fn estimate(plan: &Plan) -> Option<Estimate> {
+    if !plan.choices.sound.is_none() && plan.sounds.is_empty() {
+        // The measuring; the size is that of the sound after it. Unmeasured counts as changed.
+        let mut after = plan.clone();
+        after.sounds = plan.media.audio.iter().map(|_| crate::sound::Track { noise: Some(-50.0), loud: Some(crate::sound::Loud { i: -20.0, tp: -3.0, lra: 5.0, thresh: -30.0, offset: 0.0, more: 0.0 }), hum: None }).collect();
+        if !after.sounds.is_empty() {
+            let e = estimate(&after)?;
+            return Some(Estimate { time: e.time + crate::sound::time(plan), ..e });
+        }
+    }
+    if plan.repairs_first() {
+        let upscale = estimate(&plan.repaired(plan.repaired_media()))?;
+        return Some(Estimate { time: upscale.time + crate::repair::time(plan), ..upscale });
+    }
     if plan.choices.smooth {
         let upscale = estimate(&plan.smoothed(plan.smoothed_media()))?;
         return Some(Estimate { time: upscale.time + crate::smooth::time(plan), ..upscale });
@@ -93,7 +109,7 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
     let seconds = plan.trimmed_duration().filter(|d| *d > 0.0)?;
     let src_fps = if v.fps > 0.0 { v.fps } else { 30.0 };
     // Deinterlacing makes a frame of each field, so twice as many frames to encode.
-    let fps = if plan.choices.deinterlace { src_fps * 2.0 } else { src_fps };
+    let fps = src_fps * plan.frames_per_frame();
     let frames = plan.out_frames().map(|f| f as f64).unwrap_or(seconds * fps).max(1.0);
     let out_px = f64::from(plan.width) * f64::from(plan.height);
     let (mut fps_4k, mut mbps_4k) = nvenc_4k(plan.choices.codec, plan.choices.quality);
@@ -134,6 +150,8 @@ pub fn estimate(plan: &Plan) -> Option<Estimate> {
             (px_per_s / src_px).min(encode_fps)
         }
     };
+    // Taking out noise is work for the processor, in between the others.
+    let rate = if plan.choices.repair.noise == crate::repair::Noise::Off { rate } else { rate.min(NOISE_1080P_FPS * 1920.0 * 1080.0 / src_px) };
     let rate = if plan.choices.faces.is_some() && plan.choices.method == Method::Ai {
         1.0 / (1.0 / rate.max(0.1) + 0.020)
     } else {
@@ -541,7 +559,7 @@ pub fn estimate_stratified(tools: &Tools, plan: &Plan, cancel: &Cancel) -> Resul
     }
 
     let src_fps = if plan.media.video.fps > 0.0 { plan.media.video.fps } else { 30.0 };
-    let out_fps = if plan.choices.deinterlace { src_fps * 2.0 } else { src_fps };
+    let out_fps = src_fps * plan.frames_per_frame();
     let mut samples: Vec<(f64, f64)> = Vec::with_capacity(selected.len());
     let mut total_probed_frames = 0u64;
     let mut total_encode_secs = 0.0_f64;
@@ -849,8 +867,9 @@ fn render_reference_slice(tools: &Tools, plan: &Plan, start_sec: f64, frames: u3
     cmd.arg("-i").arg(&plan.input);
     let deint = if plan.choices.deinterlace { "bwdif=mode=send_field," } else { "" };
     let vf = format!(
-        "{}{deint}scale={}:{}:flags=lanczos,format=yuv420p10le",
+        "{}{deint}{}scale={}:{}:flags=lanczos,format=yuv420p10le",
         plan.clean_filter(),
+        plan.repair_filter(),
         plan.width,
         plan.height
     );

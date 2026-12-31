@@ -12,10 +12,13 @@ use upscaler::job::{self, Cancel, Settings};
 use upscaler::look::{Cube, Grade};
 use upscaler::media::Media;
 use upscaler::options::{self, Codec, Container, Method, Offer, Preferred, Quality, Saved, UPSCALED_MARK};
+use upscaler::outbox::{Outbox, What};
 use upscaler::picture;
 use upscaler::prefs::Prefs;
 use upscaler::preset::{self, Preset, Presets};
 use upscaler::queue::{IngestMode, Queue};
+use upscaler::repair::{self, Noise, Repair};
+use upscaler::sound::Sound;
 use upscaler::tools::Tools;
 use upscaler::{fetch, gpu, server, share, smooth, units, watch};
 
@@ -88,6 +91,81 @@ struct Picks {
     target_vmaf: Option<u8>,
     #[command(flatten)]
     colours: Colours,
+    #[command(flatten)]
+    repair: Repairs,
+    #[command(flatten)]
+    sound: Sounds,
+}
+
+/// Better sound, for videos. Without any of these the sound is copied as it is.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct Sounds {
+    /// Take out hiss, and hum from the mains.
+    #[arg(long)]
+    less_hiss: bool,
+    /// Bring voices forward.
+    #[arg(long)]
+    clear_speech: bool,
+    /// Give the video an even loudness of -16 LUFS.
+    #[arg(long)]
+    even_loudness: bool,
+}
+
+impl Sounds {
+    fn any_set(&self) -> bool {
+        self.less_hiss || self.clear_speech || self.even_loudness
+    }
+
+    /// These on top of what a preset set.
+    fn over(&self, was: Sound) -> Sound {
+        Sound { hiss: was.hiss || self.less_hiss, speech: was.speech || self.clear_speech, loudness: was.loudness || self.even_loudness }
+    }
+}
+
+/// Repairing old videos. `officina info` says what a video needs.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct Repairs {
+    /// SDR video: take out noise and grain.
+    #[arg(long, value_enum)]
+    noise: Option<Noise>,
+    /// SDR video: cut off black bars. They are found by themselves; or give the picture inside
+    /// them as x,y,width,height in the original's pixels, with `--cut-bars=0,140,1920,800`.
+    #[arg(long, num_args = 0..=1, require_equals = true, value_name = "X,Y,W,H")]
+    cut_bars: Option<Option<options::Area>>,
+    /// 8-bit video: steady a shaky picture. It is followed through the whole video first, and
+    /// enlarged a little to hide the edges.
+    #[arg(long)]
+    steady: bool,
+    /// Film that was converted for American or Japanese TV (29.97 fps): give it its 24 frames a
+    /// second back.
+    #[arg(long)]
+    undo_tv: bool,
+}
+
+impl Repairs {
+    fn any_set(&self) -> bool {
+        self.noise.is_some() || self.cut_bars.is_some() || self.steady || self.undo_tv
+    }
+
+    /// These on top of what a preset set.
+    fn over(&self, was: Repair, tools: &Tools, offer: &Offer) -> Result<Repair> {
+        let bars = match self.cut_bars {
+            None => None,
+            Some(Some(area)) => Some(area),
+            Some(None) => {
+                if !offer.filters.iter().any(|f| f == "cropdetect") {
+                    bail!("this FFmpeg can't look for black bars; give the picture inside them, as --cut-bars=X,Y,W,H");
+                }
+                let found = repair::look(tools, &offer.media, &offer.filters).bars;
+                match found {
+                    Some(a) => eprintln!("black bars: keeping {} × {} at {},{}", a.w, a.h, a.x, a.y),
+                    None => eprintln!("no black bars were found"),
+                }
+                found
+            }
+        };
+        Ok(Repair { noise: self.noise.unwrap_or(was.noise), bars, steady: self.steady, film: self.undo_tv })
+    }
 }
 
 fn parse_face_strength(s: &str) -> Result<f32, String> {
@@ -224,6 +302,18 @@ enum Cmd {
         /// A preset saved in the window, instead of the settings from [watch].
         #[arg(long, value_name = "NAME")]
         preset: Option<String>,
+    },
+    /// Send files, links or a text to a phone with Nuntius. Without anything to send: list the
+    /// phones, and what is on its way.
+    Send {
+        /// Files and web links.
+        what: Vec<String>,
+        /// A text to send.
+        #[arg(long)]
+        text: Option<String>,
+        /// Which phone, by name, when there is more than one.
+        #[arg(long, value_name = "PHONE")]
+        to: Option<String>,
     },
     /// List the presets saved in the window, for `--preset`.
     Presets,
@@ -450,7 +540,54 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let (comfy_root, comfy_models) = effective_comfy(&config);
-            describe(&tools.video_offer(&media, &gpu::detect(&tools), smooth::find_preferred(&tools, &comfy_root, &comfy_models))?);
+            let offer = tools.video_offer(&media, &gpu::detect(&tools), smooth::find_preferred(&tools, &comfy_root, &comfy_models))?;
+            describe(&offer);
+            let found = repair::look(&tools, &media, &offer.filters);
+            if let Some(a) = found.bars {
+                println!("Black bars: --cut-bars leaves {} × {} at {},{}", a.w, a.h, a.x, a.y);
+            }
+            if found.film {
+                println!("Film converted for TV: --undo-tv gives it its 24 frames a second back");
+            }
+            Ok(())
+        }
+        Cmd::Send { what, text, to } => {
+            let outbox = Outbox::open().context("there is no settings folder")?;
+            if what.is_empty() && text.is_none() {
+                let phones = outbox.phones()?;
+                if phones.is_empty() {
+                    println!("No phone has asked for its post yet. Open Nuntius 1.1 or newer on the phone once.");
+                }
+                let all = outbox.all()?;
+                for p in &phones {
+                    println!("{} ({}), last seen {}", p.name, p.tag(), upscaler::ui::ago(p.seen_unix_ms / 1000));
+                    for x in all.iter().filter(|x| x.phone == p.id) {
+                        println!("  {:<24} {}", x.state(), x.what.label());
+                    }
+                }
+                return Ok(());
+            }
+            let phone = outbox.find(to.as_deref())?;
+            let (mut sent, mut failed) = (0, 0);
+            let things = what.into_iter().map(|w| if fetch::is_link(&w) { What::Link(w) } else { What::File(w.into()) }).chain(text.map(What::Text));
+            for w in things {
+                match outbox.send(&phone, w) {
+                    Ok(p) => {
+                        sent += 1;
+                        println!("on its way to {}: {}", phone.name, p.what.label());
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("not sent: {e:#}");
+                    }
+                }
+            }
+            if sent > 0 {
+                println!("Nuntius gets it at once while it is open, otherwise within about 15 minutes. Keep files where they are until then.");
+            }
+            if failed > 0 {
+                bail!("{failed} could not be sent");
+            }
             Ok(())
         }
         Cmd::Presets => {
@@ -667,6 +804,7 @@ fn filter_video_missed<'a>(missed: Vec<&'a str>, picks: &Picks) -> Vec<&'a str> 
             "smoother motion" => !picks.smooth,
             "restored faces" => picks.faces.is_none(),
             "the colours" => !picks.colours.any_set(),
+            "less noise" => picks.repair.noise.is_none(),
             _ => true,
         })
         .collect()
@@ -682,6 +820,7 @@ fn filter_picture_missed<'a>(missed: Vec<&'a str>, picks: &Picks) -> Vec<&'a str
             "the Sharp style" => !(picks.sharp || picks.natural || picks.strength.is_some() || picks.method == Some(Method::Fast)),
             "restored faces" => picks.faces.is_none(),
             "the colours" => !picks.colours.any_set(),
+            "less noise" => picks.repair.noise.is_none(),
             _ => true,
         })
         .collect()
@@ -706,6 +845,12 @@ fn run_one_file(
         }
         if picks.clean.is_some() {
             bail!("--clean is for videos; for a picture use `cubiculum-cli edit --area`");
+        }
+        if picks.repair.any_set() {
+            bail!("--noise, --cut-bars, --steady and --undo-tv are for videos");
+        }
+        if picks.sound.any_set() {
+            bail!("--less-hiss, --clear-speech and --even-loudness are for videos");
         }
         return run_picture(config, tools, &media, output, picks, preset);
     }
@@ -746,6 +891,11 @@ fn run_one_file(
     c.smaller |= picks.smaller;
     c.clean = picks.clean;
     c.colours = picks.colours.over(c.colours)?;
+    c.repair = picks.repair.over(c.repair, tools, &offer)?;
+    c.sound = picks.sound.over(c.sound);
+    for loss in upscaler::sound::losses(&c.sound, &media.audio) {
+        eprintln!("{loss}");
+    }
     c.smooth |= picks.smooth;
     // Faces need the AI method: the preset's go if that was turned off here.
     c.faces = picks.faces.or(c.faces.filter(|_| c.method == Method::Ai));
@@ -771,8 +921,8 @@ fn run_one_file(
     }
     c.trim_start = trim_start;
     c.trim_end = trim_end;
-    let res = offer.resolution(c.resolution).context("that resolution is not on offer for this video; see `officina info`")?;
-    let output = output.unwrap_or_else(|| options::default_output(&input, res.width, res.height, c.container()));
+    let (width, height) = offer.output_size(&c).context("that resolution is not on offer for this video; see `officina info`")?;
+    let output = output.unwrap_or_else(|| options::default_output(&input, width, height, c.container()));
     let target_vmaf = picks.target_vmaf.map(options::TargetVmaf::new).transpose()?;
     let overrides = options::PlanOverrides {
         preclean: picks.preclean,

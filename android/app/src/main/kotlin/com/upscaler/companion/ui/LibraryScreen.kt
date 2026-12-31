@@ -103,15 +103,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class LibraryTab { PHONE, CUBICULUM }
+internal enum class LibraryTab { PHONE, RECEIVED, CUBICULUM }
 
 /** What this phone sent and the PC has finished, plus the PC's Cubiculum gallery when available. */
 @Composable
-fun LibraryScreen(
+internal fun LibraryScreen(
     app: UpscalerApp,
     onBack: () -> Unit,
     hasBottomBar: Boolean = false,
     bottomBar: @Composable () -> Unit = {},
+    start: LibraryTab = LibraryTab.PHONE,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -121,8 +122,14 @@ fun LibraryScreen(
     val hasCubiculum = AppPrefs.CUBICULUM_GALLERY in features
     val lifecycle = LocalLifecycleOwner.current.lifecycle
 
-    var tab by rememberSaveable { mutableStateOf(LibraryTab.PHONE) }
-    val activeTab = if (hasCubiculum) tab else LibraryTab.PHONE
+    var tab by rememberSaveable { mutableStateOf(start) }
+    val received by app.prefs.received.collectAsState()
+    val canReceive = AppPrefs.OUTBOX in features || received.isNotEmpty()
+    val activeTab = when {
+        tab == LibraryTab.CUBICULUM && !hasCubiculum -> LibraryTab.PHONE
+        tab == LibraryTab.RECEIVED && !canReceive -> LibraryTab.PHONE
+        else -> tab
+    }
 
     var phoneItems by remember { mutableStateOf<List<LibraryItem>?>(null) }
     var cubiculumItems by remember { mutableStateOf<List<LibraryItem>?>(null) }
@@ -141,7 +148,11 @@ fun LibraryScreen(
     var confirmBatchRemove by remember { mutableStateOf(false) }
     val withGallery = rememberGalleryAccess()
 
-    val currentItems = if (activeTab == LibraryTab.CUBICULUM) cubiculumItems else phoneItems
+    val currentItems = when (activeTab) {
+        LibraryTab.CUBICULUM -> cubiculumItems
+        LibraryTab.PHONE -> phoneItems
+        LibraryTab.RECEIVED -> null
+    }
     val shown = remember(currentItems, query, kind, sort, activeTab, favsOnly) {
         LibraryView(
             query = query,
@@ -235,6 +246,12 @@ fun LibraryScreen(
     LaunchedEffect(attempt, config, activeTab, privateUnlocked) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             problem = null
+            if (activeTab == LibraryTab.RECEIVED) {
+                // That is all on the phone.
+                status = null
+                app.receiveNow()
+                return@repeatOnLifecycle
+            }
             if (currentItems == null) {
                 status = "Connecting to your PC…"
             }
@@ -394,12 +411,13 @@ fun LibraryScreen(
             contentPadding = PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (hasCubiculum) {
+            if (hasCubiculum || canReceive) {
                 item(key = "tabs") {
                     Segments(
-                        all = listOf(
-                            LibraryTab.PHONE to "SENT BY PHONE",
-                            LibraryTab.CUBICULUM to "CUBICULUM",
+                        all = listOfNotNull(
+                            LibraryTab.PHONE to if (canReceive) "FINISHED" else "SENT BY PHONE",
+                            (LibraryTab.RECEIVED to "FROM PC").takeIf { canReceive },
+                            (LibraryTab.CUBICULUM to "CUBICULUM").takeIf { hasCubiculum },
                         ),
                         selected = activeTab,
                         modifier = Modifier.fillMaxWidth(),
@@ -412,6 +430,7 @@ fun LibraryScreen(
                     )
                 }
             }
+            if (activeTab == LibraryTab.RECEIVED) receivedItems(app, received, withGallery)
             status?.let { text ->
                 item(key = "status") {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {

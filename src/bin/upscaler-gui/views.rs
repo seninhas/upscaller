@@ -19,7 +19,7 @@ use upscaler::share;
 use upscaler::units;
 
 use crate::theme::{self, ACCENT, ACCENT_HI, BAD, BORDER, CANVAS, DIVIDER, GOOD, MUTED, RAISED, RADIUS, SIDEBAR, SURFACE, TEXT, TOP_BAR_HEIGHT, WARN, WEAK};
-use crate::{Action, App, Item, QueueFilter, Status, auto, colours, compare, presets};
+use crate::{Action, App, Item, QueueFilter, Status, auto, colours, compare, post, presets, restore};
 
 // ---------------------------------------------------------------------------------------
 // Shared UI temp state helpers
@@ -195,7 +195,7 @@ fn summary(item: &Item) -> String {
     let smooth = if item.choices.smooth { " · SMOOTH" } else { "" };
     let faces = if item.choices.faces.is_some() { " · FACES" } else { "" };
     let colours = if item.choices.colours.is_neutral() { "" } else { " · COLOURS" };
-    format!("→ {to} · {method} · {}{smooth}{faces}{colours}", codec_short(item.choices.codec))
+    format!("→ {to} · {method} · {}{smooth}{faces}{colours}{}", codec_short(item.choices.codec), restore::tags(item))
 }
 
 /// The Sharp style for a picture, with its strength when that isn't all of it.
@@ -663,6 +663,7 @@ fn video_inspector(
         let choices = &mut item.choices;
         let overrides = &mut item.overrides;
         let preview = &mut item.preview;
+        let restored = &item.restore;
         let output = &mut item.output;
         let custom_output = &mut item.custom_output;
 
@@ -1042,6 +1043,10 @@ fn video_inspector(
                     ui.add_space(6.0);
                     changed |= colours::control(ui, item_id, &mut choices.colours, offer.can_colour());
 
+                    // REPAIR and SOUND
+                    ui.add_space(6.0);
+                    changed |= restore::controls(ui, item_id, offer, choices, restored, actions);
+
                     if own_file {
                         ui.add_space(6.0);
                         if let Some(mark) = mark_row(ui, choices.clean, preview.view.marking, offer.can_clean()) {
@@ -1380,7 +1385,7 @@ pub fn central(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
         };
         let sign_in = (app.prefs.sign_in(), app.browsers.clone());
         let item = &mut app.items[index];
-        center_stage(ui, item, &sign_in, actions);
+        center_stage(ui, item, &sign_in, &app.post, actions);
     });
 }
 
@@ -1450,7 +1455,7 @@ fn welcome(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) {
 
 type SignIn = (Option<upscaler::fetch::SignIn>, Vec<Browser>);
 
-fn center_stage(ui: &mut egui::Ui, item: &mut Item, sign_in: &SignIn, actions: &mut Vec<Action>) {
+fn center_stage(ui: &mut egui::Ui, item: &mut Item, sign_in: &SignIn, post: &post::Post, actions: &mut Vec<Action>) {
     // Non-probed / downloading states fill the center cleanly.
     match &item.status {
         Status::Downloading(_) => {
@@ -1520,7 +1525,7 @@ fn center_stage(ui: &mut egui::Ui, item: &mut Item, sign_in: &SignIn, actions: &
             ui.add_space(8.0);
         }
         Status::Done(_) => {
-            done_strip(ui, item, actions);
+            done_strip(ui, item, post, actions);
             ui.add_space(8.0);
         }
         Status::Failed(msg) => {
@@ -1683,7 +1688,7 @@ fn working_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
     });
 }
 
-fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
+fn done_strip(ui: &mut egui::Ui, item: &Item, post: &post::Post, actions: &mut Vec<Action>) {
     let Status::Done(d) = &item.status else { return };
     egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, GOOD.gamma_multiply(0.65))).corner_radius(RADIUS).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1713,6 +1718,9 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
                         }
                     }
                 });
+            }
+            if d.output_is_file {
+                post::button(ui, post, &d.output, actions);
             }
             if theme::micro_btn(ui, "FOLDER").clicked() {
                 crate::reveal(&d.output);
@@ -1747,6 +1755,9 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
                     if theme::micro_btn(ui, "FOLDER").clicked() {
                         crate::reveal(&d.output);
                     }
+                    if d.output_is_file {
+                        post::button(ui, post, &d.output, actions);
+                    }
                     if d.output_is_file && item.copy.as_ref().is_none_or(|c| c.result.is_some()) {
                         egui::containers::menu::MenuButton::from_button(theme::micro_button("SMALL COPY")).ui(ui, |ui| {
                             for p in share::Preset::ALL {
@@ -1767,6 +1778,7 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
         } else if d.original_gone {
             ui.label(theme::mono("ORIGINAL IN RECYCLE BIN", 10.5, WEAK));
         }
+        post::line(ui, post, &d.output);
         if let Some(e) = &d.delete_error {
             ui.label(theme::mono(e, 10.5, BAD));
         }
@@ -1794,14 +1806,21 @@ fn done_strip(ui: &mut egui::Ui, item: &Item, actions: &mut Vec<Action>) {
 }
 
 /// The comparison, with the marked place outlined. Some when the user has just marked another
-/// one (none if the box was too small to be meant).
-fn show_marking(ui: &mut egui::Ui, view: &mut compare::View, pair: &compare::ModePair, max_height: f32, area: Option<Area>, size: (u32, u32)) -> Option<Option<Area>> {
+/// one (none if the box was too small to be meant). `shown` is the part of the video that is seen:
+/// not its black bars, when they are cut off.
+fn show_marking(ui: &mut egui::Ui, view: &mut compare::View, pair: &compare::ModePair, max_height: f32, area: Option<Area>, shown: Area) -> Option<Option<Area>> {
     if !view.marking {
-        let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
-        view.marked = area.map(|a| egui::Rect::from_min_size(egui::pos2(a.x as f32 / w, a.y as f32 / h), Vec2::new(a.w as f32 / w, a.h as f32 / h)));
+        let (w, h) = (shown.w.max(1) as f32, shown.h.max(1) as f32);
+        view.marked = area.map(|a| {
+            let corner = egui::pos2((a.x as f32 - shown.x as f32) / w, (a.y as f32 - shown.y as f32) / h);
+            egui::Rect::from_min_size(corner, Vec2::new(a.w as f32 / w, a.h as f32 / h))
+        });
     }
     let marked = compare::show_with_modes(ui, view, pair, max_height);
-    marked.then(|| view.marked.and_then(|r| Area::between(r.min.into(), r.max.into(), size)))
+    marked.then(|| {
+        let a = view.marked.and_then(|r| Area::between(r.min.into(), r.max.into(), (shown.w, shown.h)))?;
+        Some(Area { x: a.x + shown.x, y: a.y + shown.y, ..a })
+    })
 }
 
 /// The row that marks a place and forgets it. Some(true) to mark one, Some(false) to forget.
@@ -1860,7 +1879,8 @@ fn video_stage(ui: &mut egui::Ui, item: &mut Item, actions: &mut Vec<Action>) {
             };
             let v = &offer.media.video;
             preview.view.marking &= editable;
-            if let Some(area) = show_marking(ui, &mut preview.view, &pair, canvas_h, choices.clean, (v.width, v.height)) {
+            let shown = key.repair.bars.unwrap_or(Area { x: 0, y: 0, w: v.width, h: v.height });
+            if let Some(area) = show_marking(ui, &mut preview.view, &pair, canvas_h, choices.clean, shown) {
                 choices.clean = area;
                 actions.push(Action::Changed(item_id));
             }
@@ -2194,7 +2214,7 @@ pub fn companion_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) 
     let modal = egui::Modal::new(egui::Id::unique("phone-companion")).show(ui.ctx(), |ui| {
         ui.set_width(456.0);
         ui.horizontal(|ui| {
-            ui.label(theme::mono("NUNTIUS COMPANION · PAIRING", 13.0, TEXT));
+            ui.label(theme::mono(if app.post.phones.is_empty() { "NUNTIUS COMPANION · PAIRING" } else { "NUNTIUS COMPANION" }, 13.0, TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if c.external_daemon {
                     theme::pill_dot(ui, "DAEMON", GOOD);
@@ -2216,97 +2236,110 @@ pub fn companion_modal(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>) 
         }
         ui.add_space(8.0);
         let lan_url = c.lan_url();
-        if let Some(qr) = &c.qr {
-            ui.vertical_centered(|ui| {
-                egui::Frame::new().fill(Color32::WHITE).corner_radius(RADIUS).inner_margin(Margin::same(8)).show(ui, |ui| {
-                    ui.add(egui::Image::new((qr.id(), Vec2::splat(192.0))));
+        let pairing = |ui: &mut egui::Ui| {
+            if let Some(qr) = &c.qr {
+                ui.vertical_centered(|ui| {
+                    egui::Frame::new().fill(Color32::WHITE).corner_radius(RADIUS).inner_margin(Margin::same(8)).show(ui, |ui| {
+                        ui.add(egui::Image::new((qr.id(), Vec2::splat(192.0))));
+                    });
                 });
-            });
-            ui.add_space(8.0);
-            let url_copied = ui.ctx().data(|d| d.get_temp::<std::time::Instant>(copied_url_id)).is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-            let uri_copied = ui.ctx().data(|d| d.get_temp::<std::time::Instant>(copied_uri_id)).is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-            ui.columns(2, |cols| {
-                cols[0].vertical_centered(|ui| {
-                    if theme::micro_btn(ui, if url_copied { "COPIED URL" } else { "COPY URL" }).clicked() {
-                        ui.ctx().copy_text(lan_url.clone());
-                        ui.ctx().data_mut(|d| d.insert_temp(copied_url_id, std::time::Instant::now()));
-                    }
+                ui.add_space(8.0);
+                let url_copied = ui.ctx().data(|d| d.get_temp::<std::time::Instant>(copied_url_id)).is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                let uri_copied = ui.ctx().data(|d| d.get_temp::<std::time::Instant>(copied_uri_id)).is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                ui.columns(2, |cols| {
+                    cols[0].vertical_centered(|ui| {
+                        if theme::micro_btn(ui, if url_copied { "COPIED URL" } else { "COPY URL" }).clicked() {
+                            ui.ctx().copy_text(lan_url.clone());
+                            ui.ctx().data_mut(|d| d.insert_temp(copied_url_id, std::time::Instant::now()));
+                        }
+                    });
+                    cols[1].vertical_centered(|ui| {
+                        if theme::micro_btn(ui, if uri_copied { "COPIED PAIR URI" } else { "COPY PAIR URI" }).clicked() {
+                            ui.ctx().copy_text(c.pairing_uri());
+                            ui.ctx().data_mut(|d| d.insert_temp(copied_uri_id, std::time::Instant::now()));
+                        }
+                    });
                 });
-                cols[1].vertical_centered(|ui| {
-                    if theme::micro_btn(ui, if uri_copied { "COPIED PAIR URI" } else { "COPY PAIR URI" }).clicked() {
-                        ui.ctx().copy_text(c.pairing_uri());
-                        ui.ctx().data_mut(|d| d.insert_temp(copied_uri_id, std::time::Instant::now()));
-                    }
-                });
-            });
-            ui.add_space(8.0);
-        }
+                ui.add_space(8.0);
+            }
 
-        // Structured 3-row telemetry block: LAN + TLS 1.3 SPKI, TAILSCALE, WAKE-ON-LAN (S0ix).
-        egui::Frame::new().fill(theme::BG).stroke(Stroke::new(1.0, DIVIDER)).corner_radius(RADIUS).inner_margin(Margin::same(10)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            // Row 1: LAN + TLS 1.3 SPKI pin
-            ui.horizontal(|ui| {
-                ui.add_sized([76.0, 18.0], egui::Label::new(theme::mono("LAN", 10.5, WEAK)).halign(egui::Align::Min));
-                ui.add(egui::Label::new(theme::mono(&lan_url, 11.5, TEXT)).truncate());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if c.require_tls && !c.spki_b64url.is_empty() {
-                        let pin = crate::companion::short_spki(&c.spki_b64url);
-                        theme::pill(ui, format!("TLS 1.3 · {pin}"), GOOD)
-                            .on_hover_text(format!("Pinned SHA-256 SPKI fingerprint (v=2 QR):\n{}", c.spki_b64url));
-                    } else if !c.require_tls {
-                        theme::pill(ui, "HTTP ONLY", WARN).on_hover_text("TLS is disabled in config (companion.require_tls = false).");
+            // Structured 3-row telemetry block: LAN + TLS 1.3 SPKI, TAILSCALE, WAKE-ON-LAN (S0ix).
+            egui::Frame::new().fill(theme::BG).stroke(Stroke::new(1.0, DIVIDER)).corner_radius(RADIUS).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Row 1: LAN + TLS 1.3 SPKI pin
+                ui.horizontal(|ui| {
+                    ui.add_sized([76.0, 18.0], egui::Label::new(theme::mono("LAN", 10.5, WEAK)).halign(egui::Align::Min));
+                    ui.add(egui::Label::new(theme::mono(&lan_url, 11.5, TEXT)).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if c.require_tls && !c.spki_b64url.is_empty() {
+                            let pin = crate::companion::short_spki(&c.spki_b64url);
+                            theme::pill(ui, format!("TLS 1.3 · {pin}"), GOOD)
+                                .on_hover_text(format!("Pinned SHA-256 SPKI fingerprint (v=2 QR):\n{}", c.spki_b64url));
+                        } else if !c.require_tls {
+                            theme::pill(ui, "HTTP ONLY", WARN).on_hover_text("TLS is disabled in config (companion.require_tls = false).");
+                        } else {
+                            theme::pill(ui, "TLS INIT", WEAK);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                // Row 2: Tailscale
+                ui.horizontal(|ui| {
+                    ui.add_sized([76.0, 18.0], egui::Label::new(theme::mono("TAILSCALE", 10.5, WEAK)).halign(egui::Align::Min));
+                    if let Some(ts_url) = c.tailscale_url() {
+                        ui.add(egui::Label::new(theme::mono(&ts_url, 11.5, TEXT)).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::pill(ui, "ACTIVE", GOOD).on_hover_text("Included in v=2 QR (&ts=) for remote Tailscale access.");
+                        });
                     } else {
-                        theme::pill(ui, "TLS INIT", WEAK);
+                        ui.label(theme::mono("No CGNAT 100.64.0.0/10 interface", 11.0, MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::pill(ui, "NOT DETECTED", MUTED);
+                        });
                     }
                 });
-            });
-            ui.add_space(4.0);
+                ui.add_space(4.0);
 
-            // Row 2: Tailscale
-            ui.horizontal(|ui| {
-                ui.add_sized([76.0, 18.0], egui::Label::new(theme::mono("TAILSCALE", 10.5, WEAK)).halign(egui::Align::Min));
-                if let Some(ts_url) = c.tailscale_url() {
-                    ui.add(egui::Label::new(theme::mono(&ts_url, 11.5, TEXT)).truncate());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        theme::pill(ui, "ACTIVE", GOOD).on_hover_text("Included in v=2 QR (&ts=) for remote Tailscale access.");
-                    });
-                } else {
-                    ui.label(theme::mono("No CGNAT 100.64.0.0/10 interface", 11.0, MUTED));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        theme::pill(ui, "NOT DETECTED", MUTED);
-                    });
-                }
-            });
-            ui.add_space(4.0);
-
-            // Row 3: Wake-on-LAN (S0ix)
-            ui.horizontal(|ui| {
-                ui.add_sized([76.0, 18.0], egui::Label::new(theme::mono("WAKE-ON-LAN", 10.5, WEAK)).halign(egui::Align::Min));
-                if let Some(diag) = &c.wake {
-                    let (lbl, col) = match diag.status.as_str() {
-                        "ready" => ("READY", GOOD),
-                        "s0ix_disconnected" => ("S0IX DISCONNECTED", WARN),
-                        "magic_packet_disabled" => ("WOL DISABLED", WARN),
-                        _ => ("UNKNOWN", MUTED),
-                    };
-                    if let Some(mac) = &diag.mac {
-                        ui.label(theme::mono(mac, 11.0, WEAK));
+                // Row 3: Wake-on-LAN (S0ix)
+                ui.horizontal(|ui| {
+                    ui.add_sized([76.0, 18.0], egui::Label::new(theme::mono("WAKE-ON-LAN", 10.5, WEAK)).halign(egui::Align::Min));
+                    if let Some(diag) = &c.wake {
+                        let (lbl, col) = match diag.status.as_str() {
+                            "ready" => ("READY", GOOD),
+                            "s0ix_disconnected" => ("S0IX DISCONNECTED", WARN),
+                            "magic_packet_disabled" => ("WOL DISABLED", WARN),
+                            _ => ("UNKNOWN", MUTED),
+                        };
+                        if let Some(mac) = &diag.mac {
+                            ui.label(theme::mono(mac, 11.0, WEAK));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::pill(ui, lbl, col);
+                        });
+                    } else {
+                        ui.spinner();
+                        ui.label(theme::mono("Checking adapter & S0ix power state…", 11.0, WEAK));
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        theme::pill(ui, lbl, col);
-                    });
-                } else {
-                    ui.spinner();
-                    ui.label(theme::mono("Checking adapter & S0ix power state…", 11.0, WEAK));
+                });
+                if let Some(diag) = &c.wake
+                    && !diag.hint.is_empty()
+                {
+                    let hint_col = if diag.status == "ready" { WEAK } else { WARN };
+                    ui.add_space(3.0);
+                    ui.add(egui::Label::new(RichText::new(&diag.hint).size(11.0).color(hint_col)).wrap());
                 }
             });
-            if let Some(diag) = &c.wake
-                && !diag.hint.is_empty()
-            {
-                let hint_col = if diag.status == "ready" { WEAK } else { WARN };
-                ui.add_space(3.0);
-                ui.add(egui::Label::new(RichText::new(&diag.hint).size(11.0).color(hint_col)).wrap());
+        };
+        // In a small window all of it doesn't fit; the way out always does.
+        let room = (ui.ctx().content_rect().height() - 190.0).max(200.0);
+        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+            if app.post.phones.is_empty() {
+                pairing(ui);
+            } else {
+                post::section(ui, &app.post, actions);
+                let more = egui::CollapsingHeader::new(theme::mono("PAIR ANOTHER PHONE", 11.0, WEAK)).id_salt("pair-another");
+                restore::into_view(more.show(ui, pairing));
             }
         });
 
@@ -2623,6 +2656,7 @@ mod tests {
             free_scratch: None,
             free_output: None,
             preview: crate::PreviewState::default(),
+            restore: Default::default(),
             hand_error: None,
             remote_mode: None,
             wish: Default::default(),

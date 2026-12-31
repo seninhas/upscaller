@@ -29,7 +29,9 @@ use serde::{Deserialize, Serialize};
 use crate::gpu::Gpu;
 use crate::look::{Grade, TableFile};
 use crate::media::{Dynamic, Media};
+use crate::repair::{Noise, Repair};
 use crate::smooth::Smoother;
+use crate::sound::Sound;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -426,6 +428,12 @@ pub struct Choices {
     /// Colour correction, for SDR (see [`crate::look::Grade`]).
     #[serde(default)]
     pub colours: Grade,
+    /// What to repair in an old video (see [`crate::repair`]).
+    #[serde(default)]
+    pub repair: Repair,
+    /// What to do with the sound (see [`crate::sound`]). Nothing: it is copied.
+    #[serde(default)]
+    pub sound: Sound,
 }
 
 impl Choices {
@@ -436,7 +444,8 @@ impl Choices {
 
     /// These, with what is about one video alone taken from `was`.
     pub fn keeping(self, was: &Choices) -> Self {
-        Self { deinterlace: was.deinterlace, trim_start: was.trim_start, trim_end: was.trim_end, clean: was.clean, ..self }
+        let repair = Repair { noise: self.repair.noise, ..was.repair };
+        Self { deinterlace: was.deinterlace, trim_start: was.trim_start, trim_end: was.trim_end, clean: was.clean, repair, ..self }
     }
 
     /// The [`AiStyle`] implied by the legacy `sharp` flag.
@@ -451,7 +460,7 @@ impl Choices {
 }
 
 /// A box in the source's pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Area {
     pub x: u32,
     pub y: u32,
@@ -517,6 +526,8 @@ pub struct Saved {
     pub smooth: bool,
     pub faces: Option<f32>,
     pub colours: Grade,
+    pub noise: Noise,
+    pub sound: Sound,
 }
 
 impl From<Preferred> for Saved {
@@ -546,6 +557,8 @@ impl Saved {
         out.extend(self.smooth.then(|| "smoother motion".into()));
         out.extend(self.faces.map(|f| format!("faces {:.0}%", f * 100.0)));
         out.extend((!self.colours.is_neutral()).then(|| self.colours.describe()));
+        out.extend((self.noise != Noise::Off).then(|| format!("less noise ({})", self.noise.label().to_lowercase())));
+        out.extend((!self.sound.is_none()).then(|| self.sound.describe()));
         out.join(", ")
     }
 
@@ -561,6 +574,7 @@ impl Saved {
             (self.smooth && !got.smooth, "smoother motion"),
             (self.faces.is_some() && got.faces.is_none(), "restored faces"),
             (self.colours != got.colours, "the colours"),
+            (self.noise != got.repair.noise, "less noise"),
         ]
         .into_iter()
         .filter_map(|(missed, what)| missed.then_some(what))
@@ -703,6 +717,8 @@ pub struct Offer {
     pub h264_mf: bool,
     pub has_libx265: bool,
     pub has_libx264: bool,
+    /// The filters for repairing that this FFmpeg has ([`Gpu::filters`]).
+    pub filters: Vec<String>,
     /// What makes smoother motion, or `Err(reason)` (see [`Offer::with_smoother`]).
     pub smoother: Result<Smoother, String>,
     pub recommended: Choices,
@@ -841,6 +857,7 @@ impl Offer {
             h264_mf: gpu.h264_mf,
             has_libx265: gpu.has_libx265,
             has_libx264: gpu.has_libx264,
+            filters: gpu.filters.clone(),
             smoother: Err("Smoother motion needs ComfyUI.".into()),
             recommended: Choices {
                 resolution,
@@ -857,6 +874,8 @@ impl Offer {
                 smooth: false,
                 faces: None,
                 colours: Grade::default(),
+                repair: Repair::default(),
+                sound: Sound::default(),
             },
             notes,
         })
@@ -970,6 +989,9 @@ impl Offer {
         c.smooth = saved.smooth && self.can_smooth().is_ok();
         c.faces = saved.faces.filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0 && c.method == Method::Ai && self.can_faces().is_ok());
         c.colours = if self.can_colour().is_ok() { saved.colours.sanitized() } else { Grade::default() };
+        c.repair.noise = if self.can_noise().is_ok() { saved.noise } else { Noise::Off };
+        // Set for a video without sound too: there is nothing to miss.
+        c.sound = saved.sound;
         c
     }
 
@@ -977,7 +999,7 @@ impl Offer {
     pub fn to_save(&self, choices: &Choices) -> Saved {
         // The style only where there was one to choose.
         let sharp = (choices.method == Method::Ai && self.sharp_ok).then_some(choices.sharp);
-        Saved { preferred: Preferred::from(choices), method: Some(choices.method), sharp, smooth: choices.smooth, faces: choices.faces, colours: choices.colours }
+        Saved { preferred: Preferred::from(choices), method: Some(choices.method), sharp, smooth: choices.smooth, faces: choices.faces, colours: choices.colours, noise: choices.repair.noise, sound: choices.sound }
     }
 
     /// What was set for this file before. What can't be done any more is left out (the smoother
@@ -991,6 +1013,12 @@ impl Offer {
         if !colours_opts.contains(&Grade::default()) {
             colours_opts.push(Grade::default());
         }
+        let mut repair = was.repair;
+        if self.can_noise().is_err() {
+            repair.noise = Noise::Off;
+        }
+        repair.steady &= self.can_steady().is_ok();
+        repair.film &= self.can_film().is_ok();
         // As much of it as possible: first all, then without one of the three, then without more.
         let masks = [0b000u8, 0b001, 0b010, 0b100, 0b011, 0b101, 0b110, 0b111];
         for colours in colours_opts {
@@ -1002,6 +1030,7 @@ impl Offer {
                     faces: was.faces.filter(|s| kept(2) && s.is_finite() && *s > 0.0 && *s <= 1.0),
                     sharp: was.sharp && kept(4),
                     colours,
+                    repair,
                     ..*was
                 };
                 self.plan(&c, PathBuf::new()).is_ok().then_some(c)
@@ -1098,8 +1127,17 @@ impl Offer {
 
     /// Whether this video's frame rate can be doubled, here.
     pub fn can_smooth(&self) -> Result<(), String> {
+        self.can_smooth_with(&Repair::default())
+    }
+
+    /// The same with these repairs: film has fewer frames without the ones TV added.
+    pub fn can_smooth_with(&self, repair: &Repair) -> Result<(), String> {
         let v = &self.media.video;
-        let fps = if self.recommended.deinterlace { v.fps * 2.0 } else { v.fps };
+        let fps = match repair.film {
+            true => v.fps * 0.8,
+            false if self.recommended.deinterlace => v.fps * 2.0,
+            false => v.fps,
+        };
         if self.engine != Engine::Nvidia {
             return Err("Needs an NVIDIA graphics card.".into());
         }
@@ -1124,6 +1162,50 @@ impl Offer {
         let v = &self.media.video;
         let known = ["yuv420p", "yuv422p", "yuv444p", "yuv440p", "yuvj420p", "yuvj422p", "yuvj444p", "yuvj440p"].contains(&v.pix_fmt.as_str());
         if known && self.media.dynamic() == Dynamic::Sdr { Ok(()) } else { Err("Only for ordinary 8-bit video: this one would lose colour depth.".into()) }
+    }
+
+    fn has_filters(&self, names: &[&str]) -> bool {
+        names.iter().all(|n| self.filters.iter().any(|f| f == n))
+    }
+
+    /// Whether noise can be taken out of this video, here.
+    pub fn can_noise(&self) -> Result<(), String> {
+        self.can_repair(&["fftdnoiz"])
+    }
+
+    /// Whether this video can be steadied, here.
+    pub fn can_steady(&self) -> Result<(), String> {
+        self.can_clean()?;
+        self.can_repair(&["vidstabdetect", "vidstabtransform"])
+    }
+
+    /// Whether this could be film converted for TV, and can be undone here. [`crate::repair::look`]
+    /// says if it is.
+    pub fn can_film(&self) -> Result<(), String> {
+        if !crate::repair::tv_rate(&self.media) {
+            return Err("Only for video with 29.97 frames a second.".into());
+        }
+        self.can_clean()?;
+        self.can_repair(&["fieldmatch", "decimate"])
+    }
+
+    fn can_repair(&self, filters: &[&str]) -> Result<(), String> {
+        if self.media.dynamic() != Dynamic::Sdr {
+            return Err("Not for HDR.".into());
+        }
+        if self.has_filters(filters) { Ok(()) } else { Err("The FFmpeg on this PC can't do this.".into()) }
+    }
+
+    /// What the output measures with `choices`: without black bars it is smaller by as much as
+    /// they took.
+    pub fn output_size(&self, choices: &Choices) -> Option<(u32, u32)> {
+        let res = self.resolution(choices.resolution)?;
+        let Some(bars) = choices.repair.bars else { return Some((res.width, res.height)) };
+        let part = |size: u32, of: u32, all: u32| {
+            let (size, of, all) = (u64::from(size), u64::from(of), u64::from(all.max(1)));
+            (((size * of + all) / (2 * all)) * 2).clamp(2, size) as u32
+        };
+        Some((part(res.width, bars.w, self.media.video.width), part(res.height, bars.h, self.media.video.height)))
     }
 
     /// Whether the colours can be changed: HDR would need tables of another kind.
@@ -1212,6 +1294,18 @@ impl Offer {
                 bail!("the area to clean up must lie inside the video, a pixel from its edges");
             }
         }
+        let repair = &choices.repair;
+        for (wanted, can) in [(repair.noise != Noise::Off, self.can_noise()), (repair.steady, self.can_steady()), (repair.film, self.can_film())] {
+            if wanted && let Err(why) = can {
+                bail!("this video can't be repaired like that: {why}");
+            }
+        }
+        if let Some(bars) = repair.bars {
+            if self.media.dynamic() != Dynamic::Sdr {
+                bail!("black bars can't be cut off HDR video");
+            }
+            crate::repair::fits(bars, (self.media.video.width, self.media.video.height))?;
+        }
         if !choices.colours.is_neutral() {
             choices.colours.check()?;
             if let Err(why) = self.can_colour() {
@@ -1224,7 +1318,7 @@ impl Offer {
             }
         }
         if choices.smooth
-            && let Err(why) = self.can_smooth()
+            && let Err(why) = self.can_smooth_with(repair)
         {
             bail!("{why}");
         }
@@ -1239,18 +1333,25 @@ impl Offer {
                 bail!("{why}");
             }
         }
+        let (width, height) = self.output_size(choices).unwrap_or((res.width, res.height));
+        let mut media = self.media.clone();
+        if let Some(bars) = repair.bars {
+            (media.video.width, media.video.height) = (bars.w, bars.h);
+        }
         Ok(Plan {
             input: self.media.path.clone(),
             output,
-            media: self.media.clone(),
-            choices: *choices,
-            width: res.width,
-            height: res.height,
+            media,
+            whole_short: self.media.short_side(),
+            // Undoing the conversion for TV puts the lines together by itself.
+            choices: Choices { deinterlace: choices.deinterlace && !repair.film, ..*choices },
+            width,
+            height,
             // Editing formats are made on the CPU, and it scales to 4K several times faster than
             // it writes them, so the frames never need to go to the card.
             engine: if choices.codec.for_editing() { Engine::Cpu } else { self.engine },
-            // The filling and the colours run on the CPU, so the frames start there.
-            gpu_decode: self.gpu_decode && choices.clean.is_none() && choices.colours.is_neutral() && !choices.codec.for_editing(),
+            // The filling, the repairs and the colours run on the CPU, so the frames start there.
+            gpu_decode: self.gpu_decode && choices.clean.is_none() && repair.is_none() && choices.colours.is_neutral() && !choices.codec.for_editing(),
             ai_engine: self.ai_engine,
             ai_style,
             preclean: overrides.preclean,
@@ -1262,6 +1363,7 @@ impl Offer {
             split_encode: self.engine == Engine::Nvidia && self.split_encode.contains(&choices.codec),
             span2x_model: self.span2x_model,
             smoother: self.smoother.as_ref().ok().filter(|_| choices.smooth).cloned(),
+            sounds: Vec::new(),
             table: None,
         })
     }
@@ -1325,6 +1427,9 @@ pub fn nvenc_cq(codec: Codec, quality: Quality) -> u8 {
     }
 }
 
+/// How a copy to work from is encoded: as good as the source.
+const COPY_ON_CARD: &[&str] = &["-c:v", "hevc_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "16", "-b:v", "0", "-tier", "high", "-maxrate", "160M", "-bufsize", "160M"];
+
 /// The filter that says frames are BT.709.
 pub(crate) const BT709_TAGS: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
 
@@ -1342,7 +1447,10 @@ pub(crate) fn standard_rate(rate: &str) -> String {
 pub struct Plan {
     pub input: PathBuf,
     pub output: PathBuf,
+    /// The source, at the size it has without its black bars when those are cut off.
     pub media: Media,
+    /// The short side of the source with its bars: untagged colours are guessed by it.
+    pub whole_short: u32,
     pub choices: Choices,
     pub width: u32,
     pub height: u32,
@@ -1370,6 +1478,8 @@ pub struct Plan {
     pub span2x_model: bool,
     /// Set when the frame rate is to be doubled first.
     pub smoother: Option<Smoother>,
+    /// What was measured of each audio track, once it was (see [`crate::sound::measure`]).
+    pub sounds: Vec<crate::sound::Track>,
     /// The colour table's file, once it is written (see [`Plan::with_table`]).
     pub table: Option<Arc<TableFile>>,
 }
@@ -1431,7 +1541,7 @@ impl Plan {
             && self.ai_style == AiStyle::Natural
             && !self.sharp()
             && self.span2x_model
-            && self.choices.resolution <= self.media.short_side().saturating_mul(2)
+            && self.choices.resolution <= self.whole_short.saturating_mul(2)
     }
 
     /// What the ONNX model gives per frame: the output size for SPAN (resized inside the
@@ -1552,12 +1662,14 @@ impl Plan {
         let fmt = self.pixel_format();
         let mut f: Vec<String> = Vec::new();
         let colours = !self.choices.colours.is_neutral();
-        // The colours come before the scaling, where there are fewer pixels, and after the
-        // deinterlacing, as colour is stored for a field at a time.
-        if colours && deint {
+        // The repairs and the colours come before the scaling, where there are fewer pixels, and
+        // after the deinterlacing, as lines and colour are stored for a field at a time.
+        let on_cpu = colours || self.repairs_inline();
+        if on_cpu && deint {
             f.push("bwdif=mode=send_field".into());
         }
-        let deint = deint && !colours;
+        let deint = deint && !on_cpu;
+        f.extend(Some(self.repair_filter().trim_end_matches(',').to_string()).filter(|r| !r.is_empty()));
         match self.engine {
             Engine::Nvidia => {
                 if colours {
@@ -1668,19 +1780,33 @@ impl Plan {
     /// transfer and matrix: PAL (576 lines, 25 or 50 fps) or NTSC (the rest).
     fn sd_standard(&self) -> (&'static str, &'static str, &'static str) {
         let fps = self.media.video.fps;
-        let pal = self.media.short_side() == 576 || (fps - 25.0).abs() < 0.1 || (fps - 50.0).abs() < 0.1;
+        let pal = self.whole_short == 576 || (fps - 25.0).abs() < 0.1 || (fps - 50.0).abs() < 0.1;
         if pal { ("bt470bg", "smpte170m", "bt470bg") } else { ("smpte170m", "smpte170m", "smpte170m") }
     }
 
     /// Stream selection and audio/subtitle handling, with the source as input `n`.
     fn stream_args(&self, n: usize) -> Vec<String> {
+        self.stream_args_with(if self.choices.method == Method::Ai { 0 } else { n }, n)
+    }
+
+    /// The same with the picture from input `video`.
+    pub(crate) fn stream_args_with(&self, video: usize, n: usize) -> Vec<String> {
         let mut a = Vec::new();
-        a.extend(["-map".to_string(), format!("{}:v:0", if self.choices.method == Method::Ai { 0 } else { n })]);
+        a.extend(["-map".to_string(), format!("{video}:v:0")]);
         a.extend(["-map".into(), format!("{n}:a?")]);
         match self.choices.container() {
             Container::Mov => {
                 // Uncompressed, with more depth than any source needs, from the very start on.
-                a.extend(s(&["-c:a", "pcm_s24le", "-af", "aresample=async=1:first_pts=0"]));
+                const FROM_START: &str = "aresample=async=1:first_pts=0";
+                a.extend(s(&["-c:a", "pcm_s24le"]));
+                let sounds: Vec<Option<String>> = (0..self.media.audio.len()).map(|i| self.sound_filter(i)).collect();
+                if sounds.iter().all(Option::is_none) {
+                    a.extend(s(&["-af", FROM_START]));
+                } else {
+                    for (i, f) in sounds.into_iter().enumerate() {
+                        a.extend([format!("-filter:a:{i}"), f.map_or_else(|| FROM_START.into(), |f| format!("{f},{FROM_START}"))]);
+                    }
+                }
             }
             Container::Mkv => {
                 a.extend(["-map".into(), format!("{n}:s?"), "-map".into(), format!("{n}:t?")]);
@@ -1696,24 +1822,43 @@ impl Plan {
                         a.extend([format!("-c:s:{i}"), "srt".into()]);
                     }
                 }
+                a.extend(self.sound_args());
             }
             Container::Mp4 => {
                 a.extend(s(&["-c:a", "copy"]));
-                for i in 0..self.media.audio.len() {
-                    if let Some(rate) = self.audio_reencoded(i) {
-                        a.extend([format!("-c:a:{i}"), "aac".into(), format!("-b:a:{i}"), format!("{}k", rate / 1000)]);
-                    }
-                }
+                a.extend(self.sound_args());
                 a.extend(s(&["-movflags", "+faststart"]));
             }
         }
         a
     }
 
-    /// The AAC bitrate audio track `i` is re-encoded at, when MP4 can't take it as it is.
+    /// The tracks that can't be copied, for MKV and MP4.
+    fn sound_args(&self) -> Vec<String> {
+        let mut a = Vec::new();
+        for i in 0..self.media.audio.len() {
+            if let Some(filter) = self.sound_filter(i) {
+                a.extend([format!("-filter:a:{i}"), filter]);
+            }
+            if let Some(rate) = self.audio_reencoded(i) {
+                a.extend([format!("-c:a:{i}"), "aac".into(), format!("-b:a:{i}"), format!("{}k", rate / 1000)]);
+            }
+        }
+        a
+    }
+
+    /// The AAC bitrate audio track `i` is re-encoded at, when it is changed or MP4 can't take it
+    /// as it is.
     pub fn audio_reencoded(&self, i: usize) -> Option<u64> {
         let audio = self.media.audio.get(i)?;
-        (self.choices.container() == Container::Mp4 && !MP4_AUDIO.contains(&audio.codec.as_str())).then_some(if audio.channels > 2 { 640_000 } else { 256_000 })
+        // Before it was measured, and so before it is known what is done to it, all of it counts.
+        let changed = if self.sounds.is_empty() { !self.choices.sound.is_none() } else { self.sound_filter(i).is_some() };
+        let must = match self.choices.container() {
+            Container::Mp4 => changed || !MP4_AUDIO.contains(&audio.codec.as_str()),
+            Container::Mkv => changed,
+            Container::Mov => false,
+        };
+        must.then_some(if audio.channels > 2 { 640_000 } else { 256_000 })
     }
 
     fn common() -> Vec<String> {
@@ -1763,18 +1908,22 @@ impl Plan {
     /// Input YUV matrix for turning `media` into RGB. Untagged video is BT.709 from 720p up and
     /// BT.601 below, as players assume.
     pub(crate) fn source_matrix_for(media: &Media) -> &'static str {
+        Self::matrix_at(media, media.short_side())
+    }
+
+    fn matrix_at(media: &Media, short: u32) -> &'static str {
         match media.video.color.space.as_deref() {
             Some("bt709") => "bt709",
             Some("bt470bg" | "smpte170m") => "bt601",
             Some("bt2020nc" | "bt2020c") => "bt2020",
-            _ if media.short_side() >= 720 => "bt709",
+            _ if short >= 720 => "bt709",
             _ => "bt601",
         }
     }
 
     /// Input YUV matrix for turning the source into RGB for the AI model.
     pub(crate) fn source_matrix(&self) -> &'static str {
-        Self::source_matrix_for(&self.media)
+        Self::matrix_at(&self.media, self.whole_short)
     }
 
     /// The output's frame rate, as FFmpeg writes it: the source's, or twice that when
@@ -1782,8 +1931,25 @@ impl Plan {
     /// stays as smooth as on a TV.
     pub fn out_frame_rate(&self) -> String {
         let r = &self.media.video.frame_rate;
-        let r = if self.choices.deinterlace { doubled(r) } else { r.clone() };
+        let r = if self.choices.repair.film {
+            "24000/1001".into() // what film becomes 29.97 from
+        } else if self.choices.deinterlace {
+            doubled(r)
+        } else {
+            r.clone()
+        };
         if self.choices.codec.for_editing() { standard_rate(&r) } else { r }
+    }
+
+    /// How many frames of the output one of the source becomes, before smoothing.
+    pub(crate) fn frames_per_frame(&self) -> f64 {
+        if self.choices.repair.film {
+            0.8
+        } else if self.choices.deinterlace {
+            2.0
+        } else {
+            1.0
+        }
     }
 
     /// Frames in the output, when the source says how many it has (or from the trimmed length).
@@ -1791,10 +1957,9 @@ impl Plan {
         if self.choices.trim_start.is_some() || self.choices.trim_end.is_some() {
             let seconds = self.trimmed_duration()?;
             let src_fps = if self.media.video.fps > 0.0 { self.media.video.fps } else { 30.0 };
-            let fps = if self.choices.deinterlace { src_fps * 2.0 } else { src_fps };
-            return Some((seconds * fps).round().max(1.0) as u64);
+            return Some((seconds * src_fps * self.frames_per_frame()).round().max(1.0) as u64);
         }
-        self.media.video.frames.map(|f| if self.choices.deinterlace { f * 2 } else { f })
+        self.media.video.frames.map(|f| (f as f64 * self.frames_per_frame()).round() as u64)
     }
 
     /// The frame rate the AI method works at: the output's.
@@ -1841,7 +2006,7 @@ impl Plan {
         a.extend(s(&["-copyts", "-i"]));
         a.push(self.input.display().to_string());
         a.extend(s(&["-map", "0:v:0", "-vf"]));
-        let deint = self.clean_filter() + if self.choices.deinterlace { "bwdif=mode=send_field," } else { "" };
+        let deint = self.clean_filter() + if self.choices.deinterlace { "bwdif=mode=send_field," } else { "" } + &self.repair_filter();
         let from = (origin + first as f64 - 0.5) / rate;
         let mut to = (origin + (first + count) as f64 - 0.5) / rate;
         if let Some(end) = self.choices.trim_end {
@@ -1924,10 +2089,56 @@ impl Plan {
         a.extend(s(&["-f", "rawvideo", "-pix_fmt", from, "-s", &format!("{}x{}", v.width, v.height), "-framerate", &doubled(&self.out_frame_rate()), "-i", "pipe:0"]));
         a.extend(["-map".into(), "0:v:0".into(), "-vf".into()]);
         a.push(format!("scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=limited,format={to},setparams=color_primaries={primaries}:color_trc={trc}:colorspace=bt709:range=tv"));
-        a.extend(s(&["-c:v", "hevc_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "16", "-b:v", "0", "-tier", "high", "-maxrate", "160M", "-bufsize", "160M"]));
+        a.extend(s(COPY_ON_CARD));
         a.extend(s(&["-color_primaries", primaries, "-color_trc", trc, "-colorspace", "bt709", "-color_range", "tv"]));
         a.push(segment.display().to_string());
         a
+    }
+
+    /// The source, from its trim on, for a copy of it with other pictures (see [`crate::repair`]).
+    pub(crate) fn repair_input(&self) -> Vec<String> {
+        let mut a = Self::common();
+        if let Some(start) = self.choices.trim_start.filter(|&s| s > 0.0) {
+            a.extend(["-ss".into(), format!("{start:.3}")]);
+        }
+        if let Some(end) = self.choices.trim_end {
+            a.extend(["-to".into(), format!("{end:.3}")]);
+        }
+        a.extend(["-i".into(), self.input.display().to_string()]);
+        a
+    }
+
+    /// The picture, and every other track as it is, for such a copy.
+    pub(crate) fn kept_streams(&self) -> Vec<String> {
+        let mut plan = self.clone();
+        (plan.choices.method, plan.choices.container, plan.choices.codec) = (Method::Fast, Container::Mkv, Codec::Hevc);
+        plan.choices.sound = Sound::default();
+        plan.stream_args(0)
+    }
+
+    /// The pixels such a copy is stored in.
+    pub(crate) fn copy_format(&self) -> &'static str {
+        match (self.copies_on_card(), self.media.video.bit_depth > 8 && !self.software_h264_mf) {
+            (true, false) => "format=nv12",
+            (true, true) => "format=p010le",
+            (false, false) => "format=yuv420p",
+            (false, true) => "format=yuv420p10le",
+        }
+    }
+
+    fn copies_on_card(&self) -> bool {
+        self.engine == Engine::Nvidia
+    }
+
+    /// As good as the source, for upscaling next.
+    pub(crate) fn copy_encoder(&self) -> Vec<String> {
+        if self.copies_on_card() {
+            s(COPY_ON_CARD)
+        } else if self.software_h264_mf {
+            s(&["-c:v", "h264_mf", "-rate_control", "quality", "-quality", "100"])
+        } else {
+            s(&["-c:v", "libx264", "-preset", "veryfast", "-crf", "12"])
+        }
     }
 
     /// What the smoothed video will be like, before there is one.
@@ -1946,7 +2157,7 @@ impl Plan {
     /// The upscaling that is left once `media`, the smoothed video, is there: trimming,
     /// deinterlacing, cleaning up and the colours are done.
     pub fn smoothed(&self, media: Media) -> Plan {
-        let choices = Choices { smooth: false, deinterlace: false, trim_start: None, trim_end: None, clean: None, colours: Grade::default(), ..self.choices };
+        let choices = Choices { smooth: false, deinterlace: false, trim_start: None, trim_end: None, clean: None, colours: Grade::default(), repair: Repair::default(), ..self.choices };
         Plan { table: None, input: media.path.clone(), media, choices, gpu_decode: self.engine == Engine::Nvidia, smoother: None, ..self.clone() }
     }
 

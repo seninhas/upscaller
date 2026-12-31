@@ -32,6 +32,7 @@ import com.upscaler.companion.data.clearPrivateSharedCache
 import com.upscaler.companion.work.FollowWorker
 import com.upscaler.companion.work.IngestWorker
 import com.upscaler.companion.work.PhoneCheck
+import com.upscaler.companion.work.PostWorker
 import com.upscaler.companion.work.ShortFollowService
 import com.upscaler.companion.work.TransferCoordinator
 import kotlinx.coroutines.CancellationException
@@ -385,6 +386,13 @@ class UpscalerApp : Application(), ImageLoaderFactory {
         }
     }
 
+    /** Gets what the PC has for this phone: small things at once, files as soon as the network allows. */
+    fun receiveNow() {
+        if (!PostWorker.wanted(this)) return
+        PostWorker.enqueue(this)
+        appScope.launch { PostWorker.fetchSmall(this@UpscalerApp) }
+    }
+
     /** Resumes background follow tracking once the foreground deck closes, if items remain in flight. */
     fun resumeFollowIfNeeded() {
         appScope.launch {
@@ -416,12 +424,18 @@ class UpscalerApp : Application(), ImageLoaderFactory {
                 description = "When something you sent is ready, or didn't work."
             }
         )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_POST, "From your PC", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "Files, links and texts your PC sent to this phone."
+            }
+        )
     }
 
     companion object {
         const val CHANNEL_SYNC = "upscaler_sync"
         const val CHANNEL_FOLLOW = "upscaler_follow"
         const val CHANNEL_DONE = "upscaler_done"
+        const val CHANNEL_POST = "nuntius_post"
 
         const val NOTIF_SYNC = 4101
         const val NOTIF_SYNC_DONE = 4102
@@ -430,6 +444,7 @@ class UpscalerApp : Application(), ImageLoaderFactory {
         const val NOTIF_FOLLOW = 4105
         const val NOTIF_SHORT_FOLLOW = 4106
         const val NOTIF_PUSH_WAKE = 4107
+        const val NOTIF_POST = 4108
         const val NOTIF_SAVE_BASE = 5000
     }
 }

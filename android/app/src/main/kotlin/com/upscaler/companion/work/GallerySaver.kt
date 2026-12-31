@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import androidx.annotation.RequiresApi
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.ApiClient
@@ -31,8 +32,40 @@ import java.util.concurrent.TimeUnit
  */
 object GallerySaver {
     internal const val GALLERY_FOLDER = "Officina"
+
+    /** For a file that need not be a picture or a video: it goes where its kind belongs. */
+    const val ANY_FILE = "file"
+
+    /** Where a file goes. */
+    internal enum class Shelf {
+        PICTURES,
+        MOVIES,
+        DOWNLOADS;
+
+        val folder: String
+            get() = when (this) {
+                PICTURES -> Environment.DIRECTORY_PICTURES
+                MOVIES -> Environment.DIRECTORY_MOVIES
+                DOWNLOADS -> Environment.DIRECTORY_DOWNLOADS
+            }
+
+        val path: String get() = "$folder/$GALLERY_FOLDER"
+
+        companion object {
+            fun of(mime: String): Shelf = when {
+                // The gallery doesn't show drawings.
+                mime.startsWith("image/") && mime != "image/svg+xml" -> PICTURES
+                mime.startsWith("video/") -> MOVIES
+                else -> DOWNLOADS
+            }
+        }
+    }
+
     /** Result of saving a media file to the Android gallery. */
     data class SavedMedia(val summary: String, val uri: Uri?, val mime: String)
+
+    /** The folder that a file of this type went to. */
+    fun shelfOf(mime: String?): String = Shelf.of(mime.orEmpty()).path
 
     /** Android 8 and 9 only let an app into the gallery's folders once the user agreed. */
     fun mayWrite(context: Context): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
@@ -74,24 +107,29 @@ object GallerySaver {
         val isImage = kind == "image" || filename.lowercase().let {
             it.endsWith(".png") || it.endsWith(".jpg") || it.endsWith(".jpeg") || it.endsWith(".webp") || it.endsWith(".avif")
         }
-        val mime = guessMime(filename, isImage)
+        val mime = if (kind == ANY_FILE) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(filename.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+        } else {
+            guessMime(filename, isImage)
+        }
+        val shelf = Shelf.of(mime)
         val safeId = id.replace(Regex("[^A-Za-z0-9._-]"), "_")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val notes = File(context.filesDir, "saving").apply { mkdirs() }
             val old = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(3)
             notes.listFiles()?.filter { it.name != safeId && it.lastModified() < old }?.forEach { PendingEntry(context.contentResolver, it).discard() }
-            val entry = PendingEntry(context.contentResolver, File(notes, safeId), filename, isImage)
+            val entry = PendingEntry(context.contentResolver, File(notes, safeId), filename, mime)
             var publishedUri: Uri? = null
             keepIfLost(entry::discard) {
                 download(entry)
                 publishedUri = entry.publish()
             }
-            SavedMedia("Saved to ${PendingEntry.folder(isImage)}/$filename", publishedUri, mime)
+            SavedMedia("Saved to ${shelf.path}/$filename", publishedUri, mime)
         } else {
             // On the same storage as the gallery, but where it doesn't look.
             val part = File(File(context.externalCacheDir ?: context.cacheDir, "saving").apply { mkdirs() }, safeId)
             val arriving = PartFile(part)
-            val gallery = Environment.getExternalStoragePublicDirectory(if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES)
+            val gallery = Environment.getExternalStoragePublicDirectory(shelf.folder)
             val folder = File(gallery, GALLERY_FOLDER)
             var target = File(folder, filename)
             keepIfLost(arriving::delete) {
@@ -147,7 +185,7 @@ private class PendingEntry(
     private val resolver: ContentResolver,
     private val note: File,
     private val filename: String = "",
-    private val isImage: Boolean = false,
+    private val mime: String = "",
 ) : Arriving {
     private fun noted(): Pair<Uri, String>? {
         val lines = runCatching { note.readLines() }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
@@ -165,14 +203,19 @@ private class PendingEntry(
     override fun open(from: Long, version: String?): OutputStream {
         if (from == 0L) {
             discard()
+            val shelf = GallerySaver.Shelf.of(mime)
             val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
-                put(MediaStore.MediaColumns.MIME_TYPE, GallerySaver.guessMime(filename, isImage))
-                put(MediaStore.MediaColumns.RELATIVE_PATH, folder(isImage))
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, shelf.path)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            val collection = if (isImage) MediaStore.Images.Media.getContentUri(volume) else MediaStore.Video.Media.getContentUri(volume)
+            val collection = when (shelf) {
+                GallerySaver.Shelf.PICTURES -> MediaStore.Images.Media.getContentUri(volume)
+                GallerySaver.Shelf.MOVIES -> MediaStore.Video.Media.getContentUri(volume)
+                GallerySaver.Shelf.DOWNLOADS -> MediaStore.Downloads.getContentUri(volume)
+            }
             val uri = resolver.insert(collection, values) ?: error("Could not create MediaStore entry")
             note.writeText("$uri\n${version.orEmpty()}")
         }
@@ -191,9 +234,5 @@ private class PendingEntry(
     fun discard() {
         noted()?.let { (uri, _) -> runCatching { resolver.delete(uri, null, null) } }
         note.delete()
-    }
-
-    companion object {
-        fun folder(isImage: Boolean) = if (isImage) "${Environment.DIRECTORY_PICTURES}/${GallerySaver.GALLERY_FOLDER}" else "${Environment.DIRECTORY_MOVIES}/${GallerySaver.GALLERY_FOLDER}"
     }
 }

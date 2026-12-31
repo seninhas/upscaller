@@ -381,6 +381,8 @@ mod tests {
             smooth: false,
             faces: None,
             colours: Default::default(),
+            repair: Default::default(),
+            sound: Default::default(),
         };
         let b = Choices { quality: options::Quality::Maximum, container: options::Container::Mkv, ..a };
         assert_eq!(plain(a), plain(b));

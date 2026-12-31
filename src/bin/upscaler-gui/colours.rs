@@ -61,11 +61,6 @@ pub fn control(ui: &mut egui::Ui, item: u64, colours: &mut Grade, can: Result<()
             ui.label(theme::mono(why, 10.5, BAD));
         }
     });
-    // It opens at the lower end of the panel, where most of it would be out of sight.
-    if shown.openness > 0.0 && shown.openness < 1.0
-        && let Some(body) = &shown.body_response
-    {
-        body.scroll_to_me(None);
-    }
+    crate::restore::into_view(shown);
     changed
 }

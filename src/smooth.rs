@@ -598,6 +598,7 @@ pub fn run(settings: &Settings, plan: &Plan, smoother: &Smoother, cancel: &Cance
         // The source's sound and subtitles as they are; what the output needs is up to the
         // upscaling after this.
         (join.choices.method, join.choices.container, join.choices.codec) = (Method::Ai, Container::Mkv, Codec::Hevc);
+        join.choices.sound = Default::default();
         let made = work.join("smoothed.partial.mkv");
         job::join_segments(settings, &join, &work, plan.ai_frame_slots().div_ceil(piece_frames(plan.ai_rate())), &made, cancel, &mut |_| {
             report(Progress { stage: "Smoothing motion".into(), fraction: Some(1.0), ..Progress::default() })

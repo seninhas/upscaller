@@ -67,6 +67,10 @@ pub fn rotate_token() -> Result<String> {
         let text = toml::to_string_pretty(&store)?;
         atomic_write(&p, text).with_context(|| format!("saving companion token to {}", p.display()))?;
     }
+    // No phone from before gets in any more, so nothing is on its way to one either.
+    if let Some(outbox) = crate::outbox::Outbox::open().filter(|o| o.changed().is_some()) {
+        outbox.clear()?;
+    }
     Ok(token)
 }
 
