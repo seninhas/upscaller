@@ -1,19 +1,19 @@
-# Officina · Cubiculum · Nuntius (`v1.0.0`)
+# Officina · Cubiculum · Nuntius (`v1.1.0`)
 
 A local Windows 11 media suite tuned for an NVIDIA RTX 5070 Ti:
 
 - **Officina** (`officina-gui.exe`, `officina.exe`, `officina-daemon.exe`) — GPU video and picture
   upscaling (SDR + dynamic HDR10/HLG/Dolby Vision/HDR10+ via `ICtCp` AI SR & dual-plane UltraHDR),
   native ONNX `RIFE v4.25` single-pass `2×` motion smoothing, `< 20 ms` viewport-cropped preview,
-  packet-quantile GOP & `TargetVmaf` estimation, web downloads, presets, color grading, face
-  restoration, Ed25519/Zstd atomic self-updates (for [signed releases](docs/releasing.md)), and the SPKI-pinned TLS 1.3 + Tailscale LAN
+  packet-quantile GOP & `TargetVmaf` estimation, web downloads, presets, color grading, repair of
+  old videos, better sound, face restoration, Ed25519/Zstd atomic self-updates (for [signed releases](docs/releasing.md)), and the SPKI-pinned TLS 1.3 + Tailscale LAN
   companion server (formerly *Upscaler* / *Video Upscaler*).
 - **Cubiculum** (`cubiculum.exe`, `cubiculum-cli.exe`) — local AI Studio and Film Room for creating
   and editing pictures, animations, and short films on your own ComfyUI with chained native ONNX
   finishing: [docs/cubiculum.md](docs/cubiculum.md).
-- **Nuntius** (`nuntius-…apk`, `~2.59 MiB` R8 APK) — native Android companion app that pairs with
+- **Nuntius** (`nuntius-…apk`, `~2.6 MiB` R8 APK) — native Android companion app that pairs with
   Officina over SPKI-pinned TLS 1.3 (home Wi-Fi LAN + Tailscale Happy-Eyeballs) for offline-queued
-  sharing, `[In/Out]` trim, offline presets, O(1) `ALPHA_8` touch mask painting + SAM 3.1 auto-mask,
+  sharing, receiving from the PC, a home screen widget, `[In/Out]` trim, offline presets, O(1) `ALPHA_8` touch mask painting + SAM 3.1 auto-mask,
   UltraHDR `Before | After` compare, UnifiedPush wakeups, and remote Cubiculum Studio + Film Deck
   supervision.
 
@@ -245,6 +245,27 @@ before the sliders). The preview shows the result. It works for videos and pictu
 They are changed on the processor, at about 180 frames a second for
 1080p; AI detail is slower than that anyway, and the time shown for a file includes it.
 
+**Repair old videos.** Open **Repair** in a video's settings. The heading says when black bars or a
+film converted for TV were found.
+
+- **Noise and grain**: light, medium or strong. The stronger, the more fine detail goes too.
+- **Cut off black bars**: found by themselves, and cut only when you switch it on.
+- **Steady a shaky picture**: follows the camera through the whole video first, so it takes
+  longer, and enlarges the picture a little to hide the moving edges.
+- **Undo the conversion for TV**: for film shown on American or Japanese TV or DVD at 29.97 frames a
+  second. It gets its own 24 back, which takes out the stutter.
+
+The preview shows noise and bars; **Play 5 seconds** shows the rest in motion. The first two are for
+SDR video, the last two for 8-bit SDR. They run on the processor, before the upscaling. A preset
+keeps the noise setting, but not what belongs to one video. No AI is used, so nothing is made up
+that wasn't there.
+
+**Better sound.** Under **Sound**: **Even loudness** makes a video as loud as your others (-16 LUFS),
+with less between its quiet and loud parts; **Less hiss and hum** listens for the noise in each
+track and takes that out; **Clearer speech** brings voices forward. **Hear before** and **Hear
+after** play the same 10 seconds. All are off at first, and then the sound is copied untouched. When
+one is on, the sound is written again, and the app says what that loses, such as Dolby Atmos.
+
 <a id="for-editing-programs"></a>
 **For editing programs.** Under **Format**, **ProRes** (422 HQ) and **DNxHR** (HQX) make a file for
 an editing program such as DaVinci Resolve, Premiere Pro, Final Cut Pro or Avid: a `.mov` in 10-bit
@@ -299,6 +320,13 @@ are upscaled with your usual settings or a preset into its `Upscaled` folder, or
 pick.
 Files that were there already are left alone, and finished ones aren't done again after a
 restart. Following and watching work while the window or the background server is open.
+
+**Send to your phone.** **To phone** on a finished item sends it to Nuntius. In the phone window
+(**LAN** in the top bar) you can also drop files on it, pick them, or type a link or a text. There
+you can put the phone into Explorer's **Send to** menu too, which works without opening the window.
+Each thing goes only to the phone you pick, and says when it has arrived. Keep a file where it is
+until then: it is sent from there, not copied. It arrives at once while Nuntius is open or push is
+set up, otherwise within about 15 minutes. Cubiculum's private works can't be sent.
 
 **The background server's items**, mostly from your phone, have their own section under the
 window's queue, with the same controls. The window, the background server and the command line
@@ -374,6 +402,9 @@ officina run   movie.mp4 --clean 440,400,160,40  # fill in a date stamp: x,y,wid
 officina run   movie.mkv --smooth   # twice the frame rate, made in your ComfyUI
 officina run   portrait.jpg --faces=0.7     # restore faces with ONNX (default strength 0.65)
 officina run   movie.mp4 --brightness 15 --temperature -20 --cube film.cube  # colours; --contrast and --saturation too
+officina info  old.mkv              # also says whether it has black bars, or is film converted for TV
+officina run   old.mkv --noise medium --cut-bars --steady   # repair: --undo-tv too; --cut-bars=x,y,width,height by hand
+officina run   old.mkv --even-loudness --less-hiss --clear-speech   # better sound
 officina presets                    # the presets saved in the window
 officina run   movie.mkv --preset "TV"   # with one of them; other options go on top (watch has it too)
 officina install-face-models        # download and verify YuNet + GFPGAN v1.4 face models
@@ -385,6 +416,8 @@ officina run   photo.jpg --strength 60   # pictures: between Natural (0) and Sha
 officina run   https://example.com/photo.png   # a direct link to a picture works too
 officina download <link>            # only download, into the download folder
 officina copy  movie.mkv --for phone   # a small MP4: phone, 25mb or 10mb
+officina send  movie.mp4 https://example.org --text "Hello"   # to a phone with Nuntius (--to NAME if there are more)
+officina send                       # the phones, and what is on its way
 officina update-ytdlp               # sites change often; a newer yt-dlp fixes most failures
 officina serve                      # run the Wi-Fi LAN companion server + print QR pairing code
 officina serve --install-startup    # start the windowless background daemon (officina-daemon.exe) on login
@@ -406,6 +439,8 @@ The `android/` folder contains a native Kotlin + Jetpack Compose companion app (
 - **Live progress & Gallery round-trip:** Streams live progress over Server-Sent Events (SSE) and saves finished upscaled files straight into Android Gallery (`Pictures/Officina` or `Movies/Officina`).
 - **Finished notifications:** While something you sent is unfinished, a quiet notification shows its progress, with **Cancel** to stop it, on the PC too, or to stop sending it. Then the phone says it's finished, with **Play** and **Save**, or why it failed. Android allows about 6 hours of this a day; after that the phone checks every 15 minutes. **Save finished files to this phone** in the PC sheet saves them by itself (off by default).
 - **Library:** Everything this phone sent that has finished, kept in `%APPDATA%\Officina\phone-library.toml`. Play it without saving it first (pictures zoom to their single pixels), save, share, or have the PC make a small copy, which also helps when the phone can't play the format. Search it by name, show only videos or pictures, sort it, or hold an item to select several to save or remove at once. **Remove** only takes it off the list; the file stays on the PC. A phone sees only what it sent.
+- **From your PC:** Files, links and texts that you send in Officina. Pictures and videos go to the gallery, other files to `Download/Officina`, and a cut connection goes on where it stopped. The Library lists them under **From PC**. Links open only when you tap them, and nothing opens by itself. They arrive at once while the app is open or push is set up, otherwise within about 15 minutes (Android's shortest interval; battery savers can make it longer). The switch is **Receive from the PC** in the PC sheet. It needs 1.1 on both sides.
+- **Home screen widget:** What the PC is doing, the latest finished files, and a button that sends the link you copied. While the app is closed it is updated about every 15 minutes. **Hide names on the widget** in the PC sheet leaves only the progress; private works never show. **Add widget** is in the same place.
 - **Playlists and followed channels:** Send a playlist or channel link and choose from its videos, or tap **FOLLOW** to have the PC look for new ones. The PC sheet lists what is followed. It needs the PC version that has this.
 - **Gallery pages:** Send a link to a page with many pictures and tick the ones you want. It needs `gallery-dl` on the PC (see Setup).
 - **Create & finish from the phone:** Describe a picture, edit a photo (including a **touch mask brush** to paint exactly where changes apply), **animate** a photo into a 2–5 s clip, or create a **clip from text**, optionally chaining post-generation **AI finishing** (HD/4K upscale, 2× motion smoothing for clips, and ONNX face restoration). Cubiculum itself doesn't have to be open; the PC hands VRAM cleanly from ComfyUI to Officina, and the result lands in both the phone's Library and Cubiculum's gallery. Requests wait on the phone while the PC is away. Requests for adult content from a phone are always refused, whatever Cubiculum's setting.
@@ -424,6 +459,8 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/bin/upscaler-gui/main.rs` | the window app (egui): the queue, background work, messages |
 | `src/bin/upscaler-gui/companion.rs` | Phone Companion bridge and QR pairing state for the window app |
 | `src/bin/upscaler-gui/colours.rs` | the colour correction in the settings |
+| `src/bin/upscaler-gui/restore.rs` | repair and sound in the settings, and their samples |
+| `src/bin/upscaler-gui/post.rs` | sending to the phone: the button, the phone window's part, Explorer's menu |
 | `src/bin/upscaler-gui/presets.rs` | choosing and saving presets, and selecting several files |
 | `src/bin/upscaler-gui/auto.rs` | the background server's items, playlists, followed channels, the watched folder's settings and "when done" |
 | `src/bin/upscaler-daemon.rs` | low-energy, windowless Windows background companion daemon |
@@ -441,6 +478,9 @@ Settings for `watch`, tool paths, the AI runtime and its scratch folder go in
 | `src/server/` | Wi-Fi LAN HTTP/1.1 + SSE + Range companion server (`mod`, `auth`, `qr`, `routes`, `startup`), QR pairing, mDNS |
 | `src/client.rs` | how the window talks to the background server |
 | `src/look.rs` | colour tables: correction for one file, and matching and looks for films |
+| `src/repair.rs` | repairing old videos: noise, black bars, shaking, film converted for TV |
+| `src/sound.rs` | better sound: measuring and setting the loudness, hiss and hum, speech |
+| `src/outbox.rs` | what waits for which phone, and Explorer's "Send to" menu |
 | `src/preset.rs` | settings saved under a name, shared by the window, the background server and the command line |
 | `src/chores.rs` | what goes on by itself: checking followed channels, the watched folder, yt-dlp updates |
 | `src/follow.rs` | followed channels and which of their videos are new |

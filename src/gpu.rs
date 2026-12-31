@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::options::Codec;
 use crate::tools::{Tools, command};
 
-const GPU_CACHE_SCHEMA: u32 = 1;
+const GPU_CACHE_SCHEMA: u32 = 2;
 const GPU_CACHE_FILE: &str = "gpu-cache.toml";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -68,6 +68,8 @@ pub struct Gpu {
     pub libvmaf: bool,
     /// FFmpeg includes the fast `xpsnr` quality metric filter.
     pub xpsnr: bool,
+    /// Which of the filters for repairing videos FFmpeg has ([`crate::repair::FILTERS`]).
+    pub filters: Vec<String>,
     /// FFmpeg has a working Windows Media Foundation HEVC encoder (`hevc_mf`, LGPL fallback).
     pub hevc_mf: bool,
     /// FFmpeg has a working Windows Media Foundation H.264 encoder (`h264_mf`, LGPL fallback).
@@ -322,6 +324,7 @@ struct FilterCaps {
     libvmaf_cuda: bool,
     libvmaf: bool,
     xpsnr: bool,
+    known: Vec<String>,
 }
 
 fn parse_filters(stdout: &str) -> FilterCaps {
@@ -335,6 +338,7 @@ fn parse_filters(stdout: &str) -> FilterCaps {
             "libvmaf_cuda" => caps.libvmaf_cuda = true,
             "libvmaf" => caps.libvmaf = true,
             "xpsnr" => caps.xpsnr = true,
+            _ if crate::repair::FILTERS.contains(&name) => caps.known.push(name.into()),
             _ => {}
         }
     }
@@ -365,6 +369,11 @@ fn query_filters(tools: &Tools) -> FilterCaps {
         return FilterCaps::default();
     }
     parse_filters(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Which of the filters for repairing videos this FFmpeg has.
+pub fn filters(tools: &Tools) -> Vec<String> {
+    query_filters(tools).known
 }
 
 fn query_encoders(tools: &Tools) -> HashSet<String> {
@@ -462,6 +471,7 @@ fn detect_fresh(tools: &Tools, smi_raw: Option<&str>) -> Gpu {
         libvmaf_cuda: filters.libvmaf_cuda,
         libvmaf: filters.libvmaf,
         xpsnr: filters.xpsnr,
+        filters: filters.known,
         has_libx265,
         has_libx264,
         compute_major,
@@ -613,7 +623,7 @@ mod tests {
     fn parses_ffmpeg_filters_and_encoders() {
         let filters = " T.. libplacebo        V->V       Apply various GPU filters from libplacebo.\n ... libvmaf           VV->V      Calculate the VMAF between two video streams.\n ... libvmaf_cuda      VV->V      Calculate the VMAF between two video streams.\n ... xpsnr             VV->V      Calculate the extended peak signal-to-noise ratio.\n";
         let caps = parse_filters(filters);
-        assert_eq!(caps, FilterCaps { libplacebo: true, libvmaf_cuda: true, libvmaf: true, xpsnr: true });
+        assert_eq!(caps, FilterCaps { libplacebo: true, libvmaf_cuda: true, libvmaf: true, xpsnr: true, known: vec![] });
 
         let encoders = " V..... libx265              libx265 H.265 / HEVC\n V....D hevc_mf              HEVC via MediaFoundation\n V....D h264_mf              H264 via MediaFoundation\n A..... aac                  AAC\n";
         let encs = parse_encoders(encoders);

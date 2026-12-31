@@ -66,6 +66,8 @@ pub struct View {
     /// Where it went since the caller last took them, in picture coordinates; true starts a
     /// new stroke.
     pub painted: Vec<(Pos2, bool)>,
+    /// Where in the window the picture was drawn last.
+    pub drawn: Rect,
 }
 
 impl Default for View {
@@ -81,6 +83,7 @@ impl Default for View {
             marked: None,
             brush: None,
             painted: Vec::new(),
+            drawn: Rect::NOTHING,
         }
     }
 }
@@ -213,6 +216,7 @@ fn show_inner(ui: &mut egui::Ui, view: &mut View, pair: &ModePair, max_height: f
     let width = avail_w.min(height * aspect.max(0.1));
     let (outer, _) = ui.allocate_exact_size(Vec2::new(avail_w, media_max_h), Sense::hover());
     let rect = Rect::from_center_size(outer.center(), Vec2::new(width, height));
+    view.drawn = rect;
     let response = ui.interact(rect, ui.scope_id().with("compare-canvas"), Sense::click_and_drag());
     let one_to_one = (after_px as f32 / (rect.width() * ui.ctx().pixels_per_point()).max(1.0)).max(1.0);
 

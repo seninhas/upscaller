@@ -12,6 +12,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.math.BigInteger
 import java.nio.ByteBuffer
@@ -375,6 +377,8 @@ class PushReceiver : BroadcastReceiver() {
         intent.getStringExtra("id")?.takeIf { it.isNotBlank() }?.let { id ->
             UnifiedPushClient.sendAck(app, id)
         }
+        // What came is not always readable, and then it may be this.
+        var forThisPhone = true
         val rawBytes = intent.getByteArrayExtra("bytesMessage")
             ?: intent.getStringExtra("message")?.toByteArray(Charsets.UTF_8)
         if (rawBytes != null && rawBytes.isNotEmpty()) {
@@ -389,7 +393,12 @@ class PushReceiver : BroadcastReceiver() {
             }.getOrNull()
             if (decrypted != null) {
                 app.diag.add("UnifiedPush decrypted (${decrypted.size} B)")
+                forThisPhone = runCatching { JSONObject(String(decrypted)).optString("event") == "outbox" }.getOrDefault(true)
             }
+        }
+        if (forThisPhone) {
+            PostWorker.enqueue(app)
+            withTimeoutOrNull(4_000) { PostWorker.fetchSmall(app) }
         }
         // Trigger immediate FollowWorker check (and raise brief shortService if needed).
         val checked = runCatching { FollowWorker.checkOnceNow(app) }.getOrDefault(false)

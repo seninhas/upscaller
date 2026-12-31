@@ -27,7 +27,9 @@
 mod auto;
 mod colours;
 mod companion;
+mod post;
 mod presets;
+mod restore;
 mod views;
 
 use std::path::{Path, PathBuf};
@@ -60,6 +62,17 @@ use upscaler::tools::{self, Tools};
 
 fn main() -> eframe::Result {
     upscaler::logging::init(upscaler::APP_NAME);
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == upscaler::outbox::TO_PHONE) {
+        // From Explorer's "Send to" menu: no window for that, only a notification.
+        let tag = args.next().unwrap_or_default().to_string_lossy().into_owned();
+        let files: Vec<PathBuf> = args.map(PathBuf::from).collect();
+        if let Some(outbox) = upscaler::outbox::Outbox::open() {
+            let (title, text) = upscaler::outbox::from_explorer(&outbox, &tag, &files);
+            notify::show(upscaler::APP_NAME, &title, &text);
+        }
+        return Ok(());
+    }
     if let Ok(me) = std::env::current_exe()
         && let Some(dir) = me.parent()
     {
@@ -132,6 +145,9 @@ pub enum Msg {
     GpuMemoryFreed(String),
     Remote(companion::RemoteCmd),
     Auto(auto::News),
+    Restore(u64, restore::News),
+    /// A phone was added to Explorer's "Send to" menu, or taken out of it, or not.
+    InExplorer(String, bool, Result<(), String>),
 }
 
 /// What reading a file found: a video or a picture, and what is on offer for it.
@@ -170,6 +186,7 @@ pub struct PreviewKey {
     pub faces: Option<u8>,
     pub colours: upscaler::look::Grade,
     pub colours_mark: u64,
+    pub repair: upscaler::repair::Repair,
 }
 
 fn quantize_faces(s: f32) -> u8 {
@@ -327,6 +344,7 @@ pub struct Item {
     pub free_scratch: Option<u64>,
     pub free_output: Option<u64>,
     pub preview: PreviewState,
+    pub restore: restore::State,
     /// Why it couldn't be opened in Cubiculum.
     pub hand_error: Option<String>,
     /// When added via the Android companion app, what to do once downloaded/probed.
@@ -403,7 +421,7 @@ impl Item {
         if let Some(p) = &self.pic {
             return Some(p.choices.size.of(p.offer.media.video.width, p.offer.media.video.height));
         }
-        self.offer.as_ref()?.resolution(self.choices.resolution).map(|r| (r.width, r.height))
+        self.offer.as_ref()?.output_size(&self.choices)
     }
 
     /// A file the user added here themselves: not from a link, a phone or the watched folder.
@@ -439,6 +457,7 @@ impl Item {
         }
         let Some(offer) = &self.offer else { return };
         let Some(res) = offer.resolution(self.choices.resolution).cloned() else { return };
+        let (width, height) = offer.output_size(&self.choices).unwrap_or((res.width, res.height));
         let codecs = offer.codecs_for(&res);
         if !codecs.contains(&self.choices.codec)
             && let Some(&c) = codecs.first()
@@ -468,7 +487,7 @@ impl Item {
         if self.custom_output {
             self.output.set_extension(self.choices.container().ext());
         } else {
-            self.output = placed(options::default_output(&offer.media.path, res.width, res.height, self.choices.container()), self.out_dir.as_deref());
+            self.output = placed(options::default_output(&offer.media.path, width, height, self.choices.container()), self.out_dir.as_deref());
         }
         let plan = self.plan();
         self.estimate = plan.as_ref().and_then(estimate::estimate);
@@ -511,6 +530,7 @@ impl Item {
                 faces: p.choices.faces.map(quantize_faces),
                 colours: p.choices.colours,
                 colours_mark: p.choices.colours.mark(),
+                repair: Default::default(),
             };
         }
         let at = self.offer.as_ref().map_or(0.0, |o| preview::moment(&o.media, f64::from(self.preview.at)));
@@ -529,6 +549,7 @@ impl Item {
             faces: self.choices.faces.map(quantize_faces),
             colours: self.choices.colours,
             colours_mark: self.choices.colours.mark(),
+            repair: self.choices.repair,
         }
     }
 
@@ -635,6 +656,10 @@ pub enum Action {
     /// The background server's items, playlists, followed channels, the watched folder.
     Auto(auto::Auto),
     Preset(presets::Do),
+    /// Looking for what to repair, and samples of repairs and sound.
+    Restore(u64, restore::Do),
+    /// Sending to a phone.
+    Post(post::Do),
     /// One more file selected, or all up to it.
     SelectMore(u64, bool),
     SelectAll,
@@ -695,6 +720,7 @@ pub struct App {
     pub news: upscaler::ui::news::Notice,
     pub auto: auto::AutoState,
     pub presets: presets::PresetState,
+    pub post: post::Post,
     _chores: upscaler::chores::Chores,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -741,6 +767,7 @@ impl App {
             settings: SettingsState::default(),
             auto: auto::AutoState::default(),
             presets: presets::PresetState::load(),
+            post: Default::default(),
             tx,
             rx,
             ctx: ctx.clone(),
@@ -951,6 +978,8 @@ impl App {
                     smooth: false,
                     faces: None,
                     colours: Default::default(),
+                    repair: Default::default(),
+                    sound: Default::default(),
                 },
                 overrides: options::PlanOverrides::default(),
                 pic: None,
@@ -963,6 +992,7 @@ impl App {
                 free_scratch: None,
                 free_output: None,
                 preview: PreviewState { at: 0.33, ..Default::default() },
+            restore: Default::default(),
                 hand_error: None,
                 remote_mode: None,
                 wish: Wish::default(),
@@ -1075,6 +1105,8 @@ impl App {
                 smooth: false,
                 faces: None,
                 colours: Default::default(),
+                repair: Default::default(),
+                sound: Default::default(),
             },
             overrides: options::PlanOverrides::default(),
             pic: None,
@@ -1087,6 +1119,7 @@ impl App {
             free_scratch: None,
             free_output: None,
             preview: PreviewState { at: 0.33, ..Default::default() },
+            restore: Default::default(),
             hand_error: None,
             remote_mode: mode,
             wish,
@@ -1400,6 +1433,8 @@ impl App {
                         (Ok(_), None) => {}
                     }
                 }
+                Msg::Restore(id, news) => self.restore_news(id, news),
+                Msg::InExplorer(id, on, done) => self.in_explorer(id, on, done),
                 Msg::CopyProgress(id, f) => {
                     if let Some(c) = self.item_mut(id).and_then(|i| i.copy.as_mut()) {
                         c.fraction = f;
@@ -1700,6 +1735,10 @@ impl App {
             let result = result.map_err(|e| if e.is::<Cancelled>() { CANCELLED.to_string() } else { format!("{e:#}") });
             let _ = tx.send(Msg::Finished(id, result));
         });
+    }
+
+    fn drops_go_to_phone(&self) -> bool {
+        self.companion.open && !self.post.phones.is_empty()
     }
 
     fn request_preview(&mut self, id: u64) {
@@ -2015,6 +2054,8 @@ impl App {
                 }
             }
             Action::Preview(id) => self.request_preview(id),
+            Action::Restore(id, what) => self.restore_do(id, what),
+            Action::Post(what) => self.post_do(what),
             Action::ScrubPreview(id, at) => self.request_scrub_preview(id, at),
             Action::Reorder(from_id, to_id, insert_after) => {
                 if reorder_ready_item(&mut self.items, from_id, to_id, insert_after) {
@@ -2238,14 +2279,17 @@ impl App {
 
 pub const CANCELLED: &str = "cancelled";
 
-/// Removes picture previews an earlier run left behind (one that was closed by force), once
+/// Removes picture previews and samples an earlier run left behind (one that was closed by force), once
 /// they are an hour old so that another window's are left alone.
 fn sweep_previews(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(3600));
-        if old && e.file_name().to_string_lossy().starts_with("upscaler-preview-") {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if old && name.starts_with("upscaler-preview-") {
             let _ = std::fs::remove_file(e.path());
+        } else if old && name.starts_with(restore::FOLDER) {
+            let _ = std::fs::remove_dir_all(e.path());
         }
     }
 }
@@ -2284,6 +2328,7 @@ impl eframe::App for App {
         self.receive();
         self.take_mail();
         self.auto_tick(ctx);
+        self.post_tick();
         if self.companion.update_shutdown_requested() && !self.auto.close_anyway {
             tracing::info!("Update shutdown requested via /api/v1/admin/prepare-update; closing cleanly");
             self.handle(Action::StopAll);
@@ -2331,7 +2376,8 @@ impl eframe::App for App {
 
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
-            actions.push(Action::Add(dropped));
+            // On the phone window they are for the phone.
+            actions.push(if self.drops_go_to_phone() { Action::Post(post::Do::Dropped(dropped)) } else { Action::Add(dropped) });
         }
         // Global Ctrl+V multi-line URL & file path paste, plus desktop keyboard shortcuts when no text box is focused.
         let modal_open = self.confirm.is_some() || self.companion.open || self.settings.open || self.auto_modal_open();
@@ -2412,7 +2458,7 @@ impl eframe::App for App {
         views::companion_modal(ui, self, &mut actions);
         views::settings_modal(ui, self, &mut actions);
         auto::modals(ui, self, &mut actions);
-        upscaler::ui::drop_overlay(ui, "DROP TO QUEUE");
+        upscaler::ui::drop_overlay(ui, if self.drops_go_to_phone() { "DROP TO SEND TO THE PHONE" } else { "DROP TO QUEUE" });
 
         if !actions.is_empty() {
             for a in actions {
@@ -2586,6 +2632,8 @@ mod tests {
                 smooth: false,
                 faces: None,
                 colours: Default::default(),
+                repair: Default::default(),
+                sound: Default::default(),
             },
             overrides: options::PlanOverrides::default(),
             pic: None,
@@ -2598,6 +2646,7 @@ mod tests {
             free_scratch: None,
             free_output: None,
             preview: PreviewState::default(),
+            restore: Default::default(),
             hand_error: None,
             remote_mode: None,
             wish: Wish::default(),

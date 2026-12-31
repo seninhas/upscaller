@@ -1336,6 +1336,42 @@ class ApiClient(
         Unit
     }
 
+    /** The small picture of a finished item, for the widget. */
+    suspend fun libraryThumbnail(cfg: ServerConfig, key: String): ByteArray = withContext(Dispatchers.IO) {
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, libraryPath(key, "thumbnail")).get().build() },
+            read = { resp ->
+                if (!resp.isSuccessful) requireOkBody(resp)
+                resp.body?.bytes() ?: throw IOException("Empty picture")
+            },
+        )
+    }
+
+    /** What the PC sent to this phone and has not arrived yet. Asking makes the phone known there as [phoneName]. */
+    suspend fun outbox(cfg: ServerConfig, phoneName: String): List<Parcel> = withContext(Dispatchers.IO) {
+        executeWithUpgrade(
+            cfg = cfg,
+            selectClient = { it.base },
+            buildReq = { c -> authedRequest(c, "/api/v1/outbox").header(PHONE_NAME_HEADER, sanitizeHeaderValue(phoneName)).get().build() },
+            read = { resp ->
+                val arr = JSONObject(requireOkBody(resp)).optJSONArray("parcels") ?: JSONArray()
+                (0 until arr.length()).mapNotNull { Parcel.parse(arr.getJSONObject(it)) }
+            },
+        )
+    }
+
+    suspend fun downloadParcel(
+        cfg: ServerConfig,
+        key: String,
+        to: Arriving,
+        onProgress: (done: Long, total: Long) -> Unit = { _, _ -> },
+    ) = download(cfg, "/api/v1/outbox/$key/file", to, onProgress)
+
+    /** Tells the PC that it need not keep this one any longer. */
+    suspend fun parcelArrived(cfg: ServerConfig, key: String) = postSimple(cfg, "/api/v1/outbox/$key/arrived")
+
     suspend fun downloadFromLibrary(
         cfg: ServerConfig,
         key: String,
@@ -1438,6 +1474,7 @@ class ApiClient(
         onSnapshot: (List<PcQueueItem>) -> Unit,
         onUpdated: (PcQueueItem) -> Unit,
         onRemoved: (Long) -> Unit,
+        onOutbox: (phoneTag: String) -> Unit = {},
         onStateChanged: (connected: Boolean) -> Unit,
     ): EventSource? {
         val host = resolvedHost(cfg)
@@ -1459,6 +1496,7 @@ class ApiClient(
                         "snapshot" -> onSnapshot(parseItems(obj.optJSONArray("items") ?: JSONArray()))
                         "updated" -> onUpdated(parseItem(obj.getJSONObject("item")))
                         "removed" -> onRemoved(obj.getLong("id"))
+                        "outbox" -> onOutbox(obj.getString("phone"))
                     }
                 }
             }
@@ -1500,6 +1538,7 @@ class ApiClient(
 
     companion object {
         internal const val PHONE_HEADER = "X-Phone-Id"
+        private const val PHONE_NAME_HEADER = "X-Phone-Name"
         internal const val PRIVATE_HEADER = "X-Cubiculum-Private"
         private const val KEY_HEADER = "X-Item-Key"
 

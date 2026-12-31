@@ -138,6 +138,7 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
             onSnapshot = { events.trySend(Event.All(it)) },
             onUpdated = { events.trySend(Event.One(it)) },
             onRemoved = { events.trySend(Event.Gone(it)) },
+            onOutbox = { tag -> if (tag == app.prefs.phoneTag) app.receiveNow() },
             onStateChanged = { connected -> if (!connected) events.trySend(Event.Lost) },
         ) ?: return End.LOST
         val items = LinkedHashMap<Long, PcQueueItem>()
@@ -162,6 +163,7 @@ class FollowWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
                     event = events.tryReceive().getOrNull()
                 }
                 if (!known) continue
+                Widget.progress(app, items.values)
                 settle(items.values, missingSince, updateForeground = true)?.let { return it }
             }
         } finally {

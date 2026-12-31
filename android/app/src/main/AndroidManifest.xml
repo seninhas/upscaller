@@ -122,6 +122,22 @@
             android:name=".work.CancelReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".work.CopyReceiver"
+            android:exported="false" />
+
+        <!-- Home screen widget -->
+        <receiver
+            android:name=".work.Widget"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info" />
+        </receiver>
+
         <!-- Quick Settings: send copied links, one swipe away -->
         <service
             android:name=".bubble.SendTile"

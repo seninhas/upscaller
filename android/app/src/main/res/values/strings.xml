@@ -10,6 +10,15 @@
     <string name="tile_setting_text">Copy a link, swipe down and tap the tile to send it.</string>
     <string name="tile_setting_by_hand">Copy a link, swipe down and tap the tile to send it. To add it, swipe down twice, tap the pencil and drag \u201CSend to Officina\u201D up.</string>
     <string name="tile_add">ADD TILE</string>
+    <string name="widget_description">Progress on your PC, the latest finished files, and sending a copied link.</string>
+    <string name="widget_idle">Your PC has nothing to do</string>
+    <string name="widget_working">Your PC is working</string>
+    <string name="widget_away">Your PC doesn\'t answer</string>
+    <string name="widget_not_paired">Open Nuntius to pair your PC</string>
+    <string name="widget_none">Finished files appear here.</string>
+    <string name="widget_a_picture">Picture</string>
+    <string name="widget_a_video">Video</string>
+    <string name="widget_send">SEND COPIED LINK</string>
     <string name="check_open">CHECK THIS PHONE</string>
     <string name="check_title">Check this phone</string>
     <string name="check_intro">Checks Wi-Fi, PC pairing, permissions, battery settings, and waiting sync jobs, then sends the result to Officina on your PC. Your links, copied text and pairing token are never part of the result.</string>

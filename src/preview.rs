@@ -53,6 +53,16 @@ pub(crate) fn matrix(media: &Media) -> &'static str {
     }
 }
 
+/// [`matrix`] for the source of `plan`, whose size says nothing without its black bars.
+fn plan_matrix(plan: &Plan) -> &'static str {
+    if plan.media.dynamic() != Dynamic::Sdr { "bt709" } else { plan.source_matrix() }
+}
+
+/// Whether the frames of `plan`'s source are made of two moments.
+fn fields(plan: &Plan) -> bool {
+    plan.choices.deinterlace || plan.choices.repair.film
+}
+
 /// Seconds into the video for a fraction of its length, kept off the very end.
 pub fn moment(media: &Media, fraction: f64) -> f64 {
     let d = media.duration.unwrap_or(0.0);
@@ -129,11 +139,13 @@ pub fn thumbnail(tools: &Tools, media: &Media, max_w: u32, max_h: u32) -> Result
     grab(tools, &media.path, moment(media, 0.1), &to_screen(media, media.video.interlaced), &scale, tw, th)
 }
 
-/// The source frame at `at` seconds, at its own size.
+/// The source frame at `at` seconds, at its own size; without its black bars when they go, so
+/// that it lies under the result.
 pub fn before(tools: &Tools, plan: &Plan, at: f64) -> Result<Picture> {
     let m = &plan.media;
-    let scale = format!("scale={}:{}:in_color_matrix={}:out_range=full", m.video.width, m.video.height, matrix(m));
-    grab(tools, &m.path, at, &to_screen(m, plan.choices.deinterlace), &scale, m.video.width, m.video.height)
+    let bars = plan.choices.repair.bars.map_or_else(String::new, |a| format!("crop={}:{}:{}:{},", a.w, a.h, a.x, a.y));
+    let scale = format!("{bars}scale={}:{}:in_color_matrix={}:out_range=full", m.video.width, m.video.height, plan_matrix(plan));
+    grab(tools, &m.path, at, &to_screen(m, fields(plan)), &scale, m.video.width, m.video.height)
 }
 
 /// One frame through SPAN, exactly as the job does it: the same RGB conversion, the same
@@ -144,8 +156,8 @@ fn after_span(tools: &Tools, plan: &Plan, at: f64, provider: Provider, cancel: &
     let mut cmd = tools.ffmpeg();
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss", &format!("{at:.3}"), "-i"]);
     cmd.arg(&m.path);
-    let deint = if plan.choices.deinterlace { "bwdif=mode=send_frame," } else { "" };
-    let vf = format!("{}{deint}scale=in_color_matrix={}:out_range=full,{}format=rgb24", plan.clean_filter(), plan.source_matrix(), plan.colour_filter());
+    let deint = if fields(plan) { "bwdif=mode=send_frame," } else { "" };
+    let vf = format!("{}{deint}{}scale=in_color_matrix={}:out_range=full,{}format=rgb24", plan.clean_filter(), plan.repair_filter(), plan.source_matrix(), plan.colour_filter());
     cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "pipe:1"]);
     let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().context("starting FFmpeg")?;
     let need = sw as usize * sh as usize * 3;
@@ -424,11 +436,12 @@ pub fn ai_viewport_frame(
         cmd.args(["-ss", &format!("{at:.3}")]);
     }
     cmd.arg("-i").arg(&m.path);
-    let deint = if plan.choices.deinterlace { "bwdif=mode=send_frame," } else { "" };
+    let deint = if fields(plan) { "bwdif=mode=send_frame," } else { "" };
     let crop_f = format!("crop={}:{}:{}:{}:exact=1", vp.padded.w, vp.padded.h, vp.padded.x, vp.padded.y);
     let vf = format!(
-        "{}{deint}{crop_f},scale=in_color_matrix={}:out_range=full,{}format=rgb24",
+        "{}{deint}{}{crop_f},scale=in_color_matrix={}:out_range=full,{}format=rgb24",
         plan.clean_filter(),
+        plan.repair_filter(),
         plan.source_matrix(),
         plan.colour_filter()
     );
@@ -489,13 +502,15 @@ pub fn after(tools: &Tools, plan: &Plan, at: f64, cancel: &Cancel) -> Result<Pic
     let plan = &plan.with_table()?;
     let m = &plan.media;
     let (w, h) = (plan.width, plan.height);
-    let mut lanczos = format!("scale={w}:{h}:flags=lanczos:in_color_matrix={}:out_range=full", matrix(m));
+    let mut lanczos = format!("scale={w}:{h}:flags=lanczos:in_color_matrix={}:out_range=full", plan_matrix(plan));
     if !plan.choices.colours.is_neutral() {
-        lanczos = format!("scale=in_color_matrix={}:out_range=full,{}{lanczos}", matrix(m), plan.colour_filter());
+        lanczos = format!("scale=in_color_matrix={}:out_range=full,{}{lanczos}", plan_matrix(plan), plan.colour_filter());
     }
     if plan.choices.method == Method::Fast {
         let clean = plan.clean_filter();
-        let filter = format!("{clean}{}", to_screen(m, plan.choices.deinterlace));
+        let screen = to_screen(m, fields(plan));
+        let comma = if screen.is_empty() { "" } else { "," };
+        let filter = format!("{clean}{screen}{comma}{}", plan.repair_filter());
         return grab(tools, &m.path, at, filter.trim_end_matches(','), &lanczos, w, h);
     }
     crate::vram::claim_picture_ai();

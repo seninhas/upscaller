@@ -1,5 +1,7 @@
 package com.upscaler.companion.ui
 
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.Text
@@ -15,6 +17,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.upscaler.companion.UpscalerApp
 import com.upscaler.companion.data.AppPrefs
+import com.upscaler.companion.work.PostWorker
+import com.upscaler.companion.work.Widget
+import com.upscaler.companion.work.WidgetWorker
 import kotlinx.coroutines.launch
 
 /** Switches for what the PC's version can do; nothing for an older one. */
@@ -47,8 +52,47 @@ fun PcSwitches(app: UpscalerApp) {
         checked = autoSave,
         onChange = { on -> if (on) withGallery({ app.prefs.setAutoSave(true) }, {}) else app.prefs.setAutoSave(false) },
     )
+    if (AppPrefs.OUTBOX in features) ReceiveSwitch(app)
+    WidgetSwitch(app)
     WakeSwitch(app)
     if (AppPrefs.FOLLOW in features) FollowedChannels(app)
+}
+
+@Composable
+private fun ReceiveSwitch(app: UpscalerApp) {
+    val on by app.prefs.receive.collectAsState()
+    UpscalerSwitchRow(
+        title = "Receive from the PC",
+        text = "Files, links and texts that you send to this phone in Officina. Pictures and videos go to your gallery, other files to Downloads. Nothing opens by itself.",
+        checked = on,
+        onChange = {
+            app.prefs.setReceive(it)
+            PostWorker.schedule(app)
+            app.receiveNow()
+        },
+    )
+}
+
+@Composable
+private fun WidgetSwitch(app: UpscalerApp) {
+    val hides by app.prefs.widgetHides.collectAsState()
+    val manager = remember { AppWidgetManager.getInstance(app) }
+    UpscalerSwitchRow(
+        title = "Hide names on the widget",
+        text = "The home screen widget then shows progress, but no names or pictures. Private works never show there.",
+        checked = hides,
+        onChange = {
+            app.prefs.setWidgetHides(it)
+            Widget.draw(app)
+            WidgetWorker.enqueue(app)
+        },
+    ) {
+        if (manager?.isRequestPinAppWidgetSupported == true && !Widget.isPlaced(app)) {
+            CompactActionButton(label = "ADD WIDGET", accent = false, onClick = {
+                manager.requestPinAppWidget(ComponentName(app, Widget::class.java), null, null)
+            })
+        }
+    }
 }
 
 @Composable

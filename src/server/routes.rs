@@ -225,6 +225,7 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
             // What an app can count on here, as it may be newer than this program.
             let mut features = vec![
                 "library",
+                "outbox",
                 "copy",
                 "playlist",
                 "follow",
@@ -433,6 +434,10 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
             let rest = path["/api/v1/library".len()..].trim_start_matches('/').to_string();
             handle_library(req, method, &rest, ctx);
         }
+        (method, path) if path == "/api/v1/outbox" || path.starts_with("/api/v1/outbox/") => {
+            let rest = path["/api/v1/outbox".len()..].trim_start_matches('/').to_string();
+            handle_outbox(req, method, &rest, ctx);
+        }
         (Method::Get, "/api/v1/cubiculum/models") => handle_cubiculum_models(req, ctx),
         (method, path) if path == "/api/v1/cubiculum/works" || path.starts_with("/api/v1/cubiculum/works/") => {
             let rest = path["/api/v1/cubiculum/works".len()..].trim_start_matches('/').to_string();
@@ -453,6 +458,52 @@ fn read_json<T: serde::de::DeserializeOwned>(req: &mut Request) -> Option<T> {
     let mut body = String::new();
     req.as_reader().take(64 * 1024).read_to_string(&mut body).ok()?;
     serde_json::from_str(&body).ok()
+}
+
+/// What waits for the phone that asks: the list, a file of it, and "it has arrived".
+fn handle_outbox(req: Request, method: Method, rest: &str, ctx: &ServerCtx) {
+    let phone = match header_val(&req, "X-Phone-Id") {
+        Some(p) if library::is_id(p) => p.to_string(),
+        _ => {
+            let _ = req.respond(error_response(400, "Expected the phone's id in X-Phone-Id"));
+            return;
+        }
+    };
+    let Some(outbox) = ctx.backend.outbox() else {
+        let _ = req.respond(error_response(500, "APPDATA is not set"));
+        return;
+    };
+    let failed = |e: anyhow::Error| error_response(500, format!("{e:#}"));
+    let (key, action) = rest.split_once('/').map_or((rest, ""), |(k, a)| (k, a));
+    let _ = match (method, key, action) {
+        (Method::Get, "", "") => {
+            if let Err(e) = outbox.seen(&phone, header_val(&req, "X-Phone-Name")) {
+                tracing::warn!("{e:#}");
+            }
+            match outbox.waiting() {
+                Ok(all) => {
+                    let mine: Vec<_> = all.iter().filter(|p| p.phone == phone).filter_map(crate::outbox::Parcel::for_phone).collect();
+                    req.respond(json_response(200, &serde_json::json!({ "parcels": mine })))
+                }
+                Err(e) => req.respond(failed(e)),
+            }
+        }
+        (Method::Get, key, "file") => match outbox.waiting() {
+            Ok(all) => match all.into_iter().find(|p| p.phone == phone && p.key == key).map(|p| p.what) {
+                Some(crate::outbox::What::File(path)) => {
+                    send_file(req, &path, true);
+                    return;
+                }
+                _ => req.respond(error_response(404, "This is no longer on its way")),
+            },
+            Err(e) => req.respond(failed(e)),
+        },
+        (Method::Post, key, "arrived") => match outbox.arrived(&phone, key) {
+            Ok(ok) => req.respond(json_response(200, &serde_json::json!({ "ok": ok }))),
+            Err(e) => req.respond(failed(e)),
+        },
+        _ => req.respond(error_response(404, "Not found")),
+    };
 }
 
 /// The followed channels: list, follow (or change the mode), stop following, look now.

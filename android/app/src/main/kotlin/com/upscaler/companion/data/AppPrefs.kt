@@ -2,6 +2,7 @@ package com.upscaler.companion.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.upscaler.companion.work.WidgetState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,6 +38,28 @@ class AppPrefs internal constructor(
 
     private val _autoSave = MutableStateFlow(prefs.getBoolean("auto_save", false))
     val autoSave: StateFlow<Boolean> = _autoSave.asStateFlow()
+
+    private val _receive = MutableStateFlow(prefs.getBoolean("receive", true))
+
+    /** Whether what the PC sends to this phone is fetched. */
+    val receive: StateFlow<Boolean> = _receive.asStateFlow()
+
+    private val _received = MutableStateFlow(Received.list(prefs.getString("received", null)))
+
+    /** What came from the PC, newest first. */
+    val received: StateFlow<List<Received>> = _received.asStateFlow()
+
+    private val _widgetHides = MutableStateFlow(prefs.getBoolean("widget_hides", false))
+
+    /** Whether the widget keeps names and pictures to itself. */
+    val widgetHides: StateFlow<Boolean> = _widgetHides.asStateFlow()
+
+    /** What the widget last said. */
+    var widget: WidgetState = WidgetState.parse(prefs.getString("widget", null))
+        set(v) {
+            field = v
+            prefs.edit().putString("widget", v.toJson()).apply()
+        }
 
     private val _wakePc = MutableStateFlow(prefs.getBoolean("wake_pc", false))
     val wakePc: StateFlow<Boolean> = _wakePc.asStateFlow()
@@ -115,6 +138,48 @@ class AppPrefs internal constructor(
         prefs.edit().putBoolean("auto_save", on).apply()
         _autoSave.value = on
     }
+
+    fun setReceive(on: Boolean) {
+        prefs.edit().putBoolean("receive", on).apply()
+        _receive.value = on
+    }
+
+    fun setWidgetHides(on: Boolean) {
+        prefs.edit().putBoolean("widget_hides", on).apply()
+        _widgetHides.value = on
+    }
+
+    /** Also of what was taken off the list: the PC may not have heard yet that it arrived. */
+    fun hasReceived(key: String): Boolean = key in keys("received_keys")
+
+    @Synchronized
+    fun addReceived(new: Received) {
+        val all = Received.add(_received.value, new)
+        prefs.edit()
+            .putString("received", Received.encode(all))
+            .putString("received_keys", (keys("received_keys") + new.key).takeLast(KEYS_KEPT).joinToString(" "))
+            .apply()
+        _received.value = all
+    }
+
+    /** Takes one off the list, or all of them. The files stay. */
+    @Synchronized
+    fun forgetReceived(key: String? = null) {
+        val left = if (key == null) emptyList() else _received.value.filter { it.key != key }
+        prefs.edit().putString("received", Received.encode(left)).apply()
+        _received.value = left
+    }
+
+    /** True the first time only. */
+    @Synchronized
+    fun firstProblemWith(key: String): Boolean {
+        val known = keys("problem_keys")
+        if (key in known) return false
+        prefs.edit().putString("problem_keys", (known + key).takeLast(KEYS_KEPT).joinToString(" ")).apply()
+        return true
+    }
+
+    private fun keys(name: String): List<String> = prefs.getString(name, null).orEmpty().split(' ').filter { it.isNotEmpty() }
 
     fun setCellularTailscale(on: Boolean) {
         prefs.edit().putBoolean("cellular_tailscale", on).apply()
@@ -198,6 +263,7 @@ class AppPrefs internal constructor(
             .remove("vapid_public_key")
             .remove("push_endpoint")
             .apply()
+        widget = WidgetState()
         _features.value = emptySet()
         _presets.value = emptyList()
         _selectedPresetId.value = null
@@ -211,6 +277,12 @@ class AppPrefs internal constructor(
         const val PLAYLIST = "playlist"
         const val FOLLOW = "follow"
         const val RESUME = "resume"
+
+        /** The PC can send things to a phone. */
+        const val OUTBOX = "outbox"
+
+        /** More than the PC keeps waiting. */
+        private const val KEYS_KEPT = 300
         const val WISHES = "wishes"
 
         /** Pictures from a description, or a photo with a request. */

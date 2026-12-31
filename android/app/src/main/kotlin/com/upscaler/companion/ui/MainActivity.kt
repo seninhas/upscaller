@@ -91,11 +91,14 @@ import com.upscaler.companion.data.SentItemEntity
 import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.ShareTextParser
 import com.upscaler.companion.work.IngestWorker
+import com.upscaler.companion.work.PostWorker
 import com.upscaler.companion.work.SaveWorker
+import com.upscaler.companion.work.Widget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -104,6 +107,9 @@ sealed class Route(val key: String) {
     data object Deck : Route("deck")
     data object Library : Route("library")
     data object Create : Route("create")
+
+    /** The library, open at what the PC sent. */
+    data object Received : Route("received")
     data object Pair : Route("pair")
     data object Check : Route("check")
 
@@ -111,6 +117,7 @@ sealed class Route(val key: String) {
         fun fromKey(key: String?): Route = when (key) {
             Library.key -> Library
             Create.key -> Create
+            Received.key -> Received
             Pair.key -> Pair
             Check.key -> Check
             else -> Deck
@@ -179,6 +186,7 @@ class MainActivity : ComponentActivity() {
                 BackHandler(enabled = backStackKeys.size > 1) { pop() }
 
                 val currentRoute = Route.fromKey(backStackKeys.lastOrNull())
+                if (currentRoute != Route.Deck && AppPrefs.OUTBOX in features) HearThePc(app, config)
                 val showCreateTab = config.isPaired || AppPrefs.MAKE in features || AppPrefs.CUBICULUM_FILMS in features
                 val showLibraryTab = config.isPaired || AppPrefs.LIBRARY in features
                 val totalQueueCount = pcQueueCount + pending.size
@@ -207,6 +215,13 @@ class MainActivity : ComponentActivity() {
                         onBack = ::pop,
                         hasBottomBar = true,
                         bottomBar = bottomBar,
+                    )
+                    Route.Received -> LibraryScreen(
+                        app = app,
+                        onBack = ::pop,
+                        hasBottomBar = true,
+                        bottomBar = bottomBar,
+                        start = LibraryTab.RECEIVED,
                     )
                     Route.Create -> CreateScreen(
                         app = app,
@@ -294,6 +309,46 @@ class MainActivity : ComponentActivity() {
 
         fun intent(context: Context, route: Route = Route.Deck): Intent =
             Intent(context, MainActivity::class.java).putExtra(EXTRA_ROUTE, route.key)
+
+        fun received(context: Context): Intent = intent(context, Route.Received)
+    }
+}
+
+/** The deck listens to the PC itself. On the other screens this does, so that things arrive at once there too. */
+@Composable
+private fun HearThePc(app: UpscalerApp, config: ServerConfig) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(config.lanHost, config.tailscaleHost, config.port, config.token, config.spkiSha256) {
+        if (!config.isPaired) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val pause = ReconnectPause()
+            while (true) {
+                app.router.resolve(config)
+                val lost = CompletableDeferred<Unit>()
+                val source = app.api.subscribeEvents(
+                    cfg = app.vault.current(),
+                    onSnapshot = {},
+                    onUpdated = {},
+                    onRemoved = {},
+                    onOutbox = { tag -> if (tag == app.prefs.phoneTag) app.receiveNow() },
+                    onStateChanged = { connected ->
+                        if (connected) {
+                            pause.reset()
+                            // Something may have been sent in between.
+                            app.receiveNow()
+                        } else {
+                            lost.complete(Unit)
+                        }
+                    },
+                )
+                try {
+                    if (source != null) lost.await()
+                } finally {
+                    source?.cancel()
+                }
+                delay(pause.next())
+            }
+        }
     }
 }
 
@@ -453,6 +508,10 @@ private fun CompanionCommandDeck(
                     val activeCfg = app.vault.current()
                     launch {
                         health = runCatching { app.health(activeCfg) }.getOrNull()
+                        if (health != null) {
+                            PostWorker.schedule(app)
+                            app.receiveNow()
+                        }
                         if (health != null && pending.isNotEmpty()) {
                             IngestWorker.enqueue(context)
                         }
@@ -475,6 +534,7 @@ private fun CompanionCommandDeck(
                             }
                         },
                         onRemoved = { id -> news { pcItems = pcItems.filterNot { it.id == id } } },
+                        onOutbox = { tag -> if (tag == app.prefs.phoneTag) app.receiveNow() },
                         onStateChanged = { connected ->
                             if (connected) {
                                 news { sseConnected = true }
@@ -497,6 +557,10 @@ private fun CompanionCommandDeck(
                 app.foregroundDeckActive.set(false)
             }
         }
+    }
+
+    LaunchedEffect(pcItems, sseConnected) {
+        if (sseConnected) Widget.progress(app, pcItems)
     }
 
     val extractedUrls = remember(urlInput) { ShareTextParser.extractUrls(urlInput) }
@@ -928,7 +992,7 @@ private fun NuntiusBottomBar(
                     BottomNavItem(
                         label = "LIBRARY",
                         badgeCount = 0,
-                        selected = activeRoute == Route.Library,
+                        selected = activeRoute == Route.Library || activeRoute == Route.Received,
                         enabled = true,
                         modifier = Modifier.weight(1f),
                         onClick = {
