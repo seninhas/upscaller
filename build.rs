@@ -2,12 +2,14 @@
 
 use std::path::Path;
 
-const PROGRAMS: [(&str, &str, &str, &str); 5] = [
+const PROGRAMS: [(&str, &str, &str, &str); 7] = [
     ("officina-gui", "upscaler", "Officina", "Officina"),
     ("officina", "upscaler", "Officina", "Officina, command line"),
     ("officina-daemon", "upscaler", "Officina", "Officina, link to the Nuntius phone app"),
     ("cubiculum", "cubiculum", "Cubiculum", "Cubiculum"),
     ("cubiculum-cli", "cubiculum", "Cubiculum", "Cubiculum, command line"),
+    ("archivum", "archivum", "Archivum", "Archivum"),
+    ("archivum-cli", "archivum", "Archivum", "Archivum, command line"),
 ];
 
 fn main() {

@@ -47,8 +47,19 @@ def cubiculum(size):
     return image.resize((size, size), Image.LANCZOS)
 
 
+def archivum(size):
+    """A drawer of index cards, one pulled up."""
+    image, draw, n = tile(size, DARK, STEEL)
+    line = round(n * (0.055 if size >= 40 else 0.085))
+    at = lambda *v: tuple(x * n for x in v)
+    draw.rectangle(at(0.34, 0.18, 0.66, 0.56), fill=RED)
+    draw.rounded_rectangle(at(0.18, 0.46, 0.82, 0.8), n * 0.05, fill=DARK, outline=WHITE, width=line)
+    draw.line(at(0.4, 0.63, 0.6, 0.63), fill=WHITE, width=line)
+    return image.resize((size, size), Image.LANCZOS)
+
+
 out = pathlib.Path(__file__).parent.parent / "assets" / "icons"
-for draw_icon in (upscaler, cubiculum):
+for draw_icon in (upscaler, cubiculum, archivum):
     images = [draw_icon(s) for s in SIZES]
     images[0].save(out / f"{draw_icon.__name__}.png", optimize=True)
     images[0].save(out / f"{draw_icon.__name__}.ico", sizes=[(s, s) for s in SIZES], append_images=images[1:])

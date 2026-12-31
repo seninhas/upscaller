@@ -593,6 +593,12 @@ pub struct Wish {
     pub preset: Option<String>,
     pub style: Option<Style>,
     pub size: Option<WishedSize>,
+    /// A photograph of an old photo, to be repaired (see [`crate::old_photo`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub old_photo: bool,
+    /// For an old photo: restore faces, which can change how someone looks.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub faces: bool,
 }
 
 /// The two AI styles.
@@ -615,7 +621,6 @@ impl Wish {
     /// From a phone's words. One this version doesn't know, from a newer app, is no wish.
     pub fn parse(style: Option<&str>, size: Option<&str>) -> Self {
         Self {
-            preset: None,
             style: match style {
                 Some("natural") => Some(Style::Natural),
                 Some("sharp") => Some(Style::Sharp),
@@ -626,6 +631,7 @@ impl Wish {
                 Some("4k") => Some(WishedSize::FourK),
                 _ => None,
             },
+            ..Self::default()
         }
     }
 

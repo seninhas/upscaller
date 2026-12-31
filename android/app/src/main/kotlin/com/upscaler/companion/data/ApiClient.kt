@@ -27,6 +27,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
+import java.net.URLEncoder
 import java.net.Socket
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -582,12 +583,12 @@ class ApiClient(
             )
         }
 
-    /** Part of [file], streamed without loading it into memory. */
-    private inner class FilePart(val file: File, val from: Long, val length: Long, val onProgress: (at: Long) -> Unit) : RequestBody() {
+    /** Part of a file, streamed without loading it into memory. */
+    private inner class FilePart(val open: () -> FileInputStream, val from: Long, val length: Long, val onProgress: (at: Long) -> Unit) : RequestBody() {
         override fun contentType() = binaryType
         override fun contentLength() = length
         override fun writeTo(sink: BufferedSink) {
-            FileInputStream(file).use { input ->
+            open().use { input ->
                 input.channel.position(from)
                 val buf = ByteArray(64 * 1024)
                 var sent = 0L
@@ -609,7 +610,7 @@ class ApiClient(
      */
     private suspend fun <T> uploadInPieces(
         cfg: ServerConfig,
-        file: File,
+        total: Long,
         startOffset: Long,
         beforeEachPiece: () -> Unit = {},
         onConfigUpgraded: (ServerConfig) -> Unit = {},
@@ -617,7 +618,6 @@ class ApiClient(
         onAccepted: (Response) -> T,
     ): T {
         var activeCfg = cfg
-        val total = file.length()
         var at = startOffset
         var corrected = 0
         var result: T? = null
@@ -686,7 +686,7 @@ class ApiClient(
 
         uploadInPieces(
             cfg = activeCfg,
-            file = file,
+            total = file.length(),
             startOffset = startAt,
             beforeEachPiece = beforeEachPiece,
             buildRequest = { c, from, len, tot ->
@@ -697,6 +697,8 @@ class ApiClient(
                     .apply {
                         wish.style?.let { header("X-Style", it.wire) }
                         wish.size?.let { header("X-Size", it.wire) }
+                        if (wish.oldPhoto) header("X-Old-Photo", "1")
+                        if (wish.faces) header("X-Faces", "1")
                         cleanPreset?.let { header("X-Preset", it) }
                         trimStartMs?.takeIf { it >= 0L }?.let { header("X-Trim-Start-Ms", "$it") }
                         trimEndMs?.takeIf { it > 0L }?.let { header("X-Trim-End-Ms", "$it") }
@@ -705,7 +707,7 @@ class ApiClient(
                     .header("X-File-Size", "$tot")
                     // Hear about a refusal (too large, wrong token) before sending the file, not after.
                     .header("Expect", "100-continue")
-                    .post(FilePart(file, from, len) { onProgress(it, tot) })
+                    .post(FilePart({ FileInputStream(file) }, from, len) { onProgress(it, tot) })
                     .build()
             },
             onAccepted = { resp -> parseItem(JSONObject(requireOkBody(resp))) },
@@ -889,7 +891,7 @@ class ApiClient(
         val cleanFilename = sanitizeFilenameHeader(filename, "photo.jpg")
         uploadInPieces(
             cfg = activeCfg,
-            file = photo,
+            total = photo.length(),
             startOffset = startAt,
             beforeEachPiece = beforeEachPiece,
             onConfigUpgraded = { activeCfg = it },
@@ -900,12 +902,61 @@ class ApiClient(
                     .header("X-Offset", "$from")
                     .header("X-File-Size", "$tot")
                     .header("Expect", "100-continue")
-                    .post(FilePart(photo, from, len) { onProgress(it, tot) })
+                    .post(FilePart({ FileInputStream(photo) }, from, len) { onProgress(it, tot) })
                     .build()
             },
             onAccepted = { Unit },
         )
         return activeCfg
+    }
+
+    /**
+     * Copies a picture or video of this phone to the PC's backup, going on where an earlier try
+     * stopped. [sum] is its SHA-256, by which the PC knows whether it has it, and checks it.
+     */
+    suspend fun backUp(
+        cfg: ServerConfig,
+        sum: String,
+        size: Long,
+        name: String,
+        month: String,
+        takenMs: Long,
+        open: () -> FileInputStream,
+        beforeEachPiece: () -> Unit = {},
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ) = withContext(Dispatchers.IO) {
+        var activeCfg = cfg
+        fun request(c: ServerConfig) = authedRequest(c, "/api/v1/backup/piece").header("X-Checksum", sum)
+        val startAt = executeWithUpgrade(
+            cfg = activeCfg,
+            selectClient = { it.base },
+            buildReq = { c -> request(c).get().build() },
+            onUpgraded = { activeCfg = it },
+            read = { resp ->
+                val o = JSONObject(requireOkBody(resp))
+                if (o.optBoolean("done")) null else o.getLong("offset")
+            },
+        ) ?: return@withContext
+        // Every letter of the name arrives; a header only takes plain ones.
+        val wireName = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+        uploadInPieces(
+            cfg = activeCfg,
+            total = size,
+            startOffset = startAt,
+            beforeEachPiece = beforeEachPiece,
+            buildRequest = { c, from, len, tot ->
+                request(c)
+                    .header("X-Name", wireName)
+                    .header("X-Month", month)
+                    .header("X-Taken-Ms", "$takenMs")
+                    .header("X-Offset", "$from")
+                    .header("X-File-Size", "$tot")
+                    .header("Expect", "100-continue")
+                    .post(FilePart(open, from, len) { onProgress(it, tot) })
+                    .build()
+            },
+            onAccepted = { Unit },
+        )
     }
 
     /** How much of an item the PC has from an earlier try; null if it can't go on from there. */

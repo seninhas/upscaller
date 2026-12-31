@@ -69,6 +69,7 @@ internal fun QuickIngestCommandStrip(
     onDismissError: () -> Unit,
     onPaste: () -> Unit,
     onPickMedia: () -> Unit,
+    onScan: (() -> Unit)?,
     onInspect: () -> Unit,
     onSend: () -> Unit,
     onChoosePlaylist: (() -> Unit)?,
@@ -380,6 +381,9 @@ internal fun QuickIngestCommandStrip(
                                 letterSpacing = 0.5.sp,
                             )
                         }
+                    }
+                    if (onScan != null) {
+                        CompactActionButton(label = "SCAN AN OLD PHOTO", accent = false, enabled = !busy, onClick = onScan)
                     }
                     WishBar(app, mode)
                     PresetChipBar(

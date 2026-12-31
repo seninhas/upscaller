@@ -25,7 +25,7 @@ use crate::options::{Codec, Wish};
 use crate::queue::{IngestMode, IngestTrim, ItemSnapshot, ItemState, QueueEvent};
 use crate::report::{self, PhoneReport};
 use crate::share;
-use crate::upload::Begun;
+use crate::upload::{Begun, Piece};
 
 /// The most videos listed from one playlist.
 pub const MAX_LISTED: usize = 200;
@@ -217,15 +217,17 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
             let mut health = serde_json::to_value(snap).unwrap_or_default();
             health["spki"] = serde_json::json!(ctx.spki_b64url);
             health["vapid_public_key"] = serde_json::json!(ctx.push.vapid_public_key_b64url());
-            health["endpoints"] = serde_json::json!({
-                "lan": ctx.lan_ip.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-                "tailscale": ctx.tailscale_ip.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-            });
+            health["endpoints"] = endpoints(
+                ctx.only_here,
+                &ctx.lan_ip.lock().unwrap_or_else(|e| e.into_inner()),
+                ctx.tailscale_ip.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
+            );
             health["wake"] = serde_json::to_value(ctx.wake.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
             // What an app can count on here, as it may be newer than this program.
             let mut features = vec![
                 "library",
                 "outbox",
+                "old_photos",
                 "copy",
                 "playlist",
                 "follow",
@@ -247,6 +249,9 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
                 "push_wakeup",
                 "heic_native",
             ];
+            if ctx.backend.backup().is_some() {
+                features.push("backup");
+            }
             if let Some(tools) = ctx.backend.tools() {
                 if tools.gallery_dl.is_some() {
                     features.push("gallery");
@@ -434,6 +439,13 @@ pub(crate) fn handle_request(mut req: Request, ctx: &ServerCtx) {
             let rest = path["/api/v1/library".len()..].trim_start_matches('/').to_string();
             handle_library(req, method, &rest, ctx);
         }
+        (Method::Get, "/api/v1/backup") => {
+            let _ = match ctx.backend.backup().context("APPDATA is not set").and_then(|b| b.summary()) {
+                Ok(s) => req.respond(json_response(200, &s)),
+                Err(e) => req.respond(error_response(500, format!("{e:#}"))),
+            };
+        }
+        (method @ (Method::Get | Method::Post), "/api/v1/backup/piece") => handle_backup(req, method == Method::Post, ctx),
         (method, path) if path == "/api/v1/outbox" || path.starts_with("/api/v1/outbox/") => {
             let rest = path["/api/v1/outbox".len()..].trim_start_matches('/').to_string();
             handle_outbox(req, method, &rest, ctx);
@@ -552,6 +564,8 @@ struct Sent {
 impl Sent {
     fn of(req: &Request, ctx: &ServerCtx) -> Self {
         let mut wish = Wish::parse(header_val(req, "X-Style"), header_val(req, "X-Size"));
+        let yes = |name| header_val(req, name) == Some("1");
+        (wish.old_photo, wish.faces) = (yes("X-Old-Photo"), yes("X-Faces"));
         wish.preset = header_val(req, "X-Preset").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         Self {
             filename: header_val(req, "X-Filename").unwrap_or("upload.bin").to_string(),
@@ -565,7 +579,7 @@ impl Sent {
 /// Takes a piece of a file: from `X-Offset`, which must be where the last one ended, of
 /// `X-File-Size` bytes in all. Answers with the item once the file is whole, and until then
 /// with the offset to go on at.
-fn handle_piece(mut req: Request, ctx: &ServerCtx, photo: bool) {
+fn handle_piece(req: Request, ctx: &ServerCtx, photo: bool) {
     let number = |name| header_val(&req, name).and_then(|v| v.parse::<u64>().ok());
     let (Some(from), Some(offset), Some(size), Some(len)) = (origin(&req), number("X-Offset"), number("X-File-Size"), req.body_length()) else {
         let _ = req.respond(error_response(400, "Expected X-Phone-Id, X-Item-Key, X-Offset, X-File-Size and Content-Length"));
@@ -587,23 +601,55 @@ fn handle_piece(mut req: Request, ctx: &ServerCtx, photo: bool) {
     }
     let sent = Sent::of(&req, ctx);
     let dir = ctx.backend.download_dir();
-    let begun = std::fs::create_dir_all(&dir).context("creating download dir").and_then(|()| ctx.uploads.begin(&dir, &from, offset));
+    let Some((req, piece)) = pour(req, ctx, &dir, &from, (offset, len, size)) else { return };
+    // The phone gives up on a 4xx, and tries a 5xx again.
+    let mut named = false;
+    let item = piece.finish(|part| {
+        let target = {
+            let _guard = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+            let target = unique_path(&dir, &sent.filename);
+            std::fs::rename(part, &target).context("finalizing upload")?;
+            target
+        };
+        named = true;
+        *MORE_TO_COME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if photo {
+            Ok(ctx.makes.photo_arrived(from, target))
+        } else {
+            ctx.backend.ingest_file_trimmed(target, sent.mode, sent.wish, sent.trim, Some(from))
+        }
+    });
+    let _ = match item {
+        Some(Ok(item)) => req.respond(json_response(202, &item)),
+        Some(Err(e)) => req.respond(error_response(if named { 422 } else { 500 }, format!("{e:#}"))),
+        None => req.respond(taken_over()),
+    };
+}
+
+fn taken_over() -> Response<io::Cursor<Vec<u8>>> {
+    error_response(409, "The phone went on with this file on another connection")
+}
+
+/// Writes the piece `(offset, length, size of the whole file)` that `req` brings. Gives both
+/// back when the file is whole; everything else is answered here.
+fn pour(mut req: Request, ctx: &ServerCtx, dir: &Path, from: &Origin, (offset, len, size): (u64, u64, u64)) -> Option<(Request, Piece)> {
+    let begun = std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display())).and_then(|()| ctx.uploads.begin(dir, from, offset));
     let piece = match begun {
         Ok(Begun::Piece(p)) => p,
         Ok(Begun::At(have)) => {
             req.skip_body_drain();
             let _ = req.respond(go_on_at(409, have));
-            return;
+            return None;
         }
         Ok(Begun::Taken(item)) => {
             req.skip_body_drain();
             let _ = req.respond(json_response(202, &item));
-            return;
+            return None;
         }
         Err(e) => {
             req.skip_body_drain();
             let _ = req.respond(error_response(500, format!("upload failed: {e:#}")));
-            return;
+            return None;
         }
     };
     let written = (|| -> Result<Option<u64>> {
@@ -620,7 +666,6 @@ fn handle_piece(mut req: Request, ctx: &ServerCtx, photo: bool) {
             }
         }
     })();
-    let taken_over = || error_response(409, "The phone went on with this file on another connection");
     let _ = match written {
         Err(e) => {
             req.skip_body_drain();
@@ -638,31 +683,90 @@ fn handle_piece(mut req: Request, ctx: &ServerCtx, photo: bool) {
             }
             req.respond(go_on_at(if have == offset + len { 200 } else { 500 }, have))
         }
-        Ok(Some(_)) => {
-            // The phone gives up on a 4xx, and tries a 5xx again.
-            let mut named = false;
-            let item = piece.finish(|part| {
-                let target = {
-                    let _guard = NAMING.lock().unwrap_or_else(|e| e.into_inner());
-                    let target = unique_path(&dir, &sent.filename);
-                    std::fs::rename(part, &target).context("finalizing upload")?;
-                    target
-                };
-                named = true;
-                *MORE_TO_COME.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                if photo {
-                    Ok(ctx.makes.photo_arrived(from, target))
-                } else {
-                    ctx.backend.ingest_file_trimmed(target, sent.mode, sent.wish, sent.trim, Some(from))
-                }
-            });
-            match item {
-                Some(Ok(item)) => req.respond(json_response(202, &item)),
-                Some(Err(e)) => req.respond(error_response(if named { 422 } else { 500 }, format!("{e:#}"))),
-                None => req.respond(taken_over()),
+        Ok(Some(_)) => return Some((req, piece)),
+    };
+    None
+}
+
+/// Text with its special letters as `%C3%A9`, as headers only take plain ones.
+fn decoded(s: &str) -> String {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
+    while i < b.len() {
+        let hex = s.get(i + 1..i + 3).filter(|h| b[i] == b'%' && h.bytes().all(|c| c.is_ascii_hexdigit()));
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(c) => {
+                out.push(c);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
             }
         }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A picture or video for the backup: how much of it is here (GET), or a piece of it (POST), as
+/// in [`handle_piece`]. The file's checksum is its name, and "done" the answer once it is here.
+fn handle_backup(req: Request, post: bool, ctx: &ServerCtx) {
+    let Some(sum) = header_val(&req, "X-Checksum").filter(|s| crate::backup::is_sum(s)).map(str::to_string) else {
+        let _ = req.respond(error_response(400, "Expected the file's SHA-256 in X-Checksum"));
+        return;
     };
+    let Some(from) = header_val(&req, "X-Phone-Id").and_then(|p| Origin::parse(p, &sum)) else {
+        let _ = req.respond(error_response(400, "Expected the phone's id in X-Phone-Id"));
+        return;
+    };
+    let refuse = |req: Request, code: u16, why: String| {
+        req.skip_body_drain();
+        let _ = req.respond(error_response(code, why));
+    };
+    let Some(backup) = ctx.backend.backup() else { return refuse(req, 500, "APPDATA is not set".into()) };
+    match backup.has(&sum) {
+        Ok(true) => {
+            req.skip_body_drain();
+            let _ = req.respond(json_response(if post { 202 } else { 200 }, &serde_json::json!({ "done": true })));
+            return;
+        }
+        Ok(false) => {}
+        Err(e) => return refuse(req, 500, format!("{e:#}")),
+    }
+    if !post {
+        let _ = req.respond(json_response(200, &serde_json::json!({ "offset": ctx.uploads.arrived(backup.folder(), &from) })));
+        return;
+    }
+    let number = |name| header_val(&req, name).and_then(|v| v.parse::<u64>().ok());
+    let (Some(offset), Some(size), Some(len)) = (number("X-Offset"), number("X-File-Size"), req.body_length().map(|l| l as u64)) else {
+        return refuse(req, 400, "Expected X-Offset, X-File-Size and Content-Length".into());
+    };
+    if size > ctx.max_upload_bytes {
+        return refuse(req, 413, format!("The file exceeds the limit of {} bytes", ctx.max_upload_bytes));
+    }
+    if size == 0 || offset.checked_add(len).is_none_or(|end| end > size) {
+        return refuse(req, 400, "The piece doesn't fit in the file".into());
+    }
+    if let Some(why) = backup.full(size - offset) {
+        return refuse(req, 507, why);
+    }
+    let text = |name| header_val(&req, name).map(str::to_string);
+    let (name, month, taken) = (text("X-Name").map_or_else(|| "picture".into(), |n| decoded(&n)), text("X-Month"), number("X-Taken-Ms"));
+    let Some((req, piece)) = pour(req, ctx, backup.folder(), &from, (offset, len, size)) else { return };
+    let taken = piece.hand_over(|part| {
+        let r = backup.take(part, &crate::backup::Arrived { sum: &sum, name: &name, month: month.as_deref(), taken_unix_ms: taken, phone: &from.tag() });
+        *MORE_TO_COME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        r
+    });
+    let _ = match taken {
+        Some(Ok(())) => req.respond(json_response(202, &serde_json::json!({ "done": true }))),
+        Some(Err(e)) => req.respond(error_response(500, format!("{e:#}"))),
+        None => req.respond(taken_over()),
+    };
+}
+
+/// Where phones reach this server. Nowhere, if it listens on this PC only.
+pub(super) fn endpoints(only_here: bool, lan: &str, tailscale: Option<&str>) -> serde_json::Value {
+    if only_here { serde_json::json!({}) } else { serde_json::json!({ "lan": lan, "tailscale": tailscale }) }
 }
 
 fn go_on_at(status: u16, offset: u64) -> Response<io::Cursor<Vec<u8>>> {

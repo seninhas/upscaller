@@ -334,6 +334,7 @@ fn start_within(
         token: token.clone(),
         spki_b64url: spki_b64url.clone(),
         push,
+        only_here: http.server_addr().to_ip().is_some_and(|a| a.ip().is_loopback()),
         lan_ip: Mutex::new(host_ip.clone()),
         tailscale_ip: Mutex::new(ts_ip.clone()),
         default_mode,
@@ -388,9 +389,13 @@ fn start_within(
             if swept.is_none_or(|t| t.elapsed() >= SWEEP) {
                 swept = Some(Instant::now());
                 let dir = ctx_loop.backend.download_dir();
+                let backup = ctx_loop.backend.backup();
                 let makes = Arc::clone(&ctx_loop.makes);
                 let _ = std::thread::Builder::new().name("upscaler-sweep".into()).spawn(move || {
                     upload::sweep(&dir);
+                    if let Some(b) = backup {
+                        upload::sweep(b.folder());
+                    }
                     makes.sweep_stale(upload::KEPT);
                 });
             }
@@ -468,6 +473,8 @@ pub(crate) struct ServerCtx {
     pub(crate) token: String,
     pub(crate) spki_b64url: String,
     pub(crate) push: Arc<push::PushStore>,
+    /// Whether it listens on this PC only.
+    pub(crate) only_here: bool,
     pub(crate) lan_ip: Mutex<String>,
     pub(crate) tailscale_ip: Mutex<Option<String>>,
     pub(crate) default_mode: IngestMode,
@@ -719,6 +726,10 @@ mod tests {
             };
             std::fs::write(&file, payload)?;
             Ok(file)
+        }
+        fn backup(&self) -> Option<crate::backup::Backup> {
+            let full = self.dir.join("full").exists();
+            Some(crate::backup::Backup::at(self.dir.join("From phone"), self.dir.join("library-backup.db")).leaving(if full { u64::MAX / 2 } else { 0 }))
         }
         fn why_no_pictures(&self) -> Option<String> {
             self.dir.join("no-comfyui").exists().then(|| "ComfyUI isn't there".into())
@@ -1200,7 +1211,7 @@ mod tests {
     }
 
     fn piece_head(key: &str, offset: usize, size: usize, len: usize) -> String {
-        head("POST /api/v1/ingest/piece", key, &format!("X-Filename: film.mp4\r\nX-Mode: upscale\r\nX-Style: natural\r\nX-Size: 4k\r\nX-Offset: {offset}\r\nX-File-Size: {size}\r\nContent-Length: {len}\r\n"))
+        head("POST /api/v1/ingest/piece", key, &format!("X-Filename: film.mp4\r\nX-Mode: upscale\r\nX-Style: natural\r\nX-Size: 4k\r\nX-Old-Photo: 1\r\nX-Faces: 1\r\nX-Offset: {offset}\r\nX-File-Size: {size}\r\nContent-Length: {len}\r\n"))
     }
 
     fn offset_of(body: &str) -> usize {
@@ -1310,6 +1321,61 @@ mod tests {
     }
 
     #[test]
+    fn a_phones_pictures_are_backed_up_once_and_whole() {
+        let dir = std::env::temp_dir().join(format!("upscaler-phone-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("From phone")).unwrap();
+        let backend = DummyBackend::new(&dir);
+        let mut srv = start(backend.clone(), "127.0.0.1", 0, "secret-token-value".into(), IngestMode::Upscale, 1_000_000, false).unwrap();
+        let film = film(300_000);
+        let size = film.len();
+        let sum_of = |t: &str| <sha2::Sha256 as sha2::Digest>::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let sum = sum_of(&film);
+        let about = |sum: &str, extra: &str| format!("Host: x\r\nAuthorization: Bearer secret-token-value\r\nX-Phone-Id: {PHONE}\r\nX-Checksum: {sum}\r\n{extra}Connection: close\r\n\r\n");
+        let ask = |sum: &str| raw_http(srv.port, &format!("GET /api/v1/backup/piece HTTP/1.1\r\n{}", about(sum, "")));
+        let head = |sum: &str, at: usize, size: usize, len: usize| format!("POST /api/v1/backup/piece HTTP/1.1\r\n{}", about(sum, &format!("X-Name: S%C3%A6son%201%.mp4\r\nX-Month: 2025-07\r\nX-Taken-Ms: 1752000000000\r\nX-Offset: {at}\r\nX-File-Size: {size}\r\nContent-Length: {len}\r\n")));
+        let post = |sum: &str, at: usize, size: usize, body: &str| raw_http(srv.port, &(head(sum, at, size, body.len()) + body));
+        assert!(raw_http(srv.port, &format!("GET /api/v1/health HTTP/1.1\r\n{}", about(&sum, ""))).1.contains(r#""backup""#));
+
+        // Cut in the middle, it goes on there.
+        assert_eq!(offset_of(&ask(&sum).1), 0);
+        let mut cut = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        cut.write_all((head(&sum, 0, size, size) + &film[..100_000]).as_bytes()).unwrap();
+        wait_for_part(&dir.join("From phone"), 100_000);
+        drop(cut);
+        assert_eq!(offset_of(&ask(&sum).1), 100_000);
+        assert_eq!(offset_of(&post(&sum, 100_000, size, &film[100_000..200_000]).1), 200_000);
+        assert_eq!(post(&sum, 5, size, "abc").0, 409);
+        assert_eq!(post(&sum, 200_000, size, &film[200_000..]).0, 202);
+        let there = dir.join("From phone").join("2025-07").join("Sæson 1%.mp4");
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), film);
+        // Known by now, whoever asks, and it is no job.
+        assert!(ask(&sum).1.contains(r#""done":true"#));
+        assert_eq!(post(&sum, 0, size, "").0, 202);
+        assert!(backend.items().is_empty());
+
+        // Damaged on the way: thrown away, to start over.
+        let other = sum_of("other");
+        assert_eq!(post(&other, 0, 5, "othex").0, 500);
+        assert_eq!(offset_of(&ask(&other).1), 0);
+        assert_eq!(files(&there.with_file_name("")), ["Sæson 1%.mp4"]);
+
+        // Not enough room, and nonsense.
+        std::fs::write(dir.join("full"), "").unwrap();
+        let (code, why) = post(&other, 0, 5, "other");
+        assert!(code == 507 && why.contains("free"), "{code} {why}");
+        std::fs::remove_file(dir.join("full")).unwrap();
+        assert_eq!(post(&other, 0, 5, "other").0, 202);
+        assert_eq!(files(&there.with_file_name("")), ["Sæson 1% (2).mp4", "Sæson 1%.mp4"]);
+        assert_eq!(ask("../../x").0, 400);
+        let all: serde_json::Value = serde_json::from_str(&raw_http(srv.port, &format!("GET /api/v1/backup HTTP/1.1\r\n{}", about(&sum, ""))).1).unwrap();
+        assert_eq!((all["files"].as_u64(), all["bytes"].as_u64()), (Some(2), Some(size as u64 + 5)));
+        assert_eq!(raw_http(srv.port, "GET /api/v1/backup HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").0, 401);
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_cut_upload_goes_on_where_it_stopped() {
         let dir = std::env::temp_dir().join(format!("upscaler-resume-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1352,7 +1418,7 @@ mod tests {
         assert!(code == 202 && body.contains(key), "{code} {body}");
         assert_eq!(files(&dir), ["film.mp4"]);
         assert_eq!(std::fs::read_to_string(dir.join("film.mp4")).unwrap(), film);
-        assert_eq!(*backend.wishes.lock().unwrap(), [Wish::parse(Some("natural"), Some("4k"))]);
+        assert_eq!(*backend.wishes.lock().unwrap(), [Wish { old_photo: true, faces: true, ..Wish::parse(Some("natural"), Some("4k")) }]);
         // The phone missed that answer: it gets it again, and nothing is made twice.
         assert_eq!(post(key, 0, size, "").0, 202);
         assert_eq!(files(&dir), ["film.mp4"]);
@@ -2422,7 +2488,8 @@ mod tests {
         let h: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(h["spki"].as_str(), Some(tls_id.spki_b64url.as_str()));
         assert_eq!(h["vapid_public_key"].as_str(), Some(push_store.vapid_public_key()));
-        assert!(h["endpoints"]["lan"].is_string());
+        assert_eq!(h["endpoints"], serde_json::json!({}), "it listens on this PC only");
+        assert_eq!(routes::endpoints(false, "192.168.1.2", None), serde_json::json!({ "lan": "192.168.1.2", "tailscale": null }));
         assert!(h["wake"]["status"].is_string());
         let feats: Vec<&str> = h["features"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
         for expected in ["tls_spki", "push_wakeup", "heic_native"] {

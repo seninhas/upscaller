@@ -186,6 +186,7 @@ pub struct PreviewKey {
     pub faces: Option<u8>,
     pub colours: upscaler::look::Grade,
     pub colours_mark: u64,
+    pub old_photo: bool,
     pub repair: upscaler::repair::Repair,
 }
 
@@ -530,6 +531,7 @@ impl Item {
                 faces: p.choices.faces.map(quantize_faces),
                 colours: p.choices.colours,
                 colours_mark: p.choices.colours.mark(),
+                old_photo: p.choices.old_photo,
                 repair: Default::default(),
             };
         }
@@ -549,6 +551,7 @@ impl Item {
             faces: self.choices.faces.map(quantize_faces),
             colours: self.choices.colours,
             colours_mark: self.choices.colours.mark(),
+            old_photo: false,
             repair: self.choices.repair,
         }
     }

@@ -1,4 +1,4 @@
-# Packs Officina and Cubiculum into one zip each, from a finished release build,
+# Packs Officina, Cubiculum and Archivum into one zip each, from a finished release build,
 # optionally Authenticode-signing binaries and emitting a signed update manifest.json.
 # usage: pwsh scripts/package.ps1 -Tag v1.0.0 [-Build target/release] [-Out .] [-RepoUrl https://github.com/owner/repo]
 param(
@@ -18,7 +18,9 @@ $runtime = "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1
 $licences = Join-Path ([IO.Path]::GetTempPath()) "THIRD-PARTY-LICENCES-$([guid]::NewGuid().ToString('N')).txt"
 New-Item -ItemType Directory -Force $Out | Out-Null
 
-$suiteBinaries = @("officina-gui.exe", "officina.exe", "officina-daemon.exe", "cubiculum.exe", "cubiculum-cli.exe")
+$suiteBinaries = @("officina-gui.exe", "officina.exe", "officina-daemon.exe", "cubiculum.exe", "cubiculum-cli.exe", "archivum.exe", "archivum-cli.exe")
+# Versions before 1.2.0 refuse a manifest with names in "binaries" that they don't know. New programs go here.
+$laterBinaries = @("archivum.exe", "archivum-cli.exe")
 
 function Sign-SuiteBinaries {
     $signEndpoint = $env:SIGNING_ENDPOINT
@@ -67,12 +69,14 @@ function Emit-UpdateManifest {
     }
 
     $officinaZip = Join-Path $Out "officina-$Tag-win64.zip"
-    $cubiculumZip = Join-Path $Out "cubiculum-$Tag-win64.zip"
-    $officinaZipHash = if (Test-Path $officinaZip) { (Get-FileHash -Algorithm SHA256 -Path $officinaZip).Hash.ToLowerInvariant() } else { $null }
-    $cubiculumZipHash = if (Test-Path $cubiculumZip) { (Get-FileHash -Algorithm SHA256 -Path $cubiculumZip).Hash.ToLowerInvariant() } else { $null }
-    $cubiculumBins = @("cubiculum.exe", "cubiculum-cli.exe")
+    $zipHash = @{}
+    foreach ($app in "officina", "cubiculum", "archivum") {
+        $zip = Join-Path $Out "$app-$Tag-win64.zip"
+        if (Test-Path $zip) { $zipHash[$app] = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant() }
+    }
 
     $binEntries = @()
+    $laterEntries = @()
     foreach ($bin in $suiteBinaries) {
         $path = Join-Path $Build $bin
         if (-not (Test-Path $path)) { continue }
@@ -84,24 +88,19 @@ function Emit-UpdateManifest {
             full_url = "$baseUrl/$bin"
             size     = $size
         }
-        if ($cubiculumBins -contains $bin) {
-            if ($cubiculumZipHash) {
-                $entry["archive_url"] = "$baseUrl/cubiculum-$Tag-win64.zip"
-                $entry["archive_sha256"] = $cubiculumZipHash
-            }
+        $app = $bin -replace '(-.*)?\.exe$', ''
+        if ($zipHash[$app]) {
+            $entry["archive_url"] = "$baseUrl/$app-$Tag-win64.zip"
+            $entry["archive_sha256"] = $zipHash[$app]
         }
-        elseif ($officinaZipHash) {
-            $entry["archive_url"] = "$baseUrl/officina-$Tag-win64.zip"
-            $entry["archive_sha256"] = $officinaZipHash
-        }
-        $binEntries += $entry
+        if ($laterBinaries -contains $bin) { $laterEntries += $entry } else { $binEntries += $entry }
     }
 
     $fallbackArchive = $null
-    if ($officinaZipHash) {
+    if ($zipHash["officina"]) {
         $fallbackArchive = [ordered]@{
             url    = "$baseUrl/officina-$Tag-win64.zip"
-            sha256 = $officinaZipHash
+            sha256 = $zipHash["officina"]
             size   = (Get-Item $officinaZip).Length
         }
     }
@@ -110,6 +109,7 @@ function Emit-UpdateManifest {
         version        = $version
         published_unix = $publishedUnix
         binaries       = $binEntries
+        later          = $laterEntries
     }
     if ($fallbackArchive) {
         $manifest["fallback_archive"] = $fallbackArchive
@@ -139,7 +139,7 @@ function New-Package([string] $Name, [string[]] $Programs, [hashtable] $Files) {
     try {
         New-Item -ItemType Directory $stage | Out-Null
         foreach ($p in $Programs) { Copy-Item "$Build/$p" $stage }
-        # Every binary links the upscaler library (which includes ort/DirectML), so DirectML.dll ships with both packages.
+        # Every binary links the upscaler library (which includes ort/DirectML), so DirectML.dll ships with every package.
         Copy-Item (@("$Build/DirectML.dll") + $runtime + "officina.example.toml") $stage
         Copy-Item $licences "$stage/THIRD-PARTY-LICENCES.txt"
         Copy-Item "LICENSE" "$stage/LICENSE.txt"
@@ -173,6 +173,7 @@ try {
 
     New-Package "officina" @("officina-gui.exe", "officina.exe", "officina-daemon.exe") @{
         "README.md"                     = "README.md"
+        "docs/archivum.md"              = "docs/archivum.md"
         "docs/cubiculum.md"             = "docs/cubiculum.md"
         "docs/image-upscaling.md"       = "docs/image-upscaling.md"
         "docs/web-download.md"          = "docs/web-download.md"
@@ -192,6 +193,9 @@ try {
         "models/span4x-tensorrt.onnx"   = "assets/onnx/span4x-tensorrt.onnx"
         "models/span4x-directml.onnx"   = "assets/onnx/span4x-directml.onnx"
         "models/span4x-rgb.onnx"        = "assets/onnx/span4x-rgb.onnx"
+    }
+    New-Package "archivum" @("archivum.exe", "archivum-cli.exe") @{
+        "README-archivum.md" = "docs/archivum.md"
     }
 
     Emit-UpdateManifest

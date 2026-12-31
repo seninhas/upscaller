@@ -34,6 +34,9 @@ download_dir = ""
 # or the path of a cookies.txt file exported from your browser. Empty: as a guest.
 sign_in_browser = ""
 
+# Where the phone app's photo backup goes. Empty: a "From phone" folder in your Pictures folder.
+phone_folder = ""
+
 # For smoother motion, and Cubiculum: ComfyUI's folder (the one
 # with main.py) and its models folder. Empty: what Comfy Desktop installed.
 comfyui = ""

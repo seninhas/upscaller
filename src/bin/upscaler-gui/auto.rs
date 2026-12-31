@@ -1197,6 +1197,46 @@ mod tests {
         s.app.save_queue();
     }
 
+    /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, and in UPSCALER_TEST_OLD_PHOTO a
+    /// faded photo of up to a few megapixels.
+    #[test]
+    #[ignore]
+    fn whole_window_repairs_an_old_photo() {
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} isn't set"));
+        assert!(var("APPDATA").contains("scratchpad"), "this would use your own queue");
+        let mut s = screen();
+        while s.app.setup.is_none() {
+            std::thread::sleep(Duration::from_millis(30));
+            s.frame(Vec::new(), false);
+        }
+        // Without AI it stays off the graphics card.
+        if let Some(Ok((tools, _))) = &mut s.app.setup {
+            tools.ai = None;
+        }
+        s.app.items.clear();
+        s.app.add(vec![var("UPSCALER_TEST_OLD_PHOTO").into()]);
+        s.wait("1 READY");
+        let shown = |s: &mut SharedScreen<App>, old: bool| {
+            s.until("the preview", 120, move |s| s.app.items[0].preview.shown.as_ref().is_some_and(|(k, ..)| k.old_photo == old) && s.app.items[0].preview.pending.is_none(), |s| format!("{:?}", s.app.items[0].preview.error));
+        };
+        shown(&mut s, false);
+        assert!(!s.shows("OLD PHOTO"));
+        s.click("Old photo");
+        assert!(s.app.items[0].pic.as_ref().unwrap().choices.old_photo);
+        shown(&mut s, true);
+        s.wait("OLD PHOTO");
+        s.click("START");
+        s.wait("DONE · ");
+        let output = s.app.items[0].output.clone();
+        assert!(output.is_file());
+        // Nothing is left beside it, and the original is still there.
+        let beside = std::fs::read_dir(output.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("repaired")).count();
+        assert!(beside == 0 && std::path::Path::new(&var("UPSCALER_TEST_OLD_PHOTO")).is_file());
+        std::fs::remove_file(output).unwrap();
+        s.app.items.clear();
+        s.app.save_queue();
+    }
+
     /// Needs a throwaway APPDATA, UPSCALER_CONFIG with FFmpeg, and an SDR clip in UPSCALER_TEST_CLIP.
     #[test]
     #[ignore]

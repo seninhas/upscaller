@@ -241,7 +241,7 @@ internal fun LibraryScreen(
     fun toggle(key: String) {
         picked = if (key in picked) picked - key else picked + key
     }
-    BackHandler(enabled = picking, onBack = ::stopPicking)
+    BackHandler(enabled = picking, onBack = { stopPicking() })
 
     LaunchedEffect(attempt, config, activeTab, privateUnlocked) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -358,7 +358,7 @@ internal fun LibraryScreen(
         topBar = {
             UpscalerTopBar(
                 title = if (picking) "${chosen.size} selected" else "Library",
-                onBack = if (picking) ::stopPicking else onBack,
+                onBack = if (picking) ({ stopPicking() }) else onBack,
                 navigationIcon = if (picking) Icons.Default.Close else Icons.AutoMirrored.Filled.ArrowBack,
                 navigationDescription = if (picking) "Stop selecting" else "Back",
             ) {
@@ -458,7 +458,7 @@ internal fun LibraryScreen(
                             CompactActionButton(
                                 label = "🔒 PRIVATE [$privateLockedCount]",
                                 accent = false,
-                                onClick = ::requestUnlockPrivate,
+                                onClick = { requestUnlockPrivate() },
                             )
                         } else if (privateUnlocked) {
                             Row(
@@ -469,7 +469,7 @@ internal fun LibraryScreen(
                                 CompactActionButton(
                                     label = "LOCK",
                                     accent = false,
-                                    onClick = ::lockPrivateNow,
+                                    onClick = { lockPrivateNow() },
                                 )
                             }
                         }

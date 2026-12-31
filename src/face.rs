@@ -134,12 +134,12 @@ pub fn models_dir_for(configured: &Path) -> Result<PathBuf> {
 
 /// Downloads and verifies the default face models (YuNet + GFPGAN 1.4) into `folder`.
 pub fn install(folder: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
-    install_files(&INSTALL_MODELS, folder, cancel, report)
+    install_files("face models", &INSTALL_MODELS, folder, cancel, report)
 }
 
-/// Downloads each missing [`ModelFile`] into `folder`, checks its SHA-256 digest, and atomically
+/// Downloads each missing [`ModelFile`] of `what` into `folder`, checks its SHA-256 digest, and atomically
 /// moves all verified files into place. Leaves nothing behind on error or cancellation.
-pub(crate) fn install_files(files: &[ModelFile], folder: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
+pub fn install_files(what: &str, files: &[ModelFile], folder: &Path, cancel: &Cancel, report: &mut dyn FnMut(Progress)) -> Result<()> {
     let missing: Vec<&ModelFile> = files.iter().filter(|m| !folder.join(m.file).is_file()).collect();
     if missing.is_empty() {
         return Ok(());
@@ -164,15 +164,16 @@ pub(crate) fn install_files(files: &[ModelFile], folder: &Path, cancel: &Cancel,
     std::fs::create_dir_all(&work).with_context(cannot_write)?;
     let lock = std::fs::File::create(work.join("lock")).with_context(cannot_write)?;
     if lock.try_lock().is_err() {
-        bail!("Another window is downloading face models already. Check again when it is done.");
+        bail!("Another window is downloading models already. Check again when it is done.");
     }
-    let result = fetch_files(&missing, folder, &work, needed, cancel, report);
+    let result = fetch_files(what, &missing, folder, &work, needed, cancel, report);
     drop(lock);
     crate::ffmpeg::remove_dir_when_free(&work);
     result
 }
 
 fn fetch_files(
+    what: &str,
     missing: &[&ModelFile],
     folder: &Path,
     work: &Path,
@@ -188,7 +189,7 @@ fn fetch_files(
             return Err(Cancelled.into());
         }
         let dest = work.join(model.file);
-        let stage = format!("Downloading face models ({}/{})", idx + 1, missing.len());
+        let stage = format!("Downloading {what} ({}/{})", idx + 1, missing.len());
         let mut curl = crate::ffmpeg::windows_tool("curl.exe", work);
         curl.args(["-q", "--fail", "--silent", "--show-error", "--location", "--proto-redir", "=https", "--ssl-revoke-best-effort"])
             .args(["--retry", "3", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60", "--output", model.file, model.url]);
@@ -1437,7 +1438,7 @@ mod tests {
             ModelFile { file: "det.onnx", url: url1, bytes: 16, sha256: sha1 },
             ModelFile { file: "rest.onnx", url: url2, bytes: 17, sha256: "0000000000000000000000000000000000000000000000000000000000000000" },
         ];
-        let err = install_files(&bad, &dst, &Cancel::default(), &mut |_| {}).unwrap_err();
+        let err = install_files("test files", &bad, &dst, &Cancel::default(), &mut |_| {}).unwrap_err();
         assert!(err.to_string().contains("isn't the file it should be"), "{err:#}");
         assert!(!dst.join("det.onnx").exists(), "atomic failure leaves destination clean");
         assert!(!dst.join("rest.onnx").exists());
@@ -1447,7 +1448,7 @@ mod tests {
             ModelFile { file: "det.onnx", url: url1, bytes: 16, sha256: sha1 },
             ModelFile { file: "rest.onnx", url: url2, bytes: 17, sha256: sha2 },
         ];
-        install_files(&good, &dst, &Cancel::default(), &mut |_| {}).unwrap();
+        install_files("test files", &good, &dst, &Cancel::default(), &mut |_| {}).unwrap();
         assert_eq!(std::fs::read(dst.join("det.onnx")).unwrap(), b"fake yunet bytes");
         assert_eq!(std::fs::read(dst.join("rest.onnx")).unwrap(), b"fake gfpgan bytes");
         assert!(!dst.join(WORK).exists());

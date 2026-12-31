@@ -221,7 +221,7 @@ class ResumeTest {
     }
 
     private suspend fun send(file: File, resume: Boolean = true, onProgress: (Long, Long) -> Unit = { _, _ -> }) =
-        api.ingestFile(cfg, file, "f.mp4", IngestMode.UPSCALE, "key-1234567890abcdef", Wish(Style.SHARP), resume, onProgress)
+        api.ingestFile(cfg, file, "f.mp4", IngestMode.UPSCALE, "key-1234567890abcdef", Wish(Style.SHARP, oldPhoto = true), resume, onProgress)
 
     @Test
     fun aFileIsSentInPiecesAndGoesOnAfterACut() = runBlocking {
@@ -247,7 +247,7 @@ class ResumeTest {
         assertEquals(listOf("$had", "${had + 150_000}"), pc.posts().map { it.getHeader("X-Offset") })
         assertTrue(seen.first() > had && seen.last() == content.size.toLong())
         val first = pc.posts().first()
-        assertEquals(listOf("400000", "f.mp4", "upscale", "sharp", null, "key-1234567890abcdef"), listOf("X-File-Size", "X-Filename", "X-Mode", "X-Style", "X-Size", "X-Item-Key").map(first::getHeader))
+        assertEquals(listOf("400000", "f.mp4", "upscale", "sharp", null, "1", null, "key-1234567890abcdef"), listOf("X-File-Size", "X-Filename", "X-Mode", "X-Style", "X-Size", "X-Old-Photo", "X-Faces", "X-Item-Key").map(first::getHeader))
     }
 
     @Test

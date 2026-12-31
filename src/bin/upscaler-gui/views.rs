@@ -183,7 +183,8 @@ fn summary(item: &Item) -> String {
         };
         let faces = if p.choices.faces.is_some() { " · FACES" } else { "" };
         let colours = if p.choices.colours.is_neutral() { "" } else { " · COLOURS" };
-        return format!("→ {} · {method} · {}{faces}{colours}", p.choices.size.label(), p.choices.format.label());
+        let old = if p.choices.old_photo { " · OLD PHOTO" } else { "" };
+        return format!("→ {} · {method} · {}{old}{faces}{colours}", p.choices.size.label(), p.choices.format.label());
     }
     let Some(offer) = &item.offer else { return String::new() };
     let to = offer.resolution(item.choices.resolution).map(|r| short_name(r.short)).unwrap_or_default();
@@ -239,6 +240,9 @@ pub fn card_badges(item: &Item) -> Vec<String> {
         pills.push(mode.into());
         if p.choices.faces.is_some() {
             pills.push("FACES".into());
+        }
+        if p.choices.old_photo {
+            pills.push("OLD PHOTO".into());
         }
         return pills;
     }
@@ -1256,6 +1260,13 @@ fn picture_inspector(
                         changed |= r.drag_stopped() || (r.changed() && !r.dragged());
                     });
                 }
+
+                // OLD PHOTO
+                ui.add_space(6.0);
+                theme::spec_header(ui, "Repair", if c.old_photo { "GRAIN · FADED COLOURS" } else { "OFF" });
+                let can = offer.can_repair();
+                let hover = can.clone().err().unwrap_or_else(|| "Takes out grain and brings faded colours back, as much as this picture needs. The original stays as it is.".into());
+                changed |= ui.add_enabled(can.is_ok(), egui::Checkbox::new(&mut c.old_photo, "Old photo")).on_hover_text(&hover).on_disabled_hover_text(&hover).changed();
 
                 // FACES
                 ui.add_space(6.0);

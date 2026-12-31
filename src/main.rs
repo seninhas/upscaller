@@ -83,6 +83,9 @@ struct Picks {
     /// Restore faces using ONNX face restoration (optional strength 0.1..=1.0, default 0.65; pass as `--faces=0.8`).
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "0.65", value_name = "STRENGTH", value_parser = parse_face_strength)]
     faces: Option<f32>,
+    /// Pictures: an old photograph. Takes out grain and brings faded colours back.
+    #[arg(long)]
+    old_photo: bool,
     /// AI method (video): run a 1× SD de-blocking/pre-cleaning pass before upscaling.
     #[arg(long)]
     preclean: bool,
@@ -854,8 +857,8 @@ fn run_one_file(
         }
         return run_picture(config, tools, &media, output, picks, preset);
     }
-    if picks.scale.is_some() || picks.long.is_some() || picks.format.is_some() {
-        bail!("--scale, --long and --format are for pictures; this is a video");
+    if picks.scale.is_some() || picks.long.is_some() || picks.format.is_some() || picks.old_photo {
+        bail!("--scale, --long, --format and --old-photo are for pictures; this is a video");
     }
     if let Some(p) = preset
         && p.video.is_none()
@@ -1023,6 +1026,7 @@ fn run_picture(config: &Config, tools: &Tools, media: &Media, output: Option<Pat
     c.format = picks.format.unwrap_or(c.format);
     c.faces = picks.faces.or(c.faces);
     c.colours = picks.colours.over(c.colours)?;
+    c.old_photo |= picks.old_photo;
     if (picks.sharp || picks.strength.is_some()) && !offer.styles {
         bail!("--sharp and --strength need an AI runtime and a picture AI can take");
     }

@@ -65,6 +65,7 @@ jobs:
           path: |
             officina-${{ github.ref_name }}-win64.zip
             cubiculum-${{ github.ref_name }}-win64.zip
+            archivum-${{ github.ref_name }}-win64.zip
             manifest.json*
           if-no-files-found: error
 
@@ -152,7 +153,7 @@ jobs:
           merge-multiple: true
       # The phone app and optional manifest.json.sig may be missing, but nothing else.
       - name: Check the packages
-        run: test -s "dist/officina-$TAG-win64.zip" && test -s "dist/cubiculum-$TAG-win64.zip" && test -s "dist/manifest.json"
+        run: test -s "dist/officina-$TAG-win64.zip" && test -s "dist/cubiculum-$TAG-win64.zip" && test -s "dist/archivum-$TAG-win64.zip" && test -s "dist/manifest.json"
         env:
           TAG: ${{ github.ref_name }}
       - name: Create GitHub Release

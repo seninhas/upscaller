@@ -195,7 +195,7 @@ fun PlaylistDialog(app: UpscalerApp, url: String, startMode: IngestMode, onClose
                         color = UpscalerColors.Weak,
                         fontSize = 12.sp,
                     )
-                    CompactActionButton(label = if (busy) "ONE MOMENT…" else "FOLLOW", accent = false, enabled = !busy, onClick = ::follow)
+                    CompactActionButton(label = if (busy) "ONE MOMENT…" else "FOLLOW", accent = false, enabled = !busy, onClick = { follow() })
                 }
             }
         }

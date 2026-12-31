@@ -308,6 +308,9 @@ impl CompanionBackend for GuiBridge {
     fn download_dir(&self) -> PathBuf {
         fetch::download_dir(&self.config)
     }
+    fn backup(&self) -> Option<upscaler::backup::Backup> {
+        upscaler::backup::Backup::open(&self.config.phone_folder)
+    }
 
     fn tools(&self) -> Option<Tools> {
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).tools.clone()

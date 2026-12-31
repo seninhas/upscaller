@@ -1,4 +1,4 @@
-//! Compact 1-click installer widget for the ONNX face restoration models (YuNet + GFPGAN 1.4).
+//! The button that downloads models: for face restoration (YuNet + GFPGAN 1.4), or others.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use eframe::egui::{self, RichText};
 
 use super::theme::{self, BAD, WEAK};
-use crate::face;
+use crate::face::{self, ModelFile};
 use crate::job::{Cancel, Cancelled, Progress};
 use crate::units;
 
@@ -20,8 +20,11 @@ enum State {
     Done,
 }
 
-#[derive(Default)]
-pub struct GetFaceModels {
+/// Downloads `files`, which are called `what` on the button.
+pub struct GetModels {
+    what: &'static str,
+    files: &'static [ModelFile],
+    hover: &'static str,
     state: Arc<Mutex<State>>,
     cancel: Cancel,
     worker: Option<JoinHandle<()>>,
@@ -31,8 +34,35 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl GetFaceModels {
-    /// Whether a face model download is currently running.
+/// [`GetModels`] for face restoration.
+pub struct GetFaceModels(GetModels);
+
+impl Default for GetFaceModels {
+    fn default() -> Self {
+        Self(GetModels::new("face models", &face::INSTALL_MODELS, "Downloads verified YuNet face detector + GFPGAN 1.4 restorer (SHA-256 checked) into models/."))
+    }
+}
+
+impl std::ops::Deref for GetFaceModels {
+    type Target = GetModels;
+
+    fn deref(&self) -> &GetModels {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for GetFaceModels {
+    fn deref_mut(&mut self) -> &mut GetModels {
+        &mut self.0
+    }
+}
+
+impl GetModels {
+    pub fn new(what: &'static str, files: &'static [ModelFile], hover: &'static str) -> Self {
+        Self { what, files, hover, state: Arc::default(), cancel: Cancel::default(), worker: None }
+    }
+
+    /// Whether a download is currently running.
     pub fn is_working(&self) -> bool {
         matches!(&*lock(&self.state), State::Working(_))
     }
@@ -69,11 +99,11 @@ impl GetFaceModels {
                 theme::progress(ui, p.fraction, 4.0);
             }
             State::Idle | State::Failed(_) => {
-                let size = units::bytes(face::INSTALL_BYTES);
-                let label = format!("GET FACE MODELS ({size})");
+                let size = units::bytes(self.files.iter().map(|f| f.bytes).sum());
+                let label = format!("GET {} ({size})", self.what.to_uppercase());
                 let r = ui.add_enabled(cfg!(windows), theme::micro_button(&label));
                 start = r
-                    .on_hover_text("Downloads verified YuNet face detector + GFPGAN 1.4 restorer (SHA-256 checked) into models/.")
+                    .on_hover_text(self.hover)
                     .clicked();
                 if let State::Failed(why) = &*state {
                     ui.add_space(2.0);
@@ -94,14 +124,14 @@ impl GetFaceModels {
     fn start(&mut self, ctx: egui::Context, configured: Option<PathBuf>) {
         self.cancel = Cancel::default();
         *lock(&self.state) = State::Working(Progress { stage: "Starting".into(), ..Default::default() });
-        let (state, cancel) = (self.state.clone(), self.cancel.clone());
+        let (state, cancel, what, files) = (self.state.clone(), self.cancel.clone(), self.what, self.files);
         self.worker = Some(std::thread::spawn(move || {
             let dir = match configured {
                 Some(path) => face::models_dir_for(&path),
                 None => face::default_models_dir(),
             };
             let result = dir.and_then(|folder| {
-                face::install(&folder, &cancel, &mut |p| {
+                face::install_files(what, files, &folder, &cancel, &mut |p| {
                     *lock(&state) = State::Working(p);
                     ctx.request_repaint();
                 })
@@ -117,7 +147,7 @@ impl GetFaceModels {
 }
 
 /// Closing the window stops any in-flight download and cleans up partial files.
-impl Drop for GetFaceModels {
+impl Drop for GetModels {
     fn drop(&mut self) {
         self.cancel.cancel();
         if let Some(w) = self.worker.take() {
