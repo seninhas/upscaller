@@ -335,7 +335,7 @@ fun FilmDeck(
                         CompactActionButton(
                             label = "🔒 PRIVATE [$privateLockedCount]",
                             accent = false,
-                            onClick = ::requestUnlockPrivate,
+                            onClick = { requestUnlockPrivate() },
                         )
                     } else if (privateUnlocked) {
                         Row(
@@ -346,7 +346,7 @@ fun FilmDeck(
                             CompactActionButton(
                                 label = "LOCK",
                                 accent = false,
-                                onClick = ::lockPrivateNow,
+                                onClick = { lockPrivateNow() },
                             )
                         }
                     }

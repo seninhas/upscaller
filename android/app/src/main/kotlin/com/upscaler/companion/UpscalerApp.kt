@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import coil.Coil
@@ -25,10 +26,13 @@ import com.upscaler.companion.data.PcWaker
 import com.upscaler.companion.data.PendingIngestDb
 import com.upscaler.companion.data.PendingIngestEntity
 import com.upscaler.companion.data.PhysicalUnmeteredTracker
+import com.upscaler.companion.data.Quad
+import com.upscaler.companion.data.Scan
 import com.upscaler.companion.data.SentItemEntity
 import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.TokenVault
 import com.upscaler.companion.data.clearPrivateSharedCache
+import com.upscaler.companion.work.BackupWorker
 import com.upscaler.companion.work.FollowWorker
 import com.upscaler.companion.work.IngestWorker
 import com.upscaler.companion.work.PhoneCheck
@@ -39,6 +43,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,6 +52,10 @@ import kotlinx.coroutines.launch
 import okhttp3.Call
 import java.io.File
 import java.io.IOException
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -266,6 +275,36 @@ class UpscalerApp : Application(), ImageLoaderFactory {
         return count
     }
 
+    /** Queues a straightened old photo; the PC repairs and enlarges it. Goes on when the screen is closed. */
+    suspend fun sendScan(photo: Bitmap, corners: Quad, faces: Boolean) = appScope.async {
+        val file = File(File(filesDir, "staged").apply { mkdirs() }, "${UUID.randomUUID()}.jpg")
+        try {
+            val straight = Scan.straighten(photo, corners)
+            val written = try {
+                file.outputStream().use { straight.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+            } finally {
+                straight.recycle()
+            }
+            if (!written) throw IOException("The scan could not be saved on this phone.")
+            db.dao().insert(
+                PendingIngestEntity(
+                    kind = PendingIngestEntity.KIND_MEDIA,
+                    stagedPath = file.absolutePath,
+                    displayName = "Scan ${LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH.mm.ss", Locale.ROOT))}.jpg",
+                    mimeType = "image/jpeg",
+                    sizeBytes = file.length(),
+                    modeWire = IngestMode.UPSCALE.wire,
+                    oldPhoto = true,
+                    faces = faces,
+                )
+            )
+        } catch (e: Exception) {
+            file.delete()
+            throw e
+        }
+        IngestWorker.enqueue(this@UpscalerApp, IngestWorker.Kind.FILES, byUser = true)
+    }.await()
+
     /** Whether [urls] is one page with pictures to choose from. Takes the PC a second or two. */
     suspend fun isGallery(urls: List<String>): Boolean {
         val url = urls.singleOrNull()?.takeIf { AppPrefs.GALLERY in prefs.features.value && LinkRules.mayBeGallery(it) } ?: return false
@@ -363,7 +402,11 @@ class UpscalerApp : Application(), ImageLoaderFactory {
         vault.save(cfg)
         if (other) {
             prefs.forgetPc()
-            appScope.launch { db.dao().forgetSent() }
+            BackupWorker.schedule(this)
+            appScope.launch {
+                db.dao().forgetSent()
+                db.dao().forgetBackedUp()
+            }
         }
         syncNow()
     }
@@ -445,6 +488,7 @@ class UpscalerApp : Application(), ImageLoaderFactory {
         const val NOTIF_SHORT_FOLLOW = 4106
         const val NOTIF_PUSH_WAKE = 4107
         const val NOTIF_POST = 4108
+        const val NOTIF_BACKUP = 4109
         const val NOTIF_SAVE_BASE = 5000
     }
 }

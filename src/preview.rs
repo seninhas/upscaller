@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use crate::job::{Cancel, Cancelled};
 use crate::media::{Dynamic, Media};
 use crate::onnx;
-use crate::options::{AiEngine, AiStyle, Method, Plan, Provider};
+use crate::options::{AiEngine, AiStyle, Area, Method, Plan, Provider};
 use crate::tools::Tools;
 
 /// An 8-bit RGBA picture, row by row.
@@ -575,11 +575,34 @@ pub(crate) fn crop_rgb24(rgb: &[u8], src_w: u32, src_h: u32, x0: u32, y0: u32, c
 /// the centre (about a second even for a large picture with Sharp) and returns `(before, after)` at the
 /// chosen upscale ratio.
 pub fn picture_crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Result<(Picture, Picture)> {
-    let (before, mut after) = crop_pair(tools, plan, cancel)?;
+    let (before, mut after) = if plan.choices.old_photo { old_photo_pair(tools, plan, cancel)? } else { crop_pair(tools, plan, cancel)? };
     if let Some(table) = plan.choices.colours.table()? {
         table.paint(&mut after.rgba);
     }
     Ok((before, after))
+}
+
+/// The crop as it is, and what becomes of it once it is repaired.
+fn old_photo_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Result<(Picture, Picture)> {
+    let mut plain = plan.clone();
+    (plain.choices.method, plain.choices.faces) = (Method::Fast, None);
+    let (before, _) = crop_pair(tools, &plain, cancel)?;
+    let (w, h) = (plan.media.video.width, plan.media.video.height);
+    let part = middle(w, h);
+    let copy = crate::old_photo::Copy::of_part(tools, &plan.input, (w, h), part, cancel)?;
+    let mut small = plan.clone();
+    small.input = copy.path().to_path_buf();
+    (small.media.video.width, small.media.video.height) = (part.w, part.h);
+    (small.width, small.height) = (before.width, before.height);
+    Ok((before, crop_pair(tools, &small, cancel)?.1))
+}
+
+/// The part of a picture that the quick preview shows.
+fn middle(width: u32, height: u32) -> Area {
+    const SIDE: u32 = 768;
+    let (w, h) = (width.min(SIDE), height.min(SIDE));
+    // Even, as most pictures have their colours at half the size.
+    Area { x: ((width - w) / 2) & !1, y: ((height - h) / 2) & !1, w, h }
 }
 
 fn crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Result<(Picture, Picture)> {
@@ -587,11 +610,7 @@ fn crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Res
         return Err(Cancelled.into());
     }
     let (sw, sh) = (plan.media.video.width, plan.media.video.height);
-    const SIDE: u32 = 768;
-    let cw = sw.min(SIDE);
-    let ch = sh.min(SIDE);
-    let x0 = (sw - cw) / 2;
-    let y0 = (sh - ch) / 2;
+    let Area { x: x0, y: y0, w: cw, h: ch } = middle(sw, sh);
     let (ow, oh) = crop_out_size((sw, sh), (cw, ch), (plan.width, plan.height));
 
     let is_heic = crate::picture::is_heic_path(&plan.input);
@@ -599,10 +618,7 @@ fn crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Res
     if !plan.ai() {
         let (before, mut after) = if is_heic {
             let (dw, dh, src_rgb, _) = crate::picture::decode_heic_rgb24(&plan.input)?;
-            let cw = dw.min(SIDE);
-            let ch = dh.min(SIDE);
-            let x0 = (dw - cw) / 2;
-            let y0 = (dh - ch) / 2;
+            let Area { x: x0, y: y0, w: cw, h: ch } = middle(dw, dh);
             let cropped = crop_rgb24(&src_rgb, dw, dh, x0, y0, cw, ch);
             let before = resize_raw_to_rgba(tools, &cropped, "rgb24", (cw, ch), (ow, oh), "flags=bicubic:out_range=full")?;
             if cancel.is_cancelled() {
@@ -659,10 +675,7 @@ fn crop_pair(tools: &Tools, plan: &crate::picture::Plan, cancel: &Cancel) -> Res
                 if cancel.is_cancelled() {
                     return Err(Cancelled.into());
                 }
-                let cw = dw.min(SIDE);
-                let ch = dh.min(SIDE);
-                let x0 = (dw - cw) / 2;
-                let y0 = (dh - ch) / 2;
+                let Area { x: x0, y: y0, w: cw, h: ch } = middle(dw, dh);
                 let cropped = crop_rgb24(&src_rgb, dw, dh, x0, y0, cw, ch);
                 let crop = crate::image::Rgb::new(cw, ch, cropped).context("HEIC picture crop had an unexpected size")?;
                 (rgb_to_rgba(&crop), crop)
@@ -747,6 +760,15 @@ pub fn frame(tools: &Tools, media: &Media, at: f64, longest: u32) -> Result<Pict
 
 /// Every frame of a short clip (capped at 24 fps and 240 frames), at most `longest` pixels on its longer side.
 pub fn clip_frames(tools: &Tools, media: &Media, longest: u32) -> Result<Vec<Picture>> {
+    frames_of(tools, media, longest, None)
+}
+
+/// Like [`clip_frames`], for `seconds` of a longer video from `at` on.
+pub fn clip_from(tools: &Tools, media: &Media, longest: u32, at: f64, seconds: f64) -> Result<Vec<Picture>> {
+    frames_of(tools, media, longest, Some((at, seconds)))
+}
+
+fn frames_of(tools: &Tools, media: &Media, longest: u32, part: Option<(f64, f64)>) -> Result<Vec<Picture>> {
     use std::io::Read;
     const MAX_FRAMES: usize = 240;
     let (w, h) = shrunk(media, longest);
@@ -762,7 +784,11 @@ pub fn clip_frames(tools: &Tools, media: &Media, longest: u32) -> Result<Vec<Pic
     }
     vf.push_str(&format!("{},format=rgba", screen_scale(media, w, h)));
     let mut cmd = tools.ffmpeg();
-    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]).arg(&media.path);
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
+    if let Some((at, seconds)) = part {
+        cmd.args(["-ss", &format!("{:.3}", at.max(0.0)), "-t", &format!("{seconds:.3}")]);
+    }
+    cmd.arg("-i").arg(&media.path);
     let mut child = cmd
         .args(["-map", "0:v:0", "-vf", &vf, "-fps_mode", "passthrough", "-frames:v", "240", "-f", "rawvideo", "pipe:1"])
         .stdout(Stdio::piped())
@@ -800,6 +826,19 @@ fn shrunk(media: &Media, longest: u32) -> (u32, u32) {
     let k = (f64::from(longest) / f64::from(w.max(h))).min(1.0);
     let side = |v: u32| ((f64::from(v) * k) as u32).max(2) & !1;
     (side(w), side(h))
+}
+
+/// Everything that makes a frame of `media` a picture of `w` × `h` for a screen.
+pub(crate) fn screen_filter(media: &Media, w: u32, h: u32) -> String {
+    let f = to_screen(media, media.video.interlaced);
+    let comma = if f.is_empty() { "" } else { "," };
+    format!("{f}{comma}{}", screen_scale(media, w, h))
+}
+
+/// A still picture pressed into a square, as rgb24.
+pub(crate) fn square(tools: &Tools, media: &Media, side: u32) -> Result<Vec<u8>> {
+    let p = grab(tools, &media.path, 0.0, &to_screen(media, false), &screen_scale(media, side, side), side, side)?;
+    Ok(p.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect())
 }
 
 fn screen_scale(media: &Media, w: u32, h: u32) -> String {
@@ -875,6 +914,49 @@ mod tests {
         let (_, whole) = picture_pair(&tools, &plan.input, &plan.output, (plan.width, plan.height)).unwrap();
         println!("picture: {:.2} off the result", off(&crop, &whole));
         assert!(off(&crop, &whole) < 0.6);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The quick preview of an old photo is measured on the whole of it, so that it looks like the
+    /// result. Needs FFmpeg: `UPSCALER_RELEASE=<its folder> UPSCALER_TEST_PICTURE=<a faded photo,
+    /// larger than 768 pixels> cargo test --lib quick_preview_of_an_old_photo -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn quick_preview_of_an_old_photo_is_the_result() {
+        let var = |n: &str| std::path::PathBuf::from(std::env::var_os(n).unwrap_or_else(|| panic!("{n} isn't set")));
+        let release = var("UPSCALER_RELEASE");
+        let mut tools = Tools::find(&crate::config::Config { ffmpeg: release.join("ffmpeg.exe"), ffprobe: release.join("ffprobe.exe"), ..Default::default() }).unwrap();
+        tools.ai = None;
+        let dir = std::env::temp_dir().join(format!("upscaler-old-photo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = Media::probe(&tools, &var("UPSCALER_TEST_PICTURE")).unwrap();
+        let offer = tools.picture_offer(&media).unwrap();
+        let plan = offer.plan(&crate::picture::Choices { size: crate::picture::Size::Times(2), method: Method::Fast, old_photo: true, ..offer.recommended }, dir.join("o.png")).unwrap();
+        let (before, crop) = picture_crop_pair(&tools, &plan, &Cancel::default()).unwrap();
+        crate::job::run_picture(&crate::job::Settings { tools: &tools, work_dir: &dir }, &plan, &Cancel::default(), &mut |_| {}).unwrap();
+        // Only the result is left behind.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let mut cmd = tools.ffmpeg();
+        cmd.args(["-hide_banner", "-loglevel", "error", "-i"]).arg(&plan.output).args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+        let whole = run_raw(cmd, plan.width, plan.height).unwrap();
+        let off = |a: &Picture| {
+            let part = middle(media.video.width, media.video.height);
+            let (x0, y0) = (2 * part.x, 2 * part.y);
+            // Away from the crop's own edges, where the filters see less.
+            let inner = (64..a.height - 64).flat_map(|y| (64..a.width - 64).map(move |x| (x, y)));
+            let (mut sum, mut n) = (0.0, 0.0);
+            for (x, y) in inner {
+                let (i, j) = ((y * a.width + x) as usize * 4, ((y + y0) * whole.width + x + x0) as usize * 4);
+                sum += (0..3).map(|c| f64::from(a.rgba[i + c].abs_diff(whole.rgba[j + c]))).sum::<f64>();
+                n += 3.0;
+            }
+            sum / n
+        };
+        println!("{:.2} off the result, {:.2} without the repair", off(&crop), off(&before));
+        // The colour profile is still there, if there was one.
+        let profile = |p: &Path| std::fs::read(p).unwrap().windows(4).any(|w| w == b"iCCP" || w == b"ICC_");
+        assert_eq!(profile(&plan.input), profile(&plan.output));
+        assert!(off(&crop) < 2.0 && off(&before) > 5.0 * off(&crop));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

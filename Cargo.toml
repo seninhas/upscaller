@@ -1,6 +1,6 @@
 [package]
 name = "upscaler"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.96"
 publish = false
@@ -31,6 +31,14 @@ path = "src/bin/cubiculum/main.rs"
 name = "cubiculum-cli"
 path = "src/bin/cubiculum-cli.rs"
 
+[[bin]]
+name = "archivum"
+path = "src/bin/archivum/main.rs"
+
+[[bin]]
+name = "archivum-cli"
+path = "src/bin/archivum-cli.rs"
+
 [dependencies]
 anyhow = "1.0.104"
 base64 = "0.23"
@@ -54,6 +62,7 @@ qrcode = { version = "0.14", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rfd = { version = "0.18.0", default-features = false }
 ring = "0.17"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"

@@ -288,6 +288,10 @@ pub trait CompanionBackend: Send + Sync {
     fn outbox(&self) -> Option<crate::outbox::Outbox> {
         crate::outbox::Outbox::open()
     }
+    /// Where the phones' pictures are kept, if this program keeps them.
+    fn backup(&self) -> Option<crate::backup::Backup> {
+        None
+    }
     /// The followed channels.
     fn follows(&self) -> Option<crate::follow::Follows> {
         crate::follow::Follows::open()
@@ -1422,6 +1426,9 @@ impl CompanionBackend for Arc<Queue> {
 
     fn download_dir(&self) -> PathBuf {
         fetch::download_dir(&self.config)
+    }
+    fn backup(&self) -> Option<crate::backup::Backup> {
+        crate::backup::Backup::open(&self.config.phone_folder)
     }
 
     fn tools(&self) -> Option<Tools> {

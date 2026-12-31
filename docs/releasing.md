@@ -8,7 +8,7 @@ Two parts are left out until their keys are set up, once:
 
 | Without | What is missing |
 |---|---|
-| the update key | Officina and Cubiculum say that a new version exists, but can't install it themselves |
+| the update key | the programs say that a new version exists, but can't install it themselves |
 | the phone app's key | the release has no phone app, because Android installs only signed apps |
 
 Keep both keys, and the phone app's password, somewhere safe outside this project. **Whoever has

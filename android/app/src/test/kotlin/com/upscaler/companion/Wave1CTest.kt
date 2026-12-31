@@ -2,7 +2,6 @@ package com.upscaler.companion
 
 import android.content.SharedPreferences
 import androidx.room.migration.Migration
-import androidx.sqlite.db.SupportSQLiteDatabase
 import com.upscaler.companion.data.ApiClient
 import com.upscaler.companion.data.AppPrefs
 import com.upscaler.companion.data.EndpointRouter
@@ -30,14 +29,12 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
-import java.lang.reflect.Proxy
 import java.math.BigInteger
 import java.security.KeyPairGenerator
 import java.security.Principal
 import java.security.PublicKey
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
-import java.sql.Connection
 import java.sql.DriverManager
 import java.util.Base64
 import java.util.Date
@@ -384,17 +381,6 @@ class Wave1CTest {
         assertTrue(err401.isPairingRefused)
         assertFalse(err401.isPrivateLocked)
         assertFalse(err401.isFinal)
-    }
-
-    private fun Connection.asRoom() = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SupportSQLiteDatabase::class.java)) { _, method, args ->
-        check(method.name == "execSQL" && args.size == 1) { "${method.name} isn't for this test" }
-        createStatement().use { it.execute(args[0] as String) }
-        null
-    } as SupportSQLiteDatabase
-
-    private fun Connection.rows(sql: String): List<Map<String, Any?>> = createStatement().use { s ->
-        val r = s.executeQuery(sql)
-        buildList { while (r.next()) add((1..r.metaData.columnCount).associate { r.metaData.getColumnName(it) to r.getObject(it) }) }
     }
 
     private fun fakeCert(pub: PublicKey): X509Certificate = object : X509Certificate() {

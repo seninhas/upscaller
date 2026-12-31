@@ -170,6 +170,9 @@ pub struct Choices {
     /// Colour correction, for SDR (see [`crate::look::Grade`]).
     #[serde(default)]
     pub colours: Grade,
+    /// An old photograph: less grain and its faded colours back (see [`crate::old_photo`]).
+    #[serde(default)]
+    pub old_photo: bool,
 }
 
 /// All of the Sharp style, as it always was.
@@ -197,6 +200,7 @@ pub struct Saved {
     pub sharp: Option<bool>,
     pub faces: Option<f32>,
     pub colours: Grade,
+    pub old_photo: bool,
 }
 
 impl Saved {
@@ -215,6 +219,7 @@ impl Saved {
         out.push(p.format.map_or("format as the original", Format::label).into());
         out.extend(self.faces.map(|f| format!("faces {:.0}%", f * 100.0)));
         out.extend((!self.colours.is_neutral()).then(|| self.colours.describe()));
+        out.extend(self.old_photo.then(|| "old photo".into()));
         out.join(", ")
     }
 }
@@ -306,7 +311,7 @@ impl Offer {
         Ok(Self {
             media: media.clone(),
             sizes,
-            recommended: Choices { size, method: if ai.is_ok() { Method::Ai } else { Method::Fast }, sharp: styles, strength: FULL, format, faces: None, colours: Grade::default() },
+            recommended: Choices { size, method: if ai.is_ok() { Method::Ai } else { Method::Fast }, sharp: styles, strength: FULL, format, faces: None, colours: Grade::default(), old_photo: false },
             ai,
             ai_engine,
             styles,
@@ -393,6 +398,7 @@ impl Offer {
         }
         c.faces = saved.faces.filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0 && self.can_faces().is_ok());
         c.colours = if self.can_colour().is_ok() { saved.colours.sanitized() } else { Grade::default() };
+        c.old_photo = saved.old_photo && self.can_repair().is_ok();
         c
     }
 
@@ -401,7 +407,7 @@ impl Offer {
         // The format only when it isn't simply the original's.
         let format = (choices.format != self.recommended.format).then_some(choices.format);
         let sharp = (choices.method == Method::Ai && self.styles).then_some(choices.sharp);
-        Saved { preferred: Preferred { size: Some(choices.size), format, strength: (choices.strength != FULL).then_some(choices.strength) }, method: Some(choices.method), sharp, faces: choices.faces, colours: choices.colours }
+        Saved { preferred: Preferred { size: Some(choices.size), format, strength: (choices.strength != FULL).then_some(choices.strength) }, method: Some(choices.method), sharp, faces: choices.faces, colours: choices.colours, old_photo: choices.old_photo }
     }
 
     /// What of `saved` this picture didn't get, in a few words each.
@@ -414,6 +420,7 @@ impl Offer {
             (ai && got.method == Method::Ai && saved.sharp == Some(true) && !got.sharp, "the Sharp style"),
             (saved.faces.is_some() && got.faces.is_none(), "restored faces"),
             (saved.colours != got.colours, "the colours"),
+            (saved.old_photo && !got.old_photo, "the repair of old photos"),
         ]
         .into_iter()
         .filter_map(|(missed, what)| missed.then_some(what))
@@ -465,7 +472,27 @@ impl Offer {
                 _ => {}
             }
         }
+        if wish.old_photo && self.can_repair().is_ok() {
+            c.old_photo = true;
+            // Redrawn detail and faces are only for who asks: they can change how someone looks.
+            c.sharp &= wish.style == Some(Style::Sharp);
+            c.faces = (wish.faces && self.can_faces().is_ok()).then_some(crate::face::DEFAULT_STRENGTH);
+        }
         c
+    }
+
+    /// Whether this can be treated as an old photograph.
+    pub fn can_repair(&self) -> Result<(), String> {
+        let v = &self.media.video;
+        if self.media.dynamic() != Dynamic::Sdr || v.bit_depth > 8 {
+            Err("Not for HDR or 16-bit pictures.".into())
+        } else if v.alpha {
+            Err("Not for pictures with transparency.".into())
+        } else if is_heic_path(&self.media.path) {
+            Err("Not for HEIC pictures.".into())
+        } else {
+            Ok(())
+        }
     }
 
     /// Whether the colours can be changed: HDR would need tables of another kind.
@@ -503,6 +530,11 @@ impl Offer {
             {
                 bail!("colour table {} was not found", cube.path().display());
             }
+        }
+        if choices.old_photo
+            && let Err(why) = self.can_repair()
+        {
+            bail!("this can't be repaired as an old photo: {why}");
         }
         if let Some(strength) = choices.faces {
             if !strength.is_finite() || strength <= 0.0 || strength > 1.0 {
@@ -1184,7 +1216,7 @@ mod tests {
     #[test]
     fn a_small_photo_gets_4x_sharp_ai_in_its_own_format() {
         let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap();
-        assert_eq!(o.recommended, Choices { size: Size::Times(4), method: Method::Ai, sharp: true, strength: FULL, format: Format::Jpeg, faces: None, colours: Grade::default() });
+        assert_eq!(o.recommended, Choices { size: Size::Times(4), method: Method::Ai, sharp: true, strength: FULL, format: Format::Jpeg, faces: None, colours: Grade::default(), old_photo: false });
         assert_eq!(o.sizes, vec![Size::Times(2), Size::Times(3), Size::Times(4), Size::Long(3840), Size::Long(7680)]);
         assert!(o.styles);
     }
@@ -1270,6 +1302,30 @@ mod tests {
         // Too big for AI, and 4K already: as recommended.
         let o = Offer::new(&picture("mjpeg", 6000, 4000, "yuvj420p"), SPAN).unwrap();
         assert_eq!(o.choices_wished(&any.into(), &wish(Some("natural"), Some("4k"))), o.recommended);
+    }
+
+    #[test]
+    fn an_old_photo_is_repaired_without_redrawing_it() {
+        let scan = |faces, style| Wish { old_photo: true, faces, style, ..Wish::default() };
+        let any: Saved = Preferred::default().into();
+        let o = Offer::new(&picture("mjpeg", 800, 600, "yuvj420p"), SPAN).unwrap();
+        assert!(o.recommended.sharp && !o.recommended.old_photo);
+        let c = o.choices_wished(&any, &scan(false, None));
+        assert_eq!((c.old_photo, c.sharp, c.faces, c.method), (true, false, None, Method::Ai));
+        assert!(o.choices_wished(&any, &scan(false, Some(Style::Sharp))).sharp);
+        // Faces only when they were asked for, even if the preset has them.
+        let with_faces = Saved { faces: Some(0.5), ..any };
+        assert_eq!(o.choices_wished(&with_faces, &scan(false, None)).faces, None);
+        assert_eq!(o.choices_wished(&any, &scan(true, None)).faces.is_some(), o.can_faces().is_ok());
+        assert_eq!(o.choices_wished(&any, &Wish { faces: true, ..Wish::default() }).faces, None);
+        // It is kept with the other settings, where it can be had.
+        assert!(o.choices_saved(&o.to_save(&c)).old_photo);
+        for (codec, pix) in [("png", "rgba"), ("png", "rgb48be")] {
+            let o = Offer::new(&picture(codec, 800, 600, pix), SPAN).unwrap();
+            let c = o.choices_wished(&any, &scan(false, None));
+            assert!(!c.old_photo && o.can_repair().is_err(), "{pix}");
+            assert!(o.plan(&Choices { old_photo: true, ..c }, PathBuf::from("out.png")).is_err());
+        }
     }
 
     #[test]

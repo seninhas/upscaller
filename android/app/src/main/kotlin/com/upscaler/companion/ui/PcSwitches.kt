@@ -53,6 +53,7 @@ fun PcSwitches(app: UpscalerApp) {
         onChange = { on -> if (on) withGallery({ app.prefs.setAutoSave(true) }, {}) else app.prefs.setAutoSave(false) },
     )
     if (AppPrefs.OUTBOX in features) ReceiveSwitch(app)
+    if (AppPrefs.BACKUP in features) BackupSwitch(app)
     WidgetSwitch(app)
     WakeSwitch(app)
     if (AppPrefs.FOLLOW in features) FollowedChannels(app)
@@ -157,7 +158,7 @@ private fun WakeSwitch(app: UpscalerApp) {
         }
         if (on && canWake) {
             result?.let { Text(it, color = UpscalerColors.Text, fontSize = 12.sp) }
-            CompactActionButton(label = if (testing) "WAKING YOUR PC…" else "TEST", accent = false, enabled = !testing, onClick = ::test)
+            CompactActionButton(label = if (testing) "WAKING YOUR PC…" else "TEST", accent = false, enabled = !testing, onClick = { test() })
         }
     }
 }

@@ -54,6 +54,8 @@ pub struct Config {
     /// "firefox", "edge", "chrome" or "brave", or the path of a cookies.txt file. Empty:
     /// download as a guest. The window app has its own setting.
     pub sign_in_browser: String,
+    /// Where the phone app's photo backup goes. Empty: "From phone" in your Pictures folder.
+    pub phone_folder: PathBuf,
     /// ComfyUI's folder (the one with `main.py`), for AI editing of pictures. Empty: the one
     /// Comfy Desktop installed.
     pub comfyui: PathBuf,
@@ -130,6 +132,7 @@ impl Default for Config {
             realesrgan: PathBuf::new(),
             realesrgan_model: String::new(),
             work_dir: PathBuf::new(),
+            phone_folder: PathBuf::new(),
             models: PathBuf::new(),
             ytdlp: PathBuf::new(),
             gallery_dl: PathBuf::new(),

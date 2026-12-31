@@ -90,6 +90,7 @@ import com.upscaler.companion.data.ReconnectPause
 import com.upscaler.companion.data.SentItemEntity
 import com.upscaler.companion.data.ServerConfig
 import com.upscaler.companion.data.ShareTextParser
+import com.upscaler.companion.work.BackupWorker
 import com.upscaler.companion.work.IngestWorker
 import com.upscaler.companion.work.PostWorker
 import com.upscaler.companion.work.SaveWorker
@@ -197,7 +198,7 @@ class MainActivity : ComponentActivity() {
                         queueCount = totalQueueCount,
                         showCreate = showCreateTab,
                         showLibrary = showLibraryTab,
-                        onSelect = ::selectTopDestination,
+                        onSelect = { selectTopDestination(it) },
                     )
                 }
 
@@ -206,30 +207,30 @@ class MainActivity : ComponentActivity() {
                         app = app,
                         externalSheetNote = pairFeedback,
                         onConsumeExternalSheetNote = { pairFeedback = null },
-                        onNavigate = ::push,
+                        onNavigate = { push(it) },
                         onPcQueueCountChanged = { pcQueueCount = it },
                         bottomBar = bottomBar,
                     )
                     Route.Library -> LibraryScreen(
                         app = app,
-                        onBack = ::pop,
+                        onBack = { pop() },
                         hasBottomBar = true,
                         bottomBar = bottomBar,
                     )
                     Route.Received -> LibraryScreen(
                         app = app,
-                        onBack = ::pop,
+                        onBack = { pop() },
                         hasBottomBar = true,
                         bottomBar = bottomBar,
                         start = LibraryTab.RECEIVED,
                     )
                     Route.Create -> CreateScreen(
                         app = app,
-                        onBack = ::pop,
+                        onBack = { pop() },
                         hasBottomBar = true,
                         bottomBar = bottomBar,
                     )
-                    Route.Check -> CheckScreen(app = app, onBack = ::pop)
+                    Route.Check -> CheckScreen(app = app, onBack = { pop() })
                     Route.Pair -> PairScreen(
                         onResult = { raw ->
                             val parsed = PairingUri.parse(raw)
@@ -242,7 +243,7 @@ class MainActivity : ComponentActivity() {
                             }
                             pop()
                         },
-                        onCancel = ::pop,
+                        onCancel = { pop() },
                     )
                 }
 
@@ -510,6 +511,7 @@ private fun CompanionCommandDeck(
                         health = runCatching { app.health(activeCfg) }.getOrNull()
                         if (health != null) {
                             PostWorker.schedule(app)
+                            BackupWorker.schedule(app)
                             app.receiveNow()
                         }
                         if (health != null && pending.isNotEmpty()) {
@@ -714,8 +716,18 @@ private fun CompanionCommandDeck(
                 onPickMedia = {
                     mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                 },
-                onInspect = ::probeUrl,
-                onSend = ::submitUrl,
+                onScan = if (AppPrefs.OLD_PHOTOS in features) {
+                    {
+                        app.suppressNextStopLock.set(true)
+                        context.startActivity(Intent(context, ScanActivity::class.java))
+                    }
+                } else {
+                    null
+                },
+                onInspect = { probeUrl() },
+                // Not `::submitUrl`: Compose takes two of those for the same, and would keep the first one,
+                // from when nothing was typed yet.
+                onSend = { submitUrl() },
                 onChoosePlaylist = if (collection != null && LinkRules.namesOneVideo(collection)) {
                     {
                         pictures = false

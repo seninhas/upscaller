@@ -67,8 +67,12 @@ data class PendingIngestEntity(
     val sourceWorkId: String? = null,
     /** v1.0: optional Film Spot JSON metadata payload. */
     val filmSpotJson: String? = null,
+    /** A scanned old photo, to be repaired by the PC. */
+    @ColumnInfo(defaultValue = "0") val oldPhoto: Boolean = false,
+    /** With [oldPhoto]: restore faces too. */
+    @ColumnInfo(defaultValue = "0") val faces: Boolean = false,
 ) {
-    val wish: Wish get() = Wish.fromWire(wishStyle, wishSize)
+    val wish: Wish get() = Wish.fromWire(wishStyle, wishSize).copy(oldPhoto = oldPhoto, faces = faces)
     val mode: IngestMode get() = IngestMode.fromWire(modeWire)
     val isLink: Boolean get() = kind == KIND_LINK
     val isMedia: Boolean get() = kind == KIND_MEDIA
@@ -108,8 +112,24 @@ data class SentItemEntity(
     val sentAtMs: Long = System.currentTimeMillis(),
 )
 
+/** A picture or video of this phone that the PC has, or refused for good. */
+@Entity(tableName = "backed_up")
+data class BackedUpEntity(
+    @PrimaryKey val mediaKey: String,
+    val refusal: String? = null,
+)
+
 @Dao
 interface PendingIngestDao {
+    @Query("SELECT * FROM backed_up")
+    suspend fun backedUp(): List<BackedUpEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertBackedUp(item: BackedUpEntity)
+
+    @Query("DELETE FROM backed_up")
+    suspend fun forgetBackedUp()
+
     @Query("SELECT * FROM sent_item ORDER BY sentAtMs ASC")
     suspend fun sent(): List<SentItemEntity>
 
@@ -163,7 +183,7 @@ interface PendingIngestDao {
     suspend fun deleteById(id: Long)
 }
 
-@Database(entities = [PendingIngestEntity::class, SentItemEntity::class], version = 9, exportSchema = false)
+@Database(entities = [PendingIngestEntity::class, SentItemEntity::class, BackedUpEntity::class], version = 10, exportSchema = false)
 abstract class PendingIngestDb : RoomDatabase() {
     abstract fun dao(): PendingIngestDao
 
@@ -225,6 +245,14 @@ abstract class PendingIngestDb : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS `backed_up` (`mediaKey` TEXT NOT NULL, `refusal` TEXT, PRIMARY KEY(`mediaKey`))")
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN oldPhoto INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE pending_ingest ADD COLUMN faces INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var instance: PendingIngestDb? = null
 
@@ -243,6 +271,7 @@ abstract class PendingIngestDb : RoomDatabase() {
                     MIGRATION_6_7,
                     MIGRATION_7_8,
                     MIGRATION_8_9,
+                    MIGRATION_9_10,
                 )
                     .build()
                     .also { instance = it }

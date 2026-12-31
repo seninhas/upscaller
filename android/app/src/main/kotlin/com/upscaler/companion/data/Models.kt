@@ -19,7 +19,14 @@ enum class IngestMode(val wire: String, val label: String, val blurb: String) {
 }
 
 /** How something is to be upscaled. Null leaves it to the PC, as does what a file can't have. */
-data class Wish(val style: Style? = null, val size: WishedSize? = null) {
+data class Wish(
+    val style: Style? = null,
+    val size: WishedSize? = null,
+    /** An old photo that was scanned: the PC takes out grain and brings its colours back. */
+    val oldPhoto: Boolean = false,
+    /** For an old photo: restore faces, which can change how someone looks. */
+    val faces: Boolean = false,
+) {
     val labels: List<String> get() = listOfNotNull(style?.label, size?.label)
 
     companion object {

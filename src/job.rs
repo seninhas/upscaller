@@ -391,7 +391,18 @@ fn make_picture(settings: &Settings, plan: &picture::Plan, preview: bool, cancel
     if let Some(dir) = plan.output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let plan = &plan.with_table()?;
+    let mut plan = plan.with_table()?;
+    let repaired = if plan.choices.old_photo {
+        report(Progress { stage: "Repairing the photo".into(), ..Progress::default() });
+        let size = (plan.media.video.width, plan.media.video.height);
+        Some(crate::old_photo::Copy::make(settings.tools, &plan.input, size, &plan.output, cancel)?)
+    } else {
+        None
+    };
+    if let Some(copy) = &repaired {
+        plan.input = copy.path().to_path_buf();
+    }
+    let plan = &plan;
     let partial = partial_path(&plan.output);
     let started = Instant::now();
     let is_heic = picture::is_heic_path(&plan.input);

@@ -49,6 +49,22 @@ class AppPrefs internal constructor(
     /** What came from the PC, newest first. */
     val received: StateFlow<List<Received>> = _received.asStateFlow()
 
+    private val _backup = MutableStateFlow(prefs.getBoolean("backup", false))
+
+    /** Whether new pictures and videos of this phone are copied to the PC. */
+    val backup: StateFlow<Boolean> = _backup.asStateFlow()
+
+    private val _backupSince = MutableStateFlow(prefs.getLong("backup_since", 0))
+
+    /** Only what was added after this, in seconds; 0 for everything. */
+    val backupSince: StateFlow<Long> = _backupSince.asStateFlow()
+
+    private val _backupCharging = MutableStateFlow(prefs.getBoolean("backup_charging", false))
+    val backupCharging: StateFlow<Boolean> = _backupCharging.asStateFlow()
+
+    private val _backupNote = MutableStateFlow(BackupNote.parse(prefs.getString("backup_note", null)))
+    val backupNote: StateFlow<BackupNote> = _backupNote.asStateFlow()
+
     private val _widgetHides = MutableStateFlow(prefs.getBoolean("widget_hides", false))
 
     /** Whether the widget keeps names and pictures to itself. */
@@ -142,6 +158,28 @@ class AppPrefs internal constructor(
     fun setReceive(on: Boolean) {
         prefs.edit().putBoolean("receive", on).apply()
         _receive.value = on
+    }
+
+    fun startBackup(sinceSec: Long) {
+        prefs.edit().putBoolean("backup", true).putLong("backup_since", sinceSec).apply()
+        _backupSince.value = sinceSec
+        _backup.value = true
+        setBackupNote(BackupNote())
+    }
+
+    fun stopBackup() {
+        prefs.edit().putBoolean("backup", false).apply()
+        _backup.value = false
+    }
+
+    fun setBackupCharging(on: Boolean) {
+        prefs.edit().putBoolean("backup_charging", on).apply()
+        _backupCharging.value = on
+    }
+
+    fun setBackupNote(note: BackupNote) {
+        prefs.edit().putString("backup_note", note.toJson()).apply()
+        _backupNote.value = note
     }
 
     fun setWidgetHides(on: Boolean) {
@@ -250,8 +288,10 @@ class AppPrefs internal constructor(
         _vapidPublicKey.value = vapid
     }
 
-    /** Another PC was paired. */
+    /** Another PC was paired. It gets this phone's pictures only if the user says so again. */
     fun forgetPc() {
+        stopBackup()
+        setBackupNote(BackupNote())
         prefs.edit()
             .remove("features")
             .remove("cached_presets")
@@ -280,6 +320,12 @@ class AppPrefs internal constructor(
 
         /** The PC can send things to a phone. */
         const val OUTBOX = "outbox"
+
+        /** The PC takes a copy of the phone's pictures and videos. */
+        const val BACKUP = "backup"
+
+        /** Repairs scans of old photos. */
+        const val OLD_PHOTOS = "old_photos"
 
         /** More than the PC keeps waiting. */
         private const val KEYS_KEPT = 300

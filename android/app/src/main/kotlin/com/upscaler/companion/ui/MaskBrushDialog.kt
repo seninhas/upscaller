@@ -771,13 +771,13 @@ fun MaskBrushScreen(
                             label = "UNDO",
                             accent = false,
                             enabled = !saving && !autoSelectBusy && canUndo,
-                            onClick = ::performUndo,
+                            onClick = { performUndo() },
                         )
                         CompactActionButton(
                             label = "CLEAR",
                             accent = false,
                             enabled = !saving && !autoSelectBusy && hasMaskContent,
-                            onClick = ::performClear,
+                            onClick = { performClear() },
                         )
                     }
                     HorizontalDivider(thickness = 1.dp, color = UpscalerColors.Border)

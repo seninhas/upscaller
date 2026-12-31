@@ -183,6 +183,13 @@ impl Piece {
         }
         Some(taken)
     }
+
+    /// Like [`Self::finish`], for a file that isn't an item of the queue.
+    pub fn hand_over(&self, take: impl FnOnce(&Path) -> Result<()>) -> Option<Result<()>> {
+        let mut up = self.mine()?;
+        up.file = None;
+        Some(take(&self.part))
+    }
 }
 
 impl Drop for Piece {

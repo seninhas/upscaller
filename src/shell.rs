@@ -67,6 +67,37 @@ pub fn play(path: &Path) {
     }
 }
 
+/// A video player that can be told where to start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Player {
+    pub name: &'static str,
+    program: PathBuf,
+}
+
+/// The first one of them that is installed. The players that come with Windows can't do it.
+pub fn player() -> Option<Player> {
+    let known = [("VLC", "VideoLAN\\VLC\\vlc.exe"), ("MPC-HC", "MPC-HC\\mpc-hc64.exe"), ("MPC-BE", "MPC-BE x64\\mpc-be64.exe"), ("mpv", "mpv\\mpv.exe")];
+    let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
+    known.iter().find_map(|(name, file)| roots.iter().map(|r| r.join(file)).find(|p| p.is_file()).map(|program| Player { name, program }))
+}
+
+impl Player {
+    fn start(&self, seconds: f64) -> Vec<String> {
+        match self.name {
+            "VLC" => vec![format!("--start-time={seconds:.1}")],
+            "mpv" => vec![format!("--start={seconds:.1}")],
+            _ => vec!["/start".into(), format!("{:.0}", seconds * 1000.0)],
+        }
+    }
+
+    pub fn play(&self, path: &Path, seconds: f64) -> Result<(), String> {
+        let mut cmd = tools::command(&self.program);
+        // As a full path it can't be taken for an option.
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        cmd.arg(path).args(self.start(seconds)).spawn().map(drop).map_err(|e| format!("{} didn't start: {e}", self.name))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

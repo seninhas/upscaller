@@ -90,6 +90,8 @@ pub(crate) fn resolve_sibling_exe(current_exe: &Path, primary: &str, legacy: &st
 }
 
 pub mod animate;
+pub mod archive;
+pub mod backup;
 pub mod chores;
 pub mod client;
 pub mod comfy;
@@ -117,6 +119,7 @@ pub mod mkv;
 pub mod models;
 pub mod news;
 pub mod notify;
+pub mod old_photo;
 pub mod onnx;
 pub mod options;
 pub mod outbox;

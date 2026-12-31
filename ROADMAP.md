@@ -1,4 +1,4 @@
-# Roadmap — Cubiculum · Officina · Nuntius (`v1.1.0`)
+# Roadmap — Cubiculum · Officina · Archivum · Nuntius (`v1.2.0`)
 
 What to do next, in order. Each item says why it matters, what to build, where it goes in the
 code, and how to know it's done. Each one has a GitHub issue for tracking.
@@ -475,11 +475,20 @@ apps and older PC versions keep working with the new ones.
 
 **Still open.** Repair for HDR video.
 
-## 22. What comes next
+## 22. Archivum, photo backup, and scanning old photos
+
+**Status: built** (`v1.2.0`). `src/archive/`, `src/bin/archivum/`, `src/bin/archivum-cli.rs`, `src/backup.rs`, `src/old_photo.rs`, `android/.../work/BackupWorker.kt`, `android/.../ui/ScanActivity.kt`, `android/.../data/{PhoneGallery,Corners,Scan}.kt`.
+
+**What was built.** A library that finds pictures and videos by describing them (SigLIP 2), by what is said in them (Whisper, on the processor) and by name, with duplicates, in one SQLite file. The phone's photos copied to the PC, checked by checksum and never twice. Old photos scanned with the phone: corners found and draggable, straightened there, repaired and enlarged on the PC; the repair is also in Officina's picture settings. New programs are in a list of their own in the update manifest (`later`), as 1.1.0 refuses one with names it doesn't know.
+
+**What was measured.** The corner finder is within 3 % on 97 of 100 photos on made-up tables, in 8 ms. Grain is measured in three sizes in the calmest 5 % of a picture; the filter's strengths came from 72 made-up scans (coarse grain in the brightness: 33.5 to 37 dB, in the colours: 38.6 to 44.6 dB). Artificially faded pictures came from 18.5 to 26.1 dB of the originals, 33 of 36 closer than before.
+
+**Still open.** Scratches and creases, which would need a model that fills them in.
+
+## 23. What comes next
 
 In this order, one release each:
 
-1. **Archivum** (1.2.0): a library that finds your pictures and videos by what is in them and what is said in them, with duplicates. In Nuntius: photo backup, and scanning old photos.
-2. **Theatrum** (1.3.0): your files on a Samsung or LG TV over the home network (DLNA), with the phone as remote.
-3. Cubiculum (1.4.0): LoRAs for made-up characters, and a film plan from a story.
-4. **Sound in films** and **Sonus** (1.5.0): music, effects and a narrator with made-up voices, also as an app of its own.
+1. **Theatrum** (1.3.0): your files on a Samsung or LG TV over the home network (DLNA), with the phone as remote.
+2. Cubiculum (1.4.0): LoRAs for made-up characters, and a film plan from a story.
+3. **Sound in films** and **Sonus** (1.5.0): music, effects and a narrator with made-up voices, also as an app of its own.

@@ -187,7 +187,7 @@ mod tests {
         use crate::options::{Area, Choices, Container, Method};
         use crate::repair::{Noise, Repair};
         let video = Choices { resolution: 2160, method: Method::Ai, codec: Codec::Hevc, quality: Quality::High, container: Container::Mp4, deinterlace: true, smaller: false, sharp: true, trim_start: Some(1.5), trim_end: None, clean: Some(Area { x: 1, y: 2, w: 30, h: 40 }), smooth: true, faces: Some(0.5), colours: Grade { brightness: 20, cube: Some(Cube::at(Path::new("film.cube"))), ..Default::default() }, repair: Repair { noise: Noise::Medium, bars: Some(Area { x: 0, y: 60, w: 640, h: 360 }), steady: true, film: false }, sound: crate::sound::Sound { hiss: true, speech: false, loudness: true } };
-        let picture = picture::Choices { size: picture::Size::Times(3), method: Method::Ai, sharp: true, strength: 40, format: picture::Format::Webp, faces: None, colours: Grade { saturation: -30, ..Default::default() } };
+        let picture = picture::Choices { size: picture::Size::Times(3), method: Method::Ai, sharp: true, strength: 40, format: picture::Format::Webp, faces: None, colours: Grade { saturation: -30, ..Default::default() }, old_photo: true };
         let q = SavedQueue {
             items: vec![
                 SavedItem { path: Some(PathBuf::from(r"D:\Videos\clip.mp4")), link: None, custom_output: Some(PathBuf::from(r"D:\Out\clip.mkv")), download_only: false, wish: crate::options::Wish::parse(Some("natural"), None), video: Some(video), ..Default::default() },

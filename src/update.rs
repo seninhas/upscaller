@@ -1,4 +1,4 @@
-//! Signed Ed25519 + Zstandard delta atomic self-updater for Officina and Cubiculum binaries.
+//! Signed Ed25519 + Zstandard delta atomic self-updater for the Windows programs.
 //!
 //! Security and integrity invariants:
 //! - Detached 64-byte Ed25519 signature (`manifest.json.sig`) verified with `ed25519-compact`
@@ -8,9 +8,10 @@
 //! - Pure safe-Rust Zstandard decompression (`yolowzstd`) with output-size cap and exact
 //!   SHA-256 verification before any live binary is touched.
 //! - Strict multi-process lock ordering: `update.lock` -> `Cubiculum window.lock` (only when
-//!   `cubiculum.exe` is installed) -> `Officina window.lock` -> `graphics-card.next` ->
+//!   `cubiculum.exe` is installed) -> Archivum's `window.lock` and `index.lock` (only when
+//!   `archivum.exe` is installed) -> `Officina window.lock` -> `graphics-card.next` ->
 //!   `graphics-card.lock`.
-//! - Partial-install aware: swaps only the subset of the 5 suite binaries present in `exe_dir`.
+//! - Partial-install aware: swaps only the subset of the suite's binaries present in `exe_dir`.
 //! - Transactional `.exe -> .exe.prev` swap with full rollback on any failure.
 
 use std::collections::{HashMap, HashSet};
@@ -29,13 +30,15 @@ use sha2::{Digest, Sha256};
 use crate::job::{Cancel, Cancelled, Progress};
 use crate::prefs::atomic_write;
 
-/// The 5 Windows suite executables managed by the atomic self-updater.
+/// The Windows suite executables managed by the atomic self-updater.
 pub const SUITE_BINARIES: &[&str] = &[
     "officina-gui.exe",
     "officina.exe",
     "officina-daemon.exe",
     "cubiculum.exe",
     "cubiculum-cli.exe",
+    "archivum.exe",
+    "archivum-cli.exe",
 ];
 
 /// Default release manifest URL checked by `officina update`.
@@ -66,6 +69,10 @@ pub struct UpdateManifest {
     pub version: String,
     pub published_unix: u64,
     pub binaries: Vec<BinaryArtifact>,
+    /// Programs that came after 1.1.0. That version refuses a manifest with names in `binaries`
+    /// that it doesn't know; names here that this one doesn't know are passed over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<BinaryArtifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_archive: Option<ArchiveArtifact>,
 }
@@ -254,7 +261,7 @@ pub fn verify_manifest_with_key(
     pk.verify(manifest_bytes, &sig)
         .map_err(|_| anyhow::anyhow!("manifest Ed25519 signature verification failed"))?;
 
-    let manifest: UpdateManifest = serde_json::from_slice(manifest_bytes).context("parsing verified manifest.json")?;
+    let mut manifest: UpdateManifest = serde_json::from_slice(manifest_bytes).context("parsing verified manifest.json")?;
     let new_ver = parse_semver(&manifest.version).context("parsing manifest version")?;
     let cur_ver = parse_semver(current_version).context("parsing current version")?;
     if new_ver <= cur_ver {
@@ -274,6 +281,8 @@ pub fn verify_manifest_with_key(
     if manifest.binaries.is_empty() {
         bail!("manifest lists no binaries");
     }
+    let later = std::mem::take(&mut manifest.later);
+    manifest.binaries.extend(later.into_iter().filter(|b| SUITE_BINARIES.contains(&b.name.as_str())));
     let mut seen = HashSet::new();
     for bin in &manifest.binaries {
         if !SUITE_BINARIES.contains(&bin.name.as_str()) {
@@ -469,6 +478,8 @@ pub fn apply_delta_zstd(base: &[u8], delta_zst: &[u8], max_out: usize) -> Result
 pub struct LockPaths {
     pub update_lock: PathBuf,
     pub cubiculum_window_lock: PathBuf,
+    pub archivum_window_lock: PathBuf,
+    pub archivum_index_lock: PathBuf,
     pub officina_window_lock: PathBuf,
     pub gpu_next_lock: PathBuf,
     pub gpu_card_lock: PathBuf,
@@ -487,6 +498,8 @@ impl LockPaths {
         Self {
             update_lock: local_officina.join("updates").join("update.lock"),
             cubiculum_window_lock: appdata.join(crate::studio::APP_NAME).join("window.lock"),
+            archivum_window_lock: appdata.join(crate::archive::APP_NAME).join("window.lock"),
+            archivum_index_lock: local_officina.with_file_name(crate::archive::APP_NAME).join("index.lock"),
             officina_window_lock: appdata.join(crate::APP_NAME).join("window.lock"),
             gpu_next_lock: local_officina.join("graphics-card.next"),
             gpu_card_lock: local_officina.join("graphics-card.lock"),
@@ -521,11 +534,15 @@ fn try_lock_path(path: &Path, busy_message: &str) -> Result<File> {
 /// 3. `Officina window.lock`
 /// 4. `graphics-card.next`
 /// 5. `graphics-card.lock`
-fn acquire_update_locks(paths: &LockPaths, has_cubiculum: bool) -> Result<UpdateLocks> {
-    let mut held = Vec::with_capacity(5);
+fn acquire_update_locks(paths: &LockPaths, has_cubiculum: bool, has_archivum: bool) -> Result<UpdateLocks> {
+    let mut held = Vec::with_capacity(7);
     held.push(try_lock_path(&paths.update_lock, "Another Officina update is already in progress.")?);
     if has_cubiculum {
         held.push(try_lock_path(&paths.cubiculum_window_lock, "Close Cubiculum before applying the update.")?);
+    }
+    if has_archivum {
+        held.push(try_lock_path(&paths.archivum_window_lock, "Close Archivum before applying the update.")?);
+        held.push(try_lock_path(&paths.archivum_index_lock, "Archivum is still looking through your folders; try again when it has stopped.")?);
     }
     held.push(try_lock_path(&paths.officina_window_lock, "Close Officina before applying the update.")?);
     held.push(try_lock_path(&paths.gpu_next_lock, "Wait for queued GPU work to finish before updating.")?);
@@ -597,7 +614,7 @@ where
         }
     }
     if installed.is_empty() {
-        bail!("no Officina or Cubiculum binaries found in {}", exe_dir.display());
+        bail!("no programs to update found in {}", exe_dir.display());
     }
 
     // Verify every staged binary for the installed subset BEFORE acquiring locks or touching live files.
@@ -617,7 +634,8 @@ where
     }
 
     let has_cubiculum = installed.iter().any(|b| b == "cubiculum.exe");
-    let _locks = acquire_update_locks(locks, has_cubiculum)?;
+    let has_archivum = installed.iter().any(|b| b.starts_with("archivum"));
+    let _locks = acquire_update_locks(locks, has_cubiculum, has_archivum)?;
 
     let mut moved_to_prev: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut placed_new: Vec<PathBuf> = Vec::new();
@@ -1028,6 +1046,8 @@ mod tests {
         LockPaths {
             update_lock: root.join("locks").join("update.lock"),
             cubiculum_window_lock: root.join("locks").join("cubiculum-window.lock"),
+            archivum_window_lock: root.join("locks").join("archivum-window.lock"),
+            archivum_index_lock: root.join("locks").join("archivum-index.lock"),
             officina_window_lock: root.join("locks").join("officina-window.lock"),
             gpu_next_lock: root.join("locks").join("graphics-card.next"),
             gpu_card_lock: root.join("locks").join("graphics-card.lock"),
@@ -1048,6 +1068,7 @@ mod tests {
                 full_url: format!("https://example.com/{name}.zst"),
                 size: 1234,
             }],
+            later: Vec::new(),
             fallback_archive: None,
         }
     }
@@ -1135,6 +1156,15 @@ mod tests {
         let evil_bytes = serde_json::to_vec(&evil).unwrap();
         let evil_sig = sign_manifest(&evil_bytes, &seed_arr);
         assert!(verify_manifest_with_key(&evil_bytes, &evil_sig, &pk_bytes, "1.0.0", 1_740_000_000).is_err());
+
+        // Programs that came later are in a list of their own, which 1.1.0 doesn't look at. One
+        // that even this version doesn't know is passed over.
+        let mut newer = sample_manifest("1.1.0", 1_750_000_001, "officina.exe");
+        newer.later = ["archivum.exe", "not-yet.exe"].map(|n| sample_manifest("1.1.0", 1, n).binaries.remove(0)).to_vec();
+        let newer_bytes = serde_json::to_vec(&newer).unwrap();
+        let newer_sig = sign_manifest(&newer_bytes, &seed_arr);
+        let got = verify_manifest_with_key(&newer_bytes, &newer_sig, &pk_bytes, "1.0.0", 1_740_000_000).unwrap();
+        assert_eq!(got.binaries.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["officina.exe", "archivum.exe"]);
 
         // Pre-release ordering: 1.1.0 > 1.1.0-rc.1 > 1.0.0.
         assert!(parse_semver("1.1.0").unwrap() > parse_semver("1.1.0-rc.1").unwrap());
@@ -1270,6 +1300,7 @@ mod tests {
             version: "1.1.0".into(),
             published_unix: 1_750_000_200,
             binaries,
+            later: Vec::new(),
             fallback_archive: None,
         };
 
@@ -1370,6 +1401,7 @@ mod tests {
                 full_url: root.join("missing-full.zst").display().to_string(),
                 size: target.len() as u64,
             }],
+            later: Vec::new(),
             fallback_archive: None,
         };
         let hashes = stage_manifest(&manifest, &exe_dir, &staged_dir, &Cancel::default(), &mut |_| {}).unwrap();
@@ -1379,7 +1411,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_install_swaps_only_officina_subset_and_ignores_cubiculum_lock() {
+    fn partial_install_swaps_only_officina_subset_and_ignores_the_other_locks() {
         let root = temp_dir("partial");
         let exe_dir = root.join("exe");
         let staged_dir = root.join("staged");
@@ -1389,6 +1421,7 @@ mod tests {
 
         // Hold Cubiculum's window lock to prove an Officina-only install does NOT require it!
         let cub_lock = try_lock_path(&locks.cubiculum_window_lock, "cub").unwrap();
+        let arc_lock = try_lock_path(&locks.archivum_window_lock, "arc").unwrap();
 
         let officina_only = ["officina-gui.exe", "officina.exe", "officina-daemon.exe"];
         let mut hashes = HashMap::new();
@@ -1401,7 +1434,7 @@ mod tests {
 
         let report = apply_staged_in(&exe_dir, &staged_dir, &hashes, &locks).unwrap();
         assert_eq!(report.swapped, officina_only);
-        assert_eq!(report.skipped, ["cubiculum.exe", "cubiculum-cli.exe"]);
+        assert_eq!(report.skipped, SUITE_BINARIES[3..]);
         for name in officina_only {
             assert_eq!(std::fs::read_to_string(exe_dir.join(name)).unwrap(), format!("new-{name}"));
             assert_eq!(std::fs::read_to_string(exe_dir.join(format!("{name}.prev"))).unwrap(), format!("old-{name}"));
@@ -1413,12 +1446,12 @@ mod tests {
             assert!(!exe_dir.join(format!("{name}.prev")).exists());
         }
 
-        drop(cub_lock);
+        drop((cub_lock, arc_lock));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn full_five_binary_atomic_swap_and_injected_failure_rollback() {
+    fn full_atomic_swap_and_injected_failure_rollback() {
         let root = temp_dir("rollback");
         let exe_dir = root.join("exe");
         let staged_dir = root.join("staged");
@@ -1434,12 +1467,12 @@ mod tests {
             hashes.insert(name.to_string(), sha256_bytes(new_bytes.as_bytes()));
         }
 
-        // Inject a failure on the 7th move (while installing binary #4 of 5) and verify 100% rollback!
+        // Inject a failure on the 8th move (while installing binary #4) and verify 100% rollback!
         let mut call_count = 0usize;
         let err = apply_staged_with_mover(&exe_dir, &staged_dir, &hashes, &locks, |from, to| {
             call_count += 1;
             if call_count == 8 {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "simulated AV lock on binary #4"));
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "simulated AV lock"));
             }
             move_file_cross_device(from, to)
         })
@@ -1459,15 +1492,15 @@ mod tests {
             std::fs::write(staged_dir.join(name), format!("v1.1-{name}")).unwrap();
         }
 
-        // Holding Cubiculum's window.lock MUST block a 5-binary swap when cubiculum.exe is installed!
-        {
-            let _cub_lock = try_lock_path(&locks.cubiculum_window_lock, "cub").unwrap();
+        // Holding Cubiculum's window.lock MUST block the swap when its program is installed! So with Archivum's two.
+        for lock in [&locks.cubiculum_window_lock, &locks.archivum_window_lock, &locks.archivum_index_lock] {
+            let _held = try_lock_path(lock, "held").unwrap();
             assert!(apply_staged_in(&exe_dir, &staged_dir, &hashes, &locks).is_err());
         }
 
-        // Clean 5-binary atomic swap succeeds!
+        // Clean atomic swap succeeds!
         let report = apply_staged_in(&exe_dir, &staged_dir, &hashes, &locks).unwrap();
-        assert_eq!(report.swapped.len(), 5);
+        assert_eq!(report.swapped, SUITE_BINARIES);
         assert!(report.skipped.is_empty());
         for &name in SUITE_BINARIES {
             assert_eq!(std::fs::read_to_string(exe_dir.join(name)).unwrap(), format!("v1.1-{name}"));
